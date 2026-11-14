@@ -1070,8 +1070,13 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     // device-routed experts: gate and up resolve together (their launch input hints the next layer), then down
     ggml_moe_cache_route_table routes[3];
-    ggml_cuda_pool_alloc<const void *> table_g(ctx.pool()), table_u(ctx.pool()), table_d(ctx.pool());
-    ggml_cuda_pool_alloc<char> scratch_g(ctx.pool()), scratch_u(ctx.pool()), scratch_d(ctx.pool());
+    // declared in allocation order: the pool frees strictly last-in first-out
+    ggml_cuda_pool_alloc<const void *> table_g(ctx.pool());
+    ggml_cuda_pool_alloc<char> scratch_g(ctx.pool());
+    ggml_cuda_pool_alloc<const void *> table_u(ctx.pool());
+    ggml_cuda_pool_alloc<char> scratch_u(ctx.pool());
+    ggml_cuda_pool_alloc<const void *> table_d(ctx.pool());
+    ggml_cuda_pool_alloc<char> scratch_d(ctx.pool());
     ggml_cuda_pool_alloc<const void *> * stage_table[3] = { &table_g, &table_u, &table_d };
     ggml_cuda_pool_alloc<char> * stage_scratch[3] = { &scratch_g, &scratch_u, &scratch_d };
     bool routed[3];
