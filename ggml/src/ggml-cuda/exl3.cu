@@ -912,7 +912,13 @@ void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             exl3_stage_plan<<<1, 256, (n_expert + 31) / 32 * sizeof(uint32_t), stream>>>(route.table, ga.ids,
                     ga.n_expert_used, int(ids->ne[1]), ga.ids_nb1, int(n_expert), route.host_lo, route.host_hi,
                     stage_scratch.get(), w->nb[2], slots, stage_table.get());
-            exl3_stage_copy<<<dim3(64, slots), 256, 0, stream>>>(stage_table.get() + n_expert, stage_scratch.get(), w->nb[2]);
+            // EXP: blocks per staged expert (loads in flight)
+            static const int stage_blocks = [] {
+                int64_t value = 64;
+                moe_cache_env_i64("GGML_CUDA_MOE_STAGE_BLOCKS", 1, 4096, value);
+                return int(value);
+            }();
+            exl3_stage_copy<<<dim3(stage_blocks, slots), 256, 0, stream>>>(stage_table.get() + n_expert, stage_scratch.get(), w->nb[2]);
             ga.table = stage_table.get();
         }
     }
