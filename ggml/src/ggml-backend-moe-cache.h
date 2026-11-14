@@ -193,6 +193,11 @@ struct ggml_moe_cache_api {
     // op's shape and the session, so a reused graph keeps a valid assignment.
     int (*route_supported)(void * session, void * backend, const struct ggml_tensor * op);
 
+    // Asks the provider to serve file-mapped experts on the device route (its RAM tier) unless
+    // the user configured that tier. Call before sessions exist. Returns 1 when the route now
+    // serves mapped experts.
+    int (*route_mapped_default)(int enable);
+
     // Scheduler compute buffers. alloc_scope brackets the scheduler's buffer allocations so the
     // provider can back them with memory it can alias into its pools. Before each evaluation's
     // inputs are written, prepare reports the bytes of buffer the evaluation uses from its base;

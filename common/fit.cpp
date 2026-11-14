@@ -1978,13 +1978,17 @@ static void common_params_fit_impl(
         // Mapped experts take the route too when the provider's RAM tier serves them.
         // Expert-parallel sessions, --no-host and GGML_CUDA_MOE_ROUTE=0 keep the CPU-side path.
         ggml_moe_cache_config cache_config = {};
-        const bool route_mapped = ggml_moe_cache.query_config &&
+        bool route_mapped = ggml_moe_cache.query_config &&
             ggml_moe_cache.query_config(1, 0, &cache_config) && cache_config.route_mapped;
         const char * route_env = getenv("GGML_CUDA_MOE_ROUTE");
+        // EXL3 experts have no expert-parallel kernel: the automatic setting resolves to none.
+        const bool expert_parallel = cparams->moe_cache_expert_parallel > 0 ||
+            (cparams->moe_cache_expert_parallel < 0 && !exl3_experts);
         const bool route_enabled = (!route_env || atoi(route_env) != 0) && !mparams->no_host &&
-            cparams->moe_cache_expert_parallel == 0;
-        // The default load mode maps EXL3 experts only when the route cannot serve them unmapped:
-        // the CPU-side path decodes mapped EXL3 banks several times slower than the route.
+            !expert_parallel;
+        // The CPU-side path decodes mapped EXL3 banks several times slower than the route, so the
+        // default load mode keeps EXL3 experts on the route: unmapped where host memory holds
+        // them, else mapped behind the provider's RAM tier.
         // GGUF banks keep mmap, which their CPU-side path decodes well.
         if (mparams->load_mode == LLAMA_LOAD_MODE_AUTO && exl3_experts && route_enabled && !route_mapped) {
             uint64_t expert_bytes = 0;
@@ -1996,6 +2000,10 @@ static void common_params_fit_impl(
                 LOG_INF("%s: loading the EXL3 experts (%" PRIu64 " MiB) without mmap so the MoE cache route serves them\n",
                     __func__, expert_bytes/MiB);
                 mparams->load_mode = LLAMA_LOAD_MODE_NONE;
+            } else if (ggml_moe_cache.route_mapped_default && ggml_moe_cache.route_mapped_default(1)) {
+                LOG_INF("%s: the EXL3 experts (%" PRIu64 " MiB) stay mapped; the MoE cache route serves them through its RAM tier\n",
+                    __func__, expert_bytes/MiB);
+                route_mapped = true;
             }
         }
         const bool use_mmap = mparams->load_mode == LLAMA_LOAD_MODE_AUTO ||

@@ -23,6 +23,8 @@ void ggml_moe_tier_forget(const void * base, size_t size);
 
 // GGML_CUDA_MOE_TIER (off | auto | MiB) enables the tier.
 bool ggml_moe_tier_enabled();
+// The tier's state while GGML_CUDA_MOE_TIER is unset: on runs it with the auto budget.
+void ggml_moe_tier_set_default(bool enabled);
 // Null when disabled. Routed kernels must run on stream. The arena is sized at the
 // first resolve for the largest expert added by then, and pins at most one slot per expert
 // of the routes. An auto budget is a 1/n_share part of the host headroom, n_share the devices

@@ -4842,6 +4842,11 @@ static bool moe_cache_route_source_supported(const ggml_tensor * weights) {
         moe_cache_source_mapped(weights->data, ggml_nbytes(weights));
 }
 
+static int moe_cache_route_mapped_default(int enable) {
+    ggml_moe_tier_set_default(enable != 0);
+    return ggml_moe_tier_enabled();
+}
+
 // The decision depends only on the op's shape and the session, never on which
 // experts are resident, so the scheduler's assignment stays valid across graphs.
 static int moe_cache_route_supported(void * opaque, void * backend_opaque, const ggml_tensor * op) {
@@ -7267,6 +7272,7 @@ void ggml_moe_cache_register(const void * owner) {
     ggml_moe_cache.fused_dispatch = moe_cache_fused_dispatch;
     ggml_moe_cache.invalidate = moe_cache_invalidate;
     ggml_moe_cache.route_supported = moe_cache_route_supported;
+    ggml_moe_cache.route_mapped_default = moe_cache_route_mapped_default;
     ggml_moe_cache.scratch_alloc_scope = moe_cache_scratch_alloc_scope;
     ggml_moe_cache.scratch_prepare = moe_cache_scratch_prepare;
 }

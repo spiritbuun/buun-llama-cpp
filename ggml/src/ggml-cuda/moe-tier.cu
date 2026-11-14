@@ -16,6 +16,9 @@ bool ggml_moe_tier_enabled() {
     return false;
 }
 
+void ggml_moe_tier_set_default(bool) {
+}
+
 ggml_moe_tier * ggml_moe_tier_create(int, int, cudaStream_t) {
     return nullptr;
 }
@@ -592,12 +595,27 @@ void ggml_moe_tier_resolve(const ggml_moe_cache_route_table & x, const ggml_moe_
     CUDA_CHECK(cudaGetLastError());
 }
 
-bool ggml_moe_tier_enabled() {
-    static const bool enabled = [] {
-        const char * value = getenv("GGML_CUDA_MOE_TIER");
-        return value && *value && strcmp(value, "off") != 0 && strcmp(value, "0") != 0;
+static std::atomic<bool> g_moe_tier_default{false};
+
+// GGML_CUDA_MOE_TIER when set, null otherwise.
+static const char * moe_tier_env() {
+    static const char * const value = [] {
+        const char * env = getenv("GGML_CUDA_MOE_TIER");
+        return env && *env ? env : nullptr;
     }();
-    return enabled;
+    return value;
+}
+
+bool ggml_moe_tier_enabled() {
+    const char * value = moe_tier_env();
+    if (!value) {
+        return g_moe_tier_default.load(std::memory_order_relaxed);
+    }
+    return strcmp(value, "off") != 0 && strcmp(value, "0") != 0;
+}
+
+void ggml_moe_tier_set_default(bool enabled) {
+    g_moe_tier_default.store(enabled, std::memory_order_relaxed);
 }
 
 // auto budgets claimed by live tiers, so tiers do not each spend the same headroom, out of
@@ -619,8 +637,8 @@ static size_t moe_tier_headroom() {
 
 // An auto budget is claimed until ggml_moe_tier_free returns it.
 static size_t moe_tier_budget(int n_share, size_t & claimed) {
-    const char * value = getenv("GGML_CUDA_MOE_TIER");
-    if (strcmp(value, "auto") != 0) {
+    const char * value = moe_tier_env();
+    if (value && strcmp(value, "auto") != 0) {
         return (size_t) strtoull(value, nullptr, 10) << 20;
     }
     std::lock_guard<std::mutex> lock(g_moe_tier_claim_mu);
