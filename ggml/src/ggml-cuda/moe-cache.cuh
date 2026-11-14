@@ -32,6 +32,19 @@ bool moe_cache_env_i64(const char * name, int64_t min_value, int64_t max_value, 
 // Tiered routes stream from a mapped file: table[e] is null or a RAM tier copy until
 // ggml_moe_tier_resolve runs before the launch (moe-tier.cuh).
 struct ggml_moe_tier_route;
+
+// EXP landing slots: free cache slots a routed launch stages its host-resident experts into,
+// so the staged copy is the cache fill. Mapped host memory: kernels take slots in stream order
+// and record what landed, the host commits and refills the list between evaluations.
+static constexpr int moe_cache_land_max = 256;
+struct ggml_moe_cache_land {
+    int32_t count;                              // slots taken since the host last reset it
+    int32_t n;                                  // slots offered
+    char * slot[moe_cache_land_max];
+    const void * const * table[moe_cache_land_max]; // the route table the landed expert belongs to
+    int32_t expert[moe_cache_land_max];
+};
+
 struct ggml_moe_cache_route_table {
     const void * const * table = nullptr;
     int32_t * log = nullptr;
@@ -40,6 +53,7 @@ struct ggml_moe_cache_route_table {
     // device view of an untiered route's host expert bytes (tiered: null, the tier arena holds them)
     const char * host_lo = nullptr;
     const char * host_hi = nullptr;
+    ggml_moe_cache_land * land = nullptr; // device view, null until the route's pool offers slots
 };
 
 // False when the host expert tensor at host_base is not device-routed.

@@ -811,11 +811,14 @@ static int exl3_stage_slots(int64_t pairs, int64_t n_expert, size_t expert_size)
 // One block: copies the table to out, then points up to slots distinct selected experts that live
 // in host memory [lo, hi) at scratch and lists their sources after the table (null past the last).
 // A launch that does not log its own pairs passes the moe-cache route log.
+// The copy destinations follow the sources: a landing slot while the pool offers one
+// (the copy is then the expert's cache fill), else scratch.
 static __global__ void exl3_stage_plan(const void * const * table, const int32_t * ids, int n_used, int n_rows,
         int64_t stride, int n_expert, const char * lo, const char * hi, char * scratch, size_t expert_size, int slots,
-        const void ** out, int32_t * log) {
+        const void ** out, int32_t * log, ggml_moe_cache_land * land) {
     extern __shared__ uint32_t used[];
     __shared__ int n_staged;
+    int32_t * staged = (int32_t *) (used + (n_expert + 31) / 32);
     for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
         out[e] = table[e];
     }
@@ -843,7 +846,7 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
             const int k = atomicAdd(&n_staged, 1);
             if (k < slots) {
                 out[n_expert + k] = p;
-                out[e] = scratch + k * expert_size;
+                staged[k] = e;
             }
         }
     }
@@ -851,15 +854,34 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
     for (int k = n_staged + threadIdx.x; k < slots; k += blockDim.x) {
         out[n_expert + k] = nullptr;
     }
+    if (threadIdx.x == 0 && n_staged > 0) {
+        const int n = min(n_staged, slots);
+        int taken = land ? land->count : 0;
+        const int offered = land ? land->n : 0;
+        for (int k = 0; k < n; k++) {
+            char * d = scratch + k * expert_size;
+            if (taken < offered) {
+                d = land->slot[taken];
+                land->table[taken] = table;
+                land->expert[taken] = staged[k];
+                taken++;
+            }
+            out[staged[k]] = d;
+            out[n_expert + slots + k] = d;
+        }
+        if (land) {
+            land->count = taken;
+        }
+    }
 }
 
 // grid (blocks per expert, slots): four independent 16-byte loads in flight per thread
-static __global__ void exl3_stage_copy(const void * const * src, char * scratch, size_t expert_size) {
+static __global__ void exl3_stage_copy(const void * const * src, size_t expert_size) {
     const int4 * s = (const int4 *) src[blockIdx.y];
     if (!s) {
         return;
     }
-    int4 * d = (int4 *) (scratch + blockIdx.y * expert_size);
+    int4 * d = (int4 *) src[gridDim.y + blockIdx.y];
     const size_t n = expert_size / sizeof(int4);
     const size_t step = size_t(gridDim.x) * blockDim.x;
     for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += 4 * step) {
@@ -890,12 +912,12 @@ static const void * const * exl3_route_stage(ggml_moe_cache_route_table & route,
     if (route.tier) {
         ggml_moe_tier_arena(route.tier, &route.host_lo, &route.host_hi);
     }
-    table.alloc(n_expert + slots);
+    table.alloc(n_expert + 2 * slots);
     scratch.alloc(size_t(slots) * w->nb[2]);
-    exl3_stage_plan<<<1, 256, (n_expert + 31) / 32 * sizeof(uint32_t), stream>>>(route.table,
+    exl3_stage_plan<<<1, 256, ((n_expert + 31) / 32 + slots) * sizeof(uint32_t), stream>>>(route.table,
             static_cast<const int32_t *>(ids->data), int(ids->ne[0]), int(ids->ne[1]), ids->nb[1] / sizeof(int32_t),
-            int(n_expert), route.host_lo, route.host_hi, scratch.get(), w->nb[2], slots, table.get(), log);
-    exl3_stage_copy<<<dim3(64, slots), 256, 0, stream>>>(table.get() + n_expert, scratch.get(), w->nb[2]);
+            int(n_expert), route.host_lo, route.host_hi, scratch.get(), w->nb[2], slots, table.get(), log, route.land);
+    exl3_stage_copy<<<dim3(64, slots), 256, 0, stream>>>(table.get() + n_expert, w->nb[2]);
     return table.get();
 }
 

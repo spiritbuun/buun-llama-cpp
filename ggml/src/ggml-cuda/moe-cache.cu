@@ -159,6 +159,10 @@ struct moe_cache_pool {
     // Compute-stream scratch remains accounted in the slab, outside the resident LRU.
     int stream_stage_slots[moe_cache_stream_stage_slots_max] = {};
     int n_stream_stage_slots = 0;
+    // EXP landing slots offered to routed launches, outside the free list and the LRU.
+    ggml_moe_cache_land * land = nullptr;   // mapped host view
+    ggml_moe_cache_land * d_land = nullptr; // device view
+    int land_slots[moe_cache_land_max] = {};
 
     // Bytes this pool allocated. A VMM slab maps owned_bytes of its own memory and then
     // the scheduler compute buffer from shared_base + shared_offset: slots from first_shared
@@ -238,6 +242,7 @@ struct moe_cache_route {
     // Logged ids copied out before an evaluation, drained after its launch.
     int32_t snap[2*moe_cache_route_log_max];
     int n_snap = 0;
+    bool land_published = false;
 };
 
 struct moe_cache_route_update {
@@ -280,6 +285,7 @@ struct moe_cache_config {
     // Most slots per pool a drain evicts ahead of demand, so refills need not wait
     // for the evaluation in flight to stop reading the victims.
     int cool = 0;
+    int land = 0; // EXP landing slots per pool
     // Most fills the worker copies per stream synchronization.
     int fill_batch = 16;
     // Fill every free slot after the pools are built (warm start), not only on demand.
@@ -422,6 +428,8 @@ struct moe_cache_device {
     long long fills = 0;
     long long fill_failures = 0;
     long long evictions = 0;
+    long long landed = 0;
+    long long land_dups = 0;
     long long insert_skips = 0;
     long long admission_skips = 0;
     long long dispatch_failures = 0;
@@ -1036,6 +1044,9 @@ static moe_cache_config moe_cache_read_config() {
     if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_THROTTLE", 1, 1024, value)) {
         config.readmit_after = (int)value;
         config.readmit_after_explicit = true;
+    }
+    if (moe_cache_env_i64("GGML_CUDA_MOE_LAND", 0, moe_cache_land_max, value)) {
+        config.land = (int)value;
     }
     if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_COOL", 0, 4096, value)) {
         config.cool = (int)value;
@@ -2876,8 +2887,8 @@ static void moe_cache_log_stats(moe_cache_device & device) {
         MOE_CACHE_LOG("[moe-cache] CUDA%d stream-stage-experts=%lld\n", device.physical, device.stream_stage_experts);
     }
     if (device.route_rows) {
-        MOE_CACHE_LOG("[moe-cache] CUDA%d device-routed tensors=%zu rows=%lld\n",
-                device.physical, device.routes.size(), device.route_rows);
+        MOE_CACHE_LOG("[moe-cache] CUDA%d device-routed tensors=%zu rows=%lld landed=%lld land-dups=%lld\n",
+                device.physical, device.routes.size(), device.route_rows, device.landed, device.land_dups);
     }
     ggml_moe_tier_log_stats(device.tier, device.physical);
 }
@@ -3168,6 +3179,10 @@ static void moe_cache_free_device(moe_cache_device & device) {
         cudaStreamSynchronize(device.compute_stream);
     }
     for (auto & pool_ptr : device.pools) {
+        if (pool_ptr->land) {
+            cudaFreeHost(pool_ptr->land);
+            pool_ptr->land = nullptr;
+        }
         if (pool_ptr->slab) {
             moe_cache_free_slab(pool_ptr->slab, pool_ptr->vmm_size, pool_ptr->retired_chunks);
             moe_cache_budget_allocation(device, moe_cache_pool_owned_live(*pool_ptr), false);
@@ -3733,6 +3748,7 @@ static int moe_cache_output_copy(void * session, void * backend_opaque,
 }
 
 static void moe_cache_route_snapshot_locked(moe_cache_device & device);
+static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_cache_device & device);
 static void moe_cache_route_drain_locked(moe_cache_session & session, moe_cache_device & device);
 static void moe_cache_seed_plan_locked(const moe_cache_session & session, moe_cache_device & device);
 
@@ -3808,6 +3824,7 @@ static void moe_cache_session_enter(void * opaque) {
         for (auto & device : session->devices) {
             if (!device->dead.load()) {
                 moe_cache_route_snapshot_locked(*device);
+                moe_cache_land_commit_locked(*session, *device);
                 // Fills finished since the last drain reach this evaluation.
                 moe_cache_route_flush_locked(*device);
                 if (!session->warmup) {
@@ -4590,6 +4607,125 @@ static void moe_cache_route_snapshot_locked(moe_cache_device & device) {
             route.n_snap += n;
         }
         route.log[0] = 0;
+    }
+}
+
+// EXP. Called under session.mu before an evaluation, while the routed stream is idle:
+// experts the previous evaluation staged into landing slots become residents, and each
+// pool's landing list is refilled from free slots, then from the LRU tail. The repoints
+// stay queued for the caller's flush, which runs ahead of this evaluation's kernels.
+static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_cache_device & device) {
+    if (session.config.land <= 0 || device.routes.empty() || moe_cache_route_capturing(device)) {
+        return;
+    }
+    device.route_flush_deferred = true;
+    for (auto & pool_ptr : device.pools) {
+        moe_cache_pool & pool = *pool_ptr;
+        if (!pool.slab) {
+            continue;
+        }
+        if (!pool.land) {
+            ggml_cuda_set_device(device.logical);
+            cudaError_t error = cudaHostAlloc((void **)&pool.land, sizeof(ggml_moe_cache_land), cudaHostAllocMapped);
+            if (error == cudaSuccess) {
+                memset(pool.land, 0, sizeof(ggml_moe_cache_land));
+                error = cudaHostGetDevicePointer((void **)&pool.d_land, pool.land, 0);
+            }
+            if (error != cudaSuccess) {
+                (void)cudaGetLastError();
+                if (pool.land) {
+                    cudaFreeHost(pool.land);
+                    pool.land = nullptr;
+                }
+                continue;
+            }
+        }
+        ggml_moe_cache_land & land = *pool.land;
+        const int taken = std::min(land.count, land.n);
+        for (int i = 0; i < taken; i++) {
+            const int index = pool.land_slots[i];
+            moe_cache_route * route = nullptr;
+            for (auto & entry : device.routes) {
+                if (entry.second->table == land.table[i]) {
+                    route = entry.second.get();
+                    break;
+                }
+            }
+            moe_cache_slot & slot = pool.slots[index];
+            const moe_cache_key key{route ? route->host_base : nullptr, land.expert[i]};
+            bool bound = false;
+            if (route && key.expert >= 0 && key.expert < route->n_expert && !pool.map.count(key)) {
+                try {
+                    pool.map.emplace(key, index);
+                    moe_cache_route_push_locked(device, key, pool.slab + (size_t)index * pool.expert_size);
+                    bound = true;
+                } catch (...) {
+                    pool.map.erase(key);
+                }
+            }
+            if (!bound) {
+                // a fill already holds the expert
+                slot.state = moe_cache_slot_state::free;
+                pool.free_slots.push_back(index);
+                device.land_dups++;
+                continue;
+            }
+            slot.key = key;
+            slot.generation++;
+            slot.freq = 1;
+            slot.state = moe_cache_slot_state::valid;
+            moe_cache_lru_push_back(pool, index);
+            device.landed++;
+        }
+        // unused offers move to the front
+        int n = 0;
+        for (int i = taken; i < land.n; i++) {
+            pool.land_slots[n] = pool.land_slots[i];
+            land.slot[n] = land.slot[i];
+            n++;
+        }
+        while (n < session.config.land) {
+            int index = -1;
+            for (size_t f = pool.free_slots.size(); f-- > 0;) {
+                if (pool.free_slots[f] < pool.first_shared) {
+                    index = pool.free_slots[f];
+                    pool.free_slots.erase(pool.free_slots.begin() + f);
+                    break;
+                }
+            }
+            if (index < 0) {
+                cudaEvent_t wait_event = nullptr;
+                index = moe_cache_evict_lru_locked(session, device, pool, false, 0, wait_event);
+                if (index < 0) {
+                    break;
+                }
+                if (index >= pool.first_shared) {
+                    pool.free_slots.push_back(index);
+                    break;
+                }
+            }
+            moe_cache_slot & slot = pool.slots[index];
+            slot.wait_event = nullptr;
+            slot.state = moe_cache_slot_state::copying;
+            pool.land_slots[n] = index;
+            land.slot[n] = pool.slab + (size_t)index * pool.expert_size;
+            n++;
+        }
+        land.n = n;
+        land.count = 0;
+    }
+    device.route_flush_deferred = false;
+    for (auto & entry : device.routes) {
+        moe_cache_route & route = *entry.second;
+        if (route.land_published || route.pool_index < 0 || !device.pools[route.pool_index]->d_land) {
+            continue;
+        }
+        std::lock_guard<std::mutex> lock(g_route_mu);
+        auto found = g_routes[device.physical].find(route.host_base);
+        if (found != g_routes[device.physical].end()) {
+            found->second.land = device.pools[route.pool_index]->d_land;
+            route.land_published = true;
+        }
     }
 }
 
@@ -6965,6 +7101,8 @@ static void moe_cache_slots_take_locked(
 static bool moe_cache_slots_busy(const moe_cache_pool & pool, int first, int last) {
     return std::any_of(pool.slots.begin() + first, pool.slots.begin() + last,
                 [](const moe_cache_slot & slot) { return slot.readers != 0; }) ||
+           (pool.land && std::any_of(pool.land_slots, pool.land_slots + pool.land->n,
+                [&](int index) { return index >= first && index < last; })) ||
            std::any_of(pool.stream_stage_slots, pool.stream_stage_slots + pool.n_stream_stage_slots,
                 [&](int index) { return index >= first && index < last; });
 }
