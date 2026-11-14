@@ -46,6 +46,10 @@ void ggml_moe_tier_unpin(ggml_moe_tier_route *, int32_t) {
 void ggml_moe_tier_set_vram(ggml_moe_tier_route *, int32_t, bool) {
 }
 
+bool ggml_moe_tier_in_ram(const ggml_moe_tier_route *, int32_t) {
+    return true;
+}
+
 void ggml_moe_tier_arena(const ggml_moe_tier_route *, const char ** lo, const char ** hi) {
     *lo = nullptr;
     *hi = nullptr;
@@ -1268,6 +1272,10 @@ void ggml_moe_tier_unpin(ggml_moe_tier_route * route, int32_t expert) {
 
 void ggml_moe_tier_set_vram(ggml_moe_tier_route * route, int32_t expert, bool vram) {
     route->vram[expert].store(vram, std::memory_order_relaxed);
+}
+
+bool ggml_moe_tier_in_ram(const ggml_moe_tier_route * route, int32_t expert) {
+    return ((const void * const volatile *) route->ram)[expert] != nullptr;
 }
 
 void ggml_moe_tier_arena(const ggml_moe_tier_route * route, const char ** lo, const char ** hi) {

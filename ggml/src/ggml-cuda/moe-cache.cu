@@ -286,6 +286,7 @@ struct moe_cache_config {
     // for the evaluation in flight to stop reading the victims.
     int cool = 0;
     int land = 0; // EXP landing slots per pool
+    bool evict_ram = false; // EXP evict only experts the RAM tier holds
     // Most fills the worker copies per stream synchronization.
     int fill_batch = 16;
     // Fill every free slot after the pools are built (warm start), not only on demand.
@@ -1047,6 +1048,9 @@ static moe_cache_config moe_cache_read_config() {
     }
     if (moe_cache_env_i64("GGML_CUDA_MOE_LAND", 0, moe_cache_land_max, value)) {
         config.land = (int)value;
+    }
+    if (moe_cache_env_i64("GGML_CUDA_MOE_EVICT_RAM", 0, 1, value)) {
+        config.evict_ram = value != 0;
     }
     if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_COOL", 0, 4096, value)) {
         config.cool = (int)value;
@@ -4276,9 +4280,18 @@ static int moe_cache_evict_lru_locked(
     // A routed victim's table entry must leave the slot before it is refilled,
     // which cannot be ordered into a stream that is being captured.
     const bool route_blocked = !device.routes.empty() && moe_cache_route_capturing(device);
+    // EXP: a tiered victim without a RAM copy would come back from disk
+    const auto disk_only = [&](const moe_cache_key & key) {
+        if (!session.config.evict_ram) {
+            return false;
+        }
+        const moe_cache_route * route = moe_cache_route_get(device, key.tensor);
+        return route && route->tier && !ggml_moe_tier_in_ram(route->tier, key.expert);
+    };
     int candidate = pool.lru_head;
     while (candidate >= 0 && (pool.slots[candidate].readers > 0 ||
-            (route_blocked && moe_cache_route_get(device, pool.slots[candidate].key.tensor)))) {
+            (route_blocked && moe_cache_route_get(device, pool.slots[candidate].key.tensor)) ||
+            disk_only(pool.slots[candidate].key))) {
         candidate = pool.slots[candidate].next;
     }
     if (candidate < 0) {

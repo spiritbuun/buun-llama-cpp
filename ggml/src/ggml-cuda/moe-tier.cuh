@@ -48,6 +48,8 @@ const void * ggml_moe_tier_pin(ggml_moe_tier_route * route, int32_t expert);
 void ggml_moe_tier_unpin(ggml_moe_tier_route * route, int32_t expert);
 // VRAM-resident experts are the tier's first eviction choice.
 void ggml_moe_tier_set_vram(ggml_moe_tier_route * route, int32_t expert, bool vram);
+// True while the RAM arena holds the expert. A racy hint.
+bool ggml_moe_tier_in_ram(const ggml_moe_tier_route * route, int32_t expert);
 // Device view of the RAM arena RAM tier copies live in, empty before the first resolve.
 void ggml_moe_tier_arena(const ggml_moe_tier_route * route, const char ** lo, const char ** hi);
 
