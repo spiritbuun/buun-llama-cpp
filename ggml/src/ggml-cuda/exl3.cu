@@ -985,6 +985,19 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int n_shared = sh_gate ? n_tok : 0, pairs = n_shared + n_used * n_tok;
     for (const ggml_tensor * mm : { up, gate, down }) {
         ggml_moe_cache_route_table route;
+        {
+            // EXP: why a layer stays unfused
+            static int said = 0;
+            const bool r = ggml_moe_cache_route_find(mm->src[0]->data, route);
+            const int why = !ggml_cuda_is_exl3(mm->src[0]->type) ? 1 : ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 ? 2 :
+                !exl3_mul_mat_id_fast_shape(mm) ? 3 : ggml_mmid_window_n_local(mm) != 0 ? 4 :
+                r && exl3_stage_slots(pairs, mm->src[0]->ne[2], mm->src[0]->nb[2]) <= 0 ? 5 : r && n_used * n_tok > moe_cache_route_log_max ? 6 :
+                exl3_int8_resid(ggml_cuda_exl3_bits(mm->src[0]->type), false) ? 7 : 0;
+            if (why && said < 8) {
+                said++;
+                GGML_LOG_WARN("EXP exl3 fused reject why=%d routed=%d %s n_tok=%d\n", why, int(r), mm->src[0]->name, n_tok);
+            }
+        }
         if (!ggml_cuda_is_exl3(mm->src[0]->type) || ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 ||
                 !exl3_mul_mat_id_fast_shape(mm) || ggml_mmid_window_n_local(mm) != 0 ||
                 // routed experts are read through staged tables, and the route log holds every pair
@@ -1001,9 +1014,21 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
             n_tok > exl3_moe_fused::MAX_TOKENS || x->ne[1] != 1 || x->ne[2] != n_tok || x->ne[3] != 1 ||
             weights->nb[1] != sizeof(float) || dst->ne[0] != k1 || ggml_nrows(dst) != n_tok || !ggml_is_contiguous(dst) ||
             size_t(exl3_moe_fused::sync_count(pairs, k1)) > EXL3_INT8_COUNTERS) {
+        static int said = 0;
+        if (said < 4) {
+            said++;
+            GGML_LOG_WARN("EXP exl3 fused shape reject %s n_tok=%d bg=%d bd=%d types=%d k1=%d n1=%d\n", wg->name, n_tok, bg, bd, int(wu->type == wg->type), k1, n1);
+        }
         return false;
     }
 
+    {
+        static int said = 0;
+        if (said < 4) {
+            said++;
+            GGML_LOG_WARN("EXP exl3 fused launch %s n_tok=%d shared=%d\n", wg->name, n_tok, int(sh_gate != nullptr));
+        }
+    }
     const int KW1 = k1 / 128 / exl3_moe_fused::NG1, KW2 = n1 / 128 / exl3_moe_fused::NG2;
     ggml_cuda_pool_alloc<float> part1(ctx.pool(), size_t(pairs) * 2 * KW1 * n1);
     ggml_cuda_pool_alloc<float> part2(ctx.pool(), size_t(pairs) * KW2 * k1);
