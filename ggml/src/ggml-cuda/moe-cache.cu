@@ -431,6 +431,7 @@ struct moe_cache_device {
     long long evictions = 0;
     long long landed = 0;
     long long land_dups = 0;
+    long long land_short = 0;
     long long insert_skips = 0;
     long long admission_skips = 0;
     long long dispatch_failures = 0;
@@ -2891,8 +2892,8 @@ static void moe_cache_log_stats(moe_cache_device & device) {
         MOE_CACHE_LOG("[moe-cache] CUDA%d stream-stage-experts=%lld\n", device.physical, device.stream_stage_experts);
     }
     if (device.route_rows) {
-        MOE_CACHE_LOG("[moe-cache] CUDA%d device-routed tensors=%zu rows=%lld landed=%lld land-dups=%lld\n",
-                device.physical, device.routes.size(), device.route_rows, device.landed, device.land_dups);
+        MOE_CACHE_LOG("[moe-cache] CUDA%d device-routed tensors=%zu rows=%lld landed=%lld land-dups=%lld land-short=%lld\n",
+                device.physical, device.routes.size(), device.route_rows, device.landed, device.land_dups, device.land_short);
     }
     ggml_moe_tier_log_stats(device.tier, device.physical);
 }
@@ -4276,7 +4277,7 @@ static int moe_cache_overlap_rows(const moe_cache_node & node, int n_ids) {
 // keeps the victim. A routed victim's fill must wait for wait_event.
 static int moe_cache_evict_lru_locked(
         const moe_cache_session & session, moe_cache_device & device, moe_cache_pool & pool,
-        bool contest, uint16_t freq, cudaEvent_t & wait_event) {
+        bool contest, uint16_t freq, cudaEvent_t & wait_event, int index_end = INT_MAX) {
     // A routed victim's table entry must leave the slot before it is refilled,
     // which cannot be ordered into a stream that is being captured.
     const bool route_blocked = !device.routes.empty() && moe_cache_route_capturing(device);
@@ -4289,7 +4290,7 @@ static int moe_cache_evict_lru_locked(
         return route && route->tier && !ggml_moe_tier_in_ram(route->tier, key.expert);
     };
     int candidate = pool.lru_head;
-    while (candidate >= 0 && (pool.slots[candidate].readers > 0 ||
+    while (candidate >= 0 && (pool.slots[candidate].readers > 0 || candidate >= index_end ||
             (route_blocked && moe_cache_route_get(device, pool.slots[candidate].key.tensor)) ||
             disk_only(pool.slots[candidate].key))) {
         candidate = pool.slots[candidate].next;
@@ -4708,12 +4709,9 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
             }
             if (index < 0) {
                 cudaEvent_t wait_event = nullptr;
-                index = moe_cache_evict_lru_locked(session, device, pool, false, 0, wait_event);
+                index = moe_cache_evict_lru_locked(session, device, pool, false, 0, wait_event, pool.first_shared);
                 if (index < 0) {
-                    break;
-                }
-                if (index >= pool.first_shared) {
-                    pool.free_slots.push_back(index);
+                    device.land_short++;
                     break;
                 }
             }
