@@ -29,6 +29,7 @@ constexpr int MAX_TOKENS = 8;
 struct proj {
     const uint8_t * B; size_t s;
     const half * suh; const half * svh;
+    const void * const * table;          // device-routed experts: per-expert weights, else B + expert * s
 };
 
 struct args {
@@ -264,7 +265,7 @@ __global__ void __launch_bounds__(THREADS, MIN_BLOCKS) moe(const args a) {
             const int nb = r / KW1, wk = r - nb * KW1;
             if (expert >= 0) {
                 const proj & p = a.m[sh][mat];
-                const uint8_t * B = p.B + size_t(expert) * p.s;
+                const uint8_t * B = p.table ? static_cast<const uint8_t *>(p.table[expert]) : p.B + size_t(expert) * p.s;
                 const int nt = nb * 8 + warp, kt0 = wk * NG1 * 8;
                 if (BS && sh) load_weights<BSX, NG1, C::SLOTS1>(sw, strip<BSX>(B, nt, k1 / 16, kt0), lane);
                 else          load_weights<BG,  NG1, NG1>      (sw, strip<BG> (B, nt, k1 / 16, kt0), lane);
@@ -342,7 +343,7 @@ __global__ void __launch_bounds__(THREADS, MIN_BLOCKS) moe(const args a) {
             const int nb = r / KW2, wk = r - nb * KW2;
             if (expert >= 0) {
                 const proj & p = a.m[sh][2];
-                const uint8_t * B = p.B + size_t(expert) * p.s;
+                const uint8_t * B = p.table ? static_cast<const uint8_t *>(p.table[expert]) : p.B + size_t(expert) * p.s;
                 const int nt = nb * 8 + warp, kt0 = wk * NG2 * 8;
                 if (BS && sh) load_weights<BSX, NG2, C::SLOTS2>(sw, strip<BSX>(B, nt, n1 / 16, kt0), lane);
                 else          load_weights<BD,  NG2, NG2>      (sw, strip<BD> (B, nt, n1 / 16, kt0), lane);

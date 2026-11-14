@@ -810,9 +810,10 @@ static int exl3_stage_slots(int64_t pairs, int64_t n_expert, size_t expert_size)
 
 // One block: copies the table to out, then points up to slots distinct selected experts that live
 // in host memory [lo, hi) at scratch and lists their sources after the table (null past the last).
+// A launch that does not log its own pairs passes the moe-cache route log.
 static __global__ void exl3_stage_plan(const void * const * table, const int32_t * ids, int n_used, int n_rows,
         int64_t stride, int n_expert, const char * lo, const char * hi, char * scratch, size_t expert_size, int slots,
-        const void ** out) {
+        const void ** out, int32_t * log) {
     extern __shared__ uint32_t used[];
     __shared__ int n_staged;
     for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
@@ -823,10 +824,16 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
     }
     if (threadIdx.x == 0) {
         n_staged = 0;
+        if (log) {
+            log[0] = n_used * n_rows;
+        }
     }
     __syncthreads();
     for (int i = threadIdx.x; i < n_used * n_rows; i += blockDim.x) {
         const int32_t e = ids[(i / n_used) * stride + i % n_used];
+        if (log) {
+            log[1 + i] = e;
+        }
         if (e < 0 || e >= n_expert) {
             continue;
         }
@@ -872,6 +879,26 @@ static __global__ void exl3_stage_copy(const void * const * src, char * scratch,
     }
 }
 
+// The resolved route's per-expert pointers for one launch, its host-resident experts staged.
+static const void * const * exl3_route_stage(ggml_moe_cache_route_table & route, const ggml_tensor * w, const ggml_tensor * ids,
+        int32_t * log, ggml_cuda_pool_alloc<const void *> & table, ggml_cuda_pool_alloc<char> & scratch, cudaStream_t stream) {
+    const int64_t n_expert = w->ne[2];
+    const int slots = exl3_stage_slots(ids->ne[0] * ids->ne[1], n_expert, w->nb[2]);
+    if (slots <= 0) {
+        return route.table;
+    }
+    if (route.tier) {
+        ggml_moe_tier_arena(route.tier, &route.host_lo, &route.host_hi);
+    }
+    table.alloc(n_expert + slots);
+    scratch.alloc(size_t(slots) * w->nb[2]);
+    exl3_stage_plan<<<1, 256, (n_expert + 31) / 32 * sizeof(uint32_t), stream>>>(route.table,
+            static_cast<const int32_t *>(ids->data), int(ids->ne[0]), int(ids->ne[1]), ids->nb[1] / sizeof(int32_t),
+            int(n_expert), route.host_lo, route.host_hi, scratch.get(), w->nb[2], slots, table.get(), log);
+    exl3_stage_copy<<<dim3(64, slots), 256, 0, stream>>>(table.get() + n_expert, scratch.get(), w->nb[2]);
+    return table.get();
+}
+
 void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * w = dst->src[0], * x = dst->src[1], * ids = dst->src[2];
     const ggml_tensor * svh = dst->src[3], * suh = dst->src[4];
@@ -894,33 +921,13 @@ void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     ggml_cuda_pool_alloc<const void *> stage_table(ctx.pool());
     ggml_cuda_pool_alloc<char> stage_scratch(ctx.pool());
     if (ggml_moe_cache_route_find(w->data, route)) {
-        ga.table     = route.table;
         ga.route_log = route.log;
         if (route.scales[0]) {
             svh_data = route.scales[0];
             suh_data = route.scales[1];
         }
         ggml_moe_tier_resolve(route, nullptr, ids, x, stream);
-        const int64_t n_expert = w->ne[2];
-        const int slots = exl3_stage_slots(pairs, n_expert, w->nb[2]);
-        if (slots > 0) {
-            if (route.tier) {
-                ggml_moe_tier_arena(route.tier, &route.host_lo, &route.host_hi);
-            }
-            stage_table.alloc(n_expert + slots);
-            stage_scratch.alloc(size_t(slots) * w->nb[2]);
-            exl3_stage_plan<<<1, 256, (n_expert + 31) / 32 * sizeof(uint32_t), stream>>>(route.table, ga.ids,
-                    ga.n_expert_used, int(ids->ne[1]), ga.ids_nb1, int(n_expert), route.host_lo, route.host_hi,
-                    stage_scratch.get(), w->nb[2], slots, stage_table.get());
-            // EXP: blocks per staged expert (loads in flight)
-            static const int stage_blocks = [] {
-                int64_t value = 64;
-                moe_cache_env_i64("GGML_CUDA_MOE_STAGE_BLOCKS", 1, 4096, value);
-                return int(value);
-            }();
-            exl3_stage_copy<<<dim3(stage_blocks, slots), 256, 0, stream>>>(stage_table.get() + n_expert, stage_scratch.get(), w->nb[2]);
-            ga.table = stage_table.get();
-        }
+        ga.table = exl3_route_stage(route, w, ids, nullptr, stage_table, stage_scratch, stream);
     }
     EXL3_DISPATCH(exl3_moe_run, bits, cb, ctx, static_cast<const float *>(x->data), static_cast<const half *>(suh_data),
         static_cast<const uint8_t *>(w->data), static_cast<const half *>(svh_data), static_cast<float *>(dst->data), k, n, pairs, ga, stream);
@@ -980,7 +987,9 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_moe_cache_route_table route;
         if (!ggml_cuda_is_exl3(mm->src[0]->type) || ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 ||
                 !exl3_mul_mat_id_fast_shape(mm) || ggml_mmid_window_n_local(mm) != 0 ||
-                ggml_moe_cache_route_find(mm->src[0]->data, route) ||
+                // routed experts are read through staged tables, and the route log holds every pair
+                (ggml_moe_cache_route_find(mm->src[0]->data, route) &&
+                    (exl3_stage_slots(pairs, mm->src[0]->ne[2], mm->src[0]->nb[2]) <= 0 || n_used * n_tok > moe_cache_route_log_max)) ||
                 exl3_int8_resid(ggml_cuda_exl3_bits(mm->src[0]->type), false)) {
             return false;
         }
@@ -1013,8 +1022,35 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
             // MUL_MAT_ID carries svh/suh in src[3]/src[4], MUL_MAT in src[2]/src[3]
             const ggml_tensor * mm = mats[s][m];
             a.m[s][m] = { static_cast<const uint8_t *>(mm->src[0]->data), s ? 0 : mm->src[0]->nb[2],
-                static_cast<const half *>(mm->src[s ? 3 : 4]->data), static_cast<const half *>(mm->src[s ? 2 : 3]->data) };
+                static_cast<const half *>(mm->src[s ? 3 : 4]->data), static_cast<const half *>(mm->src[s ? 2 : 3]->data), nullptr };
         }
+    }
+    // device-routed experts: gate and up resolve together (their launch input hints the next layer), then down
+    ggml_moe_cache_route_table routes[3];
+    ggml_cuda_pool_alloc<const void *> table_g(ctx.pool()), table_u(ctx.pool()), table_d(ctx.pool());
+    ggml_cuda_pool_alloc<char> scratch_g(ctx.pool()), scratch_u(ctx.pool()), scratch_d(ctx.pool());
+    ggml_cuda_pool_alloc<const void *> * stage_table[3] = { &table_g, &table_u, &table_d };
+    ggml_cuda_pool_alloc<char> * stage_scratch[3] = { &scratch_g, &scratch_u, &scratch_d };
+    bool routed[3];
+    for (int m = 0; m < 3; ++m) {
+        routed[m] = ggml_moe_cache_route_find(mats[0][m]->src[0]->data, routes[m]);
+    }
+    if (routed[0] || routed[1]) {
+        const int first = routed[0] ? 0 : 1;
+        ggml_moe_tier_resolve(routes[first], routed[0] && routed[1] ? &routes[1] : nullptr, ids, x, ctx.stream());
+    }
+    if (routed[2]) {
+        ggml_moe_tier_resolve(routes[2], nullptr, ids, nullptr, ctx.stream());
+    }
+    for (int m = 0; m < 3; ++m) {
+        if (!routed[m]) {
+            continue;
+        }
+        if (routes[m].scales[0]) {
+            a.m[0][m].svh = static_cast<const half *>(routes[m].scales[0]);
+            a.m[0][m].suh = static_cast<const half *>(routes[m].scales[1]);
+        }
+        a.m[0][m].table = exl3_route_stage(routes[m], mats[0][m]->src[0], ids, routes[m].log, *stage_table[m], *stage_scratch[m], ctx.stream());
     }
     a.x = static_cast<const float *>(x->data);           a.x_nb1 = int(x->nb[2] / sizeof(float));
     a.ids = static_cast<const int32_t *>(ids->data);     a.ids_nb1 = int(ids->nb[1] / sizeof(int32_t));
