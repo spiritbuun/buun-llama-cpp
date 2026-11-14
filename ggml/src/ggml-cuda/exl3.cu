@@ -952,6 +952,13 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
         const char * e = getenv("GGML_EXL3_MOE_FUSED");
         return e == nullptr || atoi(e) != 0;
     }();
+    {
+        static int said = 0;
+        if (up->src[2]->ne[1] == 1 && said < 6) {
+            said++;
+            GGML_LOG_WARN("EXP exl3 fused enter %s sh=%d enabled=%d int8=%d\n", up->src[0]->name, int(sh_gate != nullptr), int(enabled), exl3_int8_mode());
+        }
+    }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!enabled || GGML_CUDA_CC_IS_AMD(cc) || cc < GGML_CUDA_CC_AMPERE ||
             ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE || exl3_int8_mode() == 0) {
@@ -970,6 +977,12 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
             if (!ggml_cuda_exl3_supports_mul_mat(mm) || mm->src[2] == nullptr || mm->src[3] == nullptr ||
                     ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 || ggml_cuda_exl3_bits(mm->src[0]->type) != bs ||
                     exl3_int8_resid(bs, false)) {
+                static int said = 0;
+                if (n_tok == 1 && said < 4) {
+                    said++;
+                    GGML_LOG_WARN("EXP exl3 fused shared reject %s sup=%d cb=%d bits=%d bs=%d\n", mm->src[0]->name, int(ggml_cuda_exl3_supports_mul_mat(mm)),
+                        ggml_cuda_exl3_codebook(mm->src[0]->type), ggml_cuda_exl3_bits(mm->src[0]->type), bs);
+                }
                 return false;
             }
         }
@@ -979,6 +992,11 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
         if ((bs != bg && bs != 4) || sh_up->src[1] != sx || sroot != xroot || sx->data != x->data ||sx->ne[1] != n_tok || sx->nb[1] != x->nb[2] ||
                 sh_gate->src[0]->ne[0] != k1 || sh_gate->src[0]->ne[1] != n1 || !ggml_are_same_shape(sh_up->src[0], sh_gate->src[0]) ||
                 sh_down->src[0]->ne[0] != n1 || sh_down->src[0]->ne[1] != k1) {
+            static int said = 0;
+            if (n_tok == 1 && said < 4) {
+                said++;
+                GGML_LOG_WARN("EXP exl3 fused shared layout reject bs=%d bg=%d sg=%dx%d\n", bs, bg, int(sh_gate->src[0]->ne[0]), int(sh_gate->src[0]->ne[1]));
+            }
             return false;
         }
     }

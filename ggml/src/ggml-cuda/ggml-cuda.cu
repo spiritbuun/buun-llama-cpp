@@ -7304,6 +7304,22 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
     // Whole EXL3 MoE layer at decode: up, gate, swiglu, down, then the weighted expert reduction
+    if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_is_exl3(node->src[0]->type) && node->src[2]->ne[1] == 1) {
+        // EXP: where a decode-shaped layer leaves the fused match
+        static int said = 0;
+        if (said < 6) {
+            said++;
+            ggml_cuda_moe_weighted_reduction_match m;
+            const bool room = i + 4 < cgraph->n_nodes;
+            const bool red = room && ggml_cuda_match_moe_weighted_reduction(cgraph, i + 4, m);
+            GGML_LOG_WARN("EXP exl3 fuse probe %s room=%d conc=%d ops=%s,%s,%s,%s,%s red=%d experts=%d scale=%d nodes=%d\n",
+                node->src[0]->name, int(room), int(cuda_ctx->stream_context().concurrent_events.empty()),
+                room ? ggml_op_name(cgraph->nodes[i + 1]->op) : "-", room ? ggml_op_name(cgraph->nodes[i + 2]->op) : "-",
+                room ? ggml_op_name(cgraph->nodes[i + 3]->op) : "-", room ? ggml_op_name(cgraph->nodes[i + 4]->op) : "-",
+                i + 5 < cgraph->n_nodes ? ggml_op_name(cgraph->nodes[i + 5]->op) : "-", int(red),
+                red ? int(m.experts == cgraph->nodes[i + 3]) : -1, red ? int(m.expert_scale != nullptr) : -1, red ? m.node_count : -1);
+        }
+    }
     if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_is_exl3(node->src[0]->type) && i + 4 < cgraph->n_nodes &&
             cuda_ctx->stream_context().concurrent_events.empty()) {
         const ggml_tensor * glu  = cgraph->nodes[i + 2];
@@ -7352,6 +7368,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
                 for (int j = 0; j < n; ++j) {
                     ops[j] = cgraph->nodes[i + j]->op;
+                }
+                {
+                    static int said = 0;
+                    if (node->src[2]->ne[1] == 1 && said < 6) {
+                        said++;
+                        GGML_LOG_WARN("EXP exl3 fuse try n_sh=%d n=%d can=%d\n", n_sh, n, int(ggml_can_fuse_subgraph(cgraph, i, n, ops, &out_idx, 1)));
+                    }
                 }
                 return ggml_can_fuse_subgraph(cgraph, i, n, ops, &out_idx, 1) &&
                     ggml_cuda_exl3_moe_fused(*cuda_ctx, glu->src[1], glu->src[0], down, limit, match.weights,
