@@ -187,6 +187,10 @@ LLAMA_API int32_t llama_model_n_attn_ownable(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
+// Host memory a load can still claim, capped by any container memory limit.
+// Returns false where the platform does not report it.
+LLAMA_API bool llama_host_memory_available(uint64_t * bytes);
+
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
 // Resident cache-state allocation for one context, split into mutually-exclusive physical

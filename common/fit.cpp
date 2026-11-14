@@ -1995,8 +1995,13 @@ static void common_params_fit_impl(
             for (const llama_moe_tensor_info & t : moe_tensors) {
                 expert_bytes += (uint64_t) t.expert_size * t.n_expert;
             }
-            const int64_t host_free = dmds_full.back().free;
-            if (host_free > 0 && expert_bytes + expert_bytes/16 <= (uint64_t) host_free) {
+            // A container memory limit can sit far below the machine's free memory.
+            uint64_t host_free = (uint64_t) std::max<int64_t>(dmds_full.back().free, 0);
+            uint64_t host_limit = 0;
+            if (llama_host_memory_available(&host_limit)) {
+                host_free = std::min(host_free, host_limit);
+            }
+            if (host_free > 0 && expert_bytes + expert_bytes/16 <= host_free) {
                 LOG_INF("%s: loading the EXL3 experts (%" PRIu64 " MiB) without mmap so the MoE cache route serves them\n",
                     __func__, expert_bytes/MiB);
                 mparams->load_mode = LLAMA_LOAD_MODE_NONE;
