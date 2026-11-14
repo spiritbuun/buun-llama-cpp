@@ -432,6 +432,7 @@ struct moe_cache_device {
     long long landed = 0;
     long long land_dups = 0;
     long long land_short = 0;
+    long long evict_steps = 0;
     long long insert_skips = 0;
     long long admission_skips = 0;
     long long dispatch_failures = 0;
@@ -2892,8 +2893,9 @@ static void moe_cache_log_stats(moe_cache_device & device) {
         MOE_CACHE_LOG("[moe-cache] CUDA%d stream-stage-experts=%lld\n", device.physical, device.stream_stage_experts);
     }
     if (device.route_rows) {
-        MOE_CACHE_LOG("[moe-cache] CUDA%d device-routed tensors=%zu rows=%lld landed=%lld land-dups=%lld land-short=%lld\n",
-                device.physical, device.routes.size(), device.route_rows, device.landed, device.land_dups, device.land_short);
+        MOE_CACHE_LOG("[moe-cache] CUDA%d device-routed tensors=%zu rows=%lld landed=%lld land-dups=%lld land-short=%lld evict-steps=%lld\n",
+                device.physical, device.routes.size(), device.route_rows, device.landed, device.land_dups, device.land_short,
+                device.evict_steps);
     }
     ggml_moe_tier_log_stats(device.tier, device.physical);
 }
@@ -4290,10 +4292,19 @@ static int moe_cache_evict_lru_locked(
         return route && route->tier && !ggml_moe_tier_in_ram(route->tier, key.expert);
     };
     int candidate = pool.lru_head;
-    while (candidate >= 0 && (pool.slots[candidate].readers > 0 || candidate >= index_end ||
-            (route_blocked && moe_cache_route_get(device, pool.slots[candidate].key.tensor)) ||
-            disk_only(pool.slots[candidate].key))) {
-        candidate = pool.slots[candidate].next;
+    int last = pool.lru_tail;
+    while (candidate >= 0) {
+        const int next = candidate == last ? -1 : pool.slots[candidate].next;
+        if (candidate >= index_end || disk_only(pool.slots[candidate].key)) {
+            // cannot go for now: out of the way of later walks
+            moe_cache_lru_remove(pool, candidate);
+            moe_cache_lru_push_back(pool, candidate);
+            device.evict_steps++;
+        } else if (pool.slots[candidate].readers == 0 &&
+                !(route_blocked && moe_cache_route_get(device, pool.slots[candidate].key.tensor))) {
+            break;
+        }
+        candidate = next;
     }
     if (candidate < 0) {
         return -1;
