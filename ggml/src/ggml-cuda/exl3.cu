@@ -1010,12 +1010,12 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     // a few tokens, gate/up with identical layout, down mapping n1 back to k1
     if (wu->type != wg->type || bg != bd || bg < 2 || bg > 4 || gate->src[1] != x || gate->src[2] != ids || down->src[2] != ids ||
             !ggml_are_same_shape(wu, wg) || wu->nb[2] != wg->nb[2] || wd->ne[0] != n1 || wd->ne[1] != k1 ||
-            k1 % (128 * exl3_moe_fused::NG1) != 0 || n1 % (128 * exl3_moe_fused::NG2) != 0 ||
+            k1 % (128 * exl3_moe_fused::NG1) != 0 || n1 % 128 != 0 ||
             n_tok > exl3_moe_fused::MAX_TOKENS || x->ne[1] != 1 || x->ne[2] != n_tok || x->ne[3] != 1 ||
             weights->nb[1] != sizeof(float) || dst->ne[0] != k1 || ggml_nrows(dst) != n_tok || !ggml_is_contiguous(dst) ||
             size_t(exl3_moe_fused::sync_count(pairs, k1)) > EXL3_INT8_COUNTERS) {
         static int said = 0;
-        if (said < 4) {
+        if (n_tok <= exl3_moe_fused::MAX_TOKENS && said < 4) {
             said++;
             GGML_LOG_WARN("EXP exl3 fused shape reject %s n_tok=%d bg=%d bd=%d types=%d k1=%d n1=%d\n", wg->name, n_tok, bg, bd, int(wu->type == wg->type), k1, n1);
         }
@@ -1029,7 +1029,7 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
             GGML_LOG_WARN("EXP exl3 fused launch %s n_tok=%d shared=%d\n", wg->name, n_tok, int(sh_gate != nullptr));
         }
     }
-    const int KW1 = k1 / 128 / exl3_moe_fused::NG1, KW2 = n1 / 128 / exl3_moe_fused::NG2;
+    const int KW1 = k1 / 128 / exl3_moe_fused::NG1, KW2 = (n1 / 128 + exl3_moe_fused::NG2 - 1) / exl3_moe_fused::NG2;
     ggml_cuda_pool_alloc<float> part1(ctx.pool(), size_t(pairs) * 2 * KW1 * n1);
     ggml_cuda_pool_alloc<float> part2(ctx.pool(), size_t(pairs) * KW2 * k1);
     ggml_cuda_pool_alloc<uint32_t> xq2(ctx.pool(), size_t(pairs) * n1);
