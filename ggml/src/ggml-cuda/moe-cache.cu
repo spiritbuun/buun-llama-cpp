@@ -285,8 +285,10 @@ struct moe_cache_config {
     // Most slots per pool a drain evicts ahead of demand, so refills need not wait
     // for the evaluation in flight to stop reading the victims.
     int cool = 0;
-    int land = 0; // EXP landing slots per pool
-    bool evict_ram = false; // EXP evict only experts the RAM tier holds
+    // Landing slots per pool for staged misses of RAM-tiered routes; negative picks the default.
+    int land = -1;
+    // Evict only experts the RAM tier still holds, so a victim never comes back from disk.
+    bool evict_ram = true;
     // Most fills the worker copies per stream synchronization.
     int fill_batch = 16;
     // Fill every free slot after the pools are built (warm start), not only on demand.
@@ -4642,7 +4644,17 @@ static void moe_cache_route_snapshot_locked(moe_cache_device & device) {
 // pool's landing list is refilled from free slots, then from the LRU tail. The repoints
 // stay queued for the caller's flush, which runs ahead of this evaluation's kernels.
 static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_cache_device & device) {
-    if (session.config.land <= 0 || device.routes.empty() || moe_cache_route_capturing(device)) {
+    if (device.routes.empty() || moe_cache_route_capturing(device)) {
+        return;
+    }
+    int land_max = session.config.land;
+    if (land_max < 0) {
+        // only tiered routes stage misses into landing slots
+        const bool tiered = std::any_of(device.routes.begin(), device.routes.end(),
+            [](const auto & entry) { return entry.second->tier != nullptr; });
+        land_max = tiered ? moe_cache_land_default : 0;
+    }
+    if (land_max <= 0) {
         return;
     }
     device.route_flush_deferred = true;
@@ -4711,7 +4723,7 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
             land.slot[n] = land.slot[i];
             n++;
         }
-        while (n < session.config.land) {
+        while (n < land_max) {
             int index = -1;
             for (size_t f = pool.free_slots.size(); f-- > 0;) {
                 if (pool.free_slots[f] < pool.first_shared) {
