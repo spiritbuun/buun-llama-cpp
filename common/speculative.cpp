@@ -7206,7 +7206,9 @@ int32_t common_speculative_n_max(const common_speculative * spec, const common_p
     if (params.has_type(COMMON_SPECULATIVE_TYPE_DFLASH)) {
         return params.n_max;
     }
-    return common_speculative_n_max(&params);
+    // per-slot fork types (suffix, copyspec, recycle) are not covered by the params switch
+    const int32_t n_max = common_speculative_n_max(&params);
+    return n_max > 0 ? n_max : common_speculative_n_max(spec);
 }
 
 int32_t common_speculative_n_min(const common_speculative * spec, const common_params_speculative & params) {
