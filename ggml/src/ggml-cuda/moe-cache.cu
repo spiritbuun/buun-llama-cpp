@@ -2487,7 +2487,7 @@ static char * moe_cache_map_shared_slab(const moe_cache_device & device, size_t 
         (void)cudaGetLastError();
         return nullptr;
     }
-    char * shared = const_cast<char *>(static_cast<const char *>(device.scratch_base)) + offset;
+    char * shared = lend ? const_cast<char *>(static_cast<const char *>(device.scratch_base)) + offset : nullptr;
     size_t mapped = 0;
     while (mapped < size) {
         const bool own = mapped < owned;
@@ -2554,11 +2554,13 @@ static bool moe_cache_allocate_pool(
     int first_shared = INT_MAX;
 #if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP)
     // The pool also caches in its range of the compute buffer while evaluations leave it unused.
-    if (lend && device.scratch_base && (uint64_t)slot_count < shape.n_entries &&
-            !moe_cache_fail(session, "slab")) {
-        slab = moe_cache_map_shared_slab(device, lend_offset, lend, allocated, vmm_size);
+    // A pool that borrows nothing is still mapped in chunks: only a mapped slab can surrender
+    // part of itself under allocator pressure, anything else loses the whole device cache.
+    if (ggml_cuda_info().devices[device.logical].vmm && !moe_cache_fail(session, "slab")) {
+        const bool borrow = lend && device.scratch_base && (uint64_t)slot_count < shape.n_entries;
+        slab = moe_cache_map_shared_slab(device, lend_offset, borrow ? lend : 0, allocated, vmm_size);
         if (slab) {
-            first_shared = (int)(allocated / shape.expert_size);
+            if (borrow) first_shared = (int)(allocated / shape.expert_size);
             slot_count = std::min({vmm_size / shape.expert_size,
                     (size_t)std::min<uint64_t>(shape.n_entries, INT_MAX),
                     ggml_moe_cache_max_pool_slots(shape.wtype, shape.expert_size)});
@@ -2605,13 +2607,15 @@ static bool moe_cache_allocate_pool(
         pool->free_slots.reserve(slot_count);
         pool->map.reserve(slot_count);
         // Shared slots start lent; the next scratch_prepare returns what evaluations leave unused.
+        if (vmm_size) {
+            // only whole chunks can be trimmed
+            pool->retired_chunks.assign(allocated / ggml_cuda_compute_vmm_chunk, false);
+        }
         if (first_shared < (int)slot_count) {
             pool->shared_base = device.scratch_base;
             pool->shared_offset = lend_offset;
             pool->first_shared = first_shared;
             pool->lent_end = (int)slot_count;
-            // only whole chunks can be trimmed
-            pool->retired_chunks.assign(allocated / ggml_cuda_compute_vmm_chunk, false);
             for (int index = first_shared; index < (int)slot_count; index++) {
                 pool->slots[index].state = moe_cache_slot_state::lent;
             }
