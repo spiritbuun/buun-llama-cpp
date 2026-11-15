@@ -199,6 +199,9 @@ struct ggml_moe_tier {
     cudaEvent_t fork_event = nullptr;
     cudaEvent_t join_event = nullptr;
     int fetching = -1; // the group whose launch forked the pending prefetch
+    cudaEvent_t sib_event[4] = {};
+    int sib_route[4] = {-1, -1, -1, -1}; // route id whose experts sib_event lands
+    int sib_group = -1;
 
     // Prefill ring, taken in order: large launches read experts outside RAM from the
     // store through it rather than through the arena, which keeps the decode set.
@@ -514,7 +517,8 @@ static __global__ void moe_tier_hint_top(const moe_tier_hint_args a) {
     }
 }
 
-static constexpr int moe_tier_fetch_max = 24;
+static constexpr int moe_tier_fetch_max = 64;
+static constexpr int moe_tier_sib_max = 4; // sibling prefetch launches of one layer
 
 struct moe_tier_fetch_jobs {
     const int4 * src[moe_tier_fetch_max];
@@ -593,6 +597,13 @@ static __global__ void moe_tier_fetch_plan(const moe_tier_fetch_args a) {
                 continue;
             }
             const int32_t e = a.hint[h];
+            bool dup = false;
+            for (int g = 0; g < h; g++) {
+                dup = dup || a.hint[g] == e;
+            }
+            if (dup) {
+                continue;
+            }
             const int j = n_jobs++;
             land->table[taken] = route.table;
             land->expert[taken] = -1;
@@ -650,6 +661,15 @@ static __global__ void moe_tier_fetch_finish(const moe_tier_fetch_jobs * jobs) {
     }
 }
 
+static bool moe_tier_sibfetch_enabled() {
+    static const bool enabled = [] {
+        int64_t value = 0;
+        moe_cache_env_i64("GGML_CUDA_MOE_SIBFETCH", 0, 1, value);
+        return value != 0;
+    }();
+    return enabled;
+}
+
 static bool moe_tier_fetch_enabled() {
     static const bool enabled = [] {
         int64_t value = 0;
@@ -668,10 +688,76 @@ static void moe_tier_fetch_join(ggml_moe_tier * tier, cudaStream_t stream) {
     }
     CUDA_CHECK(cudaStreamWaitEvent(stream, tier->join_event, 0));
     tier->fetching = -1;
+    for (int & id : tier->sib_route) {
+        id = -1;
+    }
+}
+
+static void moe_tier_side_create(ggml_moe_tier * tier) {
+    if (tier->side) {
+        return;
+    }
+    CUDA_CHECK(cudaStreamCreateWithFlags(&tier->side, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaEventCreateWithFlags(&tier->fork_event, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&tier->join_event, cudaEventDisableTiming));
+    for (cudaEvent_t & event : tier->sib_event) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+    }
+}
+
+// EXP: the layer's first launch knows the ids its other matrices will read. Their misses
+// copy into landing slots on the side stream, one launch per matrix in graph order, while
+// the routing stream runs the first matrix; each later launch waits for its own copy only.
+static void moe_tier_sibfetch(ggml_moe_tier * tier, int group, const ggml_moe_tier_route * self,
+        const ggml_moe_tier_route * self2, const ggml_tensor * ids, cudaStream_t stream) {
+    if (!moe_tier_sibfetch_enabled() || !tier->d_jobs || group < 0 || tier->sib_group == group) {
+        return;
+    }
+    tier->sib_group = group;
+    const int64_t n_hint = ids->ne[0] * ids->ne[1];
+    if (n_hint > moe_tier_fetch_max || (ids->ne[1] > 1 && ids->nb[1] != ids->ne[0] * sizeof(int32_t))) {
+        return;
+    }
+    moe_tier_fetch_jobs * jobs[moe_tier_sib_max];
+    int ids_route[moe_tier_sib_max];
+    int n = 0;
+    for (const ggml_moe_tier_route * route : tier->groups[group]) {
+        ggml_moe_cache_land * land = route->land.load(std::memory_order_relaxed);
+        if (route == self || route == self2 || !land || route->expert_size % sizeof(int4) != 0 || n == moe_tier_sib_max) {
+            continue;
+        }
+        moe_tier_fetch_args a = {};
+        a.routes[0] = {route->table, route->d_ram, land, route->expert_size, (int) route->n_expert};
+        a.n_routes = 1;
+        a.hint = (const int32_t *) ids->data;
+        a.n_hint = (int) n_hint;
+        a.arena_lo = tier->arena;
+        a.arena_hi = tier->arena + tier->reserved;
+        a.jobs = tier->d_jobs + 1 + n;
+        moe_tier_fetch_plan<<<1, 64, 0, stream>>>(a);
+        jobs[n] = a.jobs;
+        ids_route[n] = route->id;
+        n++;
+    }
+    if (n == 0) {
+        return;
+    }
+    moe_tier_side_create(tier);
+    CUDA_CHECK(cudaEventRecord(tier->fork_event, stream));
+    CUDA_CHECK(cudaStreamWaitEvent(tier->side, tier->fork_event, 0));
+    for (int s = 0; s < n; s++) {
+        moe_tier_fetch_copy<<<dim3(64, moe_tier_fetch_max), 256, 0, tier->side>>>(jobs[s]);
+        moe_tier_fetch_finish<<<1, moe_tier_fetch_max, 0, tier->side>>>(jobs[s]);
+        CUDA_CHECK(cudaEventRecord(tier->sib_event[s], tier->side));
+        tier->sib_route[s] = ids_route[s];
+    }
+    CUDA_CHECK(cudaEventRecord(tier->join_event, tier->side));
+    CUDA_CHECK(cudaGetLastError());
+    tier->fetching = group;
 }
 
 void ggml_moe_tier_join(int device, cudaStream_t stream) {
-    if (!moe_tier_fetch_enabled()) {
+    if (!moe_tier_fetch_enabled() && !moe_tier_sibfetch_enabled()) {
         return;
     }
     ggml_moe_tier * tier = nullptr;
@@ -703,11 +789,7 @@ static void moe_tier_fetch(ggml_moe_tier * tier, int group, int hinted, int n_hi
     if (a.n_routes == 0) {
         return;
     }
-    if (!tier->side) {
-        CUDA_CHECK(cudaStreamCreateWithFlags(&tier->side, cudaStreamNonBlocking));
-        CUDA_CHECK(cudaEventCreateWithFlags(&tier->fork_event, cudaEventDisableTiming));
-        CUDA_CHECK(cudaEventCreateWithFlags(&tier->join_event, cudaEventDisableTiming));
-    }
+    moe_tier_side_create(tier);
     a.hint = tier->d_hint;
     a.n_hint = n_hint;
     a.arena_lo = tier->arena;
@@ -717,7 +799,7 @@ static void moe_tier_fetch(ggml_moe_tier * tier, int group, int hinted, int n_hi
     CUDA_CHECK(cudaEventRecord(tier->fork_event, stream));
     CUDA_CHECK(cudaStreamWaitEvent(tier->side, tier->fork_event, 0));
     moe_tier_fetch_copy<<<dim3(64, moe_tier_fetch_max), 256, 0, tier->side>>>(tier->d_jobs);
-    moe_tier_fetch_finish<<<1, WARP_SIZE, 0, tier->side>>>(tier->d_jobs);
+    moe_tier_fetch_finish<<<1, moe_tier_fetch_max, 0, tier->side>>>(tier->d_jobs);
     CUDA_CHECK(cudaEventRecord(tier->join_event, tier->side));
     CUDA_CHECK(cudaGetLastError());
     tier->fetching = group;
@@ -794,6 +876,14 @@ void ggml_moe_tier_resolve(const ggml_moe_cache_route_table & x, const ggml_moe_
         // this layer's launches may read what the last layer's prefetch landed
         moe_tier_fetch_join(tier, stream);
     }
+    for (const ggml_moe_cache_route_table * table : {&x, gate}) {
+        for (int s = 0; table && table->tier && s < moe_tier_sib_max; s++) {
+            if (tier->sib_route[s] == table->tier->id) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream, tier->sib_event[s], 0));
+                tier->sib_route[s] = -1;
+            }
+        }
+    }
     if (moe_tier_siblings_enabled() && group >= 0) {
         for (const ggml_moe_tier_route * route : tier->groups[group]) {
             add(*route);
@@ -827,6 +917,7 @@ void ggml_moe_tier_resolve(const ggml_moe_cache_route_table & x, const ggml_moe_
     if (hinted >= 0) {
         moe_tier_fetch(tier, group, hinted, a.n_hint, stream);
     }
+    moe_tier_sibfetch(tier, group, x.tier, gate ? gate->tier : nullptr, ids, stream);
 }
 
 static std::atomic<bool> g_moe_tier_default{false};
@@ -1288,6 +1379,9 @@ void ggml_moe_tier_free(ggml_moe_tier * tier) {
         cudaStreamDestroy(tier->side);
         cudaEventDestroy(tier->fork_event);
         cudaEventDestroy(tier->join_event);
+        for (cudaEvent_t event : tier->sib_event) {
+            cudaEventDestroy(event);
+        }
     }
     {
         std::lock_guard<std::mutex> lock(g_moe_tier_device_mu);
@@ -1337,10 +1431,10 @@ ggml_moe_tier * ggml_moe_tier_create(int device, int n_share, cudaStream_t strea
         error = cudaMalloc((void **) &tier->d_hint, moe_tier_hint_max * sizeof(int32_t));
     }
     if (error == cudaSuccess) {
-        error = cudaMalloc((void **) &tier->d_jobs, sizeof(moe_tier_fetch_jobs));
+        error = cudaMalloc((void **) &tier->d_jobs, (1 + moe_tier_sib_max) * sizeof(moe_tier_fetch_jobs));
     }
     if (error == cudaSuccess) {
-        error = cudaMemset(tier->d_jobs, 0, sizeof(moe_tier_fetch_jobs));
+        error = cudaMemset(tier->d_jobs, 0, (1 + moe_tier_sib_max) * sizeof(moe_tier_fetch_jobs));
     }
     int64_t readers = moe_tier_readers;
     moe_cache_env_i64("GGML_CUDA_MOE_TIER_READERS", 1, 256, readers);
