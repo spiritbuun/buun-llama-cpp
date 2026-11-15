@@ -10045,6 +10045,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         }
 
         ggml_cuda_gdn_state_read_finish(cuda_ctx);
+        ggml_moe_tier_join(cuda_ctx->device, cuda_ctx->stream());
 
 #ifdef USE_CUDA_GRAPH
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);

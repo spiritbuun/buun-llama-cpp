@@ -42,7 +42,9 @@ struct ggml_moe_cache_land {
     int32_t n;                                  // slots offered
     char * slot[moe_cache_land_max];
     const void * const * table[moe_cache_land_max]; // the route table the landed expert belongs to
-    int32_t expert[moe_cache_land_max];
+    int32_t expert[moe_cache_land_max];     // -1 while a prefetch has not landed
+    int32_t fetched;                            // prefetch copies started
+    int32_t fetch_hits;                         // prefetched experts a launch then read
 };
 
 struct ggml_moe_cache_route_table {

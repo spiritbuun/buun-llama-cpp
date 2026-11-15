@@ -818,7 +818,9 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
         const void ** out, int32_t * log, ggml_moe_cache_land * land) {
     extern __shared__ uint32_t used[];
     __shared__ int n_staged;
+    __shared__ int n_landed;
     int32_t * staged = (int32_t *) (used + (n_expert + 31) / 32);
+    int32_t * fetched = staged + slots; // the landing record a prefetch left for the miss, else -1
     for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
         out[e] = table[e];
     }
@@ -854,13 +856,40 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
     for (int k = n_staged + threadIdx.x; k < slots; k += blockDim.x) {
         out[n_expert + k] = nullptr;
     }
-    if (threadIdx.x == 0 && n_staged > 0) {
-        const int n = min(n_staged, slots);
-        int taken = land ? land->count : 0;
+    if (n_staged == 0) {
+        return;
+    }
+    const int n = min(n_staged, slots);
+    for (int k = threadIdx.x; k < n; k += blockDim.x) {
+        fetched[k] = -1;
+    }
+    if (threadIdx.x == 0) {
+        n_landed = land ? land->count : 0;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n_landed; i += blockDim.x) {
+        if (land->table[i] != table) {
+            continue;
+        }
+        const int32_t e = land->expert[i];
+        for (int k = 0; k < n; k++) {
+            if (staged[k] == e) {
+                fetched[k] = i;
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int taken = n_landed;
         const int offered = land ? land->n : 0;
+        int hits = 0;
         for (int k = 0; k < n; k++) {
             char * d = scratch + k * expert_size;
-            if (taken < offered) {
+            if (fetched[k] >= 0) {
+                d = land->slot[fetched[k]];
+                out[n_expert + k] = nullptr;
+                hits++;
+            } else if (taken < offered) {
                 d = land->slot[taken];
                 land->table[taken] = table;
                 land->expert[taken] = staged[k];
@@ -869,8 +898,11 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
             out[staged[k]] = d;
             out[n_expert + slots + k] = d;
         }
-        if (land) {
+        if (land && taken != n_landed) {
             land->count = taken;
+        }
+        if (hits) {
+            land->fetch_hits += hits;
         }
     }
 }
@@ -914,7 +946,7 @@ static const void * const * exl3_route_stage(ggml_moe_cache_route_table & route,
     }
     table.alloc(n_expert + 2 * slots);
     scratch.alloc(size_t(slots) * w->nb[2]);
-    exl3_stage_plan<<<1, 256, ((n_expert + 31) / 32 + slots) * sizeof(uint32_t), stream>>>(route.table,
+    exl3_stage_plan<<<1, 256, ((n_expert + 31) / 32 + 2 * slots) * sizeof(uint32_t), stream>>>(route.table,
             static_cast<const int32_t *>(ids->data), int(ids->ne[0]), int(ids->ne[1]), ids->nb[1] / sizeof(int32_t),
             int(n_expert), route.host_lo, route.host_hi, scratch.get(), w->nb[2], slots, table.get(), log, route.land);
     exl3_stage_copy<<<dim3(64, slots), 256, 0, stream>>>(table.get() + n_expert, w->nb[2]);

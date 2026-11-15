@@ -50,6 +50,11 @@ void ggml_moe_tier_unpin(ggml_moe_tier_route * route, int32_t expert);
 void ggml_moe_tier_set_vram(ggml_moe_tier_route * route, int32_t expert, bool vram);
 // True while the RAM arena holds the expert. A racy hint.
 bool ggml_moe_tier_in_ram(const ggml_moe_tier_route * route, int32_t expert);
+// EXP: the landing offer of the route's cache pool (device view): a hint may then copy
+// the next layer's predicted experts into it on a side stream.
+void ggml_moe_tier_route_land(ggml_moe_tier_route * route, ggml_moe_cache_land * land);
+// Before stream's work is captured or awaited: orders it after the device's pending prefetch.
+void ggml_moe_tier_join(int device, cudaStream_t stream);
 // Device view of the RAM arena RAM tier copies live in, empty before the first resolve.
 void ggml_moe_tier_arena(const ggml_moe_tier_route * route, const char ** lo, const char ** hi);
 

@@ -431,6 +431,8 @@ struct moe_cache_device {
     long long evictions = 0;
     long long landed = 0;
     long long land_dups = 0;
+    long long fetched = 0;
+    long long fetch_hits = 0;
     long long land_short = 0;
     long long evict_steps = 0;
     long long insert_skips = 0;
@@ -2893,8 +2895,8 @@ static void moe_cache_log_stats(moe_cache_device & device) {
         MOE_CACHE_LOG("[moe-cache] CUDA%d stream-stage-experts=%lld\n", device.physical, device.stream_stage_experts);
     }
     if (device.route_rows) {
-        MOE_CACHE_LOG("[moe-cache] CUDA%d device-routed tensors=%zu rows=%lld landed=%lld land-dups=%lld land-short=%lld evict-steps=%lld\n",
-                device.physical, device.routes.size(), device.route_rows, device.landed, device.land_dups, device.land_short,
+        MOE_CACHE_LOG("[moe-cache] CUDA%d device-routed tensors=%zu rows=%lld landed=%lld land-dups=%lld fetched=%lld fetch-hits=%lld land-short=%lld evict-steps=%lld\n",
+                device.physical, device.routes.size(), device.route_rows, device.landed, device.land_dups, device.fetched, device.fetch_hits, device.land_short,
                 device.evict_steps);
     }
     ggml_moe_tier_log_stats(device.tier, device.physical);
@@ -4735,6 +4737,10 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
         }
         land.n = n;
         land.count = 0;
+        device.fetched += land.fetched;
+        device.fetch_hits += land.fetch_hits;
+        land.fetched = 0;
+        land.fetch_hits = 0;
     }
     device.route_flush_deferred = false;
     for (auto & entry : device.routes) {
@@ -4746,6 +4752,9 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
         auto found = g_routes[device.physical].find(route.host_base);
         if (found != g_routes[device.physical].end()) {
             found->second.land = device.pools[route.pool_index]->d_land;
+            if (route.tier) {
+                ggml_moe_tier_route_land(route.tier, found->second.land);
+            }
             route.land_published = true;
         }
     }

@@ -50,6 +50,12 @@ bool ggml_moe_tier_in_ram(const ggml_moe_tier_route *, int32_t) {
     return true;
 }
 
+void ggml_moe_tier_route_land(ggml_moe_tier_route *, ggml_moe_cache_land *) {
+}
+
+void ggml_moe_tier_join(int, cudaStream_t) {
+}
+
 void ggml_moe_tier_arena(const ggml_moe_tier_route *, const char ** lo, const char ** hi) {
     *lo = nullptr;
     *hi = nullptr;
@@ -122,6 +128,7 @@ struct ggml_moe_tier_route {
     std::vector<int32_t> slot; // resident or loading slot per expert, else -1
     std::unique_ptr<std::atomic<bool>[]> vram; // an eviction hint, written by the cache
     int group = -1; // routes of one group read the same ids
+    std::atomic<ggml_moe_cache_land *> land{nullptr}; // EXP: device view of the pool's landing offer
 
     ~ggml_moe_tier_route() {
         if (ram) {
@@ -185,6 +192,13 @@ struct ggml_moe_tier {
     uint32_t * d_seq = nullptr;
     float * d_scores = nullptr;   // [moe_tier_hint_experts]
     int32_t * d_hint = nullptr;   // [moe_tier_hint_max]
+
+    // EXP prefetch: a hint's experts copy from RAM into landing slots on side
+    struct moe_tier_fetch_jobs * d_jobs = nullptr;
+    cudaStream_t side = nullptr;
+    cudaEvent_t fork_event = nullptr;
+    cudaEvent_t join_event = nullptr;
+    int fetching = -1; // the group whose launch forked the pending prefetch
 
     // Prefill ring, taken in order: large launches read experts outside RAM from the
     // store through it rather than through the arena, which keeps the decode set.
@@ -500,6 +514,215 @@ static __global__ void moe_tier_hint_top(const moe_tier_hint_args a) {
     }
 }
 
+static constexpr int moe_tier_fetch_max = 24;
+
+struct moe_tier_fetch_jobs {
+    const int4 * src[moe_tier_fetch_max];
+    int4 * dst[moe_tier_fetch_max];
+    const void * const * ram[moe_tier_fetch_max]; // the entry src was read from
+    int32_t * landed[moe_tier_fetch_max];         // the landing record's expert
+    int32_t expert[moe_tier_fetch_max];
+    size_t size[moe_tier_fetch_max];
+};
+
+struct moe_tier_fetch_route {
+    const void * const * table;
+    const void * const * ram;
+    ggml_moe_cache_land * land;
+    size_t expert_size;
+    int n_expert;
+};
+
+struct moe_tier_fetch_args {
+    moe_tier_fetch_route routes[moe_tier_resolve_routes];
+    int n_routes;
+    const int32_t * hint;
+    int n_hint;
+    const char * arena_lo;
+    const char * arena_hi;
+    moe_tier_fetch_jobs * jobs;
+};
+
+// One block, on the routing stream: gives each hinted expert that is in RAM and not in
+// VRAM a landing slot. Its record stays unbound (-1) until the copy is known good.
+static __global__ void moe_tier_fetch_plan(const moe_tier_fetch_args a) {
+    __shared__ const void * cand[moe_tier_fetch_max];
+    __shared__ int count[moe_tier_resolve_routes];
+    __shared__ int offered[moe_tier_resolve_routes];
+    const int n = min(a.n_routes * a.n_hint, moe_tier_fetch_max);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const moe_tier_fetch_route & route = a.routes[i / a.n_hint];
+        const int32_t e = a.hint[i % a.n_hint];
+        const void * q = nullptr;
+        if (e >= 0 && e < route.n_expert) {
+            const char * p = (const char *) route.table[e];
+            if (!p || (p >= a.arena_lo && p < a.arena_hi)) {
+                q = ((const void * const volatile *) route.ram)[e];
+            }
+        }
+        cand[i] = q;
+    }
+    for (int r = threadIdx.x; r < a.n_routes; r += blockDim.x) {
+        count[r] = a.routes[r].land->count;
+        offered[r] = a.routes[r].land->n;
+    }
+    for (int i = threadIdx.x; i < moe_tier_fetch_max; i += blockDim.x) {
+        a.jobs->src[i] = nullptr;
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) {
+        return;
+    }
+    int n_jobs = 0;
+    for (int r = 0; r < a.n_routes; r++) {
+        const moe_tier_fetch_route & route = a.routes[r];
+        ggml_moe_cache_land * land = route.land;
+        // routes of one pool share its offer
+        int first = r;
+        for (int j = 0; j < r; j++) {
+            if (a.routes[j].land == land) {
+                first = j;
+                break;
+            }
+        }
+        int taken = count[first];
+        const int start = taken;
+        for (int h = 0; h < a.n_hint && taken < offered[first]; h++) {
+            const int i = r * a.n_hint + h;
+            if (i >= n || !cand[i]) {
+                continue;
+            }
+            const int32_t e = a.hint[h];
+            const int j = n_jobs++;
+            land->table[taken] = route.table;
+            land->expert[taken] = -1;
+            a.jobs->dst[j] = (int4 *) land->slot[taken];
+            a.jobs->ram[j] = route.ram + e;
+            a.jobs->landed[j] = &land->expert[taken];
+            a.jobs->expert[j] = e;
+            a.jobs->size[j] = route.expert_size;
+            a.jobs->src[j] = (const int4 *) cand[i];
+            taken++;
+        }
+        if (taken != start) {
+            count[first] = taken;
+            land->count = taken;
+            land->fetched += taken - start;
+        }
+    }
+}
+
+// grid (blocks per expert, jobs), as exl3_stage_copy
+static __global__ void moe_tier_fetch_copy(const moe_tier_fetch_jobs * jobs) {
+    const int4 * s = jobs->src[blockIdx.y];
+    if (!s) {
+        return;
+    }
+    int4 * d = jobs->dst[blockIdx.y];
+    const size_t n = jobs->size[blockIdx.y] / sizeof(int4);
+    const size_t step = size_t(gridDim.x) * blockDim.x;
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += 4 * step) {
+        int4 v[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (i + j * step < n) {
+                v[j] = s[i + j * step];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (i + j * step < n) {
+                d[i + j * step] = v[j];
+            }
+        }
+    }
+}
+
+// The tier nulls ram[] before it reuses a slot: a copy whose entry still names its
+// source read bytes nothing had overwritten, and binds its record.
+static __global__ void moe_tier_fetch_finish(const moe_tier_fetch_jobs * jobs) {
+    const int i = threadIdx.x;
+    if (i >= moe_tier_fetch_max || !jobs->src[i]) {
+        return;
+    }
+    if (*(const void * const volatile *) jobs->ram[i] == (const void *) jobs->src[i]) {
+        *jobs->landed[i] = jobs->expert[i];
+    }
+}
+
+static bool moe_tier_fetch_enabled() {
+    static const bool enabled = [] {
+        int64_t value = 0;
+        moe_cache_env_i64("GGML_CUDA_MOE_PREFETCH", 0, 1, value);
+        return value != 0;
+    }();
+    return enabled;
+}
+
+static std::mutex g_moe_tier_device_mu;
+static std::unordered_map<int, ggml_moe_tier *> g_moe_tier_devices;
+
+static void moe_tier_fetch_join(ggml_moe_tier * tier, cudaStream_t stream) {
+    if (tier->fetching < 0) {
+        return;
+    }
+    CUDA_CHECK(cudaStreamWaitEvent(stream, tier->join_event, 0));
+    tier->fetching = -1;
+}
+
+void ggml_moe_tier_join(int device, cudaStream_t stream) {
+    if (!moe_tier_fetch_enabled()) {
+        return;
+    }
+    ggml_moe_tier * tier = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_moe_tier_device_mu);
+        auto it = g_moe_tier_devices.find(device);
+        if (it != g_moe_tier_devices.end()) {
+            tier = it->second;
+        }
+    }
+    if (tier) {
+        moe_tier_fetch_join(tier, stream);
+    }
+}
+
+// After the resolve that posted hinted's experts: copies those RAM holds into landing
+// slots on the side stream, while the routing stream runs the rest of the layer.
+static void moe_tier_fetch(ggml_moe_tier * tier, int group, int hinted, int n_hint, cudaStream_t stream) {
+    if (!moe_tier_fetch_enabled() || !tier->d_jobs) {
+        return;
+    }
+    moe_tier_fetch_args a = {};
+    for (const ggml_moe_tier_route * route : tier->groups[hinted]) {
+        ggml_moe_cache_land * land = route->land.load(std::memory_order_relaxed);
+        if (land && route->expert_size % sizeof(int4) == 0 && a.n_routes < moe_tier_resolve_routes) {
+            a.routes[a.n_routes++] = {route->table, route->d_ram, land, route->expert_size, (int) route->n_expert};
+        }
+    }
+    if (a.n_routes == 0) {
+        return;
+    }
+    if (!tier->side) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&tier->side, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&tier->fork_event, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&tier->join_event, cudaEventDisableTiming));
+    }
+    a.hint = tier->d_hint;
+    a.n_hint = n_hint;
+    a.arena_lo = tier->arena;
+    a.arena_hi = tier->arena + tier->reserved;
+    a.jobs = tier->d_jobs;
+    moe_tier_fetch_plan<<<1, 64, 0, stream>>>(a);
+    CUDA_CHECK(cudaEventRecord(tier->fork_event, stream));
+    CUDA_CHECK(cudaStreamWaitEvent(tier->side, tier->fork_event, 0));
+    moe_tier_fetch_copy<<<dim3(64, moe_tier_fetch_max), 256, 0, tier->side>>>(tier->d_jobs);
+    moe_tier_fetch_finish<<<1, WARP_SIZE, 0, tier->side>>>(tier->d_jobs);
+    CUDA_CHECK(cudaEventRecord(tier->join_event, tier->side));
+    CUDA_CHECK(cudaGetLastError());
+    tier->fetching = group;
+}
+
 // At decode, the first resolve of a layer predicts the next layer's experts by running
 // that layer's router on this layer's input. Returns the hinted group, else -1.
 static int moe_tier_hint(ggml_moe_tier * tier, int group, const ggml_tensor * input, const ggml_tensor * ids,
@@ -567,6 +790,10 @@ void ggml_moe_tier_resolve(const ggml_moe_cache_route_table & x, const ggml_moe_
     a.n_wait = a.n_routes;
     // the other matrices of the layer: their misses read while this launch waits
     const int group = x.tier ? x.tier->group : gate->tier->group;
+    if (tier->fetching != group) {
+        // this layer's launches may read what the last layer's prefetch landed
+        moe_tier_fetch_join(tier, stream);
+    }
     if (moe_tier_siblings_enabled() && group >= 0) {
         for (const ggml_moe_tier_route * route : tier->groups[group]) {
             add(*route);
@@ -597,6 +824,9 @@ void ggml_moe_tier_resolve(const ggml_moe_cache_route_table & x, const ggml_moe_
     a.seq = tier->d_seq;
     moe_tier_resolve_kernel<<<1, 256, 0, stream>>>(a);
     CUDA_CHECK(cudaGetLastError());
+    if (hinted >= 0) {
+        moe_tier_fetch(tier, group, hinted, a.n_hint, stream);
+    }
 }
 
 static std::atomic<bool> g_moe_tier_default{false};
@@ -1051,6 +1281,21 @@ void ggml_moe_tier_free(ggml_moe_tier * tier) {
     if (tier->d_hint) {
         cudaFree(tier->d_hint);
     }
+    if (tier->d_jobs) {
+        cudaFree(tier->d_jobs);
+    }
+    if (tier->side) {
+        cudaStreamDestroy(tier->side);
+        cudaEventDestroy(tier->fork_event);
+        cudaEventDestroy(tier->join_event);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_moe_tier_device_mu);
+        auto it = g_moe_tier_devices.find(tier->device);
+        if (it != g_moe_tier_devices.end() && it->second == tier) {
+            g_moe_tier_devices.erase(it);
+        }
+    }
     (void) cudaGetLastError();
     {
         std::lock_guard<std::mutex> lock(g_moe_tier_claim_mu);
@@ -1091,6 +1336,12 @@ ggml_moe_tier * ggml_moe_tier_create(int device, int n_share, cudaStream_t strea
     if (error == cudaSuccess) {
         error = cudaMalloc((void **) &tier->d_hint, moe_tier_hint_max * sizeof(int32_t));
     }
+    if (error == cudaSuccess) {
+        error = cudaMalloc((void **) &tier->d_jobs, sizeof(moe_tier_fetch_jobs));
+    }
+    if (error == cudaSuccess) {
+        error = cudaMemset(tier->d_jobs, 0, sizeof(moe_tier_fetch_jobs));
+    }
     int64_t readers = moe_tier_readers;
     moe_cache_env_i64("GGML_CUDA_MOE_TIER_READERS", 1, 256, readers);
     tier->store = error == cudaSuccess ? ggml_moe_store_init((int) readers, moe_tier_piece_bytes) : nullptr;
@@ -1099,6 +1350,10 @@ ggml_moe_tier * ggml_moe_tier_create(int device, int n_share, cudaStream_t strea
         GGML_LOG_WARN("moe tier: device %d: setup failed; tier off\n", device);
         ggml_moe_tier_free(tier);
         return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_moe_tier_device_mu);
+        g_moe_tier_devices[device] = tier;
     }
     return tier;
 }
@@ -1276,6 +1531,10 @@ void ggml_moe_tier_set_vram(ggml_moe_tier_route * route, int32_t expert, bool vr
 
 bool ggml_moe_tier_in_ram(const ggml_moe_tier_route * route, int32_t expert) {
     return ((const void * const volatile *) route->ram)[expert] != nullptr;
+}
+
+void ggml_moe_tier_route_land(ggml_moe_tier_route * route, ggml_moe_cache_land * land) {
+    route->land.store(land, std::memory_order_relaxed);
 }
 
 void ggml_moe_tier_arena(const ggml_moe_tier_route * route, const char ** lo, const char ** hi) {
