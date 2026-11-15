@@ -28,6 +28,9 @@
 
 #include <cstring>
 #include <map>
+#include <mutex>
+#include <vector>
+#include <cstdio>
 #include "exl3-dq.cuh"
 #include "exl3-had.cuh"
 #include "exl3-gemv.cuh"
@@ -1037,6 +1040,23 @@ void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     ggml_cuda_pool_alloc<const void *> stage_table(ctx.pool());
     ggml_cuda_pool_alloc<char> stage_scratch(ctx.pool());
     if (ggml_moe_cache_route_find(w->data, route)) {
+        // EXP: GGML_EXL3_ID_TRACE=<file> appends one text line of routed expert ids per row (synchronous readback)
+        static FILE * id_trace = getenv("GGML_EXL3_ID_TRACE") ? fopen(getenv("GGML_EXL3_ID_TRACE"), "a") : nullptr;
+        if (id_trace) {
+            static std::mutex id_trace_mu;
+            std::vector<int32_t> host(size_t(ga.ids_nb1) * ids->ne[1]);
+            CUDA_CHECK(cudaMemcpyAsync(host.data(), ids->data, host.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::lock_guard<std::mutex> lock(id_trace_mu);
+            for (int64_t r = 0; r < ids->ne[1]; r++) {
+                fprintf(id_trace, "%d %s", ctx.device, w->name);
+                for (int j = 0; j < ga.n_expert_used; j++) {
+                    fprintf(id_trace, " %d", host[size_t(r) * ga.ids_nb1 + j]);
+                }
+                fputc('\n', id_trace);
+            }
+            fflush(id_trace);
+        }
         ga.route_log = route.log;
         if (route.scales[0]) {
             svh_data = route.scales[0];
