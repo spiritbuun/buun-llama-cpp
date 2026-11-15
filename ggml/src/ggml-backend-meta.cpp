@@ -1457,6 +1457,45 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_calculate_split_st
     return ret;
 }
 
+// Host expert banks that every device routes in place (moe-cache) never enter a meta buffer. Each
+// device gets a contiguous range of the expert axis, [lo, lo + n), the same even split everywhere.
+static int64_t ggml_backend_meta_host_expert_share(int64_t n_expert, size_t n_devs, size_t j, int64_t * lo) {
+    const int64_t base = n_expert / (int64_t) n_devs;
+    const int64_t rem  = n_expert % (int64_t) n_devs;
+    if (lo != nullptr) {
+        *lo = base * (int64_t) j + std::min<int64_t>((int64_t) j, rem);
+    }
+    return base + ((int64_t) j < rem ? 1 : 0);
+}
+
+const struct ggml_tensor * ggml_backend_meta_host_expert_shard(
+        const struct ggml_tensor * tensor, int axis, size_t n_devs, size_t j, int32_t * lo_out) {
+    static std::mutex mu;
+    static std::map<std::tuple<const ggml_tensor *, size_t, size_t>, std::unique_ptr<ggml_tensor>> shards;
+    GGML_ASSERT(axis >= 0 && axis < GGML_MAX_DIMS && j < n_devs);
+    int64_t lo;
+    const int64_t n = ggml_backend_meta_host_expert_share(tensor->ne[axis], n_devs, j, &lo);
+    if (lo_out != nullptr) {
+        *lo_out = (int32_t) lo;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    auto & shard = shards[{tensor, n_devs, j}];
+    void * data = (char *) tensor->data + lo * tensor->nb[axis];
+    // the shard's address is what device graphs hold; rewrite it only if the host tensor was reloaded
+    if (!shard || shard->data != data || shard->buffer != tensor->buffer) {
+        if (!shard) {
+            shard = std::make_unique<ggml_tensor>();
+        }
+        *shard = *tensor;
+        shard->ne[axis] = n;
+        shard->data = data;
+        for (int i = axis + 1; i < GGML_MAX_DIMS; i++) {
+            shard->nb[i] = shard->nb[i - 1] * shard->ne[i - 1];
+        }
+    }
+    return shard.get();
+}
+
 // Keep whole-cache invalidation: cached dependents may also be stale. A miss
 // must not recursively walk the residual stream with large split-state frames.
 static const ggml_backend_meta_split_state * ggml_backend_meta_find_split_state(const ggml_tensor * tensor, bool assume_sync) {
@@ -1473,6 +1512,10 @@ static const ggml_backend_meta_split_state * ggml_backend_meta_find_split_state(
 }
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync) {
+    // a host tensor read in place is the same on every device
+    if (!ggml_backend_buffer_is_meta(tensor->buffer)) {
+        return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+    }
     // The common hit path does no allocation or dependency traversal.
     if (const auto * cached = ggml_backend_meta_find_split_state(tensor, assume_sync)) {
         return *cached;
@@ -1500,6 +1543,18 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
         if (current.next_src < current.src_ss.size()) {
             const auto * src = ggml_backend_meta_split_state_source(current.tensor, current.next_src);
             if (src == nullptr || src == current.tensor) {
+                ++current.next_src;
+            } else if (!ggml_backend_buffer_is_meta(src->buffer)) {
+                auto & ss = current.src_ss[current.next_src];
+                ss = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+                if (current.tensor->op == GGML_OP_MUL_MAT_ID && current.next_src == 0) {
+                    // routed host experts: each device computes its own range of the expert axis
+                    const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(current.tensor->buffer);
+                    ss.axis = GGML_BACKEND_SPLIT_AXIS_2;
+                    for (size_t j = 0; j < n_bufs; j++) {
+                        ss.ne[j] = ggml_backend_meta_host_expert_share(src->ne[2], n_bufs, j, nullptr);
+                    }
+                }
                 ++current.next_src;
             } else if (const auto * cached = ggml_backend_meta_find_split_state(src, true)) {
                 GGML_ASSERT(cached->axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
@@ -1614,6 +1669,8 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
                 ggml_set_op_params_i32(t_ij, GGML_MMID_WINDOW_N_LOCAL, (int32_t) ss0.ne[j]);
             }
         }
+        const bool host_experts = tensor->op == GGML_OP_MUL_MAT_ID && tensor->src[0] != nullptr &&
+            !ggml_backend_buffer_is_meta(tensor->src[0]->buffer) && n_simple_bufs > 1;
         ggml_set_name(t_ij, tensor->name);
         t_ij->buffer = simple_buf;
         t_ij->view_src = tensor->view_src;
@@ -1672,6 +1729,20 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
             } else if (t_ij->src[i] != nullptr && ggml_backend_buffer_is_meta(t_ij->src[i]->buffer)) {
                 t_ij->src[i] = ggml_backend_meta_buffer_simple_tensor(tensor->src[i], j);
             }
+        }
+        if (host_experts) {
+            // routed host experts: this device reads its own range of the bank and of the expert scales
+            int32_t lo = 0;
+            const ggml_tensor * shard = ggml_backend_meta_host_expert_shard(tensor->src[0], 2, n_simple_bufs, j, &lo);
+            t_ij->src[0] = const_cast<ggml_tensor *>(shard);
+            for (int i = 3; i <= 4; i++) {
+                if (tensor->src[i] != nullptr && !ggml_backend_buffer_is_meta(tensor->src[i]->buffer)) {
+                    t_ij->src[i] = const_cast<ggml_tensor *>(
+                        ggml_backend_meta_host_expert_shard(tensor->src[i], 1, n_simple_bufs, j, nullptr));
+                }
+            }
+            ggml_set_op_params_i32(t_ij, GGML_MMID_WINDOW_LO, lo);
+            ggml_set_op_params_i32(t_ij, GGML_MMID_WINDOW_N_LOCAL, (int32_t) shard->ne[2]);
         }
 
         simple_tensors.push_back(t_ij);
@@ -2559,7 +2630,18 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         return n_launched == n_backends;
     };
 
-    const bool step_graphs = backend_ctx->step_graphs && n_backends > 1 && backend_ctx->comm_ctx != nullptr && cgraph->uid != 0;
+    // routed host experts stage their misses from host code every evaluation, which a replay would skip
+    const auto routes_host_experts = [&] {
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            if (node->op == GGML_OP_MUL_MAT_ID && !ggml_backend_buffer_is_meta(node->src[0]->buffer)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool step_graphs = backend_ctx->step_graphs && n_backends > 1 && backend_ctx->comm_ctx != nullptr && cgraph->uid != 0 &&
+        !routes_host_experts();
     uint64_t step_sig = 0;
     if (step_graphs) {
         step_sig = ggml_backend_meta_step_sig(backend_ctx, cgraph);

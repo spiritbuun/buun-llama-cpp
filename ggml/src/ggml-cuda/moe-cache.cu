@@ -5032,7 +5032,63 @@ static int moe_cache_route_mapped_default(int enable) {
 
 // The decision depends only on the op's shape and the session, never on which
 // experts are resident, so the scheduler's assignment stays valid across graphs.
+static int moe_cache_route_supported_device(void * opaque, void * backend_opaque, const ggml_tensor * op, bool meta);
+
+// Tensor split: every device routes its own range of the host expert bank, as an ordinary windowed
+// op over a shard of the bank. All devices must route, since a device that cannot has no fallback.
+static int moe_cache_route_supported_meta(moe_cache_session * session, ggml_backend_t backend, const ggml_tensor * op) {
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_CUDA_MOE_ROUTE_META");
+        return !value || atoi(value) != 0;
+    }();
+    const size_t n_devs = ggml_backend_meta_n_backends(backend);
+    const ggml_tensor * weights = op ? op->src[0] : nullptr;
+    if (!enabled || !op || op->op != GGML_OP_MUL_MAT_ID || !weights || !weights->buffer || weights->view_src ||
+        ggml_backend_buffer_is_meta(weights->buffer) || !ggml_type_is_exl3(weights->type) ||
+        ggml_mmid_window_n_local(op) != 0 || n_devs < 2 || weights->ne[2] < (int64_t) n_devs) {
+        return 0;
+    }
+    for (int i = 3; i <= 4; i++) {
+        // expert scales in a meta buffer follow the model's slice split, not the expert ranges
+        if (op->src[i] && ggml_backend_buffer_is_meta(op->src[i]->buffer)) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true)) {
+                GGML_LOG_WARN("%s: %s has device-resident expert scales; not routed\n", __func__, weights->name);
+            }
+            return 0;
+        }
+    }
+    for (size_t j = 0; j < n_devs; j++) {
+        ggml_tensor shard_op = *op;
+        int32_t lo = 0;
+        const ggml_tensor * shard = ggml_backend_meta_host_expert_shard(weights, 2, n_devs, j, &lo);
+        shard_op.src[0] = const_cast<ggml_tensor *>(shard);
+        for (int i = 3; i <= 4; i++) {
+            if (op->src[i] && !ggml_backend_buffer_is_meta(op->src[i]->buffer)) {
+                shard_op.src[i] = const_cast<ggml_tensor *>(
+                    ggml_backend_meta_host_expert_shard(op->src[i], 1, n_devs, j, nullptr));
+            }
+        }
+        ggml_mul_mat_id_set_expert_window(&shard_op, lo, (int32_t) shard->ne[2]);
+        if (!moe_cache_route_supported_device(session, ggml_backend_meta_simple_backend(backend, j), &shard_op, true)) {
+            if (j > 0) {
+                GGML_LOG_WARN("%s: device %zu refused %s after %zu devices routed it\n", __func__, j, weights->name, j);
+            }
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int moe_cache_route_supported(void * opaque, void * backend_opaque, const ggml_tensor * op) {
+    auto backend = (ggml_backend_t) backend_opaque;
+    if (opaque && backend && ggml_backend_is_meta(backend)) {
+        return moe_cache_route_supported_meta((moe_cache_session *) opaque, backend, op);
+    }
+    return moe_cache_route_supported_device(opaque, backend_opaque, op, false);
+}
+
+static int moe_cache_route_supported_device(void * opaque, void * backend_opaque, const ggml_tensor * op, bool meta) {
     static const bool enabled = [] {
         const char * value = getenv("GGML_CUDA_MOE_ROUTE");
         return !value || atoi(value) != 0;
@@ -5041,7 +5097,7 @@ static int moe_cache_route_supported(void * opaque, void * backend_opaque, const
     auto backend = (ggml_backend_t) backend_opaque;
     // expert-parallel sessions place experts across devices through the fused CPU-side path
     if (!enabled || !session || session->dormant.load() || session->stopping ||
-        (session->config.expert_parallel && session->devices.size() >= 2) ||
+        (!meta && session->config.expert_parallel && session->devices.size() >= 2) ||
         !backend || !ggml_backend_is_cuda(backend) ||
         !op || op->op != GGML_OP_MUL_MAT_ID) {
         return 0;

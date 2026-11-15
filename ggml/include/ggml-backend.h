@@ -444,6 +444,10 @@ extern "C" {
     GGML_API bool                       ggml_backend_is_meta               (ggml_backend_t backend);
     GGML_API size_t                     ggml_backend_meta_n_backends       (ggml_backend_t meta_backend);
     GGML_API ggml_backend_t             ggml_backend_meta_simple_backend   (ggml_backend_t meta_backend, size_t index);
+    // device j's range of a host expert bank (axis 2) or of its per-expert scales (axis 1) that the
+    // meta backend's n_devs devices route in place; lo receives the first expert of the range
+    GGML_API const struct ggml_tensor * ggml_backend_meta_host_expert_shard(
+        const struct ggml_tensor * tensor, int axis, size_t n_devs, size_t j, int32_t * lo);
 
     // Like ggml_backend_alloc_ctx_tensors_from_buft on a meta buffer type, but the CALLER allocates each
     // device's memory: for every simple device index the callback receives the ggml context holding that
