@@ -27,6 +27,7 @@
     }
 
 #include <cstring>
+#include <map>
 #include "exl3-dq.cuh"
 #include "exl3-had.cuh"
 #include "exl3-gemv.cuh"
@@ -315,7 +316,8 @@ static void exl3_warpk_launch(ggml_backend_cuda_context & ctx, const uint8_t * w
 // MoE path M = 1 with one (token, expert) pair per block-z.
 template <int bits, int cb, int M, bool RESID, bool GROUPED, bool GLU = false>
 void exl3_gemv_int8_launch(ggml_backend_cuda_context & ctx, const uint8_t * B, const float * x, const half * suh, const half * svh,
-        float * y, int k, int n, int pairs, exl3_int8::grouped_args ga, cudaStream_t stream, exl3_int8::glu_args glu = {}) {
+        float * y, int k, int n, int pairs, exl3_int8::grouped_args ga, cudaStream_t stream, exl3_int8::glu_args glu = {},
+        int geometry_pairs = 0) {
     const auto kernel = exl3_int8::gemv_int8_kernel<bits, cb, M, RESID, GROUPED, false, exl3_int8::input_mode::inline_quantize, GLU>;
     const size_t cap = M > exl3_int8::MAX_M
         ? std::min(exl3_int8_smem_cap(ctx.device),
@@ -335,7 +337,7 @@ void exl3_gemv_int8_launch(ggml_backend_cuda_context & ctx, const uint8_t * B, c
     int ksplit, nrows; size_t smem;
     // Keep activation scales and partial-sum order identical to smaller batches.
     // Larger specializations are admitted only when this geometry fits their cap.
-    exl3_int8_geometry(bits, nacc, M, k, colblocks, pairs,
+    exl3_int8_geometry(bits, nacc, M, k, colblocks, geometry_pairs ? geometry_pairs : pairs,
             exl3_int8_smem_cap(ctx.device), ksplit, nrows, smem);
     if constexpr (M >= 3 && M <= 8 && exl3_int8::sm86_matrix_shape(bits, cb, M, RESID, GROUPED)) {
         if (exl3_sm86_available(ggml_cuda_info().devices[ctx.device].cc)) {
@@ -576,7 +578,49 @@ bool ggml_cuda_exl3_supports_mul_mat_batched(const ggml_tensor * dst) {
 
 static void exl3_mul_mat_plane(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
+// EXP: GGML_EXL3_CENSUS=1 lists the dense launches host code issued, by layer-stripped name and shape
+static void exl3_census(const ggml_tensor * src0, const ggml_tensor * src1) {
+    static const bool on = getenv("GGML_EXL3_CENSUS") != nullptr;
+    if (!on) {
+        return;
+    }
+    struct census {
+        std::mutex mu;
+        std::map<std::string, long long> counts;
+        ~census() {
+            for (const auto & entry : counts) {
+                fprintf(stderr, "EXL3_CENSUS %8lld %s\n", entry.second, entry.first.c_str());
+            }
+        }
+    };
+    static census c;
+    int layer = 0, end = 0;
+    const char * name = src0->name;
+    if (sscanf(name, "blk.%d.%n", &layer, &end) == 1 && end > 0) {
+        name += end;
+    }
+    char key[256];
+    snprintf(key, sizeof(key), "%s type=%s k=%d n=%d planes=%d m=%d", name, ggml_type_name(src0->type),
+            int(src0->ne[0]), int(src0->ne[1]), int(src0->ne[2]), int(src1->ne[1]));
+    std::lock_guard<std::mutex> lock(c.mu);
+    c.counts[key]++;
+}
+
+// one plane per block-z of a grouped launch, at the K-split a single plane would use
+template <int bits, int cb>
+static void exl3_planes_run(ggml_backend_cuda_context & ctx, const float * x, const half * suh, const uint8_t * B, const half * svh,
+        float * y, int k, int n, int planes, exl3_int8::grouped_args ga, cudaStream_t stream) {
+    if constexpr (cb == 2) {
+        if (exl3_int8_resid(bits, false)) {
+            exl3_gemv_int8_launch<bits, cb, 1, true, true>(ctx, B, x, suh, svh, y, k, n, planes, ga, stream, {}, 1);
+        } else {
+            exl3_gemv_int8_launch<bits, cb, 1, false, true>(ctx, B, x, suh, svh, y, k, n, planes, ga, stream, {}, 1);
+        }
+    }
+}
+
 void ggml_cuda_mul_mat_exl3(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    exl3_census(src0, src1);
     if (src0->ne[2] == 1) {
         exl3_mul_mat_plane(ctx, src0, src1, dst);
         return;
@@ -584,6 +628,24 @@ void ggml_cuda_mul_mat_exl3(ggml_backend_cuda_context & ctx, const ggml_tensor *
     GGML_ASSERT(ggml_cuda_exl3_supports_mul_mat_batched(dst));
     if (dst->src[2] == nullptr || dst->src[3] == nullptr) {
         GGML_ABORT("EXL3 MUL_MAT on '%s' is missing its svh/suh sources", src0->name);
+    }
+    // EXP: single-row decode runs every plane in one launch
+    static const bool planes_one_launch = getenv("GGML_EXL3_PLANES") != nullptr && atoi(getenv("GGML_EXL3_PLANES")) != 0;
+    const int bits = ggml_cuda_exl3_bits(src0->type);
+    const int cb   = ggml_cuda_exl3_codebook(src0->type);
+    const int k = int(src0->ne[0]), n = int(src0->ne[1]), planes = int(src0->ne[2]);
+    if (planes_one_launch && cb == 2 && src1->ne[1] == 1 &&
+            exl3_int8_applicable(bits, 1, k, n, ggml_cuda_info().devices[ctx.device].cc) &&
+            size_t(planes) * ((n + exl3_int8::COLS - 1) / exl3_int8::COLS) <= EXL3_INT8_COUNTERS) {
+        exl3_int8::grouped_args ga = {};
+        ga.n_expert_used = planes;
+        ga.ne11          = planes;
+        ga.x_nb1         = src1->nb[2] / sizeof(float);
+        ga.expert_stride = src0->nb[2];
+        EXL3_DISPATCH_CB(exl3_planes_run, bits, 2, ctx, static_cast<const float *>(src1->data),
+            static_cast<const half *>(dst->src[3]->data), static_cast<const uint8_t *>(src0->data),
+            static_cast<const half *>(dst->src[2]->data), static_cast<float *>(dst->data), k, n, planes, ga, ctx.stream());
+        return;
     }
     // batched MUL_MAT: one 2-D product per weight plane, as the MUL_MAT_ID fallback slices experts
     for (int64_t i2 = 0; i2 < src0->ne[2]; ++i2) {
