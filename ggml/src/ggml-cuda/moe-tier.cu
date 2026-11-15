@@ -890,6 +890,10 @@ void ggml_moe_tier_resolve(const ggml_moe_cache_route_table & x, const ggml_moe_
         }
     }
     a.n_hinted = a.n_routes;
+    if (moe_tier_sibfetch_enabled()) {
+        // the sibling prefetch copies from RAM right after this resolve
+        a.n_wait = a.n_routes;
+    }
     const int hinted = moe_tier_hint(tier, group, input, ids, stream);
     if (hinted >= 0) {
         a.hint = tier->d_hint;
