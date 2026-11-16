@@ -45,6 +45,7 @@ bool ggml_cuda_exl3_bundle(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggm
 // [n, n_expert], src[4] = suh [k, n_expert].
 bool ggml_cuda_exl3_mul_mat_id_fast(const ggml_tensor * dst);
 void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_exl3_mul_mat_id_window(const ggml_tensor * dst);
 
 // Whole decode-sized mul1 MoE layer in one launch: up/gate MUL_MAT_ID -> swiglu (clamped when limit > 0)
 // -> down MUL_MAT_ID -> router-weighted expert sum into dst [k, n_tokens]. sh_up/sh_gate/sh_down (all or

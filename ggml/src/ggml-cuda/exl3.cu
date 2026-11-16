@@ -878,14 +878,25 @@ static int exl3_stage_slots(int64_t pairs, int64_t n_expert, size_t expert_size)
 // A launch that does not log its own pairs passes the moe-cache route log.
 // The copy destinations follow the sources: a landing slot while the pool offers one
 // (the copy is then the expert's cache fill), else scratch.
+// Expert window (y set): the table holds the experts from id_lo on, and the n_out wide output rows
+// of pairs routed outside it are zeroed here, since the launch skips them.
 static __global__ void exl3_stage_plan(const void * const * table, const int32_t * ids, int n_used, int n_rows,
         int64_t stride, int n_expert, const char * lo, const char * hi, char * scratch, size_t expert_size, int slots,
-        const void ** out, int32_t * log, ggml_moe_cache_land * land) {
+        const void ** out, int32_t * log, ggml_moe_cache_land * land, int id_lo, float * y, int n_out) {
     extern __shared__ uint32_t used[];
     __shared__ int n_staged;
     __shared__ int n_landed;
     int32_t * staged = (int32_t *) (used + (n_expert + 31) / 32);
     int32_t * fetched = staged + slots; // the landing record a prefetch left for the miss, else -1
+    for (int pair = 0; y && pair < n_used * n_rows; pair++) {
+        const int32_t e = ids[(pair / n_used) * stride + pair % n_used] - id_lo;
+        if (e >= 0 && e < n_expert) {
+            continue;
+        }
+        for (int i = threadIdx.x; i < n_out; i += blockDim.x) {
+            y[size_t(pair) * n_out + i] = 0.0f;
+        }
+    }
     for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
         out[e] = table[e];
     }
@@ -900,7 +911,7 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
     }
     __syncthreads();
     for (int i = threadIdx.x; i < n_used * n_rows; i += blockDim.x) {
-        const int32_t e = ids[(i / n_used) * stride + i % n_used];
+        const int32_t e = ids[(i / n_used) * stride + i % n_used] - id_lo;
         if (log) {
             log[1 + i] = e;
         }
@@ -1000,7 +1011,8 @@ static __global__ void exl3_stage_copy(const void * const * src, size_t expert_s
 
 // The resolved route's per-expert pointers for one launch, its host-resident experts staged.
 static const void * const * exl3_route_stage(ggml_moe_cache_route_table & route, const ggml_tensor * w, const ggml_tensor * ids,
-        int32_t * log, ggml_cuda_pool_alloc<const void *> & table, ggml_cuda_pool_alloc<char> & scratch, cudaStream_t stream) {
+        int32_t * log, ggml_cuda_pool_alloc<const void *> & table, ggml_cuda_pool_alloc<char> & scratch, cudaStream_t stream,
+        int id_lo = 0, float * y = nullptr) {
     const int64_t n_expert = w->ne[2];
     const int slots = exl3_stage_slots(ids->ne[0] * ids->ne[1], n_expert, w->nb[2]);
     if (slots <= 0) {
@@ -1013,9 +1025,19 @@ static const void * const * exl3_route_stage(ggml_moe_cache_route_table & route,
     scratch.alloc(size_t(slots) * w->nb[2]);
     exl3_stage_plan<<<1, 256, ((n_expert + 31) / 32 + 2 * slots) * sizeof(uint32_t), stream>>>(route.table,
             static_cast<const int32_t *>(ids->data), int(ids->ne[0]), int(ids->ne[1]), ids->nb[1] / sizeof(int32_t),
-            int(n_expert), route.host_lo, route.host_hi, scratch.get(), w->nb[2], slots, table.get(), log, route.land);
+            int(n_expert), route.host_lo, route.host_hi, scratch.get(), w->nb[2], slots, table.get(), log, route.land,
+            id_lo, y, int(w->ne[1]));
     exl3_stage_copy<<<dim3(64, slots), 256, 0, stream>>>(table.get() + n_expert, w->nb[2]);
     return table.get();
+}
+
+// Expert windows this file's launch takes whole: the plan zeroes the rows of other devices' experts.
+bool ggml_cuda_exl3_mul_mat_id_window(const ggml_tensor * dst) {
+    const ggml_tensor * w = dst->src[0], * ids = dst->src[2];
+    ggml_moe_cache_route_table route;
+    return ggml_cuda_is_exl3(w->type) && ggml_cuda_exl3_mul_mat_id_fast(dst) &&
+        ggml_mmid_window_n_local(dst) == w->ne[2] && exl3_stage_slots(ids->ne[0] * ids->ne[1], w->ne[2], w->nb[2]) > 0 &&
+        ggml_moe_cache_route_find(w->data, route);
 }
 
 void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -1033,6 +1055,8 @@ void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     ga.x_nb1         = x->nb[1] / sizeof(float);
     ga.x_nb2         = x->nb[2] / sizeof(float);
     ga.expert_stride = w->nb[2];
+    ga.n_local       = ggml_mmid_window_n_local(dst);
+    ga.id_lo         = ga.n_local != 0 ? ggml_mmid_window_lo(dst) : 0;
     const void * svh_data = svh->data, * suh_data = suh->data;
     cudaStream_t stream = ctx.stream();
     const int pairs = int(ids->ne[0] * ids->ne[1]);
@@ -1062,9 +1086,11 @@ void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             svh_data = route.scales[0];
             suh_data = route.scales[1];
         }
-        ggml_moe_tier_resolve(route, nullptr, ids, x, stream);
-        ga.table = exl3_route_stage(route, w, ids, nullptr, stage_table, stage_scratch, stream);
+        ggml_moe_tier_resolve(route, nullptr, ids, x, stream, ga.id_lo);
+        ga.table = exl3_route_stage(route, w, ids, nullptr, stage_table, stage_scratch, stream, ga.id_lo,
+                ga.n_local != 0 ? static_cast<float *>(dst->data) : nullptr);
     }
+    GGML_ASSERT(ga.n_local == 0 || ga.table != route.table); // a window's foreign rows are zeroed by the stage plan
     EXL3_DISPATCH(exl3_moe_run, bits, cb, ctx, static_cast<const float *>(x->data), static_cast<const half *>(suh_data),
         static_cast<const uint8_t *>(w->data), static_cast<const half *>(svh_data), static_cast<float *>(dst->data), k, n, pairs, ga, stream);
 }

@@ -3,7 +3,7 @@
 #if defined(GGML_USE_MUSA) || defined(GGML_USE_HIP) || !defined(__linux__)
 
 void ggml_moe_tier_resolve(const ggml_moe_cache_route_table &, const ggml_moe_cache_route_table *,
-        const ggml_tensor *, const ggml_tensor *, cudaStream_t) {
+        const ggml_tensor *, const ggml_tensor *, cudaStream_t, int) {
 }
 
 void ggml_moe_tier_scan_graph(const ggml_cgraph *, int) {
@@ -251,6 +251,7 @@ struct moe_tier_resolve_args {
     const int32_t * hint;
     int n_hint;
     const int32_t * ids;
+    int id_lo; // ids and hints name experts of the whole bank; the routes hold those from id_lo on
     int n_used;
     int n_rows;
     int64_t stride;
@@ -283,7 +284,7 @@ static __global__ void moe_tier_resolve_kernel(const moe_tier_resolve_args a) {
         }
         const int n_ids = hinted ? a.n_hint : a.n_used * a.n_rows;
         for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
-            const int32_t expert = hinted ? a.hint[i] : a.ids[(i / a.n_used) * a.stride + i % a.n_used];
+            const int32_t expert = (hinted ? a.hint[i] : a.ids[(i / a.n_used) * a.stride + i % a.n_used]) - a.id_lo;
             if (expert < 0 || expert >= a.routes[r].n_expert) {
                 continue;
             }
@@ -844,7 +845,7 @@ static int moe_tier_hint(ggml_moe_tier * tier, int group, const ggml_tensor * in
 }
 
 void ggml_moe_tier_resolve(const ggml_moe_cache_route_table & x, const ggml_moe_cache_route_table * gate,
-        const ggml_tensor * ids, const ggml_tensor * input, cudaStream_t stream) {
+        const ggml_tensor * ids, const ggml_tensor * input, cudaStream_t stream, int id_lo) {
     moe_tier_resolve_args a = {};
     ggml_moe_tier * tier = nullptr;
     auto add = [&](const ggml_moe_tier_route & route) {
@@ -909,6 +910,7 @@ void ggml_moe_tier_resolve(const ggml_moe_cache_route_table & x, const ggml_moe_
         moe_tier_start(tier);
     }
     a.ids = (const int32_t *) ids->data;
+    a.id_lo = id_lo;
     a.n_used = (int) ids->ne[0];
     a.n_rows = (int) ids->ne[1];
     a.stride = ids->nb[1] / sizeof(int32_t);
@@ -918,10 +920,12 @@ void ggml_moe_tier_resolve(const ggml_moe_cache_route_table & x, const ggml_moe_
     a.seq = tier->d_seq;
     moe_tier_resolve_kernel<<<1, 256, 0, stream>>>(a);
     CUDA_CHECK(cudaGetLastError());
-    if (hinted >= 0) {
+    if (hinted >= 0 && id_lo == 0) {
         moe_tier_fetch(tier, group, hinted, a.n_hint, stream);
     }
-    moe_tier_sibfetch(tier, group, x.tier, gate ? gate->tier : nullptr, ids, stream);
+    if (id_lo == 0) {
+        moe_tier_sibfetch(tier, group, x.tier, gate ? gate->tier : nullptr, ids, stream);
+    }
 }
 
 static std::atomic<bool> g_moe_tier_default{false};

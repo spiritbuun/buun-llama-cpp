@@ -13,8 +13,9 @@ struct ggml_moe_tier;
 // points every entry outside VRAM at a resident RAM copy, waiting for its read.
 // gate may be null; untiered routes are skipped. input is the launch's activation: at
 // decode it also hints the next layer's experts by that layer's router.
+// id_lo: the routes hold the experts of a device window that starts there; ids outside it are skipped.
 void ggml_moe_tier_resolve(const ggml_moe_cache_route_table & x, const ggml_moe_cache_route_table * gate,
-        const ggml_tensor * ids, const ggml_tensor * input, cudaStream_t stream);
+        const ggml_tensor * ids, const ggml_tensor * input, cudaStream_t stream, int id_lo = 0);
 
 // Finds the device's MoE routers (blk.N.ffn_gate_inp) in a graph about to run.
 void ggml_moe_tier_scan_graph(const ggml_cgraph * cgraph, int device);

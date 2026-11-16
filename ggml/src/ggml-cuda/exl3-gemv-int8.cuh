@@ -286,6 +286,8 @@ struct grouped_args {
     size_t expert_stride;       // bytes between expert weight blocks
     const void * const * table = nullptr; // moe-cache route: per-expert weight base (VRAM slot or mapped host)
     int32_t * route_log = nullptr;        // moe-cache route log: [0] = pairs, [1 + pair] = expert
+    int id_lo   = 0;            // expert window: the bank holds experts [id_lo, id_lo + n_local) of the ids' space
+    int n_local = 0;            // 0 = no window
 };
 
 // cb == 2 (mul1): int8 activations, dp4a; other codebooks: F16 activations, decoded weights, fp32 FMA.
@@ -368,13 +370,14 @@ __global__ void __launch_bounds__(THREADS) gemv_int8_kernel(const uint8_t * __re
         const int pair = blockIdx.z;
         const int t = pair / ga.n_expert_used, e = pair - t * ga.n_expert_used;
         // without an id list, slot e is plane e
-        const int expert = ga.ids ? ga.ids[size_t(t) * ga.ids_nb1 + e] : e;
+        int expert = ga.ids ? ga.ids[size_t(t) * ga.ids_nb1 + e] - ga.id_lo : e;
+        if (ga.n_local != 0 && expert >= ga.n_local) expert = -1;
         if (ga.route_log && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
             ga.route_log[1 + pair] = expert;
             if (pair == 0) ga.route_log[0] = gridDim.z;
         }
-        // Expert windows use -1 for pairs owned by another device. The whole
-        // block skips them; the window dispatcher zeroes their output rows.
+        // Pairs owned by another device of an expert window. The whole block
+        // skips them; the launch's caller zeroes their output rows.
         if (expert < 0) return;
         B = ga.table ? static_cast<const uint8_t *>(ga.table[expert]) : B + size_t(expert) * ga.expert_stride;
         svh += size_t(expert) * n;

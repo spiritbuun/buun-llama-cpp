@@ -3808,6 +3808,10 @@ static __global__ void k_mmid_zero_foreign_rows(const int32_t * __restrict__ ids
 }
 
 static void ggml_cuda_mul_mat_id_windowed(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_cuda_exl3_mul_mat_id_window(dst)) {
+        ggml_cuda_mul_mat_id_exl3(ctx, dst);
+        return;
+    }
     const ggml_tensor * ids = dst->src[2];
     GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t));
     const int64_t n = ids->ne[0] * ids->ne[1];
