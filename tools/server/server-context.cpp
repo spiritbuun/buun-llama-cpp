@@ -63,6 +63,7 @@
 #include <optional>
 #include <random>
 #include <filesystem>
+#include <numeric>
 #include <string>
 #include <type_traits>
 #include <thread>
@@ -1433,6 +1434,42 @@ static server_shared_draft_device_config server_prepare_shared_draft_devices(con
         SRV_INF("[spec] added %zu target device(s) to the draft scheduler for shared tensors\n", n_added);
     }
     return result;
+}
+
+// Tensor parallelism gives every device a range of the routed host experts and an expert cache sized by its
+// free memory. A drafter that loads later takes its weights out of one device's cache, and the other devices
+// then wait on that device's misses every layer, so it takes a smaller range up front.
+static void server_set_host_expert_shares(const common_params & params, const server_shared_draft_device_config & draft) {
+    if (params.split_mode != LLAMA_SPLIT_MODE_TENSOR || !draft.prepared || draft.n_weight_devices == 0 ||
+            params.speculative.draft.n_gpu_layers == 0) {
+        return;
+    }
+    std::error_code ec;
+    const auto draft_bytes = std::filesystem::file_size(params.speculative.draft.mparams.path, ec);
+    const std::vector<ggml_backend_dev_t> devices = server_configured_devices(params);
+    if (ec || devices.size() < 2) {
+        return;
+    }
+    const float draft_split_sum = std::accumulate(draft.tensor_split.begin(), draft.tensor_split.end(), 0.0f);
+    std::vector<float> shares;
+    for (ggml_backend_dev_t device : devices) {
+        size_t free = 0;
+        size_t total = 0;
+        ggml_backend_dev_memory(device, &free, &total);
+        double room = (double) free;
+        for (size_t i = 0; i < draft.n_weight_devices; i++) {
+            if (draft.devices[i] == device && draft_split_sum > 0.0f) {
+                room -= (double) draft_bytes * draft.tensor_split[i] / draft_split_sum;
+            }
+        }
+        shares.push_back(room > 0.0 ? (float) (room / (1024.0 * 1024.0)) : 0.0f);
+    }
+    ggml_backend_meta_set_host_expert_shares(shares.data(), shares.size());
+    std::string text;
+    for (float share : shares) {
+        text += string_format("%s%.0f", text.empty() ? "" : ", ", share);
+    }
+    SRV_INF("[spec] host expert ranges weighted by free memory after the drafter (MiB): %s\n", text.c_str());
 }
 
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
@@ -9646,6 +9683,7 @@ private:
                             || params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE);
         const bool has_spec = has_draft || spec_mtp;
         const server_shared_draft_device_config shared_draft_devices = server_prepare_shared_draft_devices(params_base);
+        server_set_host_expert_shares(params_base, shared_draft_devices);
 
         auto make_params_dft = [&]() -> server_resolved_draft_params {
             common_params params_dft = common_base_params_to_speculative(params_base);

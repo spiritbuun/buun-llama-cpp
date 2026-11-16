@@ -444,6 +444,9 @@ extern "C" {
     GGML_API bool                       ggml_backend_is_meta               (ggml_backend_t backend);
     GGML_API size_t                     ggml_backend_meta_n_backends       (ggml_backend_t meta_backend);
     GGML_API ggml_backend_t             ggml_backend_meta_simple_backend   (ggml_backend_t meta_backend, size_t index);
+    // relative sizes of the devices' host expert ranges (a device with less expert-cache room takes fewer
+    // experts); a non-positive share restores the even split. Call before the model's first graph is built.
+    GGML_API void                       ggml_backend_meta_set_host_expert_shares(const float * shares, size_t n_devs);
     // device j's range of a host expert bank (axis 2) or of its per-expert scales (axis 1) that the
     // meta backend's n_devs devices route in place; lo receives the first expert of the range
     GGML_API const struct ggml_tensor * ggml_backend_meta_host_expert_shard(

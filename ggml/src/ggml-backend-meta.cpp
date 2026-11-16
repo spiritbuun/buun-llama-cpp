@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -1458,8 +1459,62 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_calculate_split_st
 }
 
 // Host expert banks that every device routes in place (moe-cache) never enter a meta buffer. Each
-// device gets a contiguous range of the expert axis, [lo, lo + n), the same even split everywhere.
+// device gets a contiguous range of the expert axis, [lo, lo + n), the same split everywhere.
+// Relative weights of the devices' ranges, empty for the even split. GGML_META_EXPERT_SHARES=a,b,c,... overrides.
+static std::vector<double> & ggml_backend_meta_host_expert_shares() {
+    static std::vector<double> shares = [] {
+        std::vector<double> v;
+        const char * env = getenv("GGML_META_EXPERT_SHARES");
+        for (const char * p = env; p != nullptr && *p != '\0';) {
+            char * end = nullptr;
+            const double x = strtod(p, &end);
+            if (end == p || !(x > 0.0)) {
+                v.clear();
+                break;
+            }
+            v.push_back(x);
+            p = *end == ',' ? end + 1 : end;
+        }
+        return v;
+    }();
+    return shares;
+}
+
+void ggml_backend_meta_set_host_expert_shares(const float * shares, size_t n_devs) {
+    if (getenv("GGML_META_EXPERT_SHARES") != nullptr) {
+        return;
+    }
+    std::vector<double> v;
+    for (size_t j = 0; j < n_devs; j++) {
+        if (!(shares[j] > 0.0f)) {
+            v.clear();
+            break;
+        }
+        v.push_back(shares[j]);
+    }
+    ggml_backend_meta_host_expert_shares() = std::move(v);
+}
+
 static int64_t ggml_backend_meta_host_expert_share(int64_t n_expert, size_t n_devs, size_t j, int64_t * lo) {
+    const std::vector<double> & shares = ggml_backend_meta_host_expert_shares();
+    if (shares.size() == n_devs) {
+        double total = 0.0, before = 0.0;
+        for (size_t i = 0; i < n_devs; i++) {
+            total += shares[i];
+            before += i < j ? shares[i] : 0.0;
+        }
+        // every device keeps at least one expert
+        const auto edge = [&](double w, size_t k) {
+            const int64_t e = (int64_t) std::llround((double) n_expert * w / total);
+            return std::clamp<int64_t>(e, (int64_t) k, n_expert - (int64_t) (n_devs - k));
+        };
+        const int64_t first = edge(before, j);
+        const int64_t last  = j + 1 == n_devs ? n_expert : edge(before + shares[j], j + 1);
+        if (lo != nullptr) {
+            *lo = first;
+        }
+        return last - first;
+    }
     const int64_t base = n_expert / (int64_t) n_devs;
     const int64_t rem  = n_expert % (int64_t) n_devs;
     if (lo != nullptr) {
