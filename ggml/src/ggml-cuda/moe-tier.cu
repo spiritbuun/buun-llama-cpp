@@ -962,7 +962,7 @@ static size_t g_moe_tier_pool = 0;
 // every token.
 static size_t moe_tier_headroom() {
     static const size_t margin = [] {
-        int64_t margin_mb = 8192;
+        int64_t margin_mb = 16384;
         moe_cache_env_i64("GGML_CUDA_MOE_TIER_MARGIN_MB", 0, 1 << 30, margin_mb);
         return (size_t) margin_mb << 20;
     }();
