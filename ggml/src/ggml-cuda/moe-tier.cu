@@ -953,10 +953,12 @@ static std::mutex g_moe_tier_claim_mu;
 static size_t g_moe_tier_claimed = 0;
 static size_t g_moe_tier_pool = 0;
 
-// Host memory free to pin now, less the margin left for everything else.
+// Host memory free to pin now, less the margin left for everything else. The margin also has to
+// hold the page cache of tables the model reads through mmap: pinned too tight, those refault on
+// every token.
 static size_t moe_tier_headroom() {
     static const size_t margin = [] {
-        int64_t margin_mb = 4096;
+        int64_t margin_mb = 8192;
         moe_cache_env_i64("GGML_CUDA_MOE_TIER_MARGIN_MB", 0, 1 << 30, margin_mb);
         return (size_t) margin_mb << 20;
     }();
