@@ -154,7 +154,17 @@ void dot_tile(const uint8_t * tile, const float * x, const float * lut, float * 
 template<int cb>
 __m512 codebook16(__m512i state, const float * lut) {
     if constexpr (cb == 2) {
-        return _mm512_i32gather_ps(state, lut, 4);
+        // 0x6400 + byte sum read as fp16 is exactly 1024 + byte sum
+        const __m512i x = _mm512_mullo_epi32(state, _mm512_set1_epi32(int(0x83dcd12du)));
+#if defined(__AVX512VNNI__)
+        const __m512i sum = _mm512_dpbusd_epi32(_mm512_set1_epi32(1024), x, _mm512_set1_epi8(1));
+#else
+        const __m512i sum = _mm512_add_epi32(_mm512_set1_epi32(1024),
+            _mm512_madd_epi16(_mm512_maddubs_epi16(x, _mm512_set1_epi8(1)), _mm512_set1_epi16(1)));
+#endif
+        const __m512 v = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sum),
+            _mm512_set1_ps(GGML_FP16_TO_FP32(ggml_fp16_t(0x1eee))), _mm512_set1_ps(GGML_FP16_TO_FP32(ggml_fp16_t(0xc931))));
+        return _mm512_cvtph_ps(_mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
     } else {
         __m512i x = cb == 1 ? _mm512_mullo_epi32(state, _mm512_set1_epi32(int(0xcbac1fedu))) :
             _mm512_add_epi32(_mm512_mullo_epi32(state, _mm512_set1_epi32(89226354)), _mm512_set1_epi32(64248484));
