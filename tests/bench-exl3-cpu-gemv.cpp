@@ -5,10 +5,82 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 
+#include "../ggml/src/ggml-cpu/exl3.h"
+
+#include <atomic>
 #include <chrono>
+#include <cmath>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
+
+// Spinning workers sharing a job counter, as a host miss lane would run them.
+struct spin_pool {
+    std::vector<std::thread> workers;
+    std::atomic<uint64_t> epoch{0};
+    std::atomic<int> next{0}, left{0};
+    std::atomic<bool> stop{false};
+    int jobs = 0;
+    void (*fn)(void *, int) = nullptr;
+    void * arg = nullptr;
+
+    void drain() {
+        for (int j; (j = next.fetch_add(1)) < jobs;) {
+            fn(arg, j);
+            left.fetch_sub(1);
+        }
+    }
+    explicit spin_pool(int threads) {
+        for (int i = 1; i < threads; ++i) workers.emplace_back([this] {
+            for (uint64_t seen = 0; !stop.load();) {
+                const uint64_t now = epoch.load();
+                if (now == seen) continue;
+                seen = now;
+                drain();
+            }
+        });
+    }
+    ~spin_pool() {
+        stop = true;
+        for (auto & t : workers) t.join();
+    }
+    void run(int n, void (*f)(void *, int), void * a) {
+        fn = f; arg = a; jobs = n;
+        left = n;
+        next = 0;
+        epoch.fetch_add(1);
+        drain();
+        while (left.load() > 0) {}
+    }
+};
+
+struct int8_job {
+    ggml_type type;
+    const uint8_t * w;
+    const ggml_fp16_t * svh;
+    int64_t k, n;
+    int rows, slices;
+    const int32_t * splat;
+    const float * q;
+    const int32_t * sum;
+    int32_t * raw; // per (block, slice): rows*128
+    float * out;
+    std::atomic<int> * pending; // slices left per block
+};
+
+static void int8_run(void * arg, int job) {
+    auto & j = *static_cast<int8_job *>(arg);
+    const int block = job / j.slices, slice = job % j.slices;
+    const int64_t tiles = j.k/16;
+    int32_t * raw = j.raw + (size_t(block)*j.slices + slice)*j.rows*128;
+    ggml_cpu_exl3_int8_dot(j.type, j.w, j.k, j.rows, j.splat, block, tiles*slice/j.slices, tiles*(slice+1)/j.slices, raw);
+    if (j.pending[block].fetch_sub(1) != 1) return;
+    int32_t * first = j.raw + size_t(block)*j.slices*j.rows*128;
+    for (int s = 1; s < j.slices; ++s)
+        for (int i = 0; i < j.rows*128; ++i) first[i] += first[s*j.rows*128 + i];
+    ggml_cpu_exl3_int8_finish(first, j.rows, j.q, j.sum, j.svh + block*128, j.out + block*128);
+}
 
 static void bench(ggml_backend_t backend, int bits, int cb, int k, int n, int experts, int iters) {
     auto * ctx = ggml_init({4*1024*1024, nullptr, true});
@@ -66,6 +138,50 @@ static void bench(ggml_backend_t backend, int bits, int cb, int k, int n, int ex
             }
             printf("  threads=%2d rows=%d mean=%8.1f us  min=%8.1f us  mean/matrix=%7.1f us\n",
                    threads, m, total/iters, best, total/iters/m);
+        }
+    }
+    if (ggml_cpu_exl3_int8_supports(w->type)) {
+        std::vector<float> work(k), out(n), in(k);
+        std::vector<int32_t> splat(2*k);
+        ggml_backend_tensor_get(x, in.data(), 0, ggml_nbytes(x));
+        const int blocks = n/128;
+        for (int threads : {1, 2, 4, 8, 12, 16, 20, 23}) {
+            spin_pool pool(threads);
+            const int slices = threads == 1 ? 1 : std::max(1, (3*threads + blocks - 1)/blocks);
+            std::vector<int32_t> raw(size_t(blocks)*slices*2*128);
+            std::vector<std::atomic<int>> pending(blocks);
+            double total = 0, best = 1e30, prep = 0, worst = 0;
+            int rows = 0;
+            for (int it = -8; it < iters; ++it) {
+                const int32_t e = next() % experts;
+                const auto t0 = std::chrono::steady_clock::now();
+                float q[2];
+                int32_t sum[2];
+                rows = ggml_cpu_exl3_int8_prepare(in.data(), static_cast<const ggml_fp16_t *>(suh->data) + size_t(e)*k,
+                                                  k, work.data(), splat.data(), q, sum);
+                const auto t1 = std::chrono::steady_clock::now();
+                for (auto & p : pending) p = slices;
+                int8_job job = {w->type, static_cast<const uint8_t *>(w->data) + size_t(e)*w->nb[2],
+                                static_cast<const ggml_fp16_t *>(svh->data) + size_t(e)*n, k, n, rows, slices,
+                                splat.data(), q, sum, raw.data(), out.data(), pending.data()};
+                pool.run(blocks*slices, int8_run, &job);
+                const auto t2 = std::chrono::steady_clock::now();
+                if (it < 0) continue;
+                const double us = std::chrono::duration<double, std::micro>(t2 - t0).count();
+                total += us;
+                prep += std::chrono::duration<double, std::micro>(t1 - t0).count();
+                if (us < best) best = us;
+                if (it < 4) {
+                    ggml_backend_tensor_set(ids[1], &e, 0, sizeof(e));
+                    GGML_ASSERT(ggml_backend_graph_compute(backend, graphs[1]) == GGML_STATUS_SUCCESS);
+                    const float * ref = static_cast<const float *>(outs[1]->data);
+                    double err = 0, mag = 0;
+                    for (int i = 0; i < n; ++i) { err += double(out[i]-ref[i])*(out[i]-ref[i]); mag += double(ref[i])*ref[i]; }
+                    worst = std::max(worst, std::sqrt(err/std::max(mag, 1e-30)));
+                }
+            }
+            printf("  int8 threads=%2d slices=%d rows=%d mean=%8.1f us  min=%8.1f us  prepare=%5.1f us  rel-rms vs f32=%.4f\n",
+                   threads, slices, rows, total/iters, best, prep/iters, worst);
         }
     }
     ggml_backend_buffer_free(buffer);
