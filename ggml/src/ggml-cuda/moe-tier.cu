@@ -1021,8 +1021,90 @@ static int moe_tier_chunk_slots(const ggml_moe_tier * tier) {
 // Pins the rest of the arena in the background, a chunk at a time, while the
 // host still has room: the budget is a snapshot from before the first prompt.
 // Pins no more slots than the routes have experts, waiting for later routes.
+// EXP GGML_CUDA_MOE_TIER_NUMA=1: device d's arena pages come from NUMA node d % nodes. Pinning a page
+// faults it in on the node of the calling thread, so the registering threads run on that node's cpus.
+// Devices that read their host experts from different nodes do not share one node's memory bandwidth
+// (measured, 2 sockets, 4 devices on one: 2 devices 41 vs 31 GB/s in total, 4 devices 53 vs 35).
+// =2: only the first half of every slot comes from that node, the second half from the next one, so
+// the device and the peer that copies the second half of a split miss (exl3 peer lane) read different nodes.
+#ifdef __linux__
+#include <sched.h>
+static int moe_tier_numa_mode() {
+    static const int mode = getenv("GGML_CUDA_MOE_TIER_NUMA") ? atoi(getenv("GGML_CUDA_MOE_TIER_NUMA")) : 0;
+    return mode;
+}
+
+static bool moe_tier_numa_pin(int index, cpu_set_t * old) {
+    if (moe_tier_numa_mode() == 0) {
+        return false;
+    }
+    static const std::vector<std::string> lists = [] {
+        std::vector<std::string> lists;
+        for (int node = 0; node < 64; node++) {
+            char path[96], buf[1024] = "";
+            snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist", node);
+            FILE * f = fopen(path, "r");
+            if (!f) {
+                break;
+            }
+            const bool ok = fgets(buf, sizeof(buf), f) != nullptr;
+            fclose(f);
+            if (ok) {
+                lists.push_back(buf);
+            }
+        }
+        return lists;
+    }();
+    if (lists.size() < 2) {
+        return false;
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    const char * c = lists[index % lists.size()].c_str();
+    while (*c >= '0' && *c <= '9') {
+        char * end;
+        long lo = strtol(c, &end, 10), hi = lo;
+        if (*end == '-') {
+            hi = strtol(end + 1, &end, 10);
+        }
+        for (long i = lo; i <= hi && i < CPU_SETSIZE; i++) {
+            CPU_SET(i, &set);
+        }
+        c = *end == ',' ? end + 1 : end;
+    }
+    if (old) {
+        sched_getaffinity(0, sizeof(*old), old);
+    }
+    return sched_setaffinity(0, sizeof(set), &set) == 0;
+}
+
+// Faults in the slots' halves from their nodes before they are pinned (mode 2).
+static void moe_tier_numa_place(const ggml_moe_tier * tier, int first, int count) {
+    if (moe_tier_numa_mode() != 2) {
+        return;
+    }
+    const size_t half = (tier->slot_bytes / 2 + 4095) & ~(size_t) 4095;
+    for (int side = 0; side < 2; side++) {
+        if (!moe_tier_numa_pin(tier->device + side, nullptr)) {
+            return;
+        }
+        for (int i = first; i < first + count; i++) {
+            volatile char * slot = tier->arena + (size_t) i * tier->slot_bytes;
+            const size_t end = side == 0 ? half : tier->slot_bytes;
+            for (size_t at = side == 0 ? 0 : half; at < end; at += 4096) {
+                slot[at] = 0;
+            }
+        }
+    }
+    moe_tier_numa_pin(tier->device, nullptr);
+}
+#endif
+
 static void moe_tier_grow(ggml_moe_tier * tier) {
     ggml_cuda_set_device(tier->device);
+#ifdef __linux__
+    moe_tier_numa_pin(tier->device, nullptr);
+#endif
     int first = tier->n_ready;
     while (first < (int) tier->slots.size()) {
         int cap = 0;
@@ -1042,6 +1124,9 @@ static void moe_tier_grow(ggml_moe_tier * tier) {
                     (double) first * tier->slot_bytes / (1ull << 30));
             break;
         }
+#ifdef __linux__
+        moe_tier_numa_place(tier, first, count);
+#endif
         if (!moe_tier_register(tier, first, count)) {
             break;
         }
@@ -1514,7 +1599,24 @@ static void moe_tier_start(ggml_moe_tier * tier) {
     tier->arena = (char *) arena;
     // the minimum is pinned now: a resolve must always find slots outside its own set
     const int first = (int) std::min(n_slots, (size_t) std::max(moe_tier_slots_min, moe_tier_chunk_slots(tier)));
-    if (!moe_tier_register(tier, 0, first)) {
+#ifdef __linux__
+    cpu_set_t old;
+    const bool pinned = moe_tier_numa_pin(tier->device, &old);
+    if (pinned && moe_tier_numa_mode() == 2) {
+        // a huge page would put both halves of a slot on one node
+        madvise(arena, tier->reserved, MADV_NOHUGEPAGE);
+        moe_tier_numa_place(tier, 0, first);
+    }
+#endif
+    const bool registered = moe_tier_register(tier, 0, first);
+#ifdef __linux__
+    if (pinned) {
+        sched_setaffinity(0, sizeof(old), &old);
+        GGML_LOG_INFO("moe tier: device %d: arena pages from its own NUMA node%s\n", tier->device,
+                moe_tier_numa_mode() == 2 ? ", second half of each slot from the next" : "");
+    }
+#endif
+    if (!registered) {
         GGML_ABORT("moe tier: device %d: cannot pin the RAM arena; run with GGML_CUDA_MOE_TIER=off", tier->device);
     }
     tier->thread = std::thread(moe_tier_thread, tier);

@@ -3229,7 +3229,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         // subgraphs — the one-shot reduce synchronizes the ranks on-device, so there is no thread spawn/join per
         // subgraph and a slow issuer no longer stalls the others. A message the per-rank path cannot take (the
         // collective fallback) makes every thread rendezvous; the last to arrive issues it for all ranks.
-        if (n_backends > 2 &&
+        // EXP GGML_META_PAIR_THREADS=1: two devices get issuer threads too (the EXL3 peer lane has each device's
+        // stream wait on the other's launch, which one sequential issuer can deadlock on a host sync)
+        static const size_t thread_min = getenv("GGML_META_PAIR_THREADS") && atoi(getenv("GGML_META_PAIR_THREADS")) != 0 ? 1 : 2;
+        if (n_backends > thread_min &&
                 backend_ctx->comm_ctx != nullptr && backend_ctx->comm_allreduce_rank != nullptr) {
             const size_t n_sub = backend_ctx->n_subgraphs;
             std::vector<std::vector<ggml_tensor *>> boundary(n_sub);
@@ -3325,7 +3328,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             return collective_status;
         }
         for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
-            if (n_backends > 2) {
+            if (n_backends > thread_min) {
                 std::vector<std::thread> workers;
                 workers.reserve(n_backends - 1);
                 for (size_t j = 1; j < n_backends; j++) {
