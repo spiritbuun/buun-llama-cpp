@@ -42,6 +42,7 @@
 #include "moe-cache.cuh"
 #include "moe-tier.cuh"
 #include "exl3-cpu-lane.cuh"
+#include "moe-cpu-share.cuh"
 #if !defined(GGML_USE_HIP)
 #include "exl3-gemm.cuh"
 #include "exl3-head.cuh"
@@ -888,7 +889,8 @@ static int exl3_stage_slots(int64_t pairs, int64_t n_expert, size_t expert_size)
 // The byte count of each copy follows the destinations.
 static __global__ void exl3_stage_plan(const void * const * table, const int32_t * ids, int n_used, int n_rows,
         int64_t stride, int n_expert, const char * lo, const char * hi, char * scratch, size_t expert_size, int slots,
-        const void ** out, int32_t * log, ggml_moe_cache_land * land, int id_lo, float * y, int n_out, exl3_lane_args lane) {
+        const void ** out, int32_t * log, ggml_moe_cache_land * land, int id_lo, float * y, int n_out, exl3_lane_args lane,
+        const uint8_t * host_skip) {
     extern __shared__ uint32_t used[];
     __shared__ int n_staged;
     __shared__ int n_landed;
@@ -926,6 +928,10 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
             log[1 + i] = e;
         }
         if (e < 0 || e >= n_expert) {
+            continue;
+        }
+        if (host_skip && host_skip[(i / n_used) * stride + i % n_used]) {
+            out[e] = nullptr; // the host computes it: no copy, the launch skips it
             continue;
         }
         const char * p = (const char *) table[e];
@@ -1295,7 +1301,7 @@ static void exl3_peer_run(ggml_backend_cuda_context & ctx, const exl3_lane_args 
 // The resolved route's per-expert pointers for one launch, its host-resident experts staged.
 static const void * const * exl3_route_stage(ggml_moe_cache_route_table & route, const ggml_tensor * w, const ggml_tensor * ids,
         int32_t * log, ggml_cuda_pool_alloc<const void *> & table, ggml_cuda_pool_alloc<char> & scratch, cudaStream_t stream,
-        int id_lo = 0, float * y = nullptr, const exl3_lane_args & lane = {}) {
+        int id_lo = 0, float * y = nullptr, const exl3_lane_args & lane = {}, const uint8_t * host_skip = nullptr) {
     const int64_t n_expert = w->ne[2];
     const int slots = exl3_stage_slots(ids->ne[0] * ids->ne[1], n_expert, w->nb[2]);
     if (slots <= 0) {
@@ -1309,7 +1315,7 @@ static const void * const * exl3_route_stage(ggml_moe_cache_route_table & route,
     exl3_stage_plan<<<1, 256, ((n_expert + 31) / 32 + 2 * slots) * sizeof(uint32_t), stream>>>(route.table,
             static_cast<const int32_t *>(ids->data), int(ids->ne[0]), int(ids->ne[1]), ids->nb[1] / sizeof(int32_t),
             int(n_expert), route.host_lo, route.host_hi, scratch.get(), w->nb[2], slots, table.get(), log, route.land,
-            id_lo, y, int(w->ne[1]), lane);
+            id_lo, y, int(w->ne[1]), lane, host_skip);
     if (lane.box && lane.meet) {
         exl3_stage_copy_meet<<<dim3(64, slots), 256, 0, stream>>>(table.get() + n_expert, lane.box, lane.st, w->nb[2],
                 int(w->ne[1] / 128), lane.meet_ctas);
@@ -1352,6 +1358,7 @@ void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     ggml_cuda_pool_alloc<const void *> stage_table(ctx.pool());
     ggml_cuda_pool_alloc<char> stage_scratch(ctx.pool());
     exl3_lane_args lane;
+    const uint8_t * host_skip = nullptr;
     if (ggml_moe_cache_route_find(w->data, route)) {
         // EXP: GGML_EXL3_ID_TRACE=<file> appends one text line of routed expert ids per row (synchronous readback)
         static FILE * id_trace = getenv("GGML_EXL3_ID_TRACE") ? fopen(getenv("GGML_EXL3_ID_TRACE"), "a") : nullptr;
@@ -1378,8 +1385,10 @@ void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         ggml_moe_tier_resolve(route, nullptr, ids, x, stream, ga.id_lo);
         // meet-land: the last side copy finishes before this plan reuses the lane state or reads its slots
         ggml_cuda_exl3_lane_wait_tail(ctx.device, stream);
+        // EXP moe-cpu-share: the layer's host-assigned misses run on the host, uncopied
+        host_skip = ggml_moe_cpu_share_exl3_launch(dst, route, stream);
         // decode-sized launches only: a prefill launch has more misses than the host can take
-        if (pairs <= 64 && cb == 2) {
+        if (pairs <= 64 && cb == 2 && !host_skip) {
             lane = ggml_cuda_exl3_lane_begin(ctx.device, w->type, k, n, w->nb[2]);
             lane.x     = static_cast<const float *>(x->data);
             lane.x_nb1 = ga.x_nb1;
@@ -1399,7 +1408,7 @@ void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             }
         }
         ga.table = exl3_route_stage(route, w, ids, nullptr, stage_table, stage_scratch, stream, ga.id_lo,
-                ga.n_local != 0 ? static_cast<float *>(dst->data) : nullptr, lane);
+                ga.n_local != 0 ? static_cast<float *>(dst->data) : nullptr, lane, host_skip);
     }
     GGML_ASSERT(ga.n_local == 0 || ga.table != route.table); // a window's foreign rows are zeroed by the stage plan
     EXL3_DISPATCH(exl3_moe_run, bits, cb, ctx, static_cast<const float *>(x->data), static_cast<const half *>(suh_data),

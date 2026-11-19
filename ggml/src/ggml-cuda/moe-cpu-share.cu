@@ -22,9 +22,16 @@ ggml_moe_cpu_share_args ggml_moe_cpu_share_merge(const ggml_tensor *) {
     return {};
 }
 
+void ggml_moe_cpu_share_exl3_arm(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, float) {}
+
+const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor *, const ggml_moe_cache_route_table &, cudaStream_t) {
+    return nullptr;
+}
+
 #else
 
 #include "moe-cache.cuh"
+#include "moe-tier.cuh"
 #include "ggml-cpu.h"
 #include "../ggml-backend-moe-cache.h"
 
@@ -74,6 +81,7 @@ struct share_mailbox {
     int32_t expert[share_max_experts];
     int32_t entry_expert[share_max_entries]; // index into expert
     int32_t entry_tok[share_max_entries];
+    const void * w[3][share_max_experts];    // [up, gate, down]: each host expert's weights, as the routes resolved them
 };
 
 struct share_copy {
@@ -114,6 +122,9 @@ struct share_tensor {
     int64_t ne0 = 0;
     int64_t ne1 = 0;
     ggml_type type = GGML_TYPE_COUNT;
+    // EXL3: host scale rows, [expert][ne0] input signs and [expert][ne1] output signs; weights come from the mailbox
+    const ggml_fp16_t * suh = nullptr;
+    const ggml_fp16_t * svh = nullptr;
 };
 
 struct share_layer {
@@ -123,6 +134,7 @@ struct share_layer {
     // the session whose block this is, and one of its routed tensors to tell whether it still lives
     const void * owner = nullptr;
     const char * owner_host = nullptr;
+    bool exl3 = false;
 };
 
 struct share_doorbell_args {
@@ -228,6 +240,9 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
             for (int j = 0; j < n_miss && n_pick < n_host; ++j) {
                 if (miss_score[j] == score) {
                     mb->expert[n_pick] = miss_expert[j];
+                    for (int i = 0; i < 3; ++i) {
+                        mb->w[i][n_pick] = a.table[i][miss_expert[j]];
+                    }
                     picked[n_pick++] = miss_expert[j];
                 }
             }
@@ -375,9 +390,9 @@ struct share_host {
     // tagged with the job (job << 32 | chunk), so a worker that wakes late takes fewer
     // chunks and never touches a newer job's state.
     std::atomic<uint32_t> job{0};
-    std::atomic<uint64_t> next[3];
-    std::atomic<uint64_t> done[3];
-    int n_chunk[3] = {};
+    std::atomic<uint64_t> next[4];
+    std::atomic<uint64_t> done[4];
+    int n_chunk[4] = {};
     std::mutex wake_mu;
     std::condition_variable wake_cv;
     std::atomic<int> sleepers{0};
@@ -396,6 +411,25 @@ struct share_host {
     std::vector<char> xq;
     std::vector<float> gu;   // [entry][2][n_ff]
     std::vector<char> hq;
+
+    // EXL3 jobs: weights per [matrix][host expert], host expert per entry, and per (entry, matrix)
+    // the int8 activation the kernel's prepare made
+    const void * w[3][share_max_experts];
+    int entry_expert[share_max_entries];
+    struct exl3_act {
+        int rows;
+        float q[2];
+        int32_t sum[2];
+    } act[share_max_entries][3];
+    size_t splat_row = 0;
+    std::vector<int32_t> splat; // [entry][matrix][2 * splat_row / 2]
+
+    // EXL3 arming: the layer graph evaluation matched, consumed by its launches
+    const ggml_tensor * armed_up = nullptr;
+    const ggml_tensor * armed_gate = nullptr;
+    const ggml_tensor * armed_down = nullptr;
+    float armed_limit = 0.0f;
+    bool armed_rung = false;
 };
 
 // Never destroyed: detached workers may still wait on its condvar at exit, and
@@ -471,10 +505,60 @@ static void share_chunk(share_host & h, int phase, int c) {
     }
 }
 
+static constexpr int share_exl3_block = 128; // output columns per EXL3 chunk (one Hadamard block)
+
+// EXL3 job, per entry (routed pair): 0 prepares the activation for up and gate, 1 runs one output
+// block of up or gate, 2 applies the GLU and prepares it for down, 3 runs one output block of down.
+static void share_chunk_exl3(share_host & h, int phase, int c) {
+    const share_layer & l = h.cur;
+    const ggml_moe_cache_exl3_int8_api & api = ggml_moe_cache_exl3_int8;
+    const int64_t n_embd = l.up.ne0;
+    const int64_t n_ff = l.up.ne1;
+    const int nb_ff = (int) (n_ff / share_exl3_block);
+    const int nb_embd = (int) (n_embd / share_exl3_block);
+    static thread_local std::vector<float> work;
+    int32_t raw[2 * share_exl3_block];
+    const auto prepare = [&](int j, int m, const float * x, const share_tensor & t) {
+        work.resize(t.ne0);
+        share_host::exl3_act & a = h.act[j][m];
+        const int e = h.expert[h.entry_expert[j]];
+        a.rows = api.prepare(x, t.suh + (size_t) e*t.ne0, t.ne0, work.data(),
+            h.splat.data() + ((size_t) j*3 + m)*h.splat_row, a.q, a.sum);
+    };
+    const auto block = [&](int j, int m, int b, const share_tensor & t, float * out) {
+        const share_host::exl3_act & a = h.act[j][m];
+        const int ei = h.entry_expert[j];
+        api.dot(t.type, h.w[m][ei], t.ne0, a.rows, h.splat.data() + ((size_t) j*3 + m)*h.splat_row,
+            b, 0, t.ne0/16, raw);
+        api.finish(raw, a.rows, a.q, a.sum, t.svh + (size_t) h.expert[ei]*t.ne1 + b*share_exl3_block,
+            out + b*share_exl3_block);
+    };
+    if (phase == 0) {
+        const int j = c/2, m = c%2;
+        prepare(j, m, h.x + (size_t) h.entry_tok[j]*n_embd, m ? l.gate : l.up);
+    } else if (phase == 1) {
+        const int j = c/(2*nb_ff), m = (c/nb_ff)%2;
+        block(j, m, c%nb_ff, m ? l.gate : l.up, h.gu.data() + (size_t) j*2*n_ff + (m ? n_ff : 0));
+    } else if (phase == 2) {
+        float * gu = h.gu.data() + (size_t) c*2*n_ff;
+        // SWIGLU_CLAMP clamps the gate BEFORE SiLU, not its result.
+        const float lim = h.glu_limit > 0.0f ? h.glu_limit : INFINITY;
+        for (int64_t i = 0; i < n_ff; ++i) {
+            const float g = std::min(gu[n_ff + i], lim);
+            gu[i] = std::clamp(gu[i], -lim, lim) * (g/(1.0f + expf(-g)));
+        }
+        prepare(c, 2, gu, l.down);
+    } else {
+        block(c/nb_embd, 2, c%nb_embd, l.down, h.y + (size_t) (c/nb_embd)*n_embd);
+    }
+}
+
+static constexpr int share_phases = 4;
+
 // Runs chunks of job gen until none are left; returns false once gen is stale.
 static bool share_work(share_host & h, uint32_t gen) {
     const uint64_t tag = (uint64_t) gen << 32;
-    for (int phase = 0; phase < 3; ++phase) {
+    for (int phase = 0; phase < share_phases; ++phase) {
         if (phase > 0) {
             for (uint64_t d; (d = h.done[phase - 1].load(std::memory_order_acquire)) != tag + h.n_chunk[phase - 1]; ) {
                 if ((d >> 32) != gen) {
@@ -491,7 +575,11 @@ static bool share_work(share_host & h, uint32_t gen) {
                 break;
             }
             if (h.next[phase].compare_exchange_weak(v, v + 1, std::memory_order_acq_rel)) {
-                share_chunk(h, phase, (int) (uint32_t) v);
+                if (h.cur.exl3) {
+                    share_chunk_exl3(h, phase, (int) (uint32_t) v);
+                } else {
+                    share_chunk(h, phase, (int) (uint32_t) v);
+                }
                 h.done[phase].fetch_add(1, std::memory_order_release);
                 v = h.next[phase].load(std::memory_order_acquire);
             }
@@ -547,8 +635,6 @@ static void share_leader(share_host & h) {
             std::lock_guard<std::mutex> lock(h.mu);
             h.cur = h.layers[h.mb->layer];
         }
-        h.t_up = ggml_moe_cache_cpu_traits(h.cur.up.type);
-        h.t_down = ggml_moe_cache_cpu_traits(h.cur.down.type);
         h.n_tok = h.mb->n_tok;
         h.n_expert = h.mb->n_expert;
         h.n_entry = h.mb->n_entry;
@@ -559,27 +645,44 @@ static void share_leader(share_host & h) {
         }
         for (int j = 0; j < h.n_entry; ++j) {
             h.entry_tok[j] = h.mb->entry_tok[j];
+            h.entry_expert[j] = h.mb->entry_expert[j];
             h.expert_entries[h.mb->entry_expert[j]].push_back(j);
         }
         const int64_t n_embd = h.cur.up.ne0;
         const int64_t n_ff = h.cur.up.ne1;
-        const ggml_type_traits_cpu * t_xq = ggml_moe_cache_cpu_traits(h.t_up->vec_dot_type);
-        h.xq_row = ggml_row_size(h.t_up->vec_dot_type, n_embd);
-        h.hq_row = ggml_row_size(h.t_down->vec_dot_type, n_ff);
-        h.xq.resize(h.n_tok*h.xq_row);
         h.gu.resize((size_t) h.n_entry*2*n_ff);
-        h.hq.resize(h.n_entry*h.hq_row);
-        for (int t = 0; t < h.n_tok; ++t) {
-            t_xq->from_float(h.x + t*n_embd, h.xq.data() + t*h.xq_row, n_embd);
+        if (h.cur.exl3) {
+            for (int i = 0; i < 3; ++i) {
+                for (int e = 0; e < h.n_expert; ++e) {
+                    h.w[i][e] = h.mb->w[i][e];
+                }
+            }
+            h.splat_row = 2*(size_t) std::max(n_embd, n_ff);
+            h.splat.resize((size_t) h.n_entry*3*h.splat_row);
+            h.n_chunk[0] = 2*h.n_entry;
+            h.n_chunk[1] = h.n_entry*2*(int) (n_ff/share_exl3_block);
+            h.n_chunk[2] = h.n_entry;
+            h.n_chunk[3] = h.n_entry*(int) (n_embd/share_exl3_block);
+        } else {
+            h.t_up = ggml_moe_cache_cpu_traits(h.cur.up.type);
+            h.t_down = ggml_moe_cache_cpu_traits(h.cur.down.type);
+            const ggml_type_traits_cpu * t_xq = ggml_moe_cache_cpu_traits(h.t_up->vec_dot_type);
+            h.xq_row = ggml_row_size(h.t_up->vec_dot_type, n_embd);
+            h.hq_row = ggml_row_size(h.t_down->vec_dot_type, n_ff);
+            h.xq.resize(h.n_tok*h.xq_row);
+            h.hq.resize(h.n_entry*h.hq_row);
+            for (int t = 0; t < h.n_tok; ++t) {
+                t_xq->from_float(h.x + t*n_embd, h.xq.data() + t*h.xq_row, n_embd);
+            }
+            const int up_per = (int) ((n_ff + share_up_chunk - 1)/share_up_chunk);
+            const int down_per = (int) ((h.cur.down.ne1 + share_down_chunk - 1)/share_down_chunk);
+            h.n_chunk[0] = 2*h.n_expert*up_per;
+            h.n_chunk[1] = h.n_entry;
+            h.n_chunk[2] = h.n_expert*down_per;
+            h.n_chunk[3] = 0;
         }
-
-        const int up_per = (int) ((n_ff + share_up_chunk - 1)/share_up_chunk);
-        const int down_per = (int) ((h.cur.down.ne1 + share_down_chunk - 1)/share_down_chunk);
-        h.n_chunk[0] = 2*h.n_expert*up_per;
-        h.n_chunk[1] = h.n_entry;
-        h.n_chunk[2] = h.n_expert*down_per;
         const uint64_t tag = (uint64_t) seen << 32;
-        for (int phase = 0; phase < 3; ++phase) {
+        for (int phase = 0; phase < share_phases; ++phase) {
             h.done[phase].store(tag, std::memory_order_relaxed);
             h.next[phase].store(tag, std::memory_order_release);
         }
@@ -589,12 +692,12 @@ static void share_leader(share_host & h) {
             h.wake_cv.notify_all();
         }
         share_work(h, seen);
-        while (h.done[2].load(std::memory_order_acquire) != tag + h.n_chunk[2]) {
+        while (h.done[share_phases - 1].load(std::memory_order_acquire) != tag + h.n_chunk[share_phases - 1]) {
             SHARE_PAUSE();
         }
         std::atomic_thread_fence(std::memory_order_release);
         h.mb->done = seen;
-        if (!share_pinned()) {
+        if (!share_pinned() && !h.cur.exl3) {
             share_balance(h, std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count());
         }
     }
@@ -900,6 +1003,151 @@ ggml_moe_cpu_share_args ggml_moe_cpu_share_merge(const ggml_tensor * experts) {
     args.done = (const uint32_t *) &h.d_mb->done;
     args.ticket = &d.st->ticket;
     return args;
+}
+
+static bool share_exl3_enabled() {
+    static const bool on = getenv("GGML_CUDA_MOE_CPU_SHARE_EXL3") && atoi(getenv("GGML_CUDA_MOE_CPU_SHARE_EXL3")) != 0;
+    return on;
+}
+
+void ggml_moe_cpu_share_exl3_arm(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * down, float glu_limit) {
+    share_host & h = g_share;
+    if (!share_exl3_enabled() || share_gpu_fraction() < 0.0f) {
+        return;
+    }
+    h.armed_up = up;
+    h.armed_gate = gate;
+    h.armed_down = down;
+    h.armed_limit = glu_limit;
+    h.armed_rung = false;
+}
+
+// The EXL3 share_tensor of a routed launch's weights, with its host scale rows.
+static bool share_exl3_tensor(const ggml_tensor * dst, share_tensor & t) {
+    const ggml_tensor * w = dst->src[0], * svh = dst->src[3], * suh = dst->src[4];
+    const ggml_moe_cache_exl3_int8_api & api = ggml_moe_cache_exl3_int8;
+    if (!api.supports || !api.supports(w->type) || !suh || !svh || !suh->buffer || !svh->buffer ||
+        !ggml_backend_buffer_is_host(suh->buffer) || !ggml_backend_buffer_is_host(svh->buffer) ||
+        w->ne[0] % share_exl3_block || w->ne[1] % share_exl3_block) {
+        return false;
+    }
+    t.host = (const char *) w->data;
+    t.nb2 = w->nb[2];
+    t.ne0 = w->ne[0];
+    t.ne1 = w->ne[1];
+    t.type = w->type;
+    t.suh = (const ggml_fp16_t *) suh->data;
+    t.svh = (const ggml_fp16_t *) svh->data;
+    return true;
+}
+
+// The host range a resolved route's non-resident entries point into.
+static void share_exl3_host_range(const ggml_moe_cache_route_table & route, const char ** base, size_t * span) {
+    const char * lo = route.host_lo, * hi = route.host_hi;
+    if (route.tier) {
+        ggml_moe_tier_arena(route.tier, &lo, &hi);
+    }
+    *base = lo;
+    *span = lo && hi > lo ? (size_t) (hi - lo) : 0;
+}
+
+const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor * dst, const ggml_moe_cache_route_table & route, cudaStream_t stream) {
+    share_host & h = g_share;
+    if (!h.armed_up || (dst != h.armed_up && dst != h.armed_gate && dst != h.armed_down)) {
+        return nullptr;
+    }
+    const int device = ggml_cuda_get_device();
+    if (dst == h.armed_down) {
+        const bool rung = h.armed_rung;
+        h.armed_up = h.armed_gate = h.armed_down = nullptr;
+        h.armed_rung = false;
+        if (!rung) {
+            return nullptr;
+        }
+        GGML_ASSERT(dst->src[2]->data == h.pending_ids && "moe cpu share: exl3 down routed by different ids");
+        h.pending_ids = nullptr;
+        h.merge_experts = dst->data;
+        return h.devs[h.pending_device].st->skip;
+    }
+    if (h.armed_rung) {
+        return h.pending_device == device ? h.devs[device].st->skip : nullptr;
+    }
+
+    // the first of up and gate to launch rings the doorbell for the layer
+    const ggml_tensor * up = h.armed_up, * gate = h.armed_gate, * down = h.armed_down;
+    const ggml_tensor * ids = dst->src[2], * x = dst->src[1];
+    const int64_t n_k = ids->ne[0];
+    const int64_t n_tok = ids->ne[1];
+    const int64_t ids_stride = ids->nb[1]/sizeof(int32_t);
+    int layer = -1;
+    share_layer l;
+    l.exl3 = true;
+    if (n_k < 2 || n_k > MOE_WEIGHTED_REDUCTION_MAX_EXPERTS || x->type != GGML_TYPE_F32 || x->ne[1] != 1 ||
+        n_tok > share_max_tokens || n_k*n_tok > share_max_entries || ids->nb[0] != sizeof(int32_t) ||
+        (n_tok - 1)*ids_stride + n_k > share_max_routes ||
+        up->src[1] != gate->src[1] || up->src[2] != ids || gate->src[2] != ids || down->src[2] != ids ||
+        sscanf(up->src[0]->name, "blk.%d.", &layer) != 1 || layer < 0 || layer >= share_max_layers ||
+        !share_exl3_tensor(up, l.up) || !share_exl3_tensor(gate, l.gate) || !share_exl3_tensor(down, l.down) ||
+        l.gate.ne0 != l.up.ne0 || l.gate.ne1 != l.up.ne1 || l.down.ne0 != l.up.ne1 || l.down.ne1 != l.up.ne0) {
+        h.armed_up = h.armed_gate = h.armed_down = nullptr;
+        return nullptr;
+    }
+    GGML_ASSERT(!h.pending_ids && "moe cpu share: a shared layer never ran its down");
+    GGML_ASSERT(!h.merge_experts && "moe cpu share: a shared down was never merged");
+    ggml_moe_cache_route_table routes[3];
+    const ggml_tensor * mats[3] = { up, gate, down };
+    for (int i = 0; i < 3; ++i) {
+        if (mats[i] == dst) {
+            routes[i] = route;
+        } else if (!ggml_moe_cache_route_find(mats[i]->src[0]->data, routes[i])) {
+            h.armed_up = h.armed_gate = h.armed_down = nullptr;
+            return nullptr;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(h.mu);
+        if (!share_init(h, (int) l.up.ne0) || !share_dev_init(h) || l.up.ne0 != h.n_embd) {
+            h.armed_up = h.armed_gate = h.armed_down = nullptr;
+            return nullptr;
+        }
+        h.layers[layer] = l;
+    }
+    // the other two matrices' experts in RAM before the host reads them (their own launches resolve again)
+    const int self = dst == up ? 0 : 1;
+    ggml_moe_tier_resolve(routes[1 - self], &routes[2], ids, x, stream);
+
+    share_dev & d = h.devs[device];
+    share_doorbell_args a;
+    a.ids = (const int32_t *) ids->data;
+    a.n_k = (int) n_k;
+    a.n_tok = (int) n_tok;
+    a.ids_stride = (int) ids_stride;
+    a.x = (const float *) x->data;
+    a.x_stride = x->nb[2]/sizeof(float);
+    a.n_embd = h.n_embd;
+    for (int i = 0; i < 3; ++i) {
+        a.table[i] = routes[i].table;
+        share_exl3_host_range(routes[i], &a.base[i], &a.span[i]);
+        a.nb2[i] = SIZE_MAX;
+    }
+    a.stage = nullptr;
+    a.stage_stride = 0;
+    a.layer = layer;
+    a.up_type = l.up.type;
+    a.probe = false;
+    a.glu_limit = h.armed_limit;
+    a.mb = h.d_mb;
+    a.mb_x = h.d_x;
+    a.st = d.st;
+    share_doorbell<<<1, 256, 0, stream>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+
+    h.armed_rung = true;
+    h.pending_ids = ids->data;
+    h.pending_device = device;
+    h.pending_layer = layer;
+    h.pending_ids_stride = (int) ids_stride;
+    return d.st->skip;
 }
 
 #endif

@@ -380,6 +380,8 @@ __global__ void __launch_bounds__(THREADS) gemv_int8_kernel(const uint8_t * __re
         // skips them; the launch's caller zeroes their output rows.
         if (expert < 0) return;
         B = ga.table ? static_cast<const uint8_t *>(ga.table[expert]) : B + size_t(expert) * ga.expert_stride;
+        // a host-computed expert (moe-cpu-share): the weighted reduction reads its rows from the host
+        if (!B) return;
         svh += size_t(expert) * n;
         suh += size_t(expert) * k;
         x   += size_t(t) * ga.x_nb2 + (ga.ne11 == 1 ? 0 : size_t(e) * ga.x_nb1);

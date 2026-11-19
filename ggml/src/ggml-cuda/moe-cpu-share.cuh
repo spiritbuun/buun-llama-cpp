@@ -39,3 +39,13 @@ bool ggml_moe_cpu_share_hoist(int64_t n_tok);
 
 // Weighted reduction over experts: the merge view when experts is a shared down's output.
 ggml_moe_cpu_share_args ggml_moe_cpu_share_merge(const ggml_tensor * experts);
+
+struct ggml_moe_cache_route_table;
+
+// EXP GGML_CUDA_MOE_CPU_SHARE_EXL3=1: routed EXL3 layers launched as separate up, gate and down.
+// Graph evaluation arms the layer at its up node once it matched up, gate, GLU, down and the weighted
+// reduction. Each of the layer's launches then calls launch after resolving its own route: up rings the
+// doorbell (resolving gate and down first); all three get the per-route host list (null = not shared),
+// whose experts they skip.
+void ggml_moe_cpu_share_exl3_arm(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * down, float glu_limit);
+const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor * dst, const ggml_moe_cache_route_table & route, cudaStream_t stream);
