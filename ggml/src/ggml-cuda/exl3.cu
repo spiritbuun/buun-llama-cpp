@@ -988,7 +988,8 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
             char * d = scratch + k * expert_size;
             size_t bytes = expert_size;
             int n_pair = 0;
-            if (lane.box && fetched[k] < 0 && block0 < n_block) {
+            out[n_expert + 3 * slots + k] = (const void *) intptr_t(-1);
+            if (lane.box && fetched[k] < 0 && (block0 < n_block || lane.meet)) {
                 for (int i = 0; i < n_used * n_rows; i++) {
                     n_pair += ids[(i / n_used) * stride + i % n_used] - id_lo == staged[k];
                 }
@@ -997,7 +998,33 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
                     n_pair = 0;
                 }
             }
-            if (n_pair > 0) {
+            if (n_pair == 1 && lane.meet) {
+                // the copy and the host meet somewhere in the matrix; the fetch reads where
+                for (int i = 0; i < n_used * n_rows; i++) {
+                    if (ids[(i / n_used) * stride + i % n_used] - id_lo == staged[k]) {
+                        lane.st->pair[n_job] = i;
+                    }
+                }
+                lane.st->expert[n_job] = staged[k];
+                lane.st->block0[n_job] = 0;
+                lane.st->meet[n_job] = 1;
+                lane.st->tail[n_job] = nullptr;
+                if (lane.meet_land > 0 && taken < offered && lane.st->met++ % lane.meet_land == 0) {
+                    d = land->slot[taken];
+                    land->table[taken] = table;
+                    land->expert[taken] = staged[k];
+                    taken++;
+                    lane.st->tail[n_job] = d;
+                }
+                lane.st->claim[n_job] = 0;
+                lane.box->w[n_job] = out[n_expert + k];
+                lane.box->block0[n_job] = 0;
+                lane.box->meet[n_job] = 1;
+                lane.box->cpu_low[n_job] = n_block;
+                lane.box->gpu_next[n_job] = 0;
+                out[n_expert + 3 * slots + k] = (const void *) intptr_t(n_job);
+                n_job++;
+            } else if (n_pair > 0 && block0 < n_block && !lane.meet) {
                 for (int i = 0; i < n_used * n_rows; i++) {
                     if (ids[(i / n_used) * stride + i % n_used] - id_lo != staged[k]) {
                         continue;
@@ -1005,8 +1032,10 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
                     lane.st->pair[n_job] = i;
                     lane.st->expert[n_job] = staged[k];
                     lane.st->block0[n_job] = block0;
+                    lane.st->meet[n_job] = 0;
                     lane.box->w[n_job] = out[n_expert + k];
                     lane.box->block0[n_job] = block0;
+                    lane.box->meet[n_job] = 0;
                     n_job++;
                 }
                 bytes = block0 * (expert_size / n_block);
@@ -1088,6 +1117,88 @@ static __global__ void exl3_stage_copy(const void * const * src) {
                 d[i + j * step] = v[j];
             }
         }
+    }
+}
+
+// Meet mode copy, grid (blocks per expert, slots): a met slot's first meet_ctas blocks claim 16 KiB
+// chunks in order and stop at the host's watermark; other slots copy whole as exl3_stage_copy does.
+// table: sources, destinations, byte counts, then each slot's meet job (-1 = none).
+static __global__ void exl3_stage_copy_meet(const void * const * src, exl3_lane_box * box, exl3_lane_state * st,
+        size_t expert_size, int n_block, int meet_ctas) {
+    const int slots = gridDim.y;
+    const int m = int(intptr_t(src[3 * slots + blockIdx.y]));
+    const int4 * s = (const int4 *) src[blockIdx.y];
+    if (!s) {
+        return;
+    }
+    int4 * d = (int4 *) src[slots + blockIdx.y];
+    if (m < 0) {
+        const size_t n = (size_t) src[2 * slots + blockIdx.y] / sizeof(int4);
+        const size_t step = size_t(gridDim.x) * blockDim.x;
+        for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += 4 * step) {
+            int4 v[4];
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                if (i + j * step < n) {
+                    v[j] = s[i + j * step];
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                if (i + j * step < n) {
+                    d[i + j * step] = v[j];
+                }
+            }
+        }
+        return;
+    }
+    if (int(blockIdx.x) >= meet_ctas) {
+        return;
+    }
+    constexpr int chunk = 32768 / sizeof(int4);
+    const size_t block_n = expert_size / n_block / sizeof(int4);
+    const int per_block = int((block_n + chunk - 1) / chunk);
+    __shared__ int claim[2];
+    // a claim stops at the host's watermark; the next claim (atomic + mapped read) overlaps the loads
+    auto take = [&]() {
+        int c = atomicAdd(&st->claim[m], 1);
+        const int b = c / per_block;
+        if (b >= n_block || b >= box->cpu_low[m]) {
+            return -1;
+        }
+        box->gpu_next[m] = b + 1;
+        return c;
+    };
+    if (threadIdx.x == 0) {
+        claim[0] = take();
+    }
+    __syncthreads();
+    for (int it = 0; ; it ^= 1) {
+        const int c = claim[it];
+        if (c < 0) {
+            return;
+        }
+        const size_t lo = size_t(c / per_block) * block_n + size_t(c % per_block) * chunk;
+        const size_t hi = min(lo + chunk, size_t(c / per_block + 1) * block_n);
+        int4 v[chunk / 256];
+#pragma unroll
+        for (int j = 0; j < chunk / 256; j++) {
+            const size_t i = lo + j * 256 + threadIdx.x;
+            if (i < hi) {
+                v[j] = s[i];
+            }
+        }
+        if (threadIdx.x == 0) {
+            claim[it ^ 1] = take();
+        }
+#pragma unroll
+        for (int j = 0; j < chunk / 256; j++) {
+            const size_t i = lo + j * 256 + threadIdx.x;
+            if (i < hi) {
+                d[i] = v[j];
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -1193,13 +1304,18 @@ static const void * const * exl3_route_stage(ggml_moe_cache_route_table & route,
     if (route.tier) {
         ggml_moe_tier_arena(route.tier, &route.host_lo, &route.host_hi);
     }
-    table.alloc(n_expert + 3 * slots);
+    table.alloc(n_expert + 4 * slots);
     scratch.alloc(size_t(slots) * w->nb[2]);
     exl3_stage_plan<<<1, 256, ((n_expert + 31) / 32 + 2 * slots) * sizeof(uint32_t), stream>>>(route.table,
             static_cast<const int32_t *>(ids->data), int(ids->ne[0]), int(ids->ne[1]), ids->nb[1] / sizeof(int32_t),
             int(n_expert), route.host_lo, route.host_hi, scratch.get(), w->nb[2], slots, table.get(), log, route.land,
             id_lo, y, int(w->ne[1]), lane);
-    exl3_stage_copy<<<dim3(64, slots), 256, 0, stream>>>(table.get() + n_expert);
+    if (lane.box && lane.meet) {
+        exl3_stage_copy_meet<<<dim3(64, slots), 256, 0, stream>>>(table.get() + n_expert, lane.box, lane.st, w->nb[2],
+                int(w->ne[1] / 128), lane.meet_ctas);
+    } else {
+        exl3_stage_copy<<<dim3(64, slots), 256, 0, stream>>>(table.get() + n_expert);
+    }
     return table.get();
 }
 
@@ -1260,6 +1376,8 @@ void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             suh_data = route.scales[1];
         }
         ggml_moe_tier_resolve(route, nullptr, ids, x, stream, ga.id_lo);
+        // meet-land: the last side copy finishes before this plan reuses the lane state or reads its slots
+        ggml_cuda_exl3_lane_wait_tail(ctx.device, stream);
         // decode-sized launches only: a prefill launch has more misses than the host can take
         if (pairs <= 64 && cb == 2) {
             lane = ggml_cuda_exl3_lane_begin(ctx.device, w->type, k, n, w->nb[2]);
@@ -1289,7 +1407,7 @@ void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     if (lane.peer_box) {
         EXL3_DISPATCH(exl3_peer_run, bits, cb, ctx, lane, k, n, w->nb[2], stream);
     }
-    ggml_cuda_exl3_lane_fetch(lane, static_cast<float *>(dst->data), n, stream);
+    ggml_cuda_exl3_lane_fetch(lane, static_cast<float *>(dst->data), n, stream, w->nb[2]);
 }
 
 template <int BG, int BD, int BS>
