@@ -154,6 +154,7 @@ struct share_doorbell_args {
     int layer;
     int up_type;
     bool probe;            // the share is balanced, not pinned
+    int min_score;         // EXL3 hosts only experts with all three matrices in RAM
     float glu_limit;
     share_mailbox * mb;
     float * mb_x;
@@ -236,7 +237,7 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
         }
         int picked[share_max_experts];
         int n_pick = 0;
-        for (int score = 3; score > 0 && n_pick < n_host; --score) {
+        for (int score = 3; score >= a.min_score && n_pick < n_host; --score) {
             for (int j = 0; j < n_miss && n_pick < n_host; ++j) {
                 if (miss_score[j] == score) {
                     mb->expert[n_pick] = miss_expert[j];
@@ -935,6 +936,7 @@ ggml_moe_cpu_share_args ggml_moe_cpu_share_begin(
     a.layer = layer;
     a.up_type = l.up.type;
     a.probe = !share_pinned();
+    a.min_score = 1;
     // Pass the activation with the GPU job, so captured graphs replay their own
     // limit rather than observing mutable launch-time state from another layer.
     a.glu_limit = fusion->glu_limit;
@@ -1135,6 +1137,7 @@ const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor * dst, const gg
     a.layer = layer;
     a.up_type = l.up.type;
     a.probe = false;
+    a.min_score = 3;
     a.glu_limit = h.armed_limit;
     a.mb = h.d_mb;
     a.mb_x = h.d_x;
