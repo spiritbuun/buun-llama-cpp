@@ -828,7 +828,8 @@ static void share_leader(share_host & h) {
 static void share_pin(share_host & h) {
     const int idx = h.n_started++;
 #if defined(__linux__)
-    static const bool pin = getenv("GGML_CUDA_MOE_SHARE_PIN") && atoi(getenv("GGML_CUDA_MOE_SHARE_PIN")) != 0;
+    // 1: device d on node d % nodes; 2: every device on node 0 (where the GPUs hang)
+    static const int pin = getenv("GGML_CUDA_MOE_SHARE_PIN") ? atoi(getenv("GGML_CUDA_MOE_SHARE_PIN")) : 0;
     if (!pin) {
         return;
     }
@@ -877,8 +878,8 @@ static void share_pin(share_host & h) {
         return;
     }
     const int n_nodes = (int) nodes.size();
-    const std::vector<int> & cores = nodes[h.device % n_nodes];
-    const int slot = (h.device / n_nodes)*h.n_threads + idx;
+    const std::vector<int> & cores = nodes[pin == 2 ? 0 : h.device % n_nodes];
+    const int slot = (pin == 2 ? h.device : h.device / n_nodes)*h.n_threads + idx;
     if (cores.empty() || slot >= (int) cores.size()) {
         return;
     }
