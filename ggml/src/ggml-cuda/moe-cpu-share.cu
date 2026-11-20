@@ -641,6 +641,37 @@ static void share_wait(F ready) {
     }
 }
 
+static bool share_exl3_enabled();
+
+// ns per byte of a pinned host-to-device copy on the current device, 0 if it cannot tell;
+// GGML_CUDA_MOE_SHARE_BUS_NS overrides it.
+static double share_measure_bus() {
+    if (const char * v = getenv("GGML_CUDA_MOE_SHARE_BUS_NS")) {
+        return atof(v);
+    }
+    const size_t bytes = 64u << 20;
+    void * src = nullptr;
+    void * dst = nullptr;
+    double cost = 0.0;
+    if (cudaMallocHost(&src, bytes) == cudaSuccess && cudaMalloc(&dst, bytes) == cudaSuccess) {
+        double best = 0.0;
+        for (int i = 0; i < 3; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            if (cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                best = 0.0;
+                break;
+            }
+            const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+            best = best > 0.0 ? std::min(best, ns) : ns;
+        }
+        cost = best/bytes;
+    }
+    (void) cudaGetLastError();
+    cudaFree(dst);
+    cudaFreeHost(src);
+    return cost;
+}
+
 // After a host job of ns: gives the host the share of each up type's misses that finishes with
 // the bus, cost_bus/(cost_bus + cost_host) of them, from the measured ns per byte of each.
 // The speed of the host's kernels differs by type far more than the bus does.
@@ -737,7 +768,7 @@ static void share_leader(share_host & h) {
         }
         std::atomic_thread_fence(std::memory_order_release);
         h.mb->done = seen;
-        if (!share_pinned() && !h.cur.exl3) {
+        if (!share_pinned()) {
             share_balance(h, std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count());
         }
     }
@@ -803,12 +834,16 @@ static bool share_init(share_host & h, int n_embd) {
     // the count is for the whole host: each device's share takes its part
     const int n_total = threads ? std::max(1, atoi(threads)) : (int) std::min(hw/2, std::clamp(hw/6, 6u, 32u));
     h.n_threads = std::max(1, n_total/std::max(1, ggml_cuda_info().device_count));
+    if (share_exl3_enabled() && !share_pinned()) {
+        // EXL3 stages through its own copy, not the doorbell's timed one: measure the bus once
+        h.bus_cost = share_measure_bus();
+    }
     std::thread(share_leader, std::ref(h)).detach();
     for (int tid = 1; tid < h.n_threads; ++tid) {
         std::thread(share_worker, std::ref(h)).detach();
     }
-    GGML_LOG_INFO("%s: moe cpu share: device %d: GPU keeps %.0f%% of routed misses%s, %d host threads\n",
-        __func__, ggml_cuda_get_device(), 100.0f*share_gpu_fraction(), share_pinned() ? "" : " until it measures host and bus speed", h.n_threads);
+    GGML_LOG_INFO("%s: moe cpu share: device %d: GPU keeps %.0f%% of routed misses%s, %d host threads, bus %.3f ns/B\n",
+        __func__, ggml_cuda_get_device(), 100.0f*share_gpu_fraction(), share_pinned() ? "" : " until it measures host and bus speed", h.n_threads, h.bus_cost);
     return true;
 }
 
@@ -1193,7 +1228,7 @@ const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor * dst, const gg
     a.stage_stride = 0;
     a.layer = layer;
     a.up_type = l.up.type;
-    a.probe = false;
+    a.probe = !share_pinned();
     a.min_score = 3;
     a.id_lo = id_lo;
     a.n_local = n_local;
