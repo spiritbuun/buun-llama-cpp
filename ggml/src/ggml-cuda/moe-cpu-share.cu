@@ -405,6 +405,9 @@ struct share_host {
     double ns_per_tick = 1.0; // of the GPU timer
     // leader-only: measured ns per byte of the staging copy and of a host job by up type, 0 = unknown
     double bus_cost = 0.0;
+    int stat_jobs = 0;
+    int64_t stat_experts = 0;
+    double stat_ns = 0.0;
     double host_cost[GGML_TYPE_COUNT] = {};
 
     // launch-time pairing of a layer's gate/up and down
@@ -768,8 +771,20 @@ static void share_leader(share_host & h) {
         }
         std::atomic_thread_fence(std::memory_order_release);
         h.mb->done = seen;
+        const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
         if (!share_pinned()) {
-            share_balance(h, std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count());
+            share_balance(h, ns);
+        }
+        // EXP stats: what the host share costs and how the balance settles
+        h.stat_ns += ns;
+        h.stat_experts += h.n_expert;
+        if (++h.stat_jobs == 16384) {
+            GGML_LOG_INFO("%s: moe cpu share: %d jobs, %.1f us/job, %.2f experts/job, host %.3f ns/B, bus %.3f ns/B, host_num %d/256\n",
+                __func__, h.stat_jobs, h.stat_ns/h.stat_jobs*1e-3, (double) h.stat_experts/h.stat_jobs,
+                h.host_cost[h.cur.up.type], h.bus_cost, (int) h.mb->host_num[h.cur.up.type]);
+            h.stat_jobs = 0;
+            h.stat_experts = 0;
+            h.stat_ns = 0.0;
         }
     }
 }
