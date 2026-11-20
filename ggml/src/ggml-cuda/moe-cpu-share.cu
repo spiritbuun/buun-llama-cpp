@@ -24,7 +24,7 @@ ggml_moe_cpu_share_args ggml_moe_cpu_share_merge(const ggml_tensor *) {
 
 void ggml_moe_cpu_share_exl3_arm(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, float) {}
 
-const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor *, const ggml_moe_cache_route_table &, cudaStream_t) {
+const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor *, const ggml_moe_cache_route_table &, cudaStream_t, int, int) {
     return nullptr;
 }
 
@@ -155,6 +155,8 @@ struct share_doorbell_args {
     int up_type;
     bool probe;            // the share is balanced, not pinned
     int min_score;         // EXL3 hosts only experts with all three matrices in RAM
+    int id_lo;             // expert window: the tables hold experts [id_lo, id_lo + n_local), 0 = all
+    int n_local;
     float glu_limit;
     share_mailbox * mb;
     float * mb_x;
@@ -181,7 +183,10 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
     const int r = threadIdx.x;
     int score = 0;
     if (r < n) {
-        const int expert = a.ids[r % a.n_k + (r / a.n_k)*a.ids_stride];
+        int expert = a.ids[r % a.n_k + (r / a.n_k)*a.ids_stride] - a.id_lo;
+        if (a.n_local != 0 && (expert < 0 || expert >= a.n_local)) {
+            expert = -1; // another device's
+        }
         for (int i = 0; i < 3 && expert >= 0; ++i) {
             score += share_is_host(a.table[i], a.base[i], a.span[i], expert);
         }
@@ -357,6 +362,7 @@ struct share_dev {
     share_state * st = nullptr;
     char * stage = nullptr;
     size_t stage_stride = 0;
+    bool said = false; // logged its first EXL3 doorbell
 };
 
 struct share_host {
@@ -433,9 +439,20 @@ struct share_host {
     bool armed_rung = false;
 };
 
-// Never destroyed: detached workers may still wait on its condvar at exit, and
-// destroying a waited-on condvar blocks forever in glibc.
-static share_host & g_share = *new share_host;
+// One per device, so devices that evaluate their graphs concurrently (-sm tensor) each own a
+// mailbox, launch-time pairing and host threads. Never destroyed: detached workers may still
+// wait on a condvar at exit, and destroying a waited-on condvar blocks forever in glibc.
+static std::atomic<share_host *> g_share[GGML_CUDA_MAX_DEVICES];
+
+static share_host & share_get() {
+    const int device = ggml_cuda_get_device();
+    share_host * h = g_share[device].load(std::memory_order_acquire);
+    if (!h) {
+        share_host * fresh = new share_host;
+        h = g_share[device].compare_exchange_strong(h, fresh) ? fresh : (delete fresh, h);
+    }
+    return *h;
+}
 
 // Fraction of a layer's routed misses the GPU streams itself: GGML_CUDA_MOE_CPU_SHARE pins it,
 // else it starts at 0.4 and the leader balances it by measured speeds; -1 when the share is off
@@ -761,13 +778,15 @@ static bool share_init(share_host & h, int n_embd) {
     const char * threads = getenv("GGML_CUDA_MOE_CPU_SHARE_THREADS");
     // a sixth of the cores (6..32), never more than half: 6 starves the share on large hosts
     const unsigned hw = std::max(std::thread::hardware_concurrency(), 2u);
-    h.n_threads = threads ? std::max(1, atoi(threads)) : (int) std::min(hw/2, std::clamp(hw/6, 6u, 32u));
+    // the count is for the whole host: each device's share takes its part
+    const int n_total = threads ? std::max(1, atoi(threads)) : (int) std::min(hw/2, std::clamp(hw/6, 6u, 32u));
+    h.n_threads = std::max(1, n_total/std::max(1, ggml_cuda_info().device_count));
     std::thread(share_leader, std::ref(h)).detach();
     for (int tid = 1; tid < h.n_threads; ++tid) {
         std::thread(share_worker, std::ref(h)).detach();
     }
-    GGML_LOG_INFO("%s: moe cpu share: GPU keeps %.0f%% of routed misses%s, %d host threads\n",
-        __func__, 100.0f*share_gpu_fraction(), share_pinned() ? "" : " until it measures host and bus speed", h.n_threads);
+    GGML_LOG_INFO("%s: moe cpu share: device %d: GPU keeps %.0f%% of routed misses%s, %d host threads\n",
+        __func__, ggml_cuda_get_device(), 100.0f*share_gpu_fraction(), share_pinned() ? "" : " until it measures host and bus speed", h.n_threads);
     return true;
 }
 
@@ -807,7 +826,7 @@ void ggml_moe_cpu_share_note(const ggml_tensor * weights, const void * device_ba
     t.ne1 = weights->ne[1];
     t.type = weights->type;
 
-    share_host & h = g_share;
+    share_host & h = share_get();
     std::lock_guard<std::mutex> lock(h.mu);
     // layers are keyed by block index: while one session routes a block, another session's
     // tensors of the same index stay out of the share
@@ -842,7 +861,7 @@ static bool share_traits_ok(ggml_type type, int64_t n) {
 ggml_moe_cpu_share_args ggml_moe_cpu_share_begin(
         const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * ids,
         const ggml_tensor * x, const ggml_cuda_mm_fusion_args_host * fusion, cudaStream_t stream) {
-    share_host & h = g_share;
+    share_host & h = share_get();
     const int device = ggml_cuda_get_device();
     share_dev & d = h.devs[device];
     if (share_gpu_fraction() < 0.0f || !h.mb || !d.st) {
@@ -937,6 +956,8 @@ ggml_moe_cpu_share_args ggml_moe_cpu_share_begin(
     a.up_type = l.up.type;
     a.probe = !share_pinned();
     a.min_score = 1;
+    a.id_lo = 0;
+    a.n_local = 0;
     // Pass the activation with the GPU job, so captured graphs replay their own
     // limit rather than observing mutable launch-time state from another layer.
     a.glu_limit = fusion->glu_limit;
@@ -964,7 +985,7 @@ ggml_moe_cpu_share_args ggml_moe_cpu_share_begin(
 }
 
 ggml_moe_cpu_share_args ggml_moe_cpu_share_down(const ggml_tensor * down, const ggml_tensor * ids, const ggml_tensor * dst) {
-    share_host & h = g_share;
+    share_host & h = share_get();
     if (!h.pending_ids) {
         return {};
     }
@@ -992,7 +1013,7 @@ bool ggml_moe_cpu_share_hoist(int64_t n_tok) {
 }
 
 ggml_moe_cpu_share_args ggml_moe_cpu_share_merge(const ggml_tensor * experts) {
-    share_host & h = g_share;
+    share_host & h = share_get();
     if (!h.merge_experts || experts->data != h.merge_experts) {
         return {};
     }
@@ -1013,7 +1034,7 @@ static bool share_exl3_enabled() {
 }
 
 void ggml_moe_cpu_share_exl3_arm(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * down, float glu_limit) {
-    share_host & h = g_share;
+    share_host & h = share_get();
     if (!share_exl3_enabled() || share_gpu_fraction() < 0.0f) {
         return;
     }
@@ -1053,8 +1074,9 @@ static void share_exl3_host_range(const ggml_moe_cache_route_table & route, cons
     *span = lo && hi > lo ? (size_t) (hi - lo) : 0;
 }
 
-const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor * dst, const ggml_moe_cache_route_table & route, cudaStream_t stream) {
-    share_host & h = g_share;
+const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor * dst, const ggml_moe_cache_route_table & route, cudaStream_t stream,
+        int id_lo, int n_local) {
+    share_host & h = share_get();
     if (!h.armed_up || (dst != h.armed_up && dst != h.armed_gate && dst != h.armed_down)) {
         return nullptr;
     }
@@ -1116,7 +1138,7 @@ const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor * dst, const gg
     }
     // the other two matrices' experts in RAM before the host reads them (their own launches resolve again)
     const int self = dst == up ? 0 : 1;
-    ggml_moe_tier_resolve(routes[1 - self], &routes[2], ids, x, stream);
+    ggml_moe_tier_resolve(routes[1 - self], &routes[2], ids, x, stream, id_lo);
 
     share_dev & d = h.devs[device];
     share_doorbell_args a;
@@ -1138,6 +1160,8 @@ const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor * dst, const gg
     a.up_type = l.up.type;
     a.probe = false;
     a.min_score = 3;
+    a.id_lo = id_lo;
+    a.n_local = n_local;
     a.glu_limit = h.armed_limit;
     a.mb = h.d_mb;
     a.mb_x = h.d_x;
@@ -1145,6 +1169,11 @@ const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor * dst, const gg
     share_doorbell<<<1, 256, 0, stream>>>(a);
     CUDA_CHECK(cudaGetLastError());
 
+    if (!d.said) {
+        d.said = true;
+        GGML_LOG_INFO("%s: moe cpu share: device %d hosts exl3 misses from layer %d (window lo %d, %d experts)\n",
+            __func__, device, layer, id_lo, n_local);
+    }
     h.armed_rung = true;
     h.pending_ids = ids->data;
     h.pending_device = device;

@@ -48,4 +48,6 @@ struct ggml_moe_cache_route_table;
 // doorbell (resolving gate and down first); all three get the per-route host list (null = not shared),
 // whose experts they skip.
 void ggml_moe_cpu_share_exl3_arm(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * down, float glu_limit);
-const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor * dst, const ggml_moe_cache_route_table & route, cudaStream_t stream);
+// id_lo/n_local: the launch's expert window (n_local 0 = none)
+const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor * dst, const ggml_moe_cache_route_table & route, cudaStream_t stream,
+        int id_lo, int n_local);

@@ -1386,7 +1386,7 @@ void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         // meet-land: the last side copy finishes before this plan reuses the lane state or reads its slots
         ggml_cuda_exl3_lane_wait_tail(ctx.device, stream);
         // EXP moe-cpu-share: the layer's host-assigned misses run on the host, uncopied
-        host_skip = ggml_moe_cpu_share_exl3_launch(dst, route, stream);
+        host_skip = ggml_moe_cpu_share_exl3_launch(dst, route, stream, ga.id_lo, ga.n_local);
         // decode-sized launches only: a prefill launch has more misses than the host can take
         if (pairs <= 64 && cb == 2 && !host_skip) {
             lane = ggml_cuda_exl3_lane_begin(ctx.device, w->type, k, n, w->nb[2]);
