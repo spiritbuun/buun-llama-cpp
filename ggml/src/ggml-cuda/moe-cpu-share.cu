@@ -60,6 +60,7 @@ static constexpr int share_max_experts = 16;   // host experts per layer
 static constexpr int share_max_routes  = 8192; // ids index space: row stride * tokens
 static constexpr int share_max_layers  = 512;
 static constexpr int share_max_staged  = 8;    // GPU-streamed experts staged in VRAM per layer
+static constexpr int share_max_valued  = 512;  // experts per layer with a running value
 // Each device's tickets stay in their own residue class, so devices that take turns on the
 // one mailbox never repeat each other's ticket.
 static constexpr uint32_t share_ticket_step = GGML_CUDA_MAX_DEVICES;
@@ -101,6 +102,11 @@ struct share_state {
     uint64_t t_ring;            // timer when the copies were set up
     unsigned int n_copy_blocks; // stage copy blocks finished
     uint32_t n_rings;           // layers with misses
+    // value gate: per (layer, expert) a running miss value, decayed lazily by the layer's
+    // routed-token count since its stamp
+    uint32_t tick[share_max_layers];
+    uint32_t stamp[share_max_layers][share_max_valued];
+    float value[share_max_layers][share_max_valued];
 };
 
 static __device__ __forceinline__ uint64_t share_ticks() {
@@ -157,6 +163,8 @@ struct share_doorbell_args {
     int min_score;         // EXL3 hosts only experts with all three matrices in RAM
     int id_lo;             // expert window: the tables hold experts [id_lo, id_lo + n_local), 0 = all
     int n_local;
+    float value_t;         // > 0: the host takes a miss only while its value stays at or below this
+    float value_decay;     // per routed token
     float glu_limit;
     share_mailbox * mb;
     float * mb_x;
@@ -193,6 +201,9 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
         s_expert[r] = expert;
         s_score[r] = score;
     }
+    if (r == 0 && a.value_t > 0.0f) {
+        a.st->tick[a.layer] += a.n_tok;
+    }
     if (!__syncthreads_or(score)) {
         // all hits, the common case once the cache is warm
         if (r < n) {
@@ -227,6 +238,17 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
             if (!seen) {
                 miss_expert[n_miss] = s_expert[i];
                 miss_score[n_miss] = s_score[i];
+                // a miss that keeps coming back outgrows the host and goes to the bus (and lands)
+                const int e = s_expert[i];
+                if (a.value_t > 0.0f && e < share_max_valued) {
+                    const uint32_t now = st->tick[a.layer];
+                    float & v = st->value[a.layer][e];
+                    v = v*powf(a.value_decay, (float) (now - st->stamp[a.layer][e])) + 1.0f;
+                    st->stamp[a.layer][e] = now;
+                    if (v > a.value_t) {
+                        miss_score[n_miss] = 0;
+                    }
+                }
                 n_miss++;
             }
         }
@@ -958,6 +980,8 @@ ggml_moe_cpu_share_args ggml_moe_cpu_share_begin(
     a.min_score = 1;
     a.id_lo = 0;
     a.n_local = 0;
+    a.value_t = 0.0f;
+    a.value_decay = 1.0f;
     // Pass the activation with the GPU job, so captured graphs replay their own
     // limit rather than observing mutable launch-time state from another layer.
     a.glu_limit = fusion->glu_limit;
@@ -1026,6 +1050,17 @@ ggml_moe_cpu_share_args ggml_moe_cpu_share_merge(const ggml_tensor * experts) {
     args.done = (const uint32_t *) &h.d_mb->done;
     args.ticket = &d.st->ticket;
     return args;
+}
+
+// EXP value gate: GGML_CUDA_MOE_SHARE_VALUE_T (0 = off) and the per-token decay of a miss value
+static float share_value_t() {
+    static const float t = getenv("GGML_CUDA_MOE_SHARE_VALUE_T") ? (float) atof(getenv("GGML_CUDA_MOE_SHARE_VALUE_T")) : 0.0f;
+    return t;
+}
+
+static float share_value_decay() {
+    static const float d = getenv("GGML_CUDA_MOE_SHARE_VALUE_DECAY") ? (float) atof(getenv("GGML_CUDA_MOE_SHARE_VALUE_DECAY")) : 0.99f;
+    return d;
 }
 
 static bool share_exl3_enabled() {
@@ -1162,6 +1197,8 @@ const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor * dst, const gg
     a.min_score = 3;
     a.id_lo = id_lo;
     a.n_local = n_local;
+    a.value_t = share_value_t();
+    a.value_decay = share_value_decay();
     a.glu_limit = h.armed_limit;
     a.mb = h.d_mb;
     a.mb_x = h.d_x;
