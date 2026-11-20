@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 
@@ -267,6 +268,12 @@ struct byte_indices {
     }
 };
 
+// EXP: GGML_EXL3_PREFETCH_TILES, how far ahead each tile stream is prefetched
+int64_t int8_prefetch_tiles() {
+    static const int64_t n = getenv("GGML_EXL3_PREFETCH_TILES") ? atoll(getenv("GGML_EXL3_PREFETCH_TILES")) : 16;
+    return n;
+}
+
 // The cb 2 codebook is affine in the byte sum of state * 0x83dcd12d, so with
 // int8 activations one vpdpbusd accumulates sixteen weights. One Hadamard
 // output block (eight tiles) keeps its sums in registers while its eight
@@ -284,11 +291,14 @@ void int8_block(const uint8_t * weights, const int32_t * splat, int64_t k,
     __m512i acc[8][nx];
     for (int t = 0; t < 8; ++t) for (int j = 0; j < nx; ++j) acc[t][j] = _mm512_setzero_si512();
     const uint8_t * base = weights + block*8*(k/16)*bytes;
+    const int64_t pf = int8_prefetch_tiles();
     for (int64_t kt = kt0; kt < kt1; ++kt) {
         const int32_t * x = splat + kt*16;
         for (int t = 0; t < 8; ++t) {
             const uint8_t * p = base + (t*(k/16)+kt)*bytes;
-            _mm_prefetch(reinterpret_cast<const char *>(p + 4*bytes), _MM_HINT_T0);
+            // every line of the tile pf tiles ahead: one per tile leaves lines of odd-sized tiles cold
+            for (int o = 0; o < bytes + 63; o += 64)
+                _mm_prefetch(reinterpret_cast<const char *>(p + pf*bytes + o), _MM_HINT_T0);
             const __m512i lo = _mm512_maskz_loadu_epi8(lo_mask, p);
             const __m512i hi = hi_mask ? _mm512_maskz_loadu_epi8(hi_mask, p + 64) : _mm512_setzero_si512();
             for (int r = 0; r < 16; ++r) {
