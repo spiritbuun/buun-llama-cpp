@@ -408,6 +408,8 @@ struct share_host {
     int stat_jobs = 0;
     int64_t stat_experts = 0;
     double stat_ns = 0.0;
+    int64_t stat_asleep = 0;
+    double stat_phase[4] = {};
     double host_cost[GGML_TYPE_COUNT] = {};
 
     // launch-time pairing of a layer's gate/up and down
@@ -428,6 +430,7 @@ struct share_host {
     std::mutex wake_mu;
     std::condition_variable wake_cv;
     std::atomic<int> sleepers{0};
+    std::atomic<int64_t> t_phase[4] = {}; // EXP stats: when each phase's last chunk finished
     share_layer cur;
     const ggml_type_traits_cpu * t_up = nullptr;
     const ggml_type_traits_cpu * t_down = nullptr;
@@ -623,7 +626,9 @@ static bool share_work(share_host & h, uint32_t gen) {
                 } else {
                     share_chunk(h, phase, (int) (uint32_t) v);
                 }
-                h.done[phase].fetch_add(1, std::memory_order_release);
+                if (h.done[phase].fetch_add(1, std::memory_order_release) + 1 == tag + h.n_chunk[phase]) {
+                    h.t_phase[phase].store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+                }
                 v = h.next[phase].load(std::memory_order_acquire);
             }
         }
@@ -761,6 +766,7 @@ static void share_leader(share_host & h) {
             h.next[phase].store(tag, std::memory_order_release);
         }
         h.job.store(seen);
+        h.stat_asleep += h.sleepers.load();
         if (h.sleepers.load() > 0) {
             std::lock_guard<std::mutex> lock(h.wake_mu);
             h.wake_cv.notify_all();
@@ -777,16 +783,32 @@ static void share_leader(share_host & h) {
         }
         // EXP stats: what the host share costs and how the balance settles
         h.stat_ns += ns;
+        for (int p = 0; p < share_phases; ++p) {
+            const int64_t t = h.t_phase[p].load(std::memory_order_relaxed);
+            h.stat_phase[p] += (double) (t - (p ? h.t_phase[p - 1].load(std::memory_order_relaxed) : t0.time_since_epoch().count()));
+        }
         h.stat_experts += h.n_expert;
         if (++h.stat_jobs == 16384) {
-            GGML_LOG_INFO("%s: moe cpu share: %d jobs, %.1f us/job, %.2f experts/job, host %.3f ns/B, bus %.3f ns/B, host_num %d/256\n",
-                __func__, h.stat_jobs, h.stat_ns/h.stat_jobs*1e-3, (double) h.stat_experts/h.stat_jobs,
+            GGML_LOG_INFO("%s: moe cpu share: %d jobs, %.1f us/job (phases %.0f %.0f %.0f %.0f us), %.2f experts/job, %.2f asleep/job, host %.3f ns/B, bus %.3f ns/B, host_num %d/256\n",
+                __func__, h.stat_jobs, h.stat_ns/h.stat_jobs*1e-3,
+                h.stat_phase[0]/h.stat_jobs*1e-3, h.stat_phase[1]/h.stat_jobs*1e-3, h.stat_phase[2]/h.stat_jobs*1e-3, h.stat_phase[3]/h.stat_jobs*1e-3,
+                (double) h.stat_experts/h.stat_jobs, (double) h.stat_asleep/h.stat_jobs,
                 h.host_cost[h.cur.up.type], h.bus_cost, (int) h.mb->host_num[h.cur.up.type]);
+            h.stat_asleep = 0;
+            for (double & v : h.stat_phase) {
+                v = 0.0;
+            }
             h.stat_jobs = 0;
             h.stat_experts = 0;
             h.stat_ns = 0.0;
         }
     }
+}
+
+// EXP: GGML_CUDA_MOE_SHARE_SPIN_US, how long a worker spins after a job before it sleeps
+static int share_spin_us() {
+    static const int us = getenv("GGML_CUDA_MOE_SHARE_SPIN_US") ? atoi(getenv("GGML_CUDA_MOE_SHARE_SPIN_US")) : 200;
+    return us;
 }
 
 // Spins briefly after a job (layers come in bursts), then sleeps until the leader wakes it.
@@ -795,7 +817,7 @@ static void share_worker(share_host & h) {
     for (;;) {
         const auto t0 = std::chrono::steady_clock::now();
         for (uint32_t spins = 0; h.job.load() == seen; ++spins) {
-            if ((spins & 255) == 0 && std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(200)) {
+            if ((spins & 255) == 0 && std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(share_spin_us())) {
                 std::unique_lock<std::mutex> lock(h.wake_mu);
                 h.sleepers++;
                 h.wake_cv.wait(lock, [&] { return h.job.load() != seen; });
