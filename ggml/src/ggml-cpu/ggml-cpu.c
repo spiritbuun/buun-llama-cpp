@@ -5227,18 +5227,33 @@ static __thread cpu_set_t ggml_cpu_main_affinity;
 // the affinity installed for the key; a caller that has changed it since keeps its own
 static __thread cpu_set_t ggml_cpu_main_installed;
 
-// clears the reserved cores and their hyperthread siblings from cpus
+// clears the reserved cores and their hyperthread siblings from cpus, or only the reserved
+// cores themselves when the siblings are all that is left
 static void ggml_cpu_main_clear_reserved(cpu_set_t * cpus) {
     if (ggml_cpu_reserve_generation() == 0) {
         return;
     }
-    for (uint32_t n = 0; n < g_state.numa.n_nodes; ++n) {
-        for (int i = 0; i < ggml_cpu_pin_n_cores[n]; ++i) {
-            if (ggml_cpu_core_reserved(ggml_cpu_pin_cores[n][i])) {
-                ggml_cpu_thread_siblings(ggml_cpu_pin_cores[n][i], cpus);
+    const cpu_set_t all = *cpus;
+    for (int siblings = 1; siblings >= 0; --siblings) {
+        *cpus = all;
+        for (uint32_t n = 0; n < g_state.numa.n_nodes; ++n) {
+            for (int i = 0; i < ggml_cpu_pin_n_cores[n]; ++i) {
+                const int cpu = ggml_cpu_pin_cores[n][i];
+                if (!ggml_cpu_core_reserved(cpu)) {
+                    continue;
+                }
+                if (siblings) {
+                    ggml_cpu_thread_siblings(cpu, cpus);
+                } else {
+                    CPU_CLR(cpu, cpus);
+                }
             }
         }
+        if (CPU_COUNT(cpus) > 0) {
+            return;
+        }
     }
+    *cpus = all;
 }
 
 static void ggml_cpu_main_restore(void) {
