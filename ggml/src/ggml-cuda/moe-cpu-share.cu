@@ -49,6 +49,7 @@ const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor *, const ggml_m
 
 #if defined(__linux__)
 #include <sched.h>
+#include <unistd.h>
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -479,6 +480,22 @@ struct share_host {
 // wait on a condvar at exit, and destroying a waited-on condvar blocks forever in glibc.
 static std::atomic<share_host *> g_share[GGML_CUDA_MAX_DEVICES];
 
+// EXP: GGML_CUDA_MOE_SHARE_POOL=1 runs one host pool for every device: each device keeps only
+// its leader (which polls its mailbox and works its own job), and the workers take chunks of
+// whichever device's job is live, so concurrent devices share cores instead of splitting them.
+static bool share_pool() {
+    static const bool on = getenv("GGML_CUDA_MOE_SHARE_POOL") && atoi(getenv("GGML_CUDA_MOE_SHARE_POOL")) != 0;
+    return on;
+}
+
+struct share_pool_state {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<uint32_t> epoch{0};
+    std::atomic<int> sleepers{0};
+};
+static share_pool_state * g_pool = new share_pool_state; // never destroyed, as share_host
+
 static share_host & share_get() {
     const int device = ggml_cuda_get_device();
     share_host * h = g_share[device].load(std::memory_order_acquire);
@@ -713,6 +730,7 @@ static void share_balance(share_host & h, double ns) {
 }
 
 static void share_pin(share_host & h);
+static int share_spin_us();
 
 static void share_leader(share_host & h) {
     share_pin(h);
@@ -779,10 +797,19 @@ static void share_leader(share_host & h) {
             h.next[phase].store(tag, std::memory_order_release);
         }
         h.job.store(seen);
-        h.stat_asleep += h.sleepers.load();
-        if (h.sleepers.load() > 0) {
-            std::lock_guard<std::mutex> lock(h.wake_mu);
-            h.wake_cv.notify_all();
+        if (share_pool()) {
+            g_pool->epoch.fetch_add(1);
+            h.stat_asleep += g_pool->sleepers.load();
+            if (g_pool->sleepers.load() > 0) {
+                std::lock_guard<std::mutex> lock(g_pool->mu);
+                g_pool->cv.notify_all();
+            }
+        } else {
+            h.stat_asleep += h.sleepers.load();
+            if (h.sleepers.load() > 0) {
+                std::lock_guard<std::mutex> lock(h.wake_mu);
+                h.wake_cv.notify_all();
+            }
         }
         share_work(h, seen);
         while (h.done[share_phases - 1].load(std::memory_order_acquire) != tag + h.n_chunk[share_phases - 1]) {
@@ -825,14 +852,15 @@ static void share_leader(share_host & h) {
 
 // EXP: GGML_CUDA_MOE_SHARE_PIN=1 pins each share thread to its own physical core, a device's
 // threads on one NUMA node (device d on node d % nodes), never two on hyperthread siblings.
-static void share_pin(share_host & h) {
-    const int idx = h.n_started++;
-#if defined(__linux__)
-    // 1: device d on node d % nodes; 2: every device on node 0 (where the GPUs hang)
+static int share_pin_mode() {
     static const int pin = getenv("GGML_CUDA_MOE_SHARE_PIN") ? atoi(getenv("GGML_CUDA_MOE_SHARE_PIN")) : 0;
-    if (!pin) {
-        return;
-    }
+    return pin;
+}
+
+// Pins the calling thread to physical core index of NUMA node (node < 0: index counts across
+// nodes round robin).
+static void share_pin_at(int node, int index) {
+#if defined(__linux__)
     cpu_set_t allowed;
     if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
         return;
@@ -878,21 +906,83 @@ static void share_pin(share_host & h) {
         return;
     }
     const int n_nodes = (int) nodes.size();
-    const std::vector<int> & cores = nodes[pin == 2 ? 0 : h.device % n_nodes];
-    const int slot = (pin == 2 ? h.device : h.device / n_nodes)*h.n_threads + idx;
-    if (cores.empty() || slot >= (int) cores.size()) {
+    if (node < 0) {
+        node = index % n_nodes;
+        index /= n_nodes;
+    }
+    const std::vector<int> & cores = nodes[node % n_nodes];
+    if (cores.empty() || index >= (int) cores.size()) {
         return;
     }
     cpu_set_t set;
     CPU_ZERO(&set);
-    CPU_SET(cores[slot], &set);
+    CPU_SET(cores[index], &set);
     if (sched_setaffinity(0, sizeof(set), &set) == 0) {
-        GGML_LOG_DEBUG("%s: moe cpu share: device %d thread %d on cpu %d\n", __func__, h.device, idx, cores[slot]);
+        GGML_LOG_DEBUG("%s: moe cpu share: thread on cpu %d\n", __func__, cores[index]);
     }
 #else
-    (void) idx;
-    (void) h;
+    (void) node;
+    (void) index;
 #endif
+}
+
+// 1: device d on node d % nodes; 2: every device on node 0 (where the GPUs hang). In the shared
+// pool the leaders take slots 0..devices-1 and the workers the slots after them.
+static void share_pin(share_host & h) {
+    const int idx = h.n_started++;
+    const int pin = share_pin_mode();
+    if (!pin) {
+        return;
+    }
+    if (share_pool()) {
+        share_pin_at(pin == 2 ? 0 : -1, h.device);
+        return;
+    }
+#if defined(__linux__)
+    int n_nodes = 0;
+    for (char path[96]; snprintf(path, sizeof(path), "/sys/devices/system/node/node%d", n_nodes), access(path, F_OK) == 0; ) {
+        n_nodes++;
+    }
+    n_nodes = std::max(n_nodes, 1);
+    if (pin == 2) {
+        share_pin_at(0, h.device*h.n_threads + idx);
+    } else {
+        share_pin_at(h.device % n_nodes, (h.device / n_nodes)*h.n_threads + idx);
+    }
+#endif
+}
+
+// Shared pool worker: takes chunks of every device's live job; sleeps after a quiet spell.
+static void share_pool_worker(int slot) {
+    if (const int pin = share_pin_mode()) {
+        share_pin_at(pin == 2 ? 0 : -1, slot);
+    }
+    uint32_t seen[GGML_CUDA_MAX_DEVICES] = {};
+    auto quiet = std::chrono::steady_clock::now();
+    for (uint32_t spins = 0; ; ++spins) {
+        const uint32_t epoch = g_pool->epoch.load();
+        bool worked = false;
+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+            share_host * h = g_share[d].load(std::memory_order_acquire);
+            const uint32_t job = h ? h->job.load(std::memory_order_acquire) : 0;
+            if (job != seen[d]) {
+                seen[d] = job;
+                share_work(*h, job);
+                worked = true;
+            }
+        }
+        if (worked) {
+            quiet = std::chrono::steady_clock::now();
+        } else if ((spins & 255) == 0 && std::chrono::steady_clock::now() - quiet > std::chrono::microseconds(share_spin_us())) {
+            std::unique_lock<std::mutex> lock(g_pool->mu);
+            g_pool->sleepers++;
+            g_pool->cv.wait(lock, [&] { return g_pool->epoch.load() != epoch; });
+            g_pool->sleepers--;
+            quiet = std::chrono::steady_clock::now();
+        } else {
+            SHARE_PAUSE();
+        }
+    }
 }
 
 // EXP: GGML_CUDA_MOE_SHARE_SPIN_US, how long a worker spins after a job before it sleeps
@@ -961,7 +1051,8 @@ static bool share_init(share_host & h, int n_embd) {
     const unsigned hw = std::max(std::thread::hardware_concurrency(), 2u);
     // the count is for the whole host: each device's share takes its part
     const int n_total = threads ? std::max(1, atoi(threads)) : (int) std::min(hw/2, std::clamp(hw/6, 6u, 32u));
-    h.n_threads = std::max(1, n_total/std::max(1, ggml_cuda_info().device_count));
+    const int n_devices = std::max(1, ggml_cuda_info().device_count);
+    h.n_threads = share_pool() ? 1 : std::max(1, n_total/n_devices);
     h.device = ggml_cuda_get_device();
     if (share_exl3_enabled() && !share_pinned()) {
         // EXL3 stages through its own copy, not the doorbell's timed one: measure the bus once
@@ -970,6 +1061,16 @@ static bool share_init(share_host & h, int n_embd) {
     std::thread(share_leader, std::ref(h)).detach();
     for (int tid = 1; tid < h.n_threads; ++tid) {
         std::thread(share_worker, std::ref(h)).detach();
+    }
+    static std::once_flag pool_once;
+    if (share_pool()) {
+        std::call_once(pool_once, [&] {
+            for (int slot = n_devices; slot < std::max(n_total, n_devices + 1); ++slot) {
+                std::thread(share_pool_worker, slot).detach();
+            }
+            GGML_LOG_INFO("%s: moe cpu share: one pool of %d workers for %d devices\n", __func__,
+                std::max(n_total, n_devices + 1) - n_devices, n_devices);
+        });
     }
     GGML_LOG_INFO("%s: moe cpu share: device %d: GPU keeps %.0f%% of routed misses%s, %d host threads, bus %.3f ns/B\n",
         __func__, ggml_cuda_get_device(), 100.0f*share_gpu_fraction(), share_pinned() ? "" : " until it measures host and bus speed", h.n_threads, h.bus_cost);
