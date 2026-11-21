@@ -2,6 +2,7 @@
 // cold from DRAM, the way a host miss lane runs it: per-call experts on a spinning pool, four
 // phases (prepare / up+gate blocks / finish+GLU+down prepare / down blocks).
 // usage: bench-exl3-cpu-expert [n_embd=5120] [n_ff=2304] [bits=3] [mb=2048] [slices=1,2] [per=1,4] [threads=1,6,8,12,16,23]
+// env (linux): BENCH_MEM_NODE=n first-touches the slab on node n; BENCH_CPU_NODES=01 pins thread i to node digit i%len
 #include "ggml.h"
 #include "ggml-cpu.h"
 
@@ -19,6 +20,10 @@
 #include <thread>
 #include <vector>
 
+#ifdef __linux__
+#include <sched.h>
+#endif
+
 using clk = std::chrono::steady_clock;
 
 static std::vector<int> parse_list(const char * s) {
@@ -26,6 +31,38 @@ static std::vector<int> parse_list(const char * s) {
     std::stringstream ss(s);
     for (std::string t; std::getline(ss, t, ',');) v.push_back(atoi(t.c_str()));
     return v;
+}
+
+// the i-th CPU of a NUMA node's cpulist, wrapping
+static void pin_to_node(int node, int i) {
+#ifdef __linux__
+    char path[64];
+    snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist", node);
+    FILE * f = fopen(path, "r");
+    if (!f) return;
+    std::vector<int> cpus;
+    for (int a, b; fscanf(f, "%d", &a) == 1;) {
+        b = a;
+        if (fscanf(f, "-%d", &b) != 1) b = a;
+        for (int c = a; c <= b; ++c) cpus.push_back(c);
+        if (fgetc(f) != ',') break;
+    }
+    fclose(f);
+    if (cpus.empty()) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpus[i % cpus.size()], &set);
+    sched_setaffinity(0, sizeof(set), &set);
+#else
+    (void) node; (void) i;
+#endif
+}
+
+static void pin_thread(int i) {
+    const char * nodes = getenv("BENCH_CPU_NODES");
+    if (!nodes || !*nodes) return;
+    const int n = (int) strlen(nodes);
+    pin_to_node(nodes[i % n] - '0', i / n);
 }
 
 struct spin_pool {
@@ -44,7 +81,9 @@ struct spin_pool {
         }
     }
     explicit spin_pool(int threads) {
-        for (int i = 1; i < threads; ++i) workers.emplace_back([this] {
+        pin_thread(0);
+        for (int i = 1; i < threads; ++i) workers.emplace_back([this, i] {
+            pin_thread(i);
             for (uint64_t seen = 0; !stop.load();) {
                 const uint64_t now = epoch.load();
                 if (now == seen) continue;
@@ -96,6 +135,9 @@ int main(int argc, char ** argv) {
            (long long) E, (long long) FF, (long long) E, bits, e_bytes/1e6, ne, ne*e_bytes/1e6);
 
     // weights: one slab, expert-major (up, gate, down); random words are valid trellis encodings
+    if (getenv("BENCH_MEM_NODE")) {
+        pin_to_node(atoi(getenv("BENCH_MEM_NODE")), 0);
+    }
     std::vector<uint8_t> slab(ne*e_bytes);
     uint32_t rng = 12345;
     for (size_t i = 0; i < slab.size(); i += 4) {

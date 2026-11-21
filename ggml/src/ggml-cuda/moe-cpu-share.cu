@@ -927,7 +927,13 @@ static void share_pin_at(int node, int index) {
 }
 
 // 1: device d on node d % nodes; 2: every device on node 0 (where the GPUs hang). In the shared
-// pool the leaders take slots 0..devices-1 and the workers the slots after them.
+// pool the leaders take slots 0..devices-1 and the workers the slots after them; there 1 spreads
+// the slots over the nodes, and 2 + n keeps the whole pool on node n (one socket syncs faster).
+static int share_pool_node() {
+    const int pin = share_pin_mode();
+    return pin >= 2 ? pin - 2 : -1;
+}
+
 static void share_pin(share_host & h) {
     const int idx = h.n_started++;
     const int pin = share_pin_mode();
@@ -935,7 +941,7 @@ static void share_pin(share_host & h) {
         return;
     }
     if (share_pool()) {
-        share_pin_at(pin == 2 ? 0 : -1, h.device);
+        share_pin_at(share_pool_node(), h.device);
         return;
     }
 #if defined(__linux__)
@@ -954,8 +960,8 @@ static void share_pin(share_host & h) {
 
 // Shared pool worker: takes chunks of every device's live job; sleeps after a quiet spell.
 static void share_pool_worker(int slot) {
-    if (const int pin = share_pin_mode()) {
-        share_pin_at(pin == 2 ? 0 : -1, slot);
+    if (share_pin_mode()) {
+        share_pin_at(share_pool_node(), slot);
     }
     uint32_t seen[GGML_CUDA_MAX_DEVICES] = {};
     auto quiet = std::chrono::steady_clock::now();
