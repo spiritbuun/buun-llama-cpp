@@ -224,6 +224,12 @@ struct ggml_moe_cache_exl3_int8_api {
     void (*finish)(const int32_t * raw, int rows, const float * q, const int32_t * sum, const ggml_fp16_t * svh, float * out);
 };
 GGML_API struct ggml_moe_cache_exl3_int8_api ggml_moe_cache_exl3_int8;
+// Host cores (first hardware thread of a physical core) that a device provider's pinned threads
+// own, e.g. a CPU expert lane. The CPU backend re-places its pinned workers and the main thread
+// off them and their hyperthread siblings on the next graph; the generation counts reservations.
+GGML_API void ggml_cpu_reserve_core(int cpu);
+GGML_API bool ggml_cpu_core_reserved(int cpu);
+GGML_API int  ggml_cpu_reserve_generation(void);
 GGML_API void ggml_moe_cache_unregister(const void * owner);
 GGML_API void ggml_backend_sched_set_moe_cache(
         ggml_backend_sched_t sched, enum ggml_moe_cache_mode mode,

@@ -918,6 +918,8 @@ static void share_pin_at(int node, int index) {
     CPU_ZERO(&set);
     CPU_SET(cores[index], &set);
     if (sched_setaffinity(0, sizeof(set), &set) == 0) {
+        // the CPU backend's pinned workers and main thread move off it
+        ggml_cpu_reserve_core(cores[index]);
         GGML_LOG_DEBUG("%s: moe cpu share: thread on cpu %d\n", __func__, cores[index]);
     }
 #else

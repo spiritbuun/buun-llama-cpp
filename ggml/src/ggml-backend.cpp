@@ -14,12 +14,35 @@
 #include "ggml-impl.h"
 #include "ggml-backend-moe-cache.h"
 
+#include <atomic>
+
 // Optional MoE expert cache function table, populated by a supporting backend.
 struct ggml_moe_cache_api ggml_moe_cache = {};
 struct ggml_moe_cache_exl3_int8_api ggml_moe_cache_exl3_int8 = {};
 const struct ggml_type_traits_cpu * (*ggml_moe_cache_cpu_traits)(enum ggml_type type) = nullptr;
 void (*ggml_moe_cache_cpu_rows)(enum ggml_type type, int n, float * const * dst,
         const void * w, size_t stride, int64_t rows, const void * const * act, int nr) = nullptr;
+
+static std::atomic<uint64_t> g_cpu_reserved[16]; // 1024 cpus
+static std::atomic<int> g_cpu_reserve_gen{0};
+
+void ggml_cpu_reserve_core(int cpu) {
+    if (cpu < 0 || cpu >= 1024) {
+        return;
+    }
+    const uint64_t bit = 1ull << (cpu % 64);
+    if ((g_cpu_reserved[cpu / 64].fetch_or(bit) & bit) == 0) {
+        g_cpu_reserve_gen.fetch_add(1);
+    }
+}
+
+bool ggml_cpu_core_reserved(int cpu) {
+    return cpu >= 0 && cpu < 1024 && (g_cpu_reserved[cpu / 64].load(std::memory_order_relaxed) >> (cpu % 64)) & 1;
+}
+
+int ggml_cpu_reserve_generation(void) {
+    return g_cpu_reserve_gen.load(std::memory_order_acquire);
+}
 
 void ggml_moe_cache_unregister(const void * owner) {
     if (ggml_moe_cache.owner == owner) {

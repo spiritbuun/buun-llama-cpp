@@ -5005,6 +5005,8 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+static void ggml_cpu_pin_worker_core(const struct ggml_threadpool * threadpool, int ith);
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -5017,6 +5019,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #else
     set_numa_thread_affinity(state->ith);
 #endif
+    ggml_cpu_pin_worker_core(tp, state->ith);
 
     struct ggml_compute_params params = {
         /*.ith        =*/ state->ith,
@@ -5094,8 +5097,10 @@ static int ggml_cpu_pin_n_cores[GGML_NUMA_MAX_NODES];
 static bool ggml_cpu_pin_auto;
 #endif
 
-// cpu + 1 of each pinned worker, 0 while unpinned
+// cpu + 1 of each pinned worker, 0 while unpinned, -1 while it floats off reserved cores; and the
+// core reservation generation (ggml_cpu_reserve_generation) it was placed for
 static atomic_int ggml_cpu_worker_cpu[GGML_MAX_N_THREADS];
+static atomic_int ggml_cpu_worker_gen[GGML_MAX_N_THREADS];
 
 #if defined(__gnu_linux__)
 // Returns the first hardware thread of cpu's core (-1 if unknown) and, when cpus is set,
@@ -5217,9 +5222,24 @@ static int ggml_cpu_pin_mode(const struct ggml_threadpool_params * tpp) {
 // its affinity from before the restriction. Worker cores depend only on ith and the pin mode, so
 // pools that share the key (e.g. a disposable pool per graph) share the restriction.
 static __thread int ggml_cpu_main_key;
+static __thread int ggml_cpu_main_gen;
 static __thread cpu_set_t ggml_cpu_main_affinity;
 // the affinity installed for the key; a caller that has changed it since keeps its own
 static __thread cpu_set_t ggml_cpu_main_installed;
+
+// clears the reserved cores and their hyperthread siblings from cpus
+static void ggml_cpu_main_clear_reserved(cpu_set_t * cpus) {
+    if (ggml_cpu_reserve_generation() == 0) {
+        return;
+    }
+    for (uint32_t n = 0; n < g_state.numa.n_nodes; ++n) {
+        for (int i = 0; i < ggml_cpu_pin_n_cores[n]; ++i) {
+            if (ggml_cpu_core_reserved(ggml_cpu_pin_cores[n][i])) {
+                ggml_cpu_thread_siblings(ggml_cpu_pin_cores[n][i], cpus);
+            }
+        }
+    }
+}
 
 static void ggml_cpu_main_restore(void) {
     if (ggml_cpu_main_key != 0) {
@@ -5237,7 +5257,8 @@ static void ggml_cpu_main_avoid_workers(const struct ggml_threadpool * threadpoo
     const int mode = threadpool->pin_mode;
     const int n_threads = threadpool->n_threads;
     const int key = mode < 2 ? 0 : n_threads * 4 + mode;
-    if (key == ggml_cpu_main_key) {
+    const int gen = ggml_cpu_reserve_generation();
+    if (key == ggml_cpu_main_key && (key == 0 || gen == ggml_cpu_main_gen)) {
         return;
     }
     if (key == 0) {
@@ -5245,8 +5266,9 @@ static void ggml_cpu_main_avoid_workers(const struct ggml_threadpool * threadpoo
         return;
     }
     for (int ith = 1; ith < n_threads; ++ith) {
-        if (atomic_load_explicit(&ggml_cpu_worker_cpu[ith], memory_order_relaxed) == 0) {
-            return; // not all workers pinned yet, retry on the next graph
+        if (atomic_load_explicit(&ggml_cpu_worker_cpu[ith], memory_order_relaxed) == 0 ||
+            atomic_load_explicit(&ggml_cpu_worker_gen[ith], memory_order_relaxed) != gen) {
+            return; // not all workers placed yet, retry on the next graph
         }
     }
     ggml_cpu_main_restore();
@@ -5256,13 +5278,18 @@ static void ggml_cpu_main_avoid_workers(const struct ggml_threadpool * threadpoo
     cpu_set_t cpus = ggml_cpu_main_affinity;
     for (int ith = 1; ith < n_threads; ++ith) {
         const int cpu = atomic_load_explicit(&ggml_cpu_worker_cpu[ith], memory_order_relaxed) - 1;
+        if (cpu < 0) {
+            continue; // floats
+        }
         CPU_CLR(cpu, &cpus);
         if (mode == 3) {
             // also keep off the workers' hyperthread siblings
             ggml_cpu_thread_siblings(cpu, &cpus);
         }
     }
+    ggml_cpu_main_clear_reserved(&cpus);
     ggml_cpu_main_key = key;
+    ggml_cpu_main_gen = gen;
     ggml_cpu_main_installed = ggml_cpu_main_affinity;
     // GGML_CPU_MAIN_CPUS=a,b,... replaces the computed set (e.g. to keep the moe-cache fill workers off main)
     const char * main_cpus = getenv("GGML_CPU_MAIN_CPUS");
@@ -5296,26 +5323,46 @@ static void ggml_cpu_main_avoid_workers(const struct ggml_threadpool * threadpoo
 static void ggml_cpu_pin_worker_core(const struct ggml_threadpool * threadpool, int ith) {
 #if defined(__gnu_linux__)
     // OpenMP calls this per graph; pin each team thread only once per ith
+    // and again when cores get reserved
     static __thread int pinned_ith = -1;
+    static __thread int pinned_gen = -1;
     const int n_nodes = (int) g_state.numa.n_nodes;
-    if (ith < 1 || n_nodes < 1 || pinned_ith == ith || threadpool->pin_mode == 0) {
+    const int gen = ggml_cpu_reserve_generation();
+    if (ith < 1 || n_nodes < 1 || (pinned_ith == ith && pinned_gen == gen) || threadpool->pin_mode == 0) {
         return;
     }
     pinned_ith = ith;
+    pinned_gen = gen;
     const int node = (ith - 1) % n_nodes;
-    const int n_cores = ggml_cpu_pin_n_cores[node];
-    if (n_cores == 0) {
+    // the node's cores no device provider reserved
+    int free_cores[GGML_NUMA_MAX_CPUS];
+    int n_free = 0;
+    for (int i = 0; i < ggml_cpu_pin_n_cores[node]; ++i) {
+        if (!ggml_cpu_core_reserved(ggml_cpu_pin_cores[node][i])) {
+            free_cores[n_free++] = ggml_cpu_pin_cores[node][i];
+        }
+    }
+    if (n_free == 0 && gen == 0) {
         return;
     }
-    const int cpu = ggml_cpu_pin_cores[node][((ith - 1) / n_nodes) % n_cores];
+    const int slot = (ith - 1) / n_nodes;
+    int cpu = -1;
     cpu_set_t cpus;
-    CPU_ZERO(&cpus);
-    CPU_SET(cpu, &cpus);
+    if (gen == 0 || slot < n_free) {
+        cpu = free_cores[slot % n_free];
+        CPU_ZERO(&cpus);
+        CPU_SET(cpu, &cpus);
+    } else {
+        // more workers than unreserved cores: float over every cpu off the reserved cores
+        cpus = g_state.numa.cpuset;
+        ggml_cpu_main_clear_reserved(&cpus);
+    }
     const int rv = pthread_setaffinity_np(pthread_self(), sizeof(cpus), &cpus);
     if (rv) {
         fprintf(stderr, "warning: worker %d core pin failed: %s\n", ith, strerror(rv));
     } else if (ith < GGML_MAX_N_THREADS) {
-        atomic_store_explicit(&ggml_cpu_worker_cpu[ith], cpu + 1, memory_order_relaxed);
+        atomic_store_explicit(&ggml_cpu_worker_cpu[ith], cpu >= 0 ? cpu + 1 : -1, memory_order_relaxed);
+        atomic_store_explicit(&ggml_cpu_worker_gen[ith], gen, memory_order_relaxed);
     }
 #else
     GGML_UNUSED(threadpool);
