@@ -4461,9 +4461,9 @@ static int moe_cache_lookup_or_queue_locked(
     const moe_cache_key key{host_base, expert};
     auto found = pool.map.find(key);
     device.freq_probes++;
-    // A small cap bounds how long stale history can outscore new demand.
-    const uint16_t freq_cap = session.config.lfu
-        ? (uint16_t)session.config.lfu_cap : std::numeric_limits<uint16_t>::max();
+    // A small cap bounds how long stale history can outscore new demand. The landing
+    // floor compares these counts even when LRU fill turns the LFU contest off.
+    const uint16_t freq_cap = (uint16_t)session.config.lfu_cap;
     if (found != pool.map.end()) {
         moe_cache_slot & slot = pool.slots[found->second];
         if (slot.freq < freq_cap) {
@@ -4510,9 +4510,6 @@ static int moe_cache_lookup_or_queue_locked(
 // LFU aging: halve every count once per lfu_window x slots probes, so recent
 // demand outweighs history and a workload shift turns the resident set over.
 static void moe_cache_freq_age_locked(const moe_cache_session & session, moe_cache_device & device) {
-    if (!session.config.lfu) {
-        return;
-    }
     size_t slots = 0;
     for (const auto & pool : device.pools) {
         slots += pool->n_slots;
