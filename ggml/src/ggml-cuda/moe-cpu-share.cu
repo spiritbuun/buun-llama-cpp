@@ -993,9 +993,10 @@ static void share_pool_worker(int slot) {
     }
 }
 
-// EXP: GGML_CUDA_MOE_SHARE_SPIN_US, how long a worker spins after a job before it sleeps
+// EXP: GGML_CUDA_MOE_SHARE_SPIN_US, how long a worker spins after a job before it sleeps:
+// about two layers, so it stays awake through a token and sleeps between requests
 static int share_spin_us() {
-    static const int us = getenv("GGML_CUDA_MOE_SHARE_SPIN_US") ? atoi(getenv("GGML_CUDA_MOE_SHARE_SPIN_US")) : 200;
+    static const int us = getenv("GGML_CUDA_MOE_SHARE_SPIN_US") ? atoi(getenv("GGML_CUDA_MOE_SHARE_SPIN_US")) : 2000;
     return us;
 }
 
@@ -1057,9 +1058,17 @@ static bool share_init(share_host & h, int n_embd) {
     const char * threads = getenv("GGML_CUDA_MOE_CPU_SHARE_THREADS");
     // a sixth of the cores (6..32), never more than half: 6 starves the share on large hosts
     const unsigned hw = std::max(std::thread::hardware_concurrency(), 2u);
-    // the count is for the whole host: each device's share takes its part
-    const int n_total = threads ? std::max(1, atoi(threads)) : (int) std::min(hw/2, std::clamp(hw/6, 6u, 32u));
     const int n_devices = std::max(1, ggml_cuda_info().device_count);
+    // the count is for the whole host: each device's share takes its part. The workers spin through
+    // a token, so they must fit the cpu budget beside a thread per device, the main thread and the
+    // CPU backend's team (2): past a cgroup quota the whole process stalls for the rest of the period
+    const int fit = std::max(1, ggml_cpu_budget() - n_devices - 3);
+    const int want = threads ? std::max(1, atoi(threads)) : (int) std::min(hw/2, std::clamp(hw/6, 6u, 32u));
+    const int n_total = std::min(want, fit);
+    if (n_total < want) {
+        GGML_LOG_INFO("%s: moe cpu share: %d host threads, not %d: the process may keep %d cpus busy\n",
+            __func__, n_total, want, ggml_cpu_budget());
+    }
     h.n_threads = share_pool() ? 1 : std::max(1, n_total/n_devices);
     h.device = ggml_cuda_get_device();
     if (share_exl3_enabled() && !share_pinned()) {

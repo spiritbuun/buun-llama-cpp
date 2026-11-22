@@ -5267,10 +5267,10 @@ static void ggml_cpu_main_restore(void) {
 }
 #endif
 
-static void ggml_cpu_main_avoid_workers(const struct ggml_threadpool * threadpool) {
+// n_threads: the graph's team, the workers that are placed for it
+static void ggml_cpu_main_avoid_workers(const struct ggml_threadpool * threadpool, int n_threads) {
 #if defined(__gnu_linux__)
     const int mode = threadpool->pin_mode;
-    const int n_threads = threadpool->n_threads;
     const int key = mode < 2 ? 0 : n_threads * 4 + mode;
     const int gen = ggml_cpu_reserve_generation();
     if (key == ggml_cpu_main_key && (key == 0 || gen == ggml_cpu_main_gen)) {
@@ -5332,6 +5332,7 @@ static void ggml_cpu_main_avoid_workers(const struct ggml_threadpool * threadpoo
     }
 #else
     GGML_UNUSED(threadpool);
+    GGML_UNUSED(n_threads);
 #endif
 }
 
@@ -5424,7 +5425,8 @@ static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state * 
 
     // This seems to make 0 ... 100 a decent range for polling level across modern processors.
     // Perhaps, we can adjust it dynamically based on load and things.
-    const uint64_t n_rounds = 1024UL * 128 * threadpool->poll;
+    // While a device provider owns host cores, idle workers sleep: polling only takes cpu from it.
+    const uint64_t n_rounds = ggml_cpu_reserve_generation() != 0 ? 0 : 1024UL * 128 * threadpool->poll;
 
     for (uint64_t i=0; !ggml_graph_compute_thread_ready(state) && i < n_rounds; i++) {
         // No new work. Keep polling.
@@ -5648,7 +5650,11 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     if (n_threads > 1 && ggml_moe_cache_preplan_graph(threadpool)) {
         n_threads = 1;
     }
-    ggml_cpu_main_avoid_workers(threadpool);
+    if (n_threads > 1 && ggml_cpu_reserve_generation() != 0) {
+        // the team fits beside the reserved cores; 2 cpus stay for the threads driving the devices
+        n_threads = MIN(n_threads, MAX(1, ggml_cpu_budget() - ggml_cpu_reserved_count() - 2));
+    }
+    ggml_cpu_main_avoid_workers(threadpool, n_threads);
 
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
