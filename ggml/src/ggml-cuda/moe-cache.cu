@@ -4804,7 +4804,7 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
         if (std::none_of(pool.free_slots.begin(), pool.free_slots.end(),
                 [&](int f) { return f < pool.first_shared; })) {
             const int victim = moe_cache_lru_victim_locked(session, device, pool, pool.first_shared);
-            floor = victim < 0 ? INT32_MAX : session.config.lfu_margin * pool.slots[victim].freq;
+            floor = victim < 0 ? INT32_MAX : pool.slots[victim].freq; // a landing is a hit already paid for: no disk-tier margin
         }
         land.floor = session.config.land_floor < 0 ? floor : session.config.land_floor;
         if (land.floor != INT32_MAX) {
