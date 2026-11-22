@@ -46,6 +46,8 @@ struct ggml_moe_cache_land {
     int32_t expert[moe_cache_land_max];     // -1 while a prefetch has not landed
     int32_t fetched;                            // prefetch copies started
     int32_t fetch_hits;                         // prefetched experts a launch then read
+    int32_t floor;                              // a miss lands only when its value + 1 exceeds this
+    int32_t gated;                              // staged misses the floor kept out
 };
 
 struct ggml_moe_cache_route_table {
@@ -57,6 +59,7 @@ struct ggml_moe_cache_route_table {
     const char * host_lo = nullptr;
     const char * host_hi = nullptr;
     ggml_moe_cache_land * land = nullptr; // device view, null until the route's pool offers slots
+    const uint8_t * value = nullptr;      // device view: per expert, the miss count it has built while not resident
 };
 
 // False when the host expert tensor at host_base is not device-routed.
