@@ -163,6 +163,7 @@ struct moe_cache_pool {
     ggml_moe_cache_land * land = nullptr;   // mapped host view
     ggml_moe_cache_land * d_land = nullptr; // device view
     int land_slots[moe_cache_land_max] = {};
+    int land_want = 0;                      // offers to hold, adapted per evaluation (0 = not yet sized)
 
     // Bytes this pool allocated. A VMM slab maps owned_bytes of its own memory and then
     // the scheduler compute buffer from shared_base + shared_offset: slots from first_shared
@@ -446,6 +447,8 @@ struct moe_cache_device {
     long long land_short = 0;
     long long land_gated = 0;   // staged misses the floor kept out of a landing slot
     long long land_promoted = 0; // CPU-share misses the floor sent to the bus to land
+    long long land_want_sum = 0; // EXP: per-pool reserve sizes summed over refills (mean = / land_want_n)
+    long long land_want_n = 0;
     long long floor_sum = 0;    // landing floors set, for their mean
     long long floor_n = 0;
     long long victim_freq_sum = 0; // victims' counts at eviction, for their mean
@@ -2962,8 +2965,9 @@ static void moe_cache_log_stats(moe_cache_device & device) {
         MOE_CACHE_LOG("[moe-cache] CUDA%d stream-stage-experts=%lld\n", device.physical, device.stream_stage_experts);
     }
     if (device.route_rows) {
-        MOE_CACHE_LOG("[moe-cache] CUDA%d device-routed tensors=%zu rows=%lld landed=%lld land-dups=%lld land-gated=%lld land-promoted=%lld floor=%.2f fetched=%lld fetch-hits=%lld land-short=%lld evict-steps=%lld victim-freq=%.2f\n",
+        MOE_CACHE_LOG("[moe-cache] CUDA%d device-routed tensors=%zu rows=%lld landed=%lld land-dups=%lld land-gated=%lld land-promoted=%lld reserve=%.1f floor=%.2f fetched=%lld fetch-hits=%lld land-short=%lld evict-steps=%lld victim-freq=%.2f\n",
                 device.physical, device.routes.size(), device.route_rows, device.landed, device.land_dups, device.land_gated, device.land_promoted,
+                device.land_want_n ? (double) device.land_want_sum / device.land_want_n : 0.0,
                 device.floor_n ? (double) device.floor_sum / device.floor_n : 0.0, device.fetched, device.fetch_hits, device.land_short,
                 device.evict_steps, device.evictions ? (double) device.victim_freq_sum / device.evictions : 0.0);
     }
@@ -4745,11 +4749,13 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
         return;
     }
     int land_max = session.config.land;
+    int land_min = land_max; // an explicit size is fixed
     if (land_max < 0) {
         // only tiered routes stage misses into landing slots
         const bool tiered = std::any_of(device.routes.begin(), device.routes.end(),
             [](const auto & entry) { return entry.second->tier != nullptr; });
         land_max = tiered ? moe_cache_land_default : 0;
+        land_min = std::min(land_max, moe_cache_land_default_min);
     }
     if (land_max <= 0) {
         return;
@@ -4821,14 +4827,31 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
             moe_cache_lru_push_back(pool, index);
             device.landed++;
         }
-        // unused offers move to the front
+        // a pool whose evaluation took every offer wants twice as many; one that left offers
+        // unused gives back an eighth of the excess per evaluation
+        int & want = pool.land_want;
+        if (want == 0) {
+            want = land_min;
+        } else if (land.n > 0 && taken >= land.n) {
+            want = std::min(want * 2, land_max);
+        } else {
+            want = std::max(land_min, want - std::max(1, (want - taken) / 8));
+        }
+        device.land_want_sum += want;
+        device.land_want_n++;
+        // unused offers move to the front; those beyond the reserve go back to the free list
         int n = 0;
         for (int i = taken; i < land.n; i++) {
-            pool.land_slots[n] = pool.land_slots[i];
-            land.slot[n] = land.slot[i];
-            n++;
+            if (n < want) {
+                pool.land_slots[n] = pool.land_slots[i];
+                land.slot[n] = land.slot[i];
+                n++;
+            } else {
+                pool.slots[pool.land_slots[i]].state = moe_cache_slot_state::free;
+                pool.free_slots.push_back(pool.land_slots[i]);
+            }
         }
-        while (n < land_max) {
+        while (n < want) {
             int index = -1;
             for (size_t f = pool.free_slots.size(); f-- > 0;) {
                 if (pool.free_slots[f] < pool.first_shared) {

@@ -39,7 +39,10 @@ struct ggml_moe_tier_route;
 // so the staged copy is the cache fill. Mapped host memory: kernels take slots in stream order
 // and record what landed, the host commits and refills the list between evaluations.
 static constexpr int moe_cache_land_max = 256;
-static constexpr int moe_cache_land_default = 8;
+// Each pool sizes its own reserve between these, from how many offers its evaluations take:
+// a pool that drains every offer doubles it, one that leaves offers unused shrinks it slowly.
+static constexpr int moe_cache_land_default_min = 8;
+static constexpr int moe_cache_land_default = 64;
 // Demand counts publish to the landing gate saturated here, so value + 1 still fits a byte.
 static constexpr int moe_cache_value_max = 254;
 struct ggml_moe_cache_land {
