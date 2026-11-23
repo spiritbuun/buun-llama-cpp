@@ -3,6 +3,7 @@
 // MoE expert cache registration entry point, called from ggml_backend_cuda_reg().
 // Populates ggml_moe_cache (see ggml-backend-moe-cache.h).
 
+#include <limits.h>
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -18,6 +19,7 @@ size_t ggml_moe_cache_trim(int device, size_t needed);
 #ifdef __cplusplus
 }
 
+#include <climits>
 #include <cstdint>
 
 // Routed ids one routed launch logs: a larger op is not routed.
@@ -38,6 +40,8 @@ struct ggml_moe_tier_route;
 // and record what landed, the host commits and refills the list between evaluations.
 static constexpr int moe_cache_land_max = 256;
 static constexpr int moe_cache_land_default = 8;
+// Demand counts publish to the landing gate saturated here, so value + 1 still fits a byte.
+static constexpr int moe_cache_value_max = 254;
 struct ggml_moe_cache_land {
     int32_t count;                              // slots taken since the host last reset it
     int32_t n;                                  // slots offered
@@ -48,6 +52,22 @@ struct ggml_moe_cache_land {
     int32_t fetch_hits;                         // prefetched experts a launch then read
     int32_t floor;                              // a miss lands only when its value + 1 exceeds this
     int32_t gated;                              // staged misses the floor kept out
+    int32_t promoted;                           // EXP stat: CPU-share misses the gate sent to the bus to land
+};
+
+#ifdef __CUDACC__
+// The demand count a miss must exceed to land through this record; INT_MAX (nothing beats it)
+// while the record offers no slots.
+static __device__ __forceinline__ int ggml_moe_cache_land_floor(const ggml_moe_cache_land * land, const uint8_t * value) {
+    return land && value && land->n > 0 ? land->floor : INT_MAX;
+}
+#endif
+
+// The other expert matrices of a route's layer (up/gate/down): an expert lands whole when any of
+// its matrices is wanted more than the resident that matrix's slot would evict.
+struct ggml_moe_cache_land_peers {
+    const uint8_t * value[2] = {nullptr, nullptr};
+    const ggml_moe_cache_land * land[2] = {nullptr, nullptr};
 };
 
 struct ggml_moe_cache_route_table {
@@ -60,10 +80,7 @@ struct ggml_moe_cache_route_table {
     const char * host_hi = nullptr;
     ggml_moe_cache_land * land = nullptr; // device view, null until the route's pool offers slots
     const uint8_t * value = nullptr;      // device view: per expert, the miss count it has built while not resident
-    // the other expert matrices of the same layer (up/gate/down): an expert lands whole when any of its
-    // matrices is wanted more than the resident that matrix's slot would evict
-    const uint8_t * peer_value[2] = {nullptr, nullptr};
-    const ggml_moe_cache_land * peer_land[2] = {nullptr, nullptr};
+    ggml_moe_cache_land_peers peers;
 };
 
 // False when the host expert tensor at host_base is not device-routed.

@@ -888,20 +888,16 @@ static int exl3_stage_slots(int64_t pairs, int64_t n_expert, size_t expert_size)
 // CPU lane (lane.box set): a staged miss may be split by output block instead. The bus then copies
 // only the first blocks to scratch, and each pair on that expert becomes a host job for the rest.
 // The byte count of each copy follows the destinations.
-struct exl3_land_peers {
-    const uint8_t * value[2];
-    const ggml_moe_cache_land * land[2];
-};
-
 static __global__ void exl3_stage_plan(const void * const * table, const int32_t * ids, int n_used, int n_rows,
         int64_t stride, int n_expert, const char * lo, const char * hi, char * scratch, size_t expert_size, int slots,
-        const void ** out, int32_t * log, ggml_moe_cache_land * land, const uint8_t * value, exl3_land_peers peers,
+        const void ** out, int32_t * log, ggml_moe_cache_land * land, const uint8_t * value, ggml_moe_cache_land_peers peers,
         int id_lo, float * y, int n_out, exl3_lane_args lane, const uint8_t * host_skip) {
     extern __shared__ uint32_t used[];
     __shared__ int n_staged;
     __shared__ int n_landed;
     __shared__ int land_floor;
     __shared__ int peer_floor[2];
+    __shared__ int n_gated;
     __shared__ int n_lane;
     int32_t * staged = (int32_t *) (used + (n_expert + 31) / 32);
     int32_t * fetched = staged + slots; // the landing record a prefetch left for the miss, else -1
@@ -978,9 +974,9 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
     if (threadIdx.x == 0) {
         n_landed = land ? land->count : 0;
         land_floor = land && value ? land->floor : 0;
-        for (int m = 0; m < 2; ++m) {
-            peer_floor[m] = peers.land[m] && peers.value[m] && peers.land[m]->n > 0 ? peers.land[m]->floor : INT_MAX;
-        }
+        n_gated = 0;
+    } else if (threadIdx.x <= 2) {
+        peer_floor[threadIdx.x - 1] = ggml_moe_cache_land_floor(peers.land[threadIdx.x - 1], peers.value[threadIdx.x - 1]);
     }
     __syncthreads();
     for (int k = threadIdx.x; land_floor > 0 && k < n; k += blockDim.x) {
@@ -993,6 +989,7 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
         }
         if (!wanted) {
             fetched[k] = -2; // not wanted more than the resident its slot would evict: scratch, no landing
+            atomicAdd(&n_gated, 1);
         }
     }
     __syncthreads();
@@ -1090,12 +1087,8 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
         if (hits) {
             land->fetch_hits += hits;
         }
-        int gated = 0;
-        for (int k = 0; k < n; k++) {
-            gated += fetched[k] == -2;
-        }
-        if (gated) {
-            land->gated += gated;
+        if (n_gated) {
+            land->gated += n_gated;
         }
         n_lane = n_job;
     }
@@ -1347,7 +1340,7 @@ static const void * const * exl3_route_stage(ggml_moe_cache_route_table & route,
     exl3_stage_plan<<<1, 256, ((n_expert + 31) / 32 + 2 * slots) * sizeof(uint32_t), stream>>>(route.table,
             static_cast<const int32_t *>(ids->data), int(ids->ne[0]), int(ids->ne[1]), ids->nb[1] / sizeof(int32_t),
             int(n_expert), route.host_lo, route.host_hi, scratch.get(), w->nb[2], slots, table.get(), log, route.land,
-            route.value, exl3_land_peers{{route.peer_value[0], route.peer_value[1]}, {route.peer_land[0], route.peer_land[1]}},
+            route.value, route.peers,
             id_lo, y, int(w->ne[1]), lane, host_skip);
     if (lane.box && lane.meet) {
         exl3_stage_copy_meet<<<dim3(64, slots), 256, 0, stream>>>(table.get() + n_expert, lane.box, lane.st, w->nb[2],

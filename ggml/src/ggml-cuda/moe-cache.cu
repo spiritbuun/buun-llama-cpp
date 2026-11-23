@@ -241,6 +241,7 @@ struct moe_cache_route {
     int wtype = -1;
     uint64_t profile_key = 0;
     int pool_index = -1;
+    int layer = -1;               // blk number, grouping the matrices that share one landing decision
     // Logged ids copied out before an evaluation, drained after its launch.
     int32_t snap[2*moe_cache_route_log_max];
     int n_snap = 0;
@@ -444,6 +445,7 @@ struct moe_cache_device {
     long long fetch_hits = 0;
     long long land_short = 0;
     long long land_gated = 0;   // staged misses the floor kept out of a landing slot
+    long long land_promoted = 0; // CPU-share misses the floor sent to the bus to land
     long long floor_sum = 0;    // landing floors set, for their mean
     long long floor_n = 0;
     long long victim_freq_sum = 0; // victims' counts at eviction, for their mean
@@ -1945,22 +1947,6 @@ static std::mutex g_route_mu;
 // one table per device: under tensor split every device routes the same host
 // experts through its own table, which another device cannot read
 static std::unordered_map<const void *, ggml_moe_cache_route_table> g_routes[GGML_CUDA_MAX_DEVICES];
-// the expert matrices of one (session, layer), for the landing decision they share
-static std::map<std::pair<const void *, int>, std::vector<const void *>> g_route_groups[GGML_CUDA_MAX_DEVICES];
-static std::unordered_map<const void *, std::pair<const void *, int>> g_route_group_of[GGML_CUDA_MAX_DEVICES];
-
-static void moe_cache_route_unregister_locked(int physical, const void * host_base) {
-    g_routes[physical].erase(host_base);
-    auto group = g_route_group_of[physical].find(host_base);
-    if (group != g_route_group_of[physical].end()) {
-        auto & members = g_route_groups[physical][group->second];
-        members.erase(std::remove(members.begin(), members.end(), host_base), members.end());
-        if (members.empty()) {
-            g_route_groups[physical].erase(group->second);
-        }
-        g_route_group_of[physical].erase(group);
-    }
-}
 
 bool ggml_moe_cache_route_find(const void * host_base, ggml_moe_cache_route_table & route) {
     const int device = ggml_cuda_get_device();
@@ -1970,18 +1956,6 @@ bool ggml_moe_cache_route_find(const void * host_base, ggml_moe_cache_route_tabl
         return false;
     }
     route = found->second;
-    auto group = g_route_group_of[device].find(host_base);
-    if (group != g_route_group_of[device].end()) {
-        int n_peer = 0;
-        for (const void * peer : g_route_groups[device][group->second]) {
-            auto entry = g_routes[device].find(peer);
-            if (peer != host_base && entry != g_routes[device].end() && n_peer < 2) {
-                route.peer_value[n_peer] = entry->second.value;
-                route.peer_land[n_peer] = entry->second.land;
-                n_peer++;
-            }
-        }
-    }
     return true;
 }
 
@@ -1997,7 +1971,34 @@ static moe_cache_route * moe_cache_route_get(moe_cache_device & device, const vo
 static void moe_cache_value_set(moe_cache_device & device, const moe_cache_key & key, uint16_t count) {
     moe_cache_route * route = moe_cache_route_get(device, key.tensor);
     if (route && route->value && key.expert >= 0 && key.expert < route->n_expert) {
-        route->value[key.expert] = (uint8_t) std::min<uint16_t>(count, 255);
+        route->value[key.expert] = (uint8_t) std::min<int>(count, moe_cache_value_max);
+    }
+}
+
+// Point each published route of a layer at its siblings' value tables and landing records.
+// Runs when the layer's routes or landing records change, so lookups only copy the entry.
+static void moe_cache_route_link_peers_locked(moe_cache_device & device, int layer) {
+    if (layer < 0) {
+        return;
+    }
+    auto & published = g_routes[device.physical];
+    for (auto & a : device.routes) {
+        auto entry = published.find(a.first);
+        if (a.second->layer != layer || entry == published.end()) {
+            continue;
+        }
+        ggml_moe_cache_land_peers peers;
+        int n = 0;
+        for (auto & b : device.routes) {
+            auto peer = published.find(b.first);
+            if (b.first != a.first && b.second->layer == layer && b.second->n_expert == a.second->n_expert &&
+                    peer != published.end() && n < 2) {
+                peers.value[n] = peer->second.value;
+                peers.land[n] = peer->second.land;
+                n++;
+            }
+        }
+        entry->second.peers = peers;
     }
 }
 
@@ -2114,7 +2115,7 @@ static void moe_cache_route_destroy(moe_cache_device & device) {
     {
         std::lock_guard<std::mutex> lock(g_route_mu);
         for (auto & entry : device.routes) {
-            moe_cache_route_unregister_locked(device.physical, entry.first);
+            g_routes[device.physical].erase(entry.first);
         }
     }
     for (auto & entry : device.routes) {
@@ -2958,8 +2959,8 @@ static void moe_cache_log_stats(moe_cache_device & device) {
         MOE_CACHE_LOG("[moe-cache] CUDA%d stream-stage-experts=%lld\n", device.physical, device.stream_stage_experts);
     }
     if (device.route_rows) {
-        MOE_CACHE_LOG("[moe-cache] CUDA%d device-routed tensors=%zu rows=%lld landed=%lld land-dups=%lld land-gated=%lld floor=%.2f fetched=%lld fetch-hits=%lld land-short=%lld evict-steps=%lld victim-freq=%.2f\n",
-                device.physical, device.routes.size(), device.route_rows, device.landed, device.land_dups, device.land_gated,
+        MOE_CACHE_LOG("[moe-cache] CUDA%d device-routed tensors=%zu rows=%lld landed=%lld land-dups=%lld land-gated=%lld land-promoted=%lld floor=%.2f fetched=%lld fetch-hits=%lld land-short=%lld evict-steps=%lld victim-freq=%.2f\n",
+                device.physical, device.routes.size(), device.route_rows, device.landed, device.land_dups, device.land_gated, device.land_promoted,
                 device.floor_n ? (double) device.floor_sum / device.floor_n : 0.0, device.fetched, device.fetch_hits, device.land_short,
                 device.evict_steps, device.evictions ? (double) device.victim_freq_sum / device.evictions : 0.0);
     }
@@ -4413,6 +4414,8 @@ static int moe_cache_evict_lru_locked(
     moe_cache_slot_reset(pool, candidate, false);
     device.evictions++;
     device.victim_freq_sum += victim_freq;
+    // under the LFU contest an evicted expert keeps its count as demand; otherwise it restarts
+    // from zero, like any other miss, and its published value stays 0 until it misses again
     if (session.config.lfu && victim_freq > 0) {
         try {
             device.demand_count[victim] = {victim_freq, pool.expert_size};
@@ -4529,7 +4532,7 @@ static int moe_cache_lookup_or_queue_locked(
     if (demand->count < freq_cap) {
         demand->count++;
     }
-    moe_cache_value_set(device, key, demand->count);
+    const uint16_t count = demand->count;
     const int initial_admit_after =
         pool.covers_all_entries && !session.config.admit_after_explicit
             ? 1 : session.config.admit_after;
@@ -4537,24 +4540,25 @@ static int moe_cache_lookup_or_queue_locked(
     const int admit_after = pool.free_slots.empty() && !contest
         ? std::max(initial_admit_after, session.config.readmit_after)
         : initial_admit_after;
-    if (demand->count < admit_after) {
+    if (count < admit_after) {
         device.admission_skips++;
+        moe_cache_value_set(device, key, count);
         return -1;
     }
     // The slot carries the count from here; enqueue may rehash demand_count.
-    if (moe_cache_enqueue_locked(
+    const bool queued = moe_cache_enqueue_locked(
             session, device, pool, pool_index, host_base, expert,
-            expert_size, inserts_left, wake_worker, true, demand->count, contest)) {
-        moe_cache_value_set(device, key, 0);
-        if (session.config.lfu) {
-            device.demand_count.erase(key);
-        }
+            expert_size, inserts_left, wake_worker, true, count, contest);
+    moe_cache_value_set(device, key, queued ? 0 : count);
+    if (queued && session.config.lfu) {
+        device.demand_count.erase(key);
     }
     return -1;
 }
 
-// LFU aging: halve every count once per lfu_window x slots probes, so recent
-// demand outweighs history and a workload shift turns the resident set over.
+// Count aging (runs with or without the LFU contest, since the landing gate compares these
+// counts too): halve every count once per lfu_window x slots probes, so recent demand
+// outweighs history and a workload shift turns the resident set over.
 static void moe_cache_freq_age_locked(const moe_cache_session & session, moe_cache_device & device) {
     size_t slots = 0;
     for (const auto & pool : device.pools) {
@@ -4846,13 +4850,16 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
         land.n = n;
         land.count = 0;
         // a miss lands only when it is wanted more than the resident the next refill would evict
-        int floor = 0;
-        if (std::none_of(pool.free_slots.begin(), pool.free_slots.end(),
-                [&](int f) { return f < pool.first_shared; })) {
-            const int victim = moe_cache_lru_victim_locked(session, device, pool, pool.first_shared);
-            floor = victim < 0 ? INT32_MAX : pool.slots[victim].freq; // a landing is a hit already paid for: no disk-tier margin
+        // (a landing is a hit already paid for: no disk-tier margin)
+        land.floor = session.config.land_floor;
+        if (land.floor < 0) {
+            land.floor = 0;
+            if (std::none_of(pool.free_slots.begin(), pool.free_slots.end(),
+                    [&](int f) { return f < pool.first_shared; })) {
+                const int victim = moe_cache_lru_victim_locked(session, device, pool, pool.first_shared);
+                land.floor = victim < 0 ? INT32_MAX : std::min<int>(pool.slots[victim].freq, moe_cache_value_max);
+            }
         }
-        land.floor = session.config.land_floor < 0 ? floor : session.config.land_floor;
         if (land.floor != INT32_MAX) {
             device.floor_sum += land.floor;
             device.floor_n++;
@@ -4860,7 +4867,9 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
         device.fetched += land.fetched;
         device.fetch_hits += land.fetch_hits;
         device.land_gated += land.gated;
+        device.land_promoted += land.promoted;
         land.gated = 0;
+        land.promoted = 0;
         land.fetched = 0;
         land.fetch_hits = 0;
     }
@@ -4878,6 +4887,7 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
                 ggml_moe_tier_route_land(route.tier, found->second.land);
             }
             route.land_published = true;
+            moe_cache_route_link_peers_locked(device, route.layer);
         }
     }
 }
@@ -5113,26 +5123,22 @@ static bool moe_cache_route_register(
             entry.scales[1] = route->d_scales + ggml_nbytes(op->src[3]);
         }
         claimed = g_routes[device.physical].emplace(route->host_base, entry).second;
-        int layer;
-        if (claimed && moe_cache_layer_number(weights->name, layer)) {
-            const std::pair<const void *, int> key(&session, layer);
-            g_route_groups[device.physical][key].push_back(route->host_base);
-            g_route_group_of[device.physical][route->host_base] = key;
-        }
     }
     if (!claimed) {
         // freed outside g_route_mu: cudaFree may wait on a replay whose reduction needs the share's lock
         moe_cache_route_free(*route);
         return false;
     }
-    int layer;
-    if (route->tier && moe_cache_layer_number(weights->name, layer)) {
-        ggml_moe_tier_route_link(route->tier, layer);
+    if (moe_cache_layer_number(weights->name, route->layer) && route->tier) {
+        ggml_moe_tier_route_link(route->tier, route->layer);
     }
     if (!route->tier) {
         ggml_moe_cpu_share_note(weights, route->device_base, &session);
     }
+    const int layer = route->layer;
     device.routes.emplace(route->host_base, std::move(route));
+    std::lock_guard<std::mutex> lock(g_route_mu);
+    moe_cache_route_link_peers_locked(device, layer);
     return true;
 }
 
@@ -7237,12 +7243,12 @@ static void moe_cache_invalidate_session(
             moe_cache_route & route = *it->second;
             if (moe_cache_ranges_overlap(route.host_base,
                     (size_t)route.n_expert * route.expert_size, base, size)) {
-                {
-                    std::lock_guard<std::mutex> route_lock(g_route_mu);
-                    moe_cache_route_unregister_locked(device.physical, it->first);
-                }
+                const int layer = route.layer;
                 device.retired_routes.push_back(std::move(it->second));
+                std::lock_guard<std::mutex> route_lock(g_route_mu);
+                g_routes[device.physical].erase(it->first);
                 it = device.routes.erase(it);
+                moe_cache_route_link_peers_locked(device, layer);
             } else {
                 ++it;
             }
