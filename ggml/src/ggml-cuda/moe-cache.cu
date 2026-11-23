@@ -136,6 +136,12 @@ struct moe_cache_slot {
     int next = -1;
     int readers = 0;
     uint16_t freq = 0; // aged probe count while resident (LFU admission)
+    // EXP regret stats: the resident's swap (path, margin bin, when), and the expert this slot last evicted
+    int8_t swap_path = -1;
+    int8_t swap_bin = 0;
+    uint64_t swap_at = 0;
+    moe_cache_key evicted_key;
+    uint16_t evicted_freq = 0;
     // Freed from a routed table: the next fill waits for this event, recorded after the repoint.
     cudaEvent_t wait_event = nullptr;
     moe_cache_slot_state state = moe_cache_slot_state::free;
@@ -254,6 +260,33 @@ struct moe_cache_route_update {
     const void * value = nullptr;
 };
 
+// EXP regret stats (GGML_CUDA_MOE_REGRET=1): what each swap bought and cost over the next
+// evaluations. A swap puts a lander in a victim's slot; its margin is lander count - victim count.
+// Payoff = hits on the lander, regret = misses on the victim, within each horizon of evaluations.
+enum { moe_cache_swap_land, moe_cache_swap_fill, moe_cache_swap_none, moe_cache_swap_paths };
+static constexpr int moe_cache_regret_bins = 8; // margin <0, 0, 1, 2, 3, 4..7, >=8, no lander yet
+static constexpr int moe_cache_regret_pending = moe_cache_regret_bins - 1;
+static constexpr int moe_cache_regret_horizons = 4;
+static constexpr uint64_t moe_cache_regret_horizon[moe_cache_regret_horizons] = {4, 16, 64, 256};
+
+struct moe_cache_ghost {
+    uint64_t at = 0;
+    int8_t path = moe_cache_swap_none;
+    int8_t bin = moe_cache_regret_pending;
+};
+
+struct moe_cache_regret {
+    uint64_t clock = 0; // evaluations committed
+    std::unordered_map<moe_cache_key, moe_cache_ghost, moe_cache_key_hash> ghosts;
+    long long swaps[moe_cache_swap_paths][moe_cache_regret_bins] = {};
+    long long pay[moe_cache_swap_paths][moe_cache_regret_bins][moe_cache_regret_horizons] = {};
+    long long miss[moe_cache_swap_paths][moe_cache_regret_bins][moe_cache_regret_horizons] = {};
+};
+
+static int moe_cache_regret_bin(int margin) {
+    return margin < 0 ? 0 : margin <= 3 ? margin + 1 : margin < 8 ? 5 : 6;
+}
+
 struct moe_cache_demand {
     uint16_t count = 0;
     size_t expert_size = 0;
@@ -296,6 +329,7 @@ struct moe_cache_config {
     // Eviction victim: the least-hit of the first victim_sample evictable slots in LRU order
     // (ties go to the least recent); 1 is plain LRU, 0 scans the whole pool.
     int victim_sample = 16;
+    bool regret = false; // EXP swap payoff / regret stats
     // Evict only experts the RAM tier still holds, so a victim never comes back from disk.
     bool evict_ram = true;
     // Most fills the worker copies per stream synchronization.
@@ -359,6 +393,7 @@ struct moe_cache_device {
     std::unordered_map<const void *, moe_cache_seen_tensor> seen_tensors;
     // Aged probe counts of non-resident experts; residents keep theirs in the slot.
     std::unordered_map<moe_cache_key, moe_cache_demand, moe_cache_key_hash> demand_count;
+    std::unique_ptr<moe_cache_regret> regret; // EXP, allocated when GGML_CUDA_MOE_REGRET=1
     uint64_t freq_probes = 0;
     size_t visits_since_new_tensor = 0;
     bool budget_ready = false;
@@ -1077,6 +1112,9 @@ static moe_cache_config moe_cache_read_config() {
     if (moe_cache_env_i64("GGML_CUDA_MOE_VICTIM_SAMPLE", 0, INT32_MAX, value)) {
         config.victim_sample = (int)value;
     }
+    if (moe_cache_env_i64("GGML_CUDA_MOE_REGRET", 0, 1, value)) {
+        config.regret = value != 0;
+    }
     if (moe_cache_env_i64("GGML_CUDA_MOE_EVICT_RAM", 0, 1, value)) {
         config.evict_ram = value != 0;
     }
@@ -1661,6 +1699,7 @@ static void moe_cache_slot_reset(moe_cache_pool & pool, int index, bool add_to_f
     slot.generation++;
     slot.readers = 0;
     slot.freq = 0;
+    slot.swap_path = -1;
     slot.wait_event = nullptr;
     slot.state = moe_cache_slot_state::free;
     slot.prev = -1;
@@ -2970,6 +3009,30 @@ static void moe_cache_log_stats(moe_cache_device & device) {
                 device.land_want_n ? (double) device.land_want_sum / device.land_want_n : 0.0,
                 device.floor_n ? (double) device.floor_sum / device.floor_n : 0.0, device.fetched, device.fetch_hits, device.land_short,
                 device.evict_steps, device.evictions ? (double) device.victim_freq_sum / device.evictions : 0.0);
+    }
+    if (device.regret) {
+        // per margin bin: swaps, then lander hits / victim misses within 4/16/64/256 evaluations
+        static const char * const path_name[moe_cache_swap_paths] = {"land", "fill", "none"};
+        static const char * const bin_name[moe_cache_regret_bins] = {"<0", "0", "1", "2", "3", "4-7", "8+", "pend"};
+        const moe_cache_regret & regret = *device.regret;
+        for (int p = 0; p < moe_cache_swap_paths; p++) {
+            std::string line;
+            for (int b = 0; b < moe_cache_regret_bins; b++) {
+                const long long * pay = regret.pay[p][b];
+                const long long * miss = regret.miss[p][b];
+                if (!regret.swaps[p][b] && !miss[moe_cache_regret_horizons - 1]) {
+                    continue;
+                }
+                char buf[256];
+                snprintf(buf, sizeof(buf), " m%s n=%lld pay=%lld/%lld/%lld/%lld miss=%lld/%lld/%lld/%lld",
+                        bin_name[b], regret.swaps[p][b], pay[0], pay[1], pay[2], pay[3], miss[0], miss[1], miss[2], miss[3]);
+                line += buf;
+            }
+            if (!line.empty()) {
+                MOE_CACHE_LOG("[moe-cache] CUDA%d regret %s evals=%llu ghosts=%zu%s\n", device.physical, path_name[p],
+                        (unsigned long long) regret.clock, regret.ghosts.size(), line.c_str());
+            }
+        }
     }
     ggml_moe_tier_log_stats(device.tier, device.physical);
 }
@@ -4348,6 +4411,93 @@ static int moe_cache_overlap_rows(const moe_cache_node & node, int n_ids) {
     return std::min(rows, n_ids - 1);
 }
 
+// EXP regret stats hooks; all are no-ops unless GGML_CUDA_MOE_REGRET=1.
+static void moe_cache_regret_evicted(moe_cache_device & device, moe_cache_slot & slot,
+        const moe_cache_key & victim, uint16_t victim_freq) {
+    if (!device.regret) {
+        return;
+    }
+    slot.evicted_key = victim;
+    slot.evicted_freq = victim_freq;
+    try {
+        device.regret->ghosts[victim] = {device.regret->clock, moe_cache_swap_none, moe_cache_regret_pending};
+    } catch (...) {
+    }
+}
+
+// A lander takes a slot: a swap when the slot evicted someone for it.
+static void moe_cache_regret_swap(moe_cache_device & device, moe_cache_slot & slot, int path, int lander_freq) {
+    if (!device.regret || slot.evicted_key.expert < 0) {
+        return;
+    }
+    moe_cache_regret & regret = *device.regret;
+    const int bin = moe_cache_regret_bin(lander_freq - slot.evicted_freq);
+    slot.swap_path = (int8_t)path;
+    slot.swap_bin = (int8_t)bin;
+    slot.swap_at = regret.clock;
+    regret.swaps[path][bin]++;
+    auto ghost = regret.ghosts.find(slot.evicted_key);
+    if (ghost != regret.ghosts.end() && ghost->second.path == moe_cache_swap_none) {
+        ghost->second.path = (int8_t)path;
+        ghost->second.bin = (int8_t)bin;
+    }
+    slot.evicted_key = {};
+}
+
+// Counts an event dt evaluations after its swap into every horizon it falls inside; events of
+// the swap's own evaluation are skipped (a lander's own access drains after its commit).
+static bool moe_cache_regret_count(long long (&counts)[moe_cache_regret_horizons], uint64_t dt) {
+    if (dt == 0) {
+        return true;
+    }
+    for (int h = 0; h < moe_cache_regret_horizons; h++) {
+        if (dt <= moe_cache_regret_horizon[h]) {
+            counts[h]++;
+        }
+    }
+    return dt <= moe_cache_regret_horizon[moe_cache_regret_horizons - 1];
+}
+
+static void moe_cache_regret_hit(moe_cache_device & device, moe_cache_slot & slot) {
+    if (!device.regret || slot.swap_path < 0) {
+        return;
+    }
+    moe_cache_regret & regret = *device.regret;
+    if (!moe_cache_regret_count(regret.pay[slot.swap_path][slot.swap_bin], regret.clock - slot.swap_at)) {
+        slot.swap_path = -1;
+    }
+}
+
+static void moe_cache_regret_miss(moe_cache_device & device, const moe_cache_key & key) {
+    if (!device.regret) {
+        return;
+    }
+    moe_cache_regret & regret = *device.regret;
+    auto ghost = regret.ghosts.find(key);
+    if (ghost == regret.ghosts.end()) {
+        return;
+    }
+    const moe_cache_ghost & g = ghost->second;
+    if (!moe_cache_regret_count(regret.miss[g.path][g.bin], regret.clock - g.at)) {
+        regret.ghosts.erase(ghost);
+    }
+}
+
+// Once per evaluation: advance the clock, drop ghosts past the longest horizon now and then.
+static void moe_cache_regret_tick(moe_cache_device & device) {
+    if (!device.regret) {
+        return;
+    }
+    moe_cache_regret & regret = *device.regret;
+    regret.clock++;
+    const uint64_t horizon = moe_cache_regret_horizon[moe_cache_regret_horizons - 1];
+    if (regret.clock % horizon == 0) {
+        for (auto it = regret.ghosts.begin(); it != regret.ghosts.end();) {
+            it = regret.clock - it->second.at > horizon ? regret.ghosts.erase(it) : std::next(it);
+        }
+    }
+}
+
 // The slot the next eviction takes, or -1: the least-hit of the first victim_sample evictable
 // slots in LRU order. Slots that cannot go for now rotate to the tail.
 static int moe_cache_lru_victim_locked(
@@ -4419,6 +4569,7 @@ static int moe_cache_evict_lru_locked(
         wait_event = device.route_event;
     }
     moe_cache_slot_reset(pool, candidate, false);
+    moe_cache_regret_evicted(device, pool.slots[candidate], victim, victim_freq);
     device.evictions++;
     device.victim_freq_sum += victim_freq;
     // under the LFU contest an evicted expert keeps its count as demand; otherwise it restarts
@@ -4474,6 +4625,7 @@ static bool moe_cache_enqueue_locked(
     slot.readers = 0;
     slot.freq = freq;
     slot.state = moe_cache_slot_state::copying;
+    moe_cache_regret_swap(device, slot, moe_cache_swap_fill, freq);
     try {
         const auto inserted = pool.map.emplace(key, slot_index);
         if (!inserted.second) {
@@ -4527,8 +4679,13 @@ static int moe_cache_lookup_or_queue_locked(
         if (slot.freq < freq_cap) {
             slot.freq++;
         }
-        return slot.state == moe_cache_slot_state::valid ? found->second : -1;
+        if (slot.state != moe_cache_slot_state::valid) {
+            return -1;
+        }
+        moe_cache_regret_hit(device, slot);
+        return found->second;
     }
+    moe_cache_regret_miss(device, key);
 
     moe_cache_demand * demand = nullptr;
     try {
@@ -4748,6 +4905,13 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
     if (device.routes.empty() || moe_cache_route_capturing(device)) {
         return;
     }
+    if (session.config.regret && !device.regret) {
+        try {
+            device.regret = std::make_unique<moe_cache_regret>();
+        } catch (...) {
+        }
+    }
+    moe_cache_regret_tick(device);
     int land_max = session.config.land;
     int land_min = land_max; // an explicit size is fixed
     if (land_max < 0) {
@@ -4808,6 +4972,7 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
             if (!bound) {
                 // a fill already holds the expert
                 slot.state = moe_cache_slot_state::free;
+                slot.evicted_key = {};
                 pool.free_slots.push_back(index);
                 device.land_dups++;
                 continue;
@@ -4820,6 +4985,7 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
                 device.demand_count.erase(demand);
             }
             moe_cache_value_set(device, key, 0);
+            moe_cache_regret_swap(device, slot, moe_cache_swap_land, freq);
             slot.key = key;
             slot.generation++;
             slot.freq = freq;
@@ -4848,6 +5014,7 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
                 n++;
             } else {
                 pool.slots[pool.land_slots[i]].state = moe_cache_slot_state::free;
+                pool.slots[pool.land_slots[i]].evicted_key = {};
                 pool.free_slots.push_back(pool.land_slots[i]);
             }
         }
