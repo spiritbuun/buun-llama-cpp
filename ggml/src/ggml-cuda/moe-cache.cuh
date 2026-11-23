@@ -37,7 +37,7 @@ struct ggml_moe_tier_route;
 // so the staged copy is the cache fill. Mapped host memory: kernels take slots in stream order
 // and record what landed, the host commits and refills the list between evaluations.
 static constexpr int moe_cache_land_max = 256;
-static constexpr int moe_cache_land_default = 64;
+static constexpr int moe_cache_land_default = 8;
 struct ggml_moe_cache_land {
     int32_t count;                              // slots taken since the host last reset it
     int32_t n;                                  // slots offered
@@ -60,6 +60,10 @@ struct ggml_moe_cache_route_table {
     const char * host_hi = nullptr;
     ggml_moe_cache_land * land = nullptr; // device view, null until the route's pool offers slots
     const uint8_t * value = nullptr;      // device view: per expert, the miss count it has built while not resident
+    // the other expert matrices of the same layer (up/gate/down): an expert lands whole when any of its
+    // matrices is wanted more than the resident that matrix's slot would evict
+    const uint8_t * peer_value[2] = {nullptr, nullptr};
+    const ggml_moe_cache_land * peer_land[2] = {nullptr, nullptr};
 };
 
 // False when the host expert tensor at host_base is not device-routed.

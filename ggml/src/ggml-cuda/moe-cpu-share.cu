@@ -87,6 +87,9 @@ struct share_mailbox {
     int32_t entry_expert[share_max_entries]; // index into expert
     int32_t entry_tok[share_max_entries];
     const void * w[3][share_max_experts];    // [up, gate, down]: each host expert's weights, as the routes resolved them
+    // EXP stats, GPU-set per device (posted writes of the device's running totals): misses, and those the landing gate promoted
+    volatile uint32_t stat_miss[GGML_CUDA_MAX_DEVICES];
+    volatile uint32_t stat_promoted[GGML_CUDA_MAX_DEVICES];
 };
 
 struct share_copy {
@@ -106,6 +109,8 @@ struct share_state {
     uint64_t t_ring;            // timer when the copies were set up
     unsigned int n_copy_blocks; // stage copy blocks finished
     uint32_t n_rings;           // layers with misses
+    uint32_t n_miss;            // EXP stats: running totals mirrored to the mailbox
+    uint32_t n_promoted;
 };
 
 static __device__ __forceinline__ uint64_t share_ticks() {
@@ -162,13 +167,15 @@ struct share_doorbell_args {
     int min_score;         // EXL3 hosts only experts with all three matrices in RAM
     int id_lo;             // expert window: the tables hold experts [id_lo, id_lo + n_local), 0 = all
     int n_local;
-    // landing gate (up's route): a miss wanted more than the resident its slot would evict goes to the bus and lands
-    const uint8_t * value;
-    const ggml_moe_cache_land * land;
+    // landing gate per matrix: an expert with a matrix wanted more than the resident its slot would evict
+    // goes to the bus, whose copy lands that matrix
+    const uint8_t * value[3];
+    const ggml_moe_cache_land * land[3];
     float glu_limit;
     share_mailbox * mb;
     float * mb_x;
     share_state * st;
+    int dev;               // the launching device, for its stats in the mailbox
 };
 
 static __device__ __forceinline__ bool share_is_host(const void * const * table, const char * base, size_t span, int expert) {
@@ -196,13 +203,17 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
         if (a.n_local != 0 && (expert < 0 || expert >= a.n_local)) {
             expert = -1; // another device's
         }
+        // per missing matrix, its value + 1 in 9 bits (0 = resident); the loads are bus reads, issued in parallel
+        int packed = 0;
         for (int i = 0; i < 3 && expert >= 0; ++i) {
-            score += share_is_host(a.table[i], a.base[i], a.span[i], expert);
+            if (share_is_host(a.table[i], a.base[i], a.span[i], expert)) {
+                score++;
+                packed |= (a.value[i] ? a.value[i][expert] + 1 : 1) << (9*i);
+            }
         }
         s_expert[r] = expert;
         s_score[r] = score;
-        // the misses' values load in parallel: each is a read across the bus
-        s_value[r] = score && a.value ? a.value[expert] : 0;
+        s_value[r] = packed;
     }
     if (!__syncthreads_or(score)) {
         // all hits, the common case once the cache is warm
@@ -224,7 +235,10 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
         share_mailbox * mb = a.mb;
         share_state * st = a.st;
         const int host_num = mb->host_num[a.up_type]; // a bus read, issued before the dedup to overlap it
-        const int floor_value = a.land && a.value && a.land->n > 0 ? a.land->floor : INT_MAX;
+        int floor_value[3];
+        for (int i = 0; i < 3; ++i) {
+            floor_value[i] = a.land[i] && a.value[i] && a.land[i]->n > 0 ? a.land[i]->floor : INT_MAX;
+        }
         int miss_expert[share_max_entries];
         int miss_score[share_max_entries];
         int n_miss = 0;
@@ -239,12 +253,19 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
             if (!seen) {
                 miss_expert[n_miss] = s_expert[i];
                 miss_score[n_miss] = s_score[i];
-                if (floor_value != INT_MAX && s_value[i] + 1 > floor_value) {
-                    miss_score[n_miss] = 0; // earned a slot: the bus copy lands it
+                for (int m = 0; m < 3; ++m) {
+                    const int v1 = (s_value[i] >> (9*m)) & 0x1ff;
+                    if (v1 && floor_value[m] != INT_MAX && v1 > floor_value[m]) {
+                        miss_score[n_miss] = 0; // a matrix earned a slot: the bus copy lands it
+                    }
                 }
+                st->n_promoted += miss_score[n_miss] == 0;
                 n_miss++;
             }
         }
+        st->n_miss += n_miss;
+        mb->stat_miss[a.dev] = st->n_miss;
+        mb->stat_promoted[a.dev] = st->n_promoted;
         // The host takes the experts with the most bytes on the bus first.
         int n_host = min((n_miss*host_num + 128) >> 8, share_max_experts);
         // A side that gets no misses is never measured again, so now and then it gets one.
@@ -817,16 +838,22 @@ static void share_leader(share_host & h) {
         }
         h.stat_experts += h.n_expert;
         if (++h.stat_jobs == 16384) {
+            uint32_t promoted = 0; // running totals since start, all devices
+            uint32_t missed = 0;
+            for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+                promoted += h.mb->stat_promoted[i];
+                missed += h.mb->stat_miss[i];
+            }
             double busy[4];
             for (int p = 0; p < 4; ++p) {
                 busy[p] = (double) h.busy[p].exchange(0)/h.stat_jobs*1e-3;
             }
-            GGML_LOG_INFO("%s: moe cpu share: %d jobs, %.1f us/job (phases %.0f %.0f %.0f %.0f us, busy %.0f %.0f %.0f %.0f thread-us), %.2f experts/job, %.2f asleep/job, host %.3f ns/B, bus %.3f ns/B, host_num %d/256\n",
+            GGML_LOG_INFO("%s: moe cpu share: %d jobs, %.1f us/job (phases %.0f %.0f %.0f %.0f us, busy %.0f %.0f %.0f %.0f thread-us), %.2f experts/job, %.2f asleep/job, host %.3f ns/B, bus %.3f ns/B, host_num %d/256, promoted %u/%u misses\n",
                 __func__, h.stat_jobs, h.stat_ns/h.stat_jobs*1e-3,
                 h.stat_phase[0]/h.stat_jobs*1e-3, h.stat_phase[1]/h.stat_jobs*1e-3, h.stat_phase[2]/h.stat_jobs*1e-3, h.stat_phase[3]/h.stat_jobs*1e-3,
                 busy[0], busy[1], busy[2], busy[3],
                 (double) h.stat_experts/h.stat_jobs, (double) h.stat_asleep/h.stat_jobs,
-                h.host_cost[h.cur.up.type], h.bus_cost, (int) h.mb->host_num[h.cur.up.type]);
+                h.host_cost[h.cur.up.type], h.bus_cost, (int) h.mb->host_num[h.cur.up.type], promoted, missed);
             h.stat_asleep = 0;
             for (double & v : h.stat_phase) {
                 v = 0.0;
@@ -1251,14 +1278,17 @@ ggml_moe_cpu_share_args ggml_moe_cpu_share_begin(
     a.min_score = 1;
     a.id_lo = 0;
     a.n_local = 0;
-    a.value = nullptr;
-    a.land = nullptr;
+    for (int i = 0; i < 3; ++i) {
+        a.value[i] = nullptr;
+        a.land[i] = nullptr;
+    }
     // Pass the activation with the GPU job, so captured graphs replay their own
     // limit rather than observing mutable launch-time state from another layer.
     a.glu_limit = fusion->glu_limit;
     a.mb = h.d_mb;
     a.mb_x = h.d_x;
     a.st = d.st;
+    a.dev = device;
     share_doorbell<<<1, 256, 0, stream>>>(a);
     CUDA_CHECK(cudaGetLastError());
     if (d.stage) {
@@ -1457,12 +1487,15 @@ const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor * dst, const gg
     a.min_score = 3;
     a.id_lo = id_lo;
     a.n_local = n_local;
-    a.value = routes[0].value;
-    a.land = routes[0].land;
+    for (int i = 0; i < 3; ++i) {
+        a.value[i] = routes[i].value;
+        a.land[i] = routes[i].land;
+    }
     a.glu_limit = h.armed_limit;
     a.mb = h.d_mb;
     a.mb_x = h.d_x;
     a.st = d.st;
+    a.dev = device;
     share_doorbell<<<1, 256, 0, stream>>>(a);
     CUDA_CHECK(cudaGetLastError());
 

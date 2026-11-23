@@ -291,6 +291,9 @@ struct moe_cache_config {
     int land = -1;
     // Landing floor: negative = the next refill victim's demand (a miss must be wanted more to land), else fixed.
     int land_floor = -1;
+    // Eviction victim: the least-hit of the first victim_sample evictable slots in LRU order
+    // (ties go to the least recent); 1 is plain LRU, 0 scans the whole pool.
+    int victim_sample = 16;
     // Evict only experts the RAM tier still holds, so a victim never comes back from disk.
     bool evict_ram = true;
     // Most fills the worker copies per stream synchronization.
@@ -443,6 +446,7 @@ struct moe_cache_device {
     long long land_gated = 0;   // staged misses the floor kept out of a landing slot
     long long floor_sum = 0;    // landing floors set, for their mean
     long long floor_n = 0;
+    long long victim_freq_sum = 0; // victims' counts at eviction, for their mean
     long long evict_steps = 0;
     long long insert_skips = 0;
     long long admission_skips = 0;
@@ -1064,6 +1068,9 @@ static moe_cache_config moe_cache_read_config() {
     }
     if (moe_cache_env_i64("GGML_CUDA_MOE_LAND_FLOOR", -1, INT32_MAX, value)) {
         config.land_floor = (int)value;
+    }
+    if (moe_cache_env_i64("GGML_CUDA_MOE_VICTIM_SAMPLE", 0, INT32_MAX, value)) {
+        config.victim_sample = (int)value;
     }
     if (moe_cache_env_i64("GGML_CUDA_MOE_EVICT_RAM", 0, 1, value)) {
         config.evict_ram = value != 0;
@@ -1938,6 +1945,22 @@ static std::mutex g_route_mu;
 // one table per device: under tensor split every device routes the same host
 // experts through its own table, which another device cannot read
 static std::unordered_map<const void *, ggml_moe_cache_route_table> g_routes[GGML_CUDA_MAX_DEVICES];
+// the expert matrices of one (session, layer), for the landing decision they share
+static std::map<std::pair<const void *, int>, std::vector<const void *>> g_route_groups[GGML_CUDA_MAX_DEVICES];
+static std::unordered_map<const void *, std::pair<const void *, int>> g_route_group_of[GGML_CUDA_MAX_DEVICES];
+
+static void moe_cache_route_unregister_locked(int physical, const void * host_base) {
+    g_routes[physical].erase(host_base);
+    auto group = g_route_group_of[physical].find(host_base);
+    if (group != g_route_group_of[physical].end()) {
+        auto & members = g_route_groups[physical][group->second];
+        members.erase(std::remove(members.begin(), members.end(), host_base), members.end());
+        if (members.empty()) {
+            g_route_groups[physical].erase(group->second);
+        }
+        g_route_group_of[physical].erase(group);
+    }
+}
 
 bool ggml_moe_cache_route_find(const void * host_base, ggml_moe_cache_route_table & route) {
     const int device = ggml_cuda_get_device();
@@ -1947,6 +1970,18 @@ bool ggml_moe_cache_route_find(const void * host_base, ggml_moe_cache_route_tabl
         return false;
     }
     route = found->second;
+    auto group = g_route_group_of[device].find(host_base);
+    if (group != g_route_group_of[device].end()) {
+        int n_peer = 0;
+        for (const void * peer : g_route_groups[device][group->second]) {
+            auto entry = g_routes[device].find(peer);
+            if (peer != host_base && entry != g_routes[device].end() && n_peer < 2) {
+                route.peer_value[n_peer] = entry->second.value;
+                route.peer_land[n_peer] = entry->second.land;
+                n_peer++;
+            }
+        }
+    }
     return true;
 }
 
@@ -2079,7 +2114,7 @@ static void moe_cache_route_destroy(moe_cache_device & device) {
     {
         std::lock_guard<std::mutex> lock(g_route_mu);
         for (auto & entry : device.routes) {
-            g_routes[device.physical].erase(entry.first);
+            moe_cache_route_unregister_locked(device.physical, entry.first);
         }
     }
     for (auto & entry : device.routes) {
@@ -2923,10 +2958,10 @@ static void moe_cache_log_stats(moe_cache_device & device) {
         MOE_CACHE_LOG("[moe-cache] CUDA%d stream-stage-experts=%lld\n", device.physical, device.stream_stage_experts);
     }
     if (device.route_rows) {
-        MOE_CACHE_LOG("[moe-cache] CUDA%d device-routed tensors=%zu rows=%lld landed=%lld land-dups=%lld land-gated=%lld floor=%.2f fetched=%lld fetch-hits=%lld land-short=%lld evict-steps=%lld\n",
+        MOE_CACHE_LOG("[moe-cache] CUDA%d device-routed tensors=%zu rows=%lld landed=%lld land-dups=%lld land-gated=%lld floor=%.2f fetched=%lld fetch-hits=%lld land-short=%lld evict-steps=%lld victim-freq=%.2f\n",
                 device.physical, device.routes.size(), device.route_rows, device.landed, device.land_dups, device.land_gated,
                 device.floor_n ? (double) device.floor_sum / device.floor_n : 0.0, device.fetched, device.fetch_hits, device.land_short,
-                device.evict_steps);
+                device.evict_steps, device.evictions ? (double) device.victim_freq_sum / device.evictions : 0.0);
     }
     ggml_moe_tier_log_stats(device.tier, device.physical);
 }
@@ -4305,7 +4340,8 @@ static int moe_cache_overlap_rows(const moe_cache_node & node, int n_ids) {
     return std::min(rows, n_ids - 1);
 }
 
-// The slot the next eviction takes, or -1. Slots that cannot go for now rotate to the tail.
+// The slot the next eviction takes, or -1: the least-hit of the first victim_sample evictable
+// slots in LRU order. Slots that cannot go for now rotate to the tail.
 static int moe_cache_lru_victim_locked(
         const moe_cache_session & session, moe_cache_device & device, moe_cache_pool & pool, int index_end) {
     // A routed victim's table entry must leave the slot before it is refilled,
@@ -4319,9 +4355,12 @@ static int moe_cache_lru_victim_locked(
         const moe_cache_route * route = moe_cache_route_get(device, key.tensor);
         return route && route->tier && !ggml_moe_tier_in_ram(route->tier, key.expert);
     };
+    const int sample = session.config.victim_sample > 0 ? session.config.victim_sample : INT_MAX;
+    int best = -1;
+    int seen = 0;
     int candidate = pool.lru_head;
     int last = pool.lru_tail;
-    while (candidate >= 0) {
+    while (candidate >= 0 && seen < sample) {
         const int next = candidate == last ? -1 : pool.slots[candidate].next;
         if (candidate >= index_end || disk_only(pool.slots[candidate].key)) {
             // cannot go for now: out of the way of later walks
@@ -4330,11 +4369,17 @@ static int moe_cache_lru_victim_locked(
             device.evict_steps++;
         } else if (pool.slots[candidate].readers == 0 &&
                 !(route_blocked && moe_cache_route_get(device, pool.slots[candidate].key.tensor))) {
-            break;
+            if (best < 0 || pool.slots[candidate].freq < pool.slots[best].freq) {
+                best = candidate;
+                if (pool.slots[best].freq == 0) {
+                    break; // nothing is less hit
+                }
+            }
+            seen++;
         }
         candidate = next;
     }
-    return candidate;
+    return best;
 }
 
 // Evicts the least recently used slot no kernel holds and queues its table repoint.
@@ -4367,6 +4412,7 @@ static int moe_cache_evict_lru_locked(
     }
     moe_cache_slot_reset(pool, candidate, false);
     device.evictions++;
+    device.victim_freq_sum += victim_freq;
     if (session.config.lfu && victim_freq > 0) {
         try {
             device.demand_count[victim] = {victim_freq, pool.expert_size};
@@ -5067,6 +5113,12 @@ static bool moe_cache_route_register(
             entry.scales[1] = route->d_scales + ggml_nbytes(op->src[3]);
         }
         claimed = g_routes[device.physical].emplace(route->host_base, entry).second;
+        int layer;
+        if (claimed && moe_cache_layer_number(weights->name, layer)) {
+            const std::pair<const void *, int> key(&session, layer);
+            g_route_groups[device.physical][key].push_back(route->host_base);
+            g_route_group_of[device.physical][route->host_base] = key;
+        }
     }
     if (!claimed) {
         // freed outside g_route_mu: cudaFree may wait on a replay whose reduction needs the share's lock
@@ -7187,7 +7239,7 @@ static void moe_cache_invalidate_session(
                     (size_t)route.n_expert * route.expert_size, base, size)) {
                 {
                     std::lock_guard<std::mutex> route_lock(g_route_mu);
-                    g_routes[device.physical].erase(it->first);
+                    moe_cache_route_unregister_locked(device.physical, it->first);
                 }
                 device.retired_routes.push_back(std::move(it->second));
                 it = device.routes.erase(it);
