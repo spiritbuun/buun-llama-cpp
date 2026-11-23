@@ -1987,18 +1987,21 @@ static void moe_cache_route_link_peers_locked(moe_cache_device & device, int lay
         if (a.second->layer != layer || entry == published.end()) {
             continue;
         }
+        // only the plain up/gate/down triple: with grouped banks, equal local ids may be different experts
         ggml_moe_cache_land_peers peers;
         int n = 0;
         for (auto & b : device.routes) {
             auto peer = published.find(b.first);
             if (b.first != a.first && b.second->layer == layer && b.second->n_expert == a.second->n_expert &&
-                    peer != published.end() && n < 2) {
-                peers.value[n] = peer->second.value;
-                peers.land[n] = peer->second.land;
+                    peer != published.end()) {
+                if (n < 2) {
+                    peers.value[n] = peer->second.value;
+                    peers.land[n] = peer->second.land;
+                }
                 n++;
             }
         }
-        entry->second.peers = peers;
+        entry->second.peers = n == 2 ? peers : ggml_moe_cache_land_peers{};
     }
 }
 
@@ -4511,8 +4514,10 @@ static int moe_cache_lookup_or_queue_locked(
     auto found = pool.map.find(key);
     device.freq_probes++;
     // A small cap bounds how long stale history can outscore new demand. The landing
-    // floor compares these counts even when LRU fill turns the LFU contest off.
-    const uint16_t freq_cap = (uint16_t)session.config.lfu_cap;
+    // floor compares these counts even when LRU fill turns the LFU contest off, so they
+    // are capped then too, but never below what LRU admission waits for.
+    const int admit_cap = session.config.lfu ? 0 : std::max(session.config.admit_after, session.config.readmit_after);
+    const uint16_t freq_cap = (uint16_t)std::min(std::max(session.config.lfu_cap, admit_cap), 65535);
     if (found != pool.map.end()) {
         moe_cache_slot & slot = pool.slots[found->second];
         if (slot.freq < freq_cap) {
@@ -4857,7 +4862,9 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
             if (std::none_of(pool.free_slots.begin(), pool.free_slots.end(),
                     [&](int f) { return f < pool.first_shared; })) {
                 const int victim = moe_cache_lru_victim_locked(session, device, pool, pool.first_shared);
-                land.floor = victim < 0 ? INT32_MAX : std::min<int>(pool.slots[victim].freq, moe_cache_value_max);
+                // nothing evictable: the next refill costs no resident; a resident above the published
+                // range keeps out every value (value + 1 <= moe_cache_value_max + 1)
+                land.floor = victim < 0 ? 0 : std::min<int>(pool.slots[victim].freq, moe_cache_value_max + 1);
             }
         }
         if (land.floor != INT32_MAX) {
