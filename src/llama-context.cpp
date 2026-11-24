@@ -4573,6 +4573,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
+    // EXP: LLAMA_REUSE_TRACE=1 logs graph slots lost to other graphs
+    static const bool reuse_trace = getenv("LLAMA_REUSE_TRACE") && atoi(getenv("LLAMA_REUSE_TRACE")) > 0;
+    if (reuse_trace && !slot_alloc) {
+        LLAMA_LOG_WARN("reuse-trace slot %d not allocated n_tokens=%u n_outputs=%d\n", slot, ubatch.n_tokens, (int) n_outputs);
+    }
+
     if (!graph_reuse_disable && slot_alloc && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 

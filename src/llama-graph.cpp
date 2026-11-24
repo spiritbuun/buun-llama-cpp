@@ -21,6 +21,7 @@
 #include "llama-memory-recurrent.h"
 
 #include <cassert>
+#include <typeinfo>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1198,6 +1199,15 @@ static void dsv4_set_comp_inputs(
     }
 }
 
+// EXP: LLAMA_REUSE_TRACE=1 logs why a graph could not be reused
+static bool reuse_trace() {
+    static const bool on = []() {
+        const char * env = getenv("LLAMA_REUSE_TRACE");
+        return env && atoi(env) > 0;
+    }();
+    return on;
+}
+
 static bool dsv4_can_reuse_tensor_1d(ggml_tensor * t, int64_t ne0) {
     return (t == nullptr && ne0 == 0) || (t != nullptr && t->ne[0] == ne0);
 }
@@ -1350,9 +1360,38 @@ bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
         res &= dsv4_can_reuse_raw_kq_mask(inp_raw->self_kq_mask, raw_ctx, params.ubatch, n_stream);
     }
 
-    res &= dsv4_can_reuse_comp_input(inp_csa, plan_csa, params.ubatch.n_tokens, n_stream);
-    res &= dsv4_can_reuse_comp_input(inp_hca, plan_hca, params.ubatch.n_tokens, n_stream);
-    res &= dsv4_can_reuse_comp_input(inp_lid, plan_lid, params.ubatch.n_tokens, n_stream);
+    const bool raw_ok = res;
+    const bool csa_ok = dsv4_can_reuse_comp_input(inp_csa, plan_csa, params.ubatch.n_tokens, n_stream);
+    const bool hca_ok = dsv4_can_reuse_comp_input(inp_hca, plan_hca, params.ubatch.n_tokens, n_stream);
+    const bool lid_ok = dsv4_can_reuse_comp_input(inp_lid, plan_lid, params.ubatch.n_tokens, n_stream);
+    res = raw_ok && csa_ok && hca_ok && lid_ok;
+
+    if (!res && reuse_trace()) {
+        const auto sz = [](const llm_graph_input_dsv4::comp_input & inp, const llama_kv_cache_dsv4_context::comp_plan & plan) {
+            const auto ne = [](ggml_tensor * t) { return t ? (long long) t->ne[0] : 0LL; };
+            char buf[512];
+            snprintf(buf, sizeof(buf), "pos %lld/%zu pers %lld/%zu rest %lld/%zu snap %lld/%zu read %lld/%zu write %lld/%zu wpos %lld/%zu kv %lld/%lld",
+                    ne(inp.state_pos), plan.state_pos.size(),
+                    ne(inp.state_persist_src_idxs), plan.state_persist_src_idxs.size(),
+                    ne(inp.state_restore_src_idxs), plan.state_restore_src_idxs.size(),
+                    ne(inp.state_snapshot_src_idxs), plan.state_snapshot_src_idxs.size(),
+                    ne(inp.state_read_idxs), plan.state_read_idxs.size(),
+                    ne(inp.state_write_idxs), plan.state_write_idxs.size(),
+                    ne(inp.state_write_pos), plan.state_write_pos.size(),
+                    ne(inp.kq_mask), (long long) plan.n_kv);
+            return std::string(buf);
+        };
+        LLAMA_LOG_WARN("reuse-trace dsv4 n_tokens=%u pos0=%d raw=%d csa=%d hca=%d lid=%d\n", params.ubatch.n_tokens,
+                params.ubatch.pos ? params.ubatch.pos[0] : -1, raw_ok, csa_ok, hca_ok, lid_ok);
+        if (!raw_ok) {
+            LLAMA_LOG_WARN("reuse-trace   raw idxs %lld/%u mask %lld/%u\n",
+                    inp_raw->self_k_idxs ? (long long) inp_raw->self_k_idxs->ne[0] : -1LL, raw_ctx->get_n_write(),
+                    inp_raw->self_kq_mask ? (long long) inp_raw->self_kq_mask->ne[0] : -1LL, (unsigned) raw_ctx->get_n_kv());
+        }
+        if (!csa_ok) { LLAMA_LOG_WARN("reuse-trace   csa %s\n", sz(inp_csa, plan_csa).c_str()); }
+        if (!hca_ok) { LLAMA_LOG_WARN("reuse-trace   hca %s\n", sz(inp_hca, plan_hca).c_str()); }
+        if (!lid_ok) { LLAMA_LOG_WARN("reuse-trace   lid %s\n", sz(inp_lid, plan_lid).c_str()); }
+    }
 
     return res;
 }
@@ -1776,6 +1815,12 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
 
 bool llm_graph_result::can_reuse(const llm_graph_params & params) {
     if (!this->params.allow_reuse(params)) {
+        if (reuse_trace()) {
+            LLAMA_LOG_WARN("reuse-trace params n_tokens %u/%u n_seq_tokens %u/%u n_outputs %d/%d\n",
+                    this->params.ubatch.n_tokens, params.ubatch.n_tokens,
+                    this->params.ubatch.n_seq_tokens, params.ubatch.n_seq_tokens,
+                    (int) this->params.n_outputs, (int) params.n_outputs);
+        }
         if (debug > 1) {
             LLAMA_LOG_DEBUG("%s: cannot reuse graph due to incompatible graph parameters\n", __func__);
         }
@@ -1787,6 +1832,9 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
     // K/V views and set_rows dst with no shape change any input can see (e.g. a mid-decode
     // promote or a free-VRAM-clamp degrade wave). One fence here covers every input class.
     if (params.mctx != nullptr && vbr_epoch != params.mctx->get_vbr_epoch()) {
+        if (reuse_trace()) {
+            LLAMA_LOG_WARN("reuse-trace vbr epoch\n");
+        }
         if (debug > 1) {
             LLAMA_LOG_DEBUG("%s: cannot reuse graph due to a VBR tier flip\n", __func__);
         }
@@ -1802,6 +1850,10 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
 
     for (auto & input : inputs) {
         const bool cur = input->can_reuse(params);
+
+        if (!cur && reuse_trace()) {
+            LLAMA_LOG_WARN("reuse-trace input %s n_tokens=%u\n", typeid(*input).name(), params.ubatch.n_tokens);
+        }
 
         if (debug > 1) {
             LLAMA_LOG_DEBUG("%s: can_reuse = %d\n", "placeholder", cur);
