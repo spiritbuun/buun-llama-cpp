@@ -3260,7 +3260,7 @@ struct server_slot {
                     verify_rollback_hist.c_str());
         }
 
-        common_speculative_print_stats(spec.get());
+        common_speculative_print_stats(get_spec());
     }
 
     json to_json(bool only_metrics = false) const {
