@@ -5995,6 +5995,7 @@ common_speculative_output_limits common_speculative_get_output_limits(
 static bool common_speculative_copyspec_is_shared(const common_params_speculative & params) {
     return params.has_type(COMMON_SPECULATIVE_TYPE_COPYSPEC) &&
         (params.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
+         params.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) ||
          params.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP) ||
          params.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE));
 }
