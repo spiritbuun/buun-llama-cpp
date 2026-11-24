@@ -1180,6 +1180,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // draft-dspark: the draft carries a Markov head and uses an anchor-first block layout
     const bool is_dspark;
     const bool is_dflash2;
+    // measured-cost depth controller (DFlash2 and DSpark); other drafters keep the cap rule
+    const bool cost_adaptive;
     const float sample_temp;
 
     // GPU draft sampling: top-K ids + log-probs computed in-graph (t_logits_argmax tail),
@@ -1243,6 +1245,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         int32_t cycle_tokens = 0;
         int32_t cycle_drafted = -1;
         int32_t cycle_accepted = 0;
+        int32_t cycle_depth = 0; // depth requested this cycle, before confidence truncation
     };
     std::vector<adaptive_seq_state> adpt;
     // Timing only: request acceptance and decisions remain in adpt and reset.
@@ -1280,6 +1283,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         , params(params.draft)
         , is_dspark(type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
         , is_dflash2(llama_model_dflash2_has_selector(llama_get_model(params.draft.ctx_dft)))
+        , cost_adaptive(is_dflash2 || is_dspark)
         , sample_temp(params.sample_temp)
     {
         auto * ctx_tgt = this->params.ctx_tgt;
@@ -1801,7 +1805,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             st = {};
         }
         auto * timing = n_seq == 1 ? &dflash2_timings[seq_id] : nullptr;
-        const int maximum = std::min(params.n_max, block_size - 1);
+        // params.n_max is already clamped to the drafter's ceiling (a full block for anchor-first DSpark)
+        const int maximum = is_dflash2 ? std::min(params.n_max, block_size - 1) : params.n_max;
         const int before = st.dflash2.depth(maximum, params.n_min, timing);
         const bool was_searching = st.dflash2.searching();
         if (st.cycle_start_us > 0 && st.cycle_tokens > 0) {
@@ -1815,6 +1820,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         const int depth = std::min(selected, n_max);
         st.cycle_start_us = ggml_time_us();
+        st.cycle_depth = depth;
         st.cycle_drafted = -1;
         st.cycle_accepted = 0;
         st.cycle_tokens = 0;
@@ -2188,7 +2194,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             int32_t n_draft = n_max_eff;
             if (adaptive) {
-                if (is_dflash2) {
+                if (cost_adaptive) {
                     n_draft = dflash2_adaptive_depth(seq_id, n_max_eff, dp.pos0);
                 } else if (adpt[seq_id].cap > 0) {
                     n_draft = std::min(adpt[seq_id].cap, n_max_eff);
@@ -2439,6 +2445,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
 
             adpt[seq_id].n_draft_last = (int32_t) result.size();
+            if (adaptive && is_dspark && result.empty()) {
+                // fully truncated: no accept callback, but the cycle still cost a draft
+                // at this depth and emits the target token
+                auto & st = adpt[seq_id];
+                st.cycle_drafted = st.cycle_depth;
+                st.cycle_accepted = 0;
+                st.cycle_tokens = 1;
+            }
 
             // pre-gate accounting (attempted drafts only — skipped/declined seqs never
             // reach this loop): first empty is free, then backoff 1,2,4,8
@@ -2462,7 +2476,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         auto & st = adpt[seq_id];
-        if (is_dflash2 && is_other) {
+        if (cost_adaptive && is_other) {
             st.cycle_tokens = 0;
         }
         const int32_t n_last = st.n_draft_last;
@@ -2472,12 +2486,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         const int32_t n_accepted_own = std::min<int32_t>(n_accepted, n_last);
 
-        if (is_dflash2) {
+        if (cost_adaptive) {
             // Credit CopySpec's extension as target progress, but don't treat it
             // as DFlash2 acceptance. Other implementations don't measure our cap.
+            // A DSpark confidence-truncated draft still ran at the requested depth.
             if (!is_other) {
                 st.cycle_tokens = (int32_t) n_accepted + 1;
-                st.cycle_drafted = n_last;
+                st.cycle_drafted = is_dspark ? st.cycle_depth : n_last;
                 st.cycle_accepted = n_accepted_own;
             }
             return;

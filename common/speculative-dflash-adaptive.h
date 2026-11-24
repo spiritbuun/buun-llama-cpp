@@ -240,6 +240,9 @@ private:
             add(ceiling);
             add(7);
             add(2);
+            // short-block drafters (DSpark) have no native landmark between 2 and
+            // their ceiling; measure the midpoint too
+            if (ceiling < 7) { add((ceiling + 2) / 2); }
             // Preserve the existing persistent choices: target-only was a
             // calibration arm, not an off-ramp. Zero is only for an explicit
             // zero ceiling or incompatible minimum/maximum constraints.
