@@ -275,50 +275,53 @@ int64_t int8_prefetch_tiles() {
 }
 
 // The cb 2 codebook is affine in the byte sum of state * 0x83dcd12d, so with
-// int8 activations one vpdpbusd accumulates sixteen weights. One Hadamard
-// output block (eight tiles) keeps its sums in registers while its eight
-// k-major tile streams are read in step; raw receives nx*128 integer sums
-// for k tiles [kt0, kt1).
+// int8 activations one vpdpbusd accumulates sixteen weights. Each group of tg
+// tiles of one Hadamard output block keeps its sums in registers while its
+// k-major tile streams are read in step, so every weight is decoded once for
+// all nx activation rows; raw receives nx*128 integer sums for k tiles [kt0, kt1).
 template<int bits, int nx>
-void int8_block(const uint8_t * weights, const int32_t * splat, int64_t k,
+void int8_block(const uint8_t * weights, const int32_t * const * xs, int64_t k,
                 int64_t block, int64_t kt0, int64_t kt1, int32_t * raw) {
     alignas(64) static constexpr byte_indices<bits> index;
     constexpr int bytes = 32*bits;
+    constexpr int tg = nx <= 2 ? 8 : 4; // tiles per group: the accumulators stay in registers
     constexpr __mmask64 lo_mask = bytes >= 64 ? ~0ull : (1ull << (bytes%64)) - 1;
     constexpr __mmask64 hi_mask = bytes >= 128 ? ~0ull : bytes > 64 ? (1ull << (bytes%64)) - 1 : 0;
     const __m512i mult = _mm512_set1_epi32(int(0x83dcd12du));
     const __m512i low16 = _mm512_set1_epi32(65535);
-    __m512i acc[8][nx];
-    for (int t = 0; t < 8; ++t) for (int j = 0; j < nx; ++j) acc[t][j] = _mm512_setzero_si512();
     const uint8_t * base = weights + block*8*(k/16)*bytes;
     const int64_t pf = int8_prefetch_tiles();
-    for (int64_t kt = kt0; kt < kt1; ++kt) {
-        const int32_t * x = splat + kt*16;
-        for (int t = 0; t < 8; ++t) {
-            const uint8_t * p = base + (t*(k/16)+kt)*bytes;
-            // every line of the tile pf tiles ahead: one per tile leaves lines of odd-sized tiles cold
-            for (int o = 0; o < bytes + 63; o += 64)
-                _mm_prefetch(reinterpret_cast<const char *>(p + pf*bytes + o), _MM_HINT_T0);
-            const __m512i lo = _mm512_maskz_loadu_epi8(lo_mask, p);
-            const __m512i hi = hi_mask ? _mm512_maskz_loadu_epi8(hi_mask, p + 64) : _mm512_setzero_si512();
-            for (int r = 0; r < 16; ++r) {
-                const __m512i at = _mm512_load_si512(index.at[r]);
-                const __m512i bytes3 = hi_mask ? _mm512_permutex2var_epi8(lo, at, hi) : _mm512_permutexvar_epi8(at, lo);
-                const __m512i state = _mm512_and_si512(_mm512_srlv_epi32(bytes3, _mm512_load_si512(index.shift[r])), low16);
-                const __m512i prod = _mm512_mullo_epi32(state, mult);
-                for (int j = 0; j < nx; ++j)
-                    acc[t][j] = _mm512_dpbusd_epi32(acc[t][j], prod, _mm512_set1_epi32(x[j*k + r]));
+    for (int t0 = 0; t0 < 8; t0 += tg) {
+        __m512i acc[tg][nx];
+        for (int t = 0; t < tg; ++t) for (int j = 0; j < nx; ++j) acc[t][j] = _mm512_setzero_si512();
+        for (int64_t kt = kt0; kt < kt1; ++kt) {
+            for (int t = 0; t < tg; ++t) {
+                const uint8_t * p = base + ((t0+t)*(k/16)+kt)*bytes;
+                // every line of the tile pf tiles ahead: one per tile leaves lines of odd-sized tiles cold
+                for (int o = 0; o < bytes + 63; o += 64)
+                    _mm_prefetch(reinterpret_cast<const char *>(p + pf*bytes + o), _MM_HINT_T0);
+                const __m512i lo = _mm512_maskz_loadu_epi8(lo_mask, p);
+                const __m512i hi = hi_mask ? _mm512_maskz_loadu_epi8(hi_mask, p + 64) : _mm512_setzero_si512();
+                for (int r = 0; r < 16; ++r) {
+                    const __m512i at = _mm512_load_si512(index.at[r]);
+                    const __m512i bytes3 = hi_mask ? _mm512_permutex2var_epi8(lo, at, hi) : _mm512_permutexvar_epi8(at, lo);
+                    const __m512i state = _mm512_and_si512(_mm512_srlv_epi32(bytes3, _mm512_load_si512(index.shift[r])), low16);
+                    const __m512i prod = _mm512_mullo_epi32(state, mult);
+                    for (int j = 0; j < nx; ++j)
+                        acc[t][j] = _mm512_dpbusd_epi32(acc[t][j], prod, _mm512_set1_epi32(xs[j][kt*16 + r]));
+                }
             }
         }
+        for (int t = 0; t < tg; ++t) for (int j = 0; j < nx; ++j)
+            _mm512_storeu_si512(raw + j*had_size + (t0+t)*16, acc[t][j]);
     }
-    for (int t = 0; t < 8; ++t) for (int j = 0; j < nx; ++j)
-        _mm512_storeu_si512(raw + j*had_size + t*16, acc[t][j]);
 }
 
-using int8_fn = void (*)(const uint8_t *, const int32_t *, int64_t, int64_t, int64_t, int64_t, int32_t *);
-constexpr int8_fn int8_kernels[4][2] = {
-    {int8_block<1, 1>, int8_block<1, 2>}, {int8_block<2, 1>, int8_block<2, 2>},
-    {int8_block<3, 1>, int8_block<3, 2>}, {int8_block<4, 1>, int8_block<4, 2>}};
+using int8_fn = void (*)(const uint8_t *, const int32_t * const *, int64_t, int64_t, int64_t, int64_t, int32_t *);
+template<int bits> constexpr int8_fn int8_row_kernels[4] = {
+    int8_block<bits, 1>, int8_block<bits, 2>, int8_block<bits, 3>, int8_block<bits, 4>};
+constexpr const int8_fn * int8_kernels[4] = {
+    int8_row_kernels<1>, int8_row_kernels<2>, int8_row_kernels<3>, int8_row_kernels<4>};
 
 // int8 values replicated into the four bytes vpdpbusd pairs with a product
 int32_t int8_store(__m512i v, int32_t * splat) {
@@ -387,7 +390,13 @@ int ggml_cpu_exl3_int8_prepare(const float * x, const ggml_fp16_t * suh, int64_t
 
 void ggml_cpu_exl3_int8_dot(enum ggml_type type, const void * w, int64_t k, int rows, const int32_t * splat,
                             int64_t block, int64_t kt0, int64_t kt1, int32_t * raw) {
-    int8_kernels[ggml_exl3_bits(type)-1][rows-1](static_cast<const uint8_t *>(w), splat, k, block, kt0, kt1, raw);
+    const int32_t * xs[2] = {splat, splat + k};
+    int8_kernels[ggml_exl3_bits(type)-1][rows-1](static_cast<const uint8_t *>(w), xs, k, block, kt0, kt1, raw);
+}
+
+void ggml_cpu_exl3_int8_dot_rows(enum ggml_type type, const void * w, int64_t k, int nx, const int32_t * const * xs,
+                                 int64_t block, int64_t kt0, int64_t kt1, int32_t * raw) {
+    int8_kernels[ggml_exl3_bits(type)-1][nx-1](static_cast<const uint8_t *>(w), xs, k, block, kt0, kt1, raw);
 }
 
 void ggml_cpu_exl3_int8_finish(const int32_t * raw, int rows, const float * q, const int32_t * sum,
@@ -406,6 +415,7 @@ void ggml_cpu_exl3_int8_finish(const int32_t * raw, int rows, const float * q, c
 #else
 int ggml_cpu_exl3_int8_prepare(const float *, const ggml_fp16_t *, int64_t, float *, int32_t *, float *, int32_t *) { GGML_ABORT("unsupported"); }
 void ggml_cpu_exl3_int8_dot(enum ggml_type, const void *, int64_t, int, const int32_t *, int64_t, int64_t, int64_t, int32_t *) { GGML_ABORT("unsupported"); }
+void ggml_cpu_exl3_int8_dot_rows(enum ggml_type, const void *, int64_t, int, const int32_t * const *, int64_t, int64_t, int64_t, int32_t *) { GGML_ABORT("unsupported"); }
 void ggml_cpu_exl3_int8_finish(const int32_t *, int, const float *, const int32_t *, const ggml_fp16_t *, float *) { GGML_ABORT("unsupported"); }
 #endif
 

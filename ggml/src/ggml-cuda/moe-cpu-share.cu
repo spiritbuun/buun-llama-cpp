@@ -418,6 +418,7 @@ struct share_host {
     double bus_cost = 0.0;
     int stat_jobs = 0;
     int64_t stat_experts = 0;
+    int64_t stat_entries = 0;
     double stat_ns = 0.0;
     int64_t stat_asleep = 0;
     double stat_phase[4] = {};
@@ -583,8 +584,9 @@ static void share_chunk(share_host & h, int phase, int c) {
 
 static constexpr int share_exl3_block = 128; // output columns per EXL3 chunk (one Hadamard block)
 
-// EXL3 job, per entry (routed pair): 0 prepares the activation for up and gate, 1 runs one output
-// block of up or gate, 2 applies the GLU and prepares it for down, 3 runs one output block of down.
+// EXL3 job: 0 prepares each entry's (routed pair's) activation for up and gate, 1 runs one output
+// block of up or gate for every entry of one host expert, 2 applies each entry's GLU and prepares
+// it for down, 3 runs one output block of down for every entry of one host expert.
 static void share_chunk_exl3(share_host & h, int phase, int c) {
     const share_layer & l = h.cur;
     const ggml_moe_cache_exl3_int8_api & api = ggml_moe_cache_exl3_int8;
@@ -593,28 +595,44 @@ static void share_chunk_exl3(share_host & h, int phase, int c) {
     const int nb_ff = (int) (n_ff / share_exl3_block);
     const int nb_embd = (int) (n_embd / share_exl3_block);
     static thread_local std::vector<float> work;
-    int32_t raw[2 * share_exl3_block];
+    const auto splat = [&](int j, int m) { return h.splat.data() + ((size_t) j*3 + m)*h.splat_row; };
     const auto prepare = [&](int j, int m, const float * x, const share_tensor & t) {
         work.resize(t.ne0);
         share_host::exl3_act & a = h.act[j][m];
         const int e = h.expert[h.entry_expert[j]];
-        a.rows = api.prepare(x, t.suh + (size_t) e*t.ne0, t.ne0, work.data(),
-            h.splat.data() + ((size_t) j*3 + m)*h.splat_row, a.q, a.sum);
+        a.rows = api.prepare(x, t.suh + (size_t) e*t.ne0, t.ne0, work.data(), splat(j, m), a.q, a.sum);
     };
-    const auto block = [&](int j, int m, int b, const share_tensor & t, float * out) {
-        const share_host::exl3_act & a = h.act[j][m];
-        const int ei = h.entry_expert[j];
-        api.dot(t.type, h.w[m][ei], t.ne0, a.rows, h.splat.data() + ((size_t) j*3 + m)*h.splat_row,
-            b, 0, t.ne0/16, raw);
-        api.finish(raw, a.rows, a.q, a.sum, t.svh + (size_t) h.expert[ei]*t.ne1 + b*share_exl3_block,
-            out + b*share_exl3_block);
+    // block b of matrix m for every entry of host expert ei: entries share one weight decode, up
+    // to four activation rows (an entry is one or two) per kernel call
+    const auto block = [&](int ei, int m, int b, const share_tensor & t, float * out, int64_t out_row) {
+        const std::vector<int> & entries = h.expert_entries[ei];
+        const int e = h.expert[ei];
+        int32_t raw[4 * share_exl3_block];
+        const int32_t * xs[4];
+        int group[4];
+        for (size_t i = 0; i < entries.size(); ) {
+            int nx = 0, ng = 0;
+            for (; i < entries.size() && nx + h.act[entries[i]][m].rows <= 4; ++i) {
+                const int j = entries[i];
+                for (int r = 0; r < h.act[j][m].rows; ++r) {
+                    xs[nx++] = splat(j, m) + r*t.ne0;
+                }
+                group[ng++] = j;
+            }
+            api.dot_rows(t.type, h.w[m][ei], t.ne0, nx, xs, b, 0, t.ne0/16, raw);
+            for (int g = 0, at = 0; g < ng; at += h.act[group[g]][m].rows, ++g) {
+                const share_host::exl3_act & a = h.act[group[g]][m];
+                api.finish(raw + at*share_exl3_block, a.rows, a.q, a.sum, t.svh + (size_t) e*t.ne1 + b*share_exl3_block,
+                    out + (size_t) group[g]*out_row + b*share_exl3_block);
+            }
+        }
     };
     if (phase == 0) {
         const int j = c/2, m = c%2;
         prepare(j, m, h.x + (size_t) h.entry_tok[j]*n_embd, m ? l.gate : l.up);
     } else if (phase == 1) {
-        const int j = c/(2*nb_ff), m = (c/nb_ff)%2;
-        block(j, m, c%nb_ff, m ? l.gate : l.up, h.gu.data() + (size_t) j*2*n_ff + (m ? n_ff : 0));
+        const int ei = c/(2*nb_ff), m = (c/nb_ff)%2;
+        block(ei, m, c%nb_ff, m ? l.gate : l.up, h.gu.data() + (m ? n_ff : 0), 2*n_ff);
     } else if (phase == 2) {
         float * gu = h.gu.data() + (size_t) c*2*n_ff;
         // SWIGLU_CLAMP clamps the gate BEFORE SiLU, not its result.
@@ -625,7 +643,7 @@ static void share_chunk_exl3(share_host & h, int phase, int c) {
         }
         prepare(c, 2, gu, l.down);
     } else {
-        block(c/nb_embd, 2, c%nb_embd, l.down, h.y + (size_t) (c/nb_embd)*n_embd);
+        block(c/nb_embd, 2, c%nb_embd, l.down, h.y, n_embd);
     }
 }
 
@@ -776,9 +794,9 @@ static void share_leader(share_host & h) {
             h.splat_row = 2*(size_t) std::max(n_embd, n_ff);
             h.splat.resize((size_t) h.n_entry*3*h.splat_row);
             h.n_chunk[0] = 2*h.n_entry;
-            h.n_chunk[1] = h.n_entry*2*(int) (n_ff/share_exl3_block);
+            h.n_chunk[1] = h.n_expert*2*(int) (n_ff/share_exl3_block);
             h.n_chunk[2] = h.n_entry;
-            h.n_chunk[3] = h.n_entry*(int) (n_embd/share_exl3_block);
+            h.n_chunk[3] = h.n_expert*(int) (n_embd/share_exl3_block);
         } else {
             h.t_up = ggml_moe_cache_cpu_traits(h.cur.up.type);
             h.t_down = ggml_moe_cache_cpu_traits(h.cur.down.type);
@@ -834,16 +852,18 @@ static void share_leader(share_host & h) {
             h.stat_phase[p] += (double) (t - (p ? h.t_phase[p - 1].load(std::memory_order_relaxed) : t0.time_since_epoch().count()));
         }
         h.stat_experts += h.n_expert;
+        h.stat_entries += h.n_entry;
         if (++h.stat_jobs == 16384) {
             double busy[4];
             for (int p = 0; p < 4; ++p) {
                 busy[p] = (double) h.busy[p].exchange(0)/h.stat_jobs*1e-3;
             }
-            GGML_LOG_INFO("%s: moe cpu share: %d jobs, %.1f us/job (phases %.0f %.0f %.0f %.0f us, busy %.0f %.0f %.0f %.0f thread-us), %.2f experts/job, %.2f asleep/job, host %.3f ns/B, bus %.3f ns/B, host_num %d/256\n",
+            GGML_LOG_INFO("%s: moe cpu share: %d jobs, %.1f us/job (phases %.0f %.0f %.0f %.0f us, busy %.0f %.0f %.0f %.0f thread-us), %.2f experts/job, %.2f entries/job, %d threads, %.2f asleep/job, host %.3f ns/B, bus %.3f ns/B, host_num %d/256\n",
                 __func__, h.stat_jobs, h.stat_ns/h.stat_jobs*1e-3,
                 h.stat_phase[0]/h.stat_jobs*1e-3, h.stat_phase[1]/h.stat_jobs*1e-3, h.stat_phase[2]/h.stat_jobs*1e-3, h.stat_phase[3]/h.stat_jobs*1e-3,
                 busy[0], busy[1], busy[2], busy[3],
-                (double) h.stat_experts/h.stat_jobs, (double) h.stat_asleep/h.stat_jobs,
+                (double) h.stat_experts/h.stat_jobs, (double) h.stat_entries/h.stat_jobs, h.n_threads,
+                (double) h.stat_asleep/h.stat_jobs,
                 h.host_cost[h.cur.up.type], h.bus_cost, (int) h.mb->host_num[h.cur.up.type]);
             h.stat_asleep = 0;
             for (double & v : h.stat_phase) {
@@ -851,6 +871,7 @@ static void share_leader(share_host & h) {
             }
             h.stat_jobs = 0;
             h.stat_experts = 0;
+            h.stat_entries = 0;
             h.stat_ns = 0.0;
         }
     }

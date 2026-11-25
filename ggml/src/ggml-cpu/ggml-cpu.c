@@ -6199,6 +6199,7 @@ void ggml_cpu_init(void) {
         ggml_moe_cache_exl3_int8.supports = ggml_cpu_exl3_int8_supports;
         ggml_moe_cache_exl3_int8.prepare = ggml_cpu_exl3_int8_prepare;
         ggml_moe_cache_exl3_int8.dot = ggml_cpu_exl3_int8_dot;
+        ggml_moe_cache_exl3_int8.dot_rows = ggml_cpu_exl3_int8_dot_rows;
         ggml_moe_cache_exl3_int8.finish = ggml_cpu_exl3_int8_finish;
         is_first_call = false;
     }

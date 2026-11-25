@@ -25,6 +25,9 @@ GGML_BACKEND_API int ggml_cpu_exl3_int8_prepare(const float * x, const ggml_fp16
         float * work, int32_t * splat, float * q, int32_t * sum);
 GGML_BACKEND_API void ggml_cpu_exl3_int8_dot(enum ggml_type type, const void * w, int64_t k, int rows,
         const int32_t * splat, int64_t block, int64_t kt0, int64_t kt1, int32_t * raw);
+// dot over nx (1..4) separately prepared activation rows, each weight decoded once for all of them
+GGML_BACKEND_API void ggml_cpu_exl3_int8_dot_rows(enum ggml_type type, const void * w, int64_t k, int nx,
+        const int32_t * const * xs, int64_t block, int64_t kt0, int64_t kt1, int32_t * raw);
 GGML_BACKEND_API void ggml_cpu_exl3_int8_finish(const int32_t * raw, int rows, const float * q,
         const int32_t * sum, const ggml_fp16_t * svh, float * out);
 
