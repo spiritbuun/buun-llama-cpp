@@ -50,6 +50,7 @@ const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor *, const ggml_m
 
 #if defined(__linux__)
 #include <sched.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -59,6 +60,17 @@ const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor *, const ggml_m
 #else
 #define SHARE_PAUSE() std::this_thread::yield()
 #endif
+
+// EXP stats: this thread's cpu time (0 where unsupported)
+static int64_t share_thread_cpu_ns() {
+#if defined(__linux__)
+    timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (int64_t) ts.tv_sec*1000000000 + ts.tv_nsec;
+#else
+    return 0;
+#endif
+}
 
 static constexpr int share_max_entries = 64;   // routed (token, expert) pairs per layer
 static constexpr int share_max_tokens  = 8;
@@ -447,6 +459,7 @@ struct share_host {
     std::atomic<int64_t> t_phase[4] = {}; // EXP stats: when each phase's last chunk finished
     std::atomic<int64_t> busy[4] = {};    // EXP stats: thread-ns spent in each phase's chunks
     std::atomic<int64_t> dot_ns[2] = {};      // EXP stats, EXL3 [up/gate, down]: ns inside the kernel
+    std::atomic<int64_t> dot_cpu_ns[2] = {};  //   thread cpu ns inside the kernel (wall minus this = descheduled)
     std::atomic<int64_t> dot_weights[2] = {}; //   weights decoded
     std::atomic<int64_t> dot_rows[2] = {};    //   weights times activation rows
     std::atomic<int> n_started{0};
@@ -628,9 +641,11 @@ static void share_chunk_exl3(share_host & h, int phase, int c) {
                 group[ng++] = j;
             }
             const auto td = std::chrono::steady_clock::now();
+            const int64_t tc = share_thread_cpu_ns();
             api.dot_rows(t.type, h.w[m][ei], t.ne0, nx, xs, b, 0, t.ne0/16, raw);
             // EXP stats: kernel time against weights decoded and activation rows they met
             const int sm = m == 2;
+            h.dot_cpu_ns[sm].fetch_add(share_thread_cpu_ns() - tc, std::memory_order_relaxed);
             h.dot_ns[sm].fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - td).count(), std::memory_order_relaxed);
             h.dot_weights[sm].fetch_add(t.ne0*share_exl3_block, std::memory_order_relaxed);
             h.dot_rows[sm].fetch_add(nx*t.ne0*share_exl3_block, std::memory_order_relaxed);
@@ -854,9 +869,10 @@ static void share_report(share_host & h, int gen) {
     }
     for (int m = 0; m < 2; ++m) {
         const double ns = (double) h.dot_ns[m].exchange(0), wt = (double) h.dot_weights[m].exchange(0), rw = (double) h.dot_rows[m].exchange(0);
+        const double cpu = (double) h.dot_cpu_ns[m].exchange(0);
         if (wt > 0) {
-            GGML_LOG_INFO("%s: moe cpu share: live gen %d: %s kernel %.3f ns/weight, %.2f rows/call, %.3f ns/weight-row\n",
-                __func__, gen, m ? "down" : "up/gate", ns/wt, rw/wt, ns/rw);
+            GGML_LOG_INFO("%s: moe cpu share: live gen %d: %s kernel %.3f ns/weight (cpu %.3f), %.2f rows/call, %.3f ns/weight-row\n",
+                __func__, gen, m ? "down" : "up/gate", ns/wt, cpu/wt, rw/wt, ns/rw);
         }
     }
     GGML_LOG_INFO("%s: moe cpu share: live gen %d: %d jobs, %.1f us/job (phases %.0f %.0f %.0f %.0f us, busy %.0f %.0f %.0f %.0f thread-us), %.2f experts/job, %.2f entries/job, %d threads, %.2f asleep/job, host %.3f ns/B, bus %.3f ns/B, host_num %d/256\n",
