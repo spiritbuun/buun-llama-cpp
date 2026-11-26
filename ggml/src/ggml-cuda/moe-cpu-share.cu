@@ -418,6 +418,7 @@ struct share_host {
     // leader-only: measured ns per byte of the staging copy and of a host job by up type, 0 = unknown
     double bus_cost = 0.0;
     int stat_jobs = 0;
+    int stat_gen = 0;
     int64_t stat_experts = 0;
     int64_t stat_entries = 0;
     double stat_ns = 0.0;
@@ -661,6 +662,7 @@ struct share_live_state {
     std::atomic<int> off{0};
     std::atomic<int> flow{-1};   // -1: GGML_CUDA_MOE_SHARE_FLOW
     std::atomic<int> threads{0}; // 0: all
+    std::atomic<int> gen{0};     // bumped on every change
 };
 static share_live_state g_live;
 
@@ -832,6 +834,32 @@ static void share_balance(share_host & h, double ns) {
 static void share_pin(share_host & h);
 static int share_spin_us();
 
+// EXP stats: logs and resets the share's counters; gen tags the live setting they ran under.
+static void share_report(share_host & h, int gen) {
+    if (!h.stat_jobs) {
+        return;
+    }
+    double busy[4];
+    for (int p = 0; p < 4; ++p) {
+        busy[p] = (double) h.busy[p].exchange(0)/h.stat_jobs*1e-3;
+    }
+    GGML_LOG_INFO("%s: moe cpu share: live gen %d: %d jobs, %.1f us/job (phases %.0f %.0f %.0f %.0f us, busy %.0f %.0f %.0f %.0f thread-us), %.2f experts/job, %.2f entries/job, %d threads, %.2f asleep/job, host %.3f ns/B, bus %.3f ns/B, host_num %d/256\n",
+        __func__, gen, h.stat_jobs, h.stat_ns/h.stat_jobs*1e-3,
+        h.stat_phase[0]/h.stat_jobs*1e-3, h.stat_phase[1]/h.stat_jobs*1e-3, h.stat_phase[2]/h.stat_jobs*1e-3, h.stat_phase[3]/h.stat_jobs*1e-3,
+        busy[0], busy[1], busy[2], busy[3],
+        (double) h.stat_experts/h.stat_jobs, (double) h.stat_entries/h.stat_jobs, h.n_threads,
+        (double) h.stat_asleep/h.stat_jobs,
+        h.host_cost[h.cur.up.type], h.bus_cost, (int) h.mb->host_num[h.cur.up.type]);
+    h.stat_asleep = 0;
+    for (double & v : h.stat_phase) {
+        v = 0.0;
+    }
+    h.stat_jobs = 0;
+    h.stat_experts = 0;
+    h.stat_entries = 0;
+    h.stat_ns = 0.0;
+}
+
 static void share_leader(share_host & h) {
     share_pin(h);
     uint32_t seen = 0;
@@ -935,26 +963,13 @@ static void share_leader(share_host & h) {
         }
         h.stat_experts += h.n_expert;
         h.stat_entries += h.n_entry;
-        if (++h.stat_jobs == 16384) {
-            double busy[4];
-            for (int p = 0; p < 4; ++p) {
-                busy[p] = (double) h.busy[p].exchange(0)/h.stat_jobs*1e-3;
-            }
-            GGML_LOG_INFO("%s: moe cpu share: %d jobs, %.1f us/job (phases %.0f %.0f %.0f %.0f us, busy %.0f %.0f %.0f %.0f thread-us), %.2f experts/job, %.2f entries/job, %d threads, %.2f asleep/job, host %.3f ns/B, bus %.3f ns/B, host_num %d/256\n",
-                __func__, h.stat_jobs, h.stat_ns/h.stat_jobs*1e-3,
-                h.stat_phase[0]/h.stat_jobs*1e-3, h.stat_phase[1]/h.stat_jobs*1e-3, h.stat_phase[2]/h.stat_jobs*1e-3, h.stat_phase[3]/h.stat_jobs*1e-3,
-                busy[0], busy[1], busy[2], busy[3],
-                (double) h.stat_experts/h.stat_jobs, (double) h.stat_entries/h.stat_jobs, h.n_threads,
-                (double) h.stat_asleep/h.stat_jobs,
-                h.host_cost[h.cur.up.type], h.bus_cost, (int) h.mb->host_num[h.cur.up.type]);
-            h.stat_asleep = 0;
-            for (double & v : h.stat_phase) {
-                v = 0.0;
-            }
-            h.stat_jobs = 0;
-            h.stat_experts = 0;
-            h.stat_entries = 0;
-            h.stat_ns = 0.0;
+        const int gen = g_live.gen.load(std::memory_order_relaxed);
+        if (gen != h.stat_gen) {
+            // the knobs changed: the jobs since the last report ran under the previous setting
+            share_report(h, h.stat_gen);
+            h.stat_gen = gen;
+        } else if (++h.stat_jobs == 16384) {
+            share_report(h, gen);
         }
     }
 }
@@ -1191,7 +1206,8 @@ static void share_live_thread(std::string path) {
             continue;
         }
         memcpy(last, now, sizeof(now));
-        GGML_LOG_INFO("%s: moe cpu share: live off=%d flow=%d threads=%d\n", __func__, now[0], now[1], now[2]);
+        const int gen = ++g_live.gen;
+        GGML_LOG_INFO("%s: moe cpu share: live gen %d: off=%d flow=%d threads=%d\n", __func__, gen, now[0], now[1], now[2]);
     }
 }
 
