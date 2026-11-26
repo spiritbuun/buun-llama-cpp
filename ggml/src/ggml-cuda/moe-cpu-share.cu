@@ -43,6 +43,7 @@ const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor *, const ggml_m
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -445,6 +446,7 @@ struct share_host {
     std::atomic<int64_t> t_phase[4] = {}; // EXP stats: when each phase's last chunk finished
     std::atomic<int64_t> busy[4] = {};    // EXP stats: thread-ns spent in each phase's chunks
     std::atomic<int> n_started{0};
+    bool job_flow = true; // the running job's schedule, published with job
     // EXL3 flow: per host expert, the chunks of phases 0..2 done (phase 0 counts its entries' chunks)
     std::atomic<int> flow_done[3][share_max_experts];
     int device = 0;
@@ -651,10 +653,22 @@ static void share_chunk_exl3(share_host & h, int phase, int c) {
 
 static constexpr int share_phases = 4;
 
+// EXP: GGML_CUDA_MOE_SHARE_LIVE=<file> re-reads the share's knobs from the file while the server
+// runs, so one warm server can alternate configurations between requests: "off=1" sends every miss
+// over the bus, "flow=0|1" picks the EXL3 schedule, "threads=N" caps each device's working threads
+// (its leader included; the rest sleep). Missing keys keep the environment's setting.
+struct share_live_state {
+    std::atomic<int> off{0};
+    std::atomic<int> flow{-1};   // -1: GGML_CUDA_MOE_SHARE_FLOW
+    std::atomic<int> threads{0}; // 0: all
+};
+static share_live_state g_live;
+
 // EXP: GGML_CUDA_MOE_SHARE_FLOW=0 runs the EXL3 phases with a barrier between each
 static bool share_flow() {
     static const bool on = !getenv("GGML_CUDA_MOE_SHARE_FLOW") || atoi(getenv("GGML_CUDA_MOE_SHARE_FLOW")) != 0;
-    return on;
+    const int live = g_live.flow.load(std::memory_order_relaxed);
+    return live >= 0 ? live != 0 : on;
 }
 
 // Host expert of EXL3 chunk c of phase, and how many of its phase - 1 chunks the chunk reads.
@@ -710,7 +724,7 @@ static bool share_work_flow(share_host & h, uint32_t gen) {
 
 // Runs chunks of job gen until none are left; returns false once gen is stale.
 static bool share_work(share_host & h, uint32_t gen) {
-    if (h.cur.exl3 && share_flow()) {
+    if (h.cur.exl3 && h.job_flow) {
         return share_work_flow(h, gen);
     }
     const uint64_t tag = (uint64_t) gen << 32;
@@ -887,6 +901,7 @@ static void share_leader(share_host & h) {
             h.done[phase].store(tag, std::memory_order_relaxed);
             h.next[phase].store(tag, std::memory_order_release);
         }
+        h.job_flow = share_flow();
         h.job.store(seen);
         if (share_pool()) {
             g_pool->epoch.fetch_add(1);
@@ -909,7 +924,7 @@ static void share_leader(share_host & h) {
         std::atomic_thread_fence(std::memory_order_release);
         h.mb->done = seen;
         const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
-        if (!share_pinned()) {
+        if (!share_pinned() && !g_live.off.load(std::memory_order_relaxed)) {
             share_balance(h, ns);
         }
         // EXP stats: what the host share costs and how the balance settles
@@ -1096,10 +1111,17 @@ static int share_spin_us() {
 }
 
 // Spins briefly after a job (layers come in bursts), then sleeps until the leader wakes it.
-static void share_worker(share_host & h) {
+// idx counts the device's threads, its leader 0.
+static void share_worker(share_host & h, int idx) {
     share_pin(h);
     uint32_t seen = 0;
     for (;;) {
+        const int cap = g_live.threads.load(std::memory_order_relaxed);
+        if (cap > 0 && idx >= cap) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            seen = h.job.load();
+            continue;
+        }
         const auto t0 = std::chrono::steady_clock::now();
         for (uint32_t spins = 0; h.job.load() == seen; ++spins) {
             if ((spins & 255) == 0 && std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(share_spin_us())) {
@@ -1113,6 +1135,63 @@ static void share_worker(share_host & h) {
         }
         seen = h.job.load();
         share_work(h, seen);
+    }
+}
+
+// host_num that gives the host no misses at all: a negative count also skips the balance probe.
+static constexpr int16_t share_host_num_off = -256;
+
+static void share_host_num_restore(share_host & h) {
+    for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+        h.mb->host_num[t] = h.host_cost[t] > 0.0 && h.bus_cost > 0.0 && !share_pinned()
+            ? (int16_t) lround(256.0*h.bus_cost/(h.bus_cost + h.host_cost[t]))
+            : (int16_t) lroundf((1.0f - share_gpu_fraction())*256.0f);
+    }
+}
+
+// EXP: polls GGML_CUDA_MOE_SHARE_LIVE every 200 ms and applies changes to every device's share.
+static void share_live_thread(std::string path) {
+    int last[3] = {0, -1, 0};
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        FILE * f = fopen(path.c_str(), "r");
+        if (!f) {
+            continue;
+        }
+        int now[3] = {0, -1, 0}; // off, flow, threads
+        char key[32];
+        int value;
+        while (fscanf(f, " %31[^=]=%d", key, &value) == 2) {
+            const int k = !strcmp(key, "off") ? 0 : !strcmp(key, "flow") ? 1 : !strcmp(key, "threads") ? 2 : -1;
+            if (k >= 0) {
+                now[k] = value;
+            }
+        }
+        fclose(f);
+        const bool changed = memcmp(now, last, sizeof(now)) != 0;
+        g_live.flow.store(now[1]);
+        g_live.threads.store(now[2]);
+        // while off, re-applied each poll: a job in flight at the switch may still rebalance
+        if (now[0] || now[0] != last[0]) {
+            g_live.off.store(now[0]);
+            for (auto & slot : g_share) {
+                share_host * h = slot.load(std::memory_order_acquire);
+                if (h && h->mb) {
+                    if (now[0]) {
+                        for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+                            h->mb->host_num[t] = share_host_num_off;
+                        }
+                    } else {
+                        share_host_num_restore(*h);
+                    }
+                }
+            }
+        }
+        if (!changed) {
+            continue;
+        }
+        memcpy(last, now, sizeof(now));
+        GGML_LOG_INFO("%s: moe cpu share: live off=%d flow=%d threads=%d\n", __func__, now[0], now[1], now[2]);
     }
 }
 
@@ -1172,7 +1251,11 @@ static bool share_init(share_host & h, int n_embd) {
     }
     std::thread(share_leader, std::ref(h)).detach();
     for (int tid = 1; tid < h.n_threads; ++tid) {
-        std::thread(share_worker, std::ref(h)).detach();
+        std::thread(share_worker, std::ref(h), tid).detach();
+    }
+    static std::once_flag live_once;
+    if (const char * live = getenv("GGML_CUDA_MOE_SHARE_LIVE")) {
+        std::call_once(live_once, [live] { std::thread(share_live_thread, std::string(live)).detach(); });
     }
     static std::once_flag pool_once;
     if (share_pool()) {
