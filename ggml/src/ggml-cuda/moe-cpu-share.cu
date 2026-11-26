@@ -445,6 +445,8 @@ struct share_host {
     std::atomic<int64_t> t_phase[4] = {}; // EXP stats: when each phase's last chunk finished
     std::atomic<int64_t> busy[4] = {};    // EXP stats: thread-ns spent in each phase's chunks
     std::atomic<int> n_started{0};
+    // EXL3 flow: per host expert, the chunks of phases 0..2 done (phase 0 counts its entries' chunks)
+    std::atomic<int> flow_done[3][share_max_experts];
     int device = 0;
     share_layer cur;
     const ggml_type_traits_cpu * t_up = nullptr;
@@ -649,8 +651,68 @@ static void share_chunk_exl3(share_host & h, int phase, int c) {
 
 static constexpr int share_phases = 4;
 
+// EXP: GGML_CUDA_MOE_SHARE_FLOW=0 runs the EXL3 phases with a barrier between each
+static bool share_flow() {
+    static const bool on = !getenv("GGML_CUDA_MOE_SHARE_FLOW") || atoi(getenv("GGML_CUDA_MOE_SHARE_FLOW")) != 0;
+    return on;
+}
+
+// Host expert of EXL3 chunk c of phase, and how many of its phase - 1 chunks the chunk reads.
+static int share_flow_expert(const share_host & h, int phase, int c, int * need) {
+    const int nb_ff = (int) (h.cur.up.ne1/share_exl3_block);
+    const int nb_embd = (int) (h.cur.up.ne0/share_exl3_block);
+    const int ei = phase == 0 ? h.entry_expert[c/2] : phase == 1 ? c/(2*nb_ff) : phase == 2 ? h.entry_expert[c] : c/nb_embd;
+    const int n = (int) h.expert_entries[ei].size();
+    *need = phase == 1 ? 2*n : phase == 2 ? 2*nb_ff : n;
+    return ei;
+}
+
+// EXL3 job as one run of chunks in phase order, each waiting only for the chunks of its own host
+// expert it reads, not for the whole previous phase: every chunk it waits for was claimed before it,
+// so the job always ends.
+static bool share_work_flow(share_host & h, uint32_t gen) {
+    for (uint64_t v = h.next[0].load(std::memory_order_acquire); ; ) {
+        if ((v >> 32) != gen) {
+            return false;
+        }
+        int c = (int) (uint32_t) v;
+        int phase = 0;
+        while (phase < share_phases && c >= h.n_chunk[phase]) {
+            c -= h.n_chunk[phase++];
+        }
+        if (phase == share_phases) {
+            return true;
+        }
+        if (!h.next[0].compare_exchange_weak(v, v + 1, std::memory_order_acq_rel)) {
+            continue;
+        }
+        int need;
+        const int ei = share_flow_expert(h, phase, c, &need);
+        if (phase > 0) {
+            while (h.flow_done[phase - 1][ei].load(std::memory_order_acquire) < need) {
+                SHARE_PAUSE();
+            }
+        }
+        const auto tc = std::chrono::steady_clock::now();
+        share_chunk_exl3(h, phase, c);
+        h.busy[phase].fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tc).count(),
+            std::memory_order_relaxed);
+        if (phase < share_phases - 1) {
+            h.flow_done[phase][ei].fetch_add(1, std::memory_order_release);
+        }
+        const uint64_t tag = (uint64_t) gen << 32;
+        if (h.done[phase].fetch_add(1, std::memory_order_release) + 1 == tag + h.n_chunk[phase]) {
+            h.t_phase[phase].store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        }
+        v = h.next[0].load(std::memory_order_acquire);
+    }
+}
+
 // Runs chunks of job gen until none are left; returns false once gen is stale.
 static bool share_work(share_host & h, uint32_t gen) {
+    if (h.cur.exl3 && share_flow()) {
+        return share_work_flow(h, gen);
+    }
     const uint64_t tag = (uint64_t) gen << 32;
     for (int phase = 0; phase < share_phases; ++phase) {
         if (phase > 0) {
@@ -797,6 +859,11 @@ static void share_leader(share_host & h) {
             h.n_chunk[1] = h.n_expert*2*(int) (n_ff/share_exl3_block);
             h.n_chunk[2] = h.n_entry;
             h.n_chunk[3] = h.n_expert*(int) (n_embd/share_exl3_block);
+            for (auto & phase : h.flow_done) {
+                for (int e = 0; e < h.n_expert; ++e) {
+                    phase[e].store(0, std::memory_order_relaxed);
+                }
+            }
         } else {
             h.t_up = ggml_moe_cache_cpu_traits(h.cur.up.type);
             h.t_down = ggml_moe_cache_cpu_traits(h.cur.down.type);
