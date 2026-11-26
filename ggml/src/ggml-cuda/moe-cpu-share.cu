@@ -446,6 +446,9 @@ struct share_host {
     std::atomic<int> sleepers{0};
     std::atomic<int64_t> t_phase[4] = {}; // EXP stats: when each phase's last chunk finished
     std::atomic<int64_t> busy[4] = {};    // EXP stats: thread-ns spent in each phase's chunks
+    std::atomic<int64_t> dot_ns[2] = {};      // EXP stats, EXL3 [up/gate, down]: ns inside the kernel
+    std::atomic<int64_t> dot_weights[2] = {}; //   weights decoded
+    std::atomic<int64_t> dot_rows[2] = {};    //   weights times activation rows
     std::atomic<int> n_started{0};
     bool job_flow = true; // the running job's schedule, published with job
     // EXL3 flow: per host expert, the chunks of phases 0..2 done (phase 0 counts its entries' chunks)
@@ -624,7 +627,13 @@ static void share_chunk_exl3(share_host & h, int phase, int c) {
                 }
                 group[ng++] = j;
             }
+            const auto td = std::chrono::steady_clock::now();
             api.dot_rows(t.type, h.w[m][ei], t.ne0, nx, xs, b, 0, t.ne0/16, raw);
+            // EXP stats: kernel time against weights decoded and activation rows they met
+            const int sm = m == 2;
+            h.dot_ns[sm].fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - td).count(), std::memory_order_relaxed);
+            h.dot_weights[sm].fetch_add(t.ne0*share_exl3_block, std::memory_order_relaxed);
+            h.dot_rows[sm].fetch_add(nx*t.ne0*share_exl3_block, std::memory_order_relaxed);
             for (int g = 0, at = 0; g < ng; at += h.act[group[g]][m].rows, ++g) {
                 const share_host::exl3_act & a = h.act[group[g]][m];
                 api.finish(raw + at*share_exl3_block, a.rows, a.q, a.sum, t.svh + (size_t) e*t.ne1 + b*share_exl3_block,
@@ -842,6 +851,13 @@ static void share_report(share_host & h, int gen) {
     double busy[4];
     for (int p = 0; p < 4; ++p) {
         busy[p] = (double) h.busy[p].exchange(0)/h.stat_jobs*1e-3;
+    }
+    for (int m = 0; m < 2; ++m) {
+        const double ns = (double) h.dot_ns[m].exchange(0), wt = (double) h.dot_weights[m].exchange(0), rw = (double) h.dot_rows[m].exchange(0);
+        if (wt > 0) {
+            GGML_LOG_INFO("%s: moe cpu share: live gen %d: %s kernel %.3f ns/weight, %.2f rows/call, %.3f ns/weight-row\n",
+                __func__, gen, m ? "down" : "up/gate", ns/wt, rw/wt, ns/rw);
+        }
     }
     GGML_LOG_INFO("%s: moe cpu share: live gen %d: %d jobs, %.1f us/job (phases %.0f %.0f %.0f %.0f us, busy %.0f %.0f %.0f %.0f thread-us), %.2f experts/job, %.2f entries/job, %d threads, %.2f asleep/job, host %.3f ns/B, bus %.3f ns/B, host_num %d/256\n",
         __func__, gen, h.stat_jobs, h.stat_ns/h.stat_jobs*1e-3,
