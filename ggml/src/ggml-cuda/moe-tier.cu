@@ -1311,7 +1311,8 @@ static bool moe_tier_admit(ggml_moe_tier * tier, ggml_moe_tier_route & route, in
 // Called under tier->mu. A free slot, or one taken by CLOCK from an expert outside
 // set: VRAM-resident experts first, then any not referenced since the hand passed.
 // A hint takes only what CLOCK would, without spending other slots' second chance.
-// Mode 3: a victim on the wanted node, else the first one CLOCK passed on the other.
+// Mode 3: when CLOCK's victim is on the other node, a cold slot on the wanted node a little
+// past it, found without moving the hand or spending a second chance: CLOCK's victim stays next.
 static int moe_tier_take_slot(ggml_moe_tier * tier, const std::vector<uint32_t> & set, bool hint, bool far,
         std::vector<moe_tier_victim> & victims) {
     const int free_index = moe_tier_free_slot(tier, far);
@@ -1327,27 +1328,36 @@ static int moe_tier_take_slot(ggml_moe_tier * tier, const std::vector<uint32_t> 
         tier->evictions++;
         return index;
     };
-    const bool by_node = moe_tier_far_pct() > 0;
-    int other = -1;
+    auto held = [&](const moe_tier_slot & slot) {
+        return slot.route < 0 || slot.loading || slot.pins > 0 ||
+            std::binary_search(set.begin(), set.end(), moe_tier_key(slot.route, slot.expert));
+    };
+    // VRAM-resident experts are cold whatever their bit
+    auto cold = [&](const moe_tier_slot & slot) {
+        return !slot.ref || tier->routes[slot.route]->vram[slot.expert].load(std::memory_order_relaxed);
+    };
     for (int step = 0; step < 2*tier->n_ready; step++) {
         const int index = tier->hand;
         tier->hand = (tier->hand + 1) % tier->n_ready;
         moe_tier_slot & slot = tier->slots[index];
-        if (slot.route < 0 || slot.loading || slot.pins > 0 ||
-            std::binary_search(set.begin(), set.end(), moe_tier_key(slot.route, slot.expert))) {
+        if (held(slot)) {
             continue;
         }
-        if (slot.ref && !tier->routes[slot.route]->vram[slot.expert].load(std::memory_order_relaxed)) {
+        if (!cold(slot)) {
             slot.ref = hint;
             continue;
         }
-        if (by_node && moe_tier_slot_far(tier, index) != far) {
-            other = other < 0 ? index : other;
-            continue;
+        if (moe_tier_far_pct() > 0 && moe_tier_slot_far(tier, index) != far) {
+            for (int k = 0, j = tier->hand; k < 64; k++, j = (j + 1) % tier->n_ready) {
+                if (moe_tier_slot_far(tier, j) == far && !held(tier->slots[j]) && cold(tier->slots[j])) {
+                    tier->hand = index;
+                    return evict(j);
+                }
+            }
         }
         return evict(index);
     }
-    return other >= 0 ? evict(other) : -1;
+    return -1;
 }
 
 // Gives every key of the posted set a resident or loading slot, hints last and only
