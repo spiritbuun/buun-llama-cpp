@@ -179,8 +179,8 @@ struct share_doorbell_args {
     // goes to the bus, whose copy lands that matrix
     const uint8_t * value[3];
     ggml_moe_cache_land * land[3];
-    // EXP GGML_CUDA_MOE_TIER_NUMA=3: of its balanced share, the host takes only misses whose matrices all
-    // sit on the far node, so its reads and the GPUs' copies from node 0 use different memory controllers
+    // EXP GGML_CUDA_MOE_TIER_NUMA=3: the host takes exactly the misses whose matrices all sit on the far
+    // node, which the GPUs then never read
     ggml_moe_tier_layout far;
     float glu_limit;
     share_mailbox * mb;
@@ -289,10 +289,11 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
                 a.land[m]->promoted += promoted[m];
             }
         }
-        // The host takes the experts with the most bytes on the bus first.
-        int n_host = min((n_miss*host_num + 128) >> 8, share_max_experts);
+        // The host takes the experts with the most bytes on the bus first; by node, all of the far ones
+        // (a negative host_num still turns it off).
+        int n_host = by_node && host_num >= 0 ? share_max_experts : min((n_miss*host_num + 128) >> 8, share_max_experts);
         // A side that gets no misses is never measured again, so now and then it gets one.
-        if (a.probe && (++st->n_rings & 63) == 0) {
+        if (a.probe && !by_node && (++st->n_rings & 63) == 0) {
             if (n_host == 0) {
                 n_host = 1;
             } else if (n_host == n_miss) {
