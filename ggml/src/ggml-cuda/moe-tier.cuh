@@ -62,6 +62,20 @@ void ggml_moe_tier_join(int device, cudaStream_t stream);
 // Device view of the RAM arena RAM tier copies live in, empty before the first resolve.
 void ggml_moe_tier_arena(const ggml_moe_tier_route * route, const char ** lo, const char ** hi);
 
+// EXP GGML_CUDA_MOE_TIER_NUMA=3: every arena slot comes whole from one NUMA node, in chunks of
+// chunk_slots slots, and far_pct % of the chunks (GGML_CUDA_MOE_TIER_FAR_PCT, default 50) from
+// node 1, away from the GPUs on node 0. far_pct is 0 in the other modes.
+struct ggml_moe_tier_layout {
+    size_t slot_bytes = 0;
+    int chunk_slots = 0;
+    int far_pct = 0;
+};
+void ggml_moe_tier_layout_get(const ggml_moe_tier_route * route, ggml_moe_tier_layout & layout);
+
+static __host__ __device__ __forceinline__ bool ggml_moe_tier_chunk_far(long long chunk, int far_pct) {
+    return (chunk + 1)*far_pct/100 > chunk*far_pct/100;
+}
+
 // Copies experts want marks into dst, the route's tensor, on stream after its earlier
 // work, and returns once they landed: RAM copies directly, the rest read from the store
 // through a pinned ring. Clears the bits of the experts it copied; the rest (all of

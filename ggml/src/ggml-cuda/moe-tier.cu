@@ -64,6 +64,10 @@ void ggml_moe_tier_arena(const ggml_moe_tier_route *, const char ** lo, const ch
     *hi = nullptr;
 }
 
+void ggml_moe_tier_layout_get(const ggml_moe_tier_route *, ggml_moe_tier_layout & layout) {
+    layout = {};
+}
+
 void ggml_moe_tier_prefill(ggml_moe_tier_route *, uint32_t *, bool, char *, cudaStream_t) {
 }
 
@@ -181,7 +185,7 @@ struct ggml_moe_tier {
     std::vector<moe_tier_slot> slots;
     std::vector<std::pair<int, int>> chunks; // first slot, slot count
     int n_ready = 0;
-    std::vector<int> free_slots;
+    std::vector<int> free_slots[2]; // by node: [1] the far one (GGML_CUDA_MOE_TIER_NUMA=3)
     int hand = 0;
     int n_pinned = 0; // slots with pins, kept clear of what a resolve may need
 
@@ -995,6 +999,39 @@ static size_t moe_tier_budget(int n_share, size_t & claimed) {
     return claimed;
 }
 
+static int moe_tier_numa_mode() {
+    static const int mode = getenv("GGML_CUDA_MOE_TIER_NUMA") ? atoi(getenv("GGML_CUDA_MOE_TIER_NUMA")) : 0;
+    return mode;
+}
+
+static int moe_tier_far_pct() {
+    static const int pct = moe_tier_numa_mode() != 3 ? 0 : getenv("GGML_CUDA_MOE_TIER_FAR_PCT") ?
+        std::clamp(atoi(getenv("GGML_CUDA_MOE_TIER_FAR_PCT")), 0, 100) : 50;
+    return pct;
+}
+
+static int moe_tier_chunk_slots(const ggml_moe_tier * tier) {
+    return (int) std::max<size_t>(1, moe_tier_chunk_bytes / tier->slot_bytes);
+}
+
+static bool moe_tier_slot_far(const ggml_moe_tier * tier, int index) {
+    return ggml_moe_tier_chunk_far(index / moe_tier_chunk_slots(tier), moe_tier_far_pct());
+}
+
+// Mode 3: the node an expert's slots come from, the same for every route of its layer, so the
+// host can compute a far expert from far memory alone.
+static bool moe_tier_want_far(const ggml_moe_tier_route & route, int32_t expert) {
+    const int pct = moe_tier_far_pct();
+    if (pct == 0) {
+        return false;
+    }
+    uint32_t h = (uint32_t) expert*0x9e3779b1u ^ (uint32_t) (route.group + 1)*0x85ebca6bu;
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    return (int) (h % 100) < pct;
+}
+
 static bool moe_tier_register(ggml_moe_tier * tier, int first, int count) {
     char * base = tier->arena + (size_t) first * tier->slot_bytes;
     const size_t bytes = (size_t) count * tier->slot_bytes;
@@ -1017,14 +1054,10 @@ static bool moe_tier_register(ggml_moe_tier * tier, int first, int count) {
     std::lock_guard<std::mutex> lock(tier->mu);
     tier->chunks.push_back({first, count});
     for (int i = first + count - 1; i >= first; i--) {
-        tier->free_slots.push_back(i);
+        tier->free_slots[moe_tier_slot_far(tier, i)].push_back(i);
     }
     tier->n_ready = first + count;
     return true;
-}
-
-static int moe_tier_chunk_slots(const ggml_moe_tier * tier) {
-    return (int) std::max<size_t>(1, moe_tier_chunk_bytes / tier->slot_bytes);
 }
 
 // Pins the rest of the arena in the background, a chunk at a time, while the
@@ -1036,13 +1069,10 @@ static int moe_tier_chunk_slots(const ggml_moe_tier * tier) {
 // (measured, 2 sockets, 4 devices on one: 2 devices 41 vs 31 GB/s in total, 4 devices 53 vs 35).
 // =2: only the first half of every slot comes from that node, the second half from the next one, so
 // the device and the peer that copies the second half of a split miss (exl3 peer lane) read different nodes.
+// =3: whole slots, chunk by chunk, from node 0 or node 1 (moe_tier_slot_far): the CPU share computes the
+// experts on node 1 from node 1's memory while the GPUs copy the rest from node 0's (no shared controller).
 #ifdef __linux__
 #include <sched.h>
-static int moe_tier_numa_mode() {
-    static const int mode = getenv("GGML_CUDA_MOE_TIER_NUMA") ? atoi(getenv("GGML_CUDA_MOE_TIER_NUMA")) : 0;
-    return mode;
-}
-
 static bool moe_tier_numa_pin(int index, cpu_set_t * old) {
     if (moe_tier_numa_mode() == 0) {
         return false;
@@ -1087,19 +1117,23 @@ static bool moe_tier_numa_pin(int index, cpu_set_t * old) {
     return sched_setaffinity(0, sizeof(set), &set) == 0;
 }
 
-// Faults in the slots' halves from their nodes before they are pinned (mode 2).
+// Faults in the slots from their nodes before they are pinned: halves in mode 2, whole slots in mode 3.
 static void moe_tier_numa_place(const ggml_moe_tier * tier, int first, int count) {
-    if (moe_tier_numa_mode() != 2) {
+    const int mode = moe_tier_numa_mode();
+    if (mode != 2 && mode != 3) {
         return;
     }
-    const size_t half = (tier->slot_bytes / 2 + 4095) & ~(size_t) 4095;
+    const size_t half = mode == 3 ? 0 : (tier->slot_bytes / 2 + 4095) & ~(size_t) 4095;
     for (int side = 0; side < 2; side++) {
-        if (!moe_tier_numa_pin(tier->device + side, nullptr)) {
+        if (!moe_tier_numa_pin(mode == 3 ? side : tier->device + side, nullptr)) {
             return;
         }
         for (int i = first; i < first + count; i++) {
+            if (mode == 3 && moe_tier_slot_far(tier, i) != (side == 1)) {
+                continue;
+            }
             volatile char * slot = tier->arena + (size_t) i * tier->slot_bytes;
-            const size_t end = side == 0 ? half : tier->slot_bytes;
+            const size_t end = side == 1 || mode == 3 ? tier->slot_bytes : half;
             for (size_t at = side == 0 ? 0 : half; at < end; at += 4096) {
                 slot[at] = 0;
             }
@@ -1213,7 +1247,7 @@ static void moe_tier_loaded(void * user, bool ok) {
         } else {
             route.slot[slot.expert] = -1;
             slot.route = -1;
-            tier->free_slots.push_back(index);
+            tier->free_slots[moe_tier_slot_far(tier, index)].push_back(index);
             tier->load_failures++;
             tier->retry = true;
         }
@@ -1248,12 +1282,14 @@ static void moe_tier_issue(ggml_moe_tier * tier, const std::vector<moe_tier_read
 }
 
 // Called under tier->mu.
-static int moe_tier_free_slot(ggml_moe_tier * tier) {
-    if (tier->free_slots.empty()) {
+// A free slot on the wanted node, else on the other.
+static int moe_tier_free_slot(ggml_moe_tier * tier, bool far) {
+    std::vector<int> & list = tier->free_slots[far].empty() ? tier->free_slots[!far] : tier->free_slots[far];
+    if (list.empty()) {
         return -1;
     }
-    const int index = tier->free_slots.back();
-    tier->free_slots.pop_back();
+    const int index = list.back();
+    list.pop_back();
     return index;
 }
 
@@ -1261,7 +1297,7 @@ static int moe_tier_free_slot(ggml_moe_tier * tier) {
 // but never evicts: it lands unreferenced, and CLOCK takes it before the decode set.
 static bool moe_tier_admit(ggml_moe_tier * tier, ggml_moe_tier_route & route, int32_t expert,
         std::vector<moe_tier_read> & reads) {
-    const int index = moe_tier_free_slot(tier);
+    const int index = moe_tier_free_slot(tier, moe_tier_want_far(route, expert));
     if (index < 0) {
         return false;
     }
@@ -1275,12 +1311,24 @@ static bool moe_tier_admit(ggml_moe_tier * tier, ggml_moe_tier_route & route, in
 // Called under tier->mu. A free slot, or one taken by CLOCK from an expert outside
 // set: VRAM-resident experts first, then any not referenced since the hand passed.
 // A hint takes only what CLOCK would, without spending other slots' second chance.
-static int moe_tier_take_slot(ggml_moe_tier * tier, const std::vector<uint32_t> & set, bool hint,
+// Mode 3: a victim on the wanted node, else the first one CLOCK passed on the other.
+static int moe_tier_take_slot(ggml_moe_tier * tier, const std::vector<uint32_t> & set, bool hint, bool far,
         std::vector<moe_tier_victim> & victims) {
-    const int free_index = moe_tier_free_slot(tier);
+    const int free_index = moe_tier_free_slot(tier, far);
     if (free_index >= 0) {
         return free_index;
     }
+    auto evict = [&](int index) {
+        moe_tier_slot & slot = tier->slots[index];
+        ggml_moe_tier_route & route = *tier->routes[slot.route];
+        moe_tier_publish(route, slot.expert, nullptr);
+        route.slot[slot.expert] = -1;
+        victims.push_back({index, slot.route, slot.expert});
+        tier->evictions++;
+        return index;
+    };
+    const bool by_node = moe_tier_far_pct() > 0;
+    int other = -1;
     for (int step = 0; step < 2*tier->n_ready; step++) {
         const int index = tier->hand;
         tier->hand = (tier->hand + 1) % tier->n_ready;
@@ -1289,18 +1337,17 @@ static int moe_tier_take_slot(ggml_moe_tier * tier, const std::vector<uint32_t> 
             std::binary_search(set.begin(), set.end(), moe_tier_key(slot.route, slot.expert))) {
             continue;
         }
-        ggml_moe_tier_route & route = *tier->routes[slot.route];
-        if (slot.ref && !route.vram[slot.expert].load(std::memory_order_relaxed)) {
+        if (slot.ref && !tier->routes[slot.route]->vram[slot.expert].load(std::memory_order_relaxed)) {
             slot.ref = hint;
             continue;
         }
-        moe_tier_publish(route, slot.expert, nullptr);
-        route.slot[slot.expert] = -1;
-        victims.push_back({index, slot.route, slot.expert});
-        tier->evictions++;
-        return index;
+        if (by_node && moe_tier_slot_far(tier, index) != far) {
+            other = other < 0 ? index : other;
+            continue;
+        }
+        return evict(index);
     }
-    return -1;
+    return other >= 0 ? evict(other) : -1;
 }
 
 // Gives every key of the posted set a resident or loading slot, hints last and only
@@ -1331,7 +1378,7 @@ static void moe_tier_serve(ggml_moe_tier * tier, uint32_t seq, std::vector<uint3
                 }
                 return true;
             }
-            const int index = moe_tier_take_slot(tier, set, hint, victims);
+            const int index = moe_tier_take_slot(tier, set, hint, moe_tier_want_far(route, expert), victims);
             if (index < 0) {
                 return false;
             }
@@ -1662,8 +1709,8 @@ static void moe_tier_start(ggml_moe_tier * tier) {
 #ifdef __linux__
     cpu_set_t old;
     const bool pinned = moe_tier_numa_pin(tier->device, &old);
-    if (pinned && moe_tier_numa_mode() == 2) {
-        // a huge page would put both halves of a slot on one node
+    if (pinned && moe_tier_numa_mode() >= 2) {
+        // a huge page would put both halves of a slot, or two chunks' slots, on one node
         madvise(arena, tier->reserved, MADV_NOHUGEPAGE);
         moe_tier_numa_place(tier, 0, first);
     }
@@ -1672,8 +1719,13 @@ static void moe_tier_start(ggml_moe_tier * tier) {
 #ifdef __linux__
     if (pinned) {
         sched_setaffinity(0, sizeof(old), &old);
-        GGML_LOG_INFO("moe tier: device %d: arena pages from its own NUMA node%s\n", tier->device,
-                moe_tier_numa_mode() == 2 ? ", second half of each slot from the next" : "");
+        if (moe_tier_numa_mode() == 3) {
+            GGML_LOG_INFO("moe tier: device %d: whole arena slots from NUMA node 0 or 1, %d%% of %d-slot chunks from node 1\n",
+                    tier->device, moe_tier_far_pct(), moe_tier_chunk_slots(tier));
+        } else {
+            GGML_LOG_INFO("moe tier: device %d: arena pages from its own NUMA node%s\n", tier->device,
+                    moe_tier_numa_mode() == 2 ? ", second half of each slot from the next" : "");
+        }
     }
 #endif
     if (!registered) {
@@ -1826,6 +1878,15 @@ void ggml_moe_tier_route_land(ggml_moe_tier_route * route, ggml_moe_cache_land *
 void ggml_moe_tier_arena(const ggml_moe_tier_route * route, const char ** lo, const char ** hi) {
     *lo = route->tier->arena;
     *hi = route->tier->arena + route->tier->reserved;
+}
+
+void ggml_moe_tier_layout_get(const ggml_moe_tier_route * route, ggml_moe_tier_layout & layout) {
+    layout = {};
+    if (route && route->tier->slot_bytes && moe_tier_far_pct() > 0) {
+        layout.slot_bytes = route->tier->slot_bytes;
+        layout.chunk_slots = moe_tier_chunk_slots(route->tier);
+        layout.far_pct = moe_tier_far_pct();
+    }
 }
 
 static void moe_tier_staged_done(void * user, bool ok) {

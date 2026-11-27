@@ -179,6 +179,9 @@ struct share_doorbell_args {
     // goes to the bus, whose copy lands that matrix
     const uint8_t * value[3];
     ggml_moe_cache_land * land[3];
+    // EXP GGML_CUDA_MOE_TIER_NUMA=3: the host takes exactly the misses whose matrices all sit on the far
+    // node, which the GPUs then never read
+    ggml_moe_tier_layout far;
     float glu_limit;
     share_mailbox * mb;
     float * mb_x;
@@ -187,6 +190,11 @@ struct share_doorbell_args {
 
 static __device__ __forceinline__ bool share_is_host(const void * const * table, const char * base, size_t span, int expert) {
     return (size_t)((const char *) table[expert] - base) < span;
+}
+
+static __device__ __forceinline__ bool share_is_far(const void * p, const char * base, const ggml_moe_tier_layout & far) {
+    const long long slot = (long long) (((const char *) p - base)/far.slot_bytes);
+    return ggml_moe_tier_chunk_far(slot/far.chunk_slots, far.far_pct);
 }
 
 static __device__ __forceinline__ const void * share_stage_ptr(const share_doorbell_args & a, int i, int expert, int slot) {
@@ -200,11 +208,13 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
     __shared__ int s_pick[share_max_entries];
     __shared__ int s_stage[share_max_entries];
     __shared__ int s_promote[share_max_entries];
+    __shared__ bool s_far[share_max_entries];
     __shared__ int s_floor[3];
     __shared__ int s_n_entry;
 
     const int n = a.n_k*a.n_tok;
     const int r = threadIdx.x;
+    const bool by_node = a.far.far_pct > 0;
     if (r < 3) {
         s_floor[r] = ggml_moe_cache_land_floor(a.land[r], a.value[r]);
     }
@@ -218,9 +228,11 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
         // a missing matrix wanted more than the resident its slot would evict sends the expert to the bus,
         // whose copy lands it; the value loads are bus reads, issued in parallel
         int promote = 0;
+        bool far = by_node;
         for (int i = 0; i < 3 && expert >= 0; ++i) {
             if (share_is_host(a.table[i], a.base[i], a.span[i], expert)) {
                 score++;
+                far = far && share_is_far(a.table[i][expert], a.base[i], a.far);
                 if (!promote && s_floor[i] != INT_MAX && a.value[i][expert] + 1 > s_floor[i]) {
                     promote = i + 1;
                 }
@@ -229,6 +241,7 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
         s_expert[r] = expert;
         s_score[r] = score;
         s_promote[r] = promote;
+        s_far[r] = far && score == 3;
     }
     if (!__syncthreads_or(score)) {
         // all hits, the common case once the cache is warm
@@ -264,7 +277,7 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
             }
             if (!seen) {
                 miss_expert[n_miss] = s_expert[i];
-                miss_score[n_miss] = s_promote[i] ? 0 : s_score[i];
+                miss_score[n_miss] = s_promote[i] || (by_node && !s_far[i]) ? 0 : s_score[i];
                 if (s_promote[i]) {
                     promoted[s_promote[i] - 1]++;
                 }
@@ -276,10 +289,11 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
                 a.land[m]->promoted += promoted[m];
             }
         }
-        // The host takes the experts with the most bytes on the bus first.
-        int n_host = min((n_miss*host_num + 128) >> 8, share_max_experts);
+        // The host takes the experts with the most bytes on the bus first; by node, all of the far ones
+        // (a negative host_num still turns it off).
+        int n_host = by_node && host_num >= 0 ? share_max_experts : min((n_miss*host_num + 128) >> 8, share_max_experts);
         // A side that gets no misses is never measured again, so now and then it gets one.
-        if (a.probe && (++st->n_rings & 63) == 0) {
+        if (a.probe && !by_node && (++st->n_rings & 63) == 0) {
             if (n_host == 0) {
                 n_host = 1;
             } else if (n_host == n_miss) {
@@ -1084,9 +1098,10 @@ static void share_pin_at(int node, int index) {
 #endif
 }
 
-// 1: device d on node d % nodes; 2: every device on node 0 (where the GPUs hang). In the shared
-// pool the leaders take slots 0..devices-1 and the workers the slots after them; there 1 spreads
-// the slots over the nodes, and 2 + n keeps the whole pool on node n (one socket syncs faster).
+// 1: device d on node d % nodes; 2 + n: every device on node n (2: node 0, where the GPUs hang;
+// 3: node 1, next to the far arena slots of GGML_CUDA_MOE_TIER_NUMA=3). In the shared pool the
+// leaders take slots 0..devices-1 and the workers the slots after them; there 1 spreads the slots
+// over the nodes, and 2 + n keeps the whole pool on node n (one socket syncs faster).
 static int share_pool_node() {
     const int pin = share_pin_mode();
     return pin >= 2 ? pin - 2 : -1;
@@ -1108,8 +1123,8 @@ static void share_pin(share_host & h) {
         n_nodes++;
     }
     n_nodes = std::max(n_nodes, 1);
-    if (pin == 2) {
-        share_pin_at(0, h.device*h.n_threads + idx);
+    if (pin >= 2) {
+        share_pin_at(pin - 2, h.device*h.n_threads + idx);
     } else {
         share_pin_at(h.device % n_nodes, (h.device / n_nodes)*h.n_threads + idx);
     }
@@ -1700,6 +1715,9 @@ const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor * dst, const gg
         a.value[i] = routes[i].value;
         a.land[i] = routes[i].land;
     }
+    if (routes[0].tier) {
+        ggml_moe_tier_layout_get(routes[0].tier, a.far);
+    }
     a.glu_limit = h.armed_limit;
     a.mb = h.d_mb;
     a.mb_x = h.d_x;
@@ -1709,8 +1727,8 @@ const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor * dst, const gg
 
     if (!d.said) {
         d.said = true;
-        GGML_LOG_INFO("%s: moe cpu share: device %d hosts exl3 misses from layer %d (window lo %d, %d experts)\n",
-            __func__, device, layer, id_lo, n_local);
+        GGML_LOG_INFO("%s: moe cpu share: device %d hosts exl3 misses from layer %d (window lo %d, %d experts)%s\n",
+            __func__, device, layer, id_lo, n_local, a.far.far_pct ? ", the far-node ones" : "");
     }
     h.armed_rung = true;
     h.pending_ids = ids->data;
