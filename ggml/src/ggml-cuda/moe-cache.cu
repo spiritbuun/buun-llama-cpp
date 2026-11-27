@@ -491,6 +491,9 @@ struct moe_cache_device {
     // EXP host time per evaluation (us): session.mu wait at enter / leave, landing commit + flush
     // + eager work at enter, the drain at leave
     long long enter_wait_us = 0, enter_us = 0, commit_us = 0, leave_wait_us = 0, drain_us = 0, n_enter = 0, n_drain = 0;
+    // EXP drain split (us): profile seed/observe, lookups, age + cool + flush; drains that found the
+    // routed stream already idle (the drain then delays the next launch) / still busy at their end
+    long long drain_profile_us = 0, drain_lookup_us = 0, drain_tail_us = 0, drain_idle_start = 0, drain_busy_end = 0;
     long long insert_skips = 0;
     long long admission_skips = 0;
     long long dispatch_failures = 0;
@@ -3039,9 +3042,11 @@ static void moe_cache_log_stats(moe_cache_device & device) {
                 device.floor_n ? (double) device.floor_sum / device.floor_n : 0.0, device.fetched, device.fetch_hits, device.land_short,
                 device.evict_steps, device.evictions ? (double) device.victim_freq_sum / device.evictions : 0.0);
         const double ne = (double) std::max(device.n_enter, 1LL), nd = (double) std::max(device.n_drain, 1LL);
-        MOE_CACHE_LOG("[moe-cache] CUDA%d host-us/eval enters=%lld enter-wait=%.1f enter=%.1f commit=%.1f drains=%lld leave-wait=%.1f drain=%.1f\n",
+        MOE_CACHE_LOG("[moe-cache] CUDA%d host-us/eval enters=%lld enter-wait=%.1f enter=%.1f commit=%.1f drains=%lld leave-wait=%.1f drain=%.1f (profile %.1f lookup %.1f tail %.1f) idle-at-start=%.1f%% busy-at-end=%.1f%%\n",
                 device.physical, device.n_enter, device.enter_wait_us / ne, device.enter_us / ne, device.commit_us / ne,
-                device.n_drain, device.leave_wait_us / nd, device.drain_us / nd);
+                device.n_drain, device.leave_wait_us / nd, device.drain_us / nd, device.drain_profile_us / nd,
+                device.drain_lookup_us / nd, device.drain_tail_us / nd,
+                100.0 * device.drain_idle_start / nd, 100.0 * device.drain_busy_end / nd);
     }
     if (device.regret) {
         // per margin bin: swaps, then lander hits / victim misses within 4/16/64/256 evaluations
@@ -4052,8 +4057,11 @@ static void moe_cache_session_leave(void * opaque) {
         if (g_session_stack.empty()) {
             for (auto & device : active->devices) {
                 if (!device->dead.load()) {
+                    const bool timed = device->route_stream != nullptr;
                     const int64_t t0 = ggml_time_us();
+                    device->drain_idle_start += timed && cudaStreamQuery(device->route_stream) == cudaSuccess;
                     moe_cache_route_drain_locked(*active, *device);
+                    device->drain_busy_end += timed && cudaStreamQuery(device->route_stream) != cudaSuccess;
                     device->leave_wait_us += t_locked - t_wait;
                     device->drain_us += ggml_time_us() - t0;
                     device->n_drain++;
@@ -5224,11 +5232,14 @@ static void moe_cache_route_drain_locked(moe_cache_session & session, moe_cache_
         }
 
         moe_cache_pool & pool = *device.pools[route.pool_index];
+        const int64_t t_profile = ggml_time_us();
         moe_cache_profile_seed_locked(session, device, pool, route.pool_index,
                 route.host_base, route.profile_key, route.expert_size,
                 route.n_expert, wake_worker);
         moe_cache_profile_observe_locked(session, route.profile_key, ids, n, route.n_expert);
         moe_cache_trace_locked(device, route.pool_index, route.host_base, route.layer, route.n_expert, ids, n);
+        const int64_t t_lookup = ggml_time_us();
+        device.drain_profile_us += t_lookup - t_profile;
         int inserts_left = session.config.inserts_per_plan;
         for (int index = 0; index < n; index++) {
             const int32_t expert = ids[index];
@@ -5246,7 +5257,9 @@ static void moe_cache_route_drain_locked(moe_cache_session & session, moe_cache_
             moe_cache_lru_push_back(pool, slot_index);
             device.hits++;
         }
+        device.drain_lookup_us += ggml_time_us() - t_lookup;
     }
+    const int64_t t_tail = ggml_time_us();
     moe_cache_freq_age_locked(session, device);
     cudaEvent_t cool_event = moe_cache_cool_locked(session, device);
     device.route_flush_deferred = false;
@@ -5263,6 +5276,7 @@ static void moe_cache_route_drain_locked(moe_cache_session & session, moe_cache_
             cudaStreamSynchronize(device.route_stream);
         }
     }
+    device.drain_tail_us += ggml_time_us() - t_tail;
     if (session.config.stats_every > 0 && ++device.route_drains % session.config.stats_every == 0) {
         moe_cache_log_stats(device);
     }
