@@ -488,6 +488,9 @@ struct moe_cache_device {
     long long floor_n = 0;
     long long victim_freq_sum = 0; // victims' counts at eviction, for their mean
     long long evict_steps = 0;
+    // EXP host time per evaluation (us): session.mu wait at enter / leave, landing commit + flush
+    // + eager work at enter, the drain at leave
+    long long enter_wait_us = 0, enter_us = 0, commit_us = 0, leave_wait_us = 0, drain_us = 0, n_enter = 0, n_drain = 0;
     long long insert_skips = 0;
     long long admission_skips = 0;
     long long dispatch_failures = 0;
@@ -3035,6 +3038,10 @@ static void moe_cache_log_stats(moe_cache_device & device) {
                 device.land_want_n ? (double) device.land_want_sum / device.land_want_n : 0.0,
                 device.floor_n ? (double) device.floor_sum / device.floor_n : 0.0, device.fetched, device.fetch_hits, device.land_short,
                 device.evict_steps, device.evictions ? (double) device.victim_freq_sum / device.evictions : 0.0);
+        const double ne = (double) std::max(device.n_enter, 1LL), nd = (double) std::max(device.n_drain, 1LL);
+        MOE_CACHE_LOG("[moe-cache] CUDA%d host-us/eval enters=%lld enter-wait=%.1f enter=%.1f commit=%.1f drains=%lld leave-wait=%.1f drain=%.1f\n",
+                device.physical, device.n_enter, device.enter_wait_us / ne, device.enter_us / ne, device.commit_us / ne,
+                device.n_drain, device.leave_wait_us / nd, device.drain_us / nd);
     }
     if (device.regret) {
         // per margin bin: swaps, then lander hits / victim misses within 4/16/64/256 evaluations
@@ -3960,7 +3967,9 @@ static void moe_cache_session_enter(void * opaque) {
         }
         return;
     }
+    const int64_t t_wait = ggml_time_us();
     std::lock_guard<std::mutex> lock(session->mu);
+    const int64_t t_locked = ggml_time_us();
     if (session->dormant.load()) {
         if (g_session_stack.empty()) {
             return;
@@ -3993,13 +4002,19 @@ static void moe_cache_session_enter(void * opaque) {
     if (g_session_stack.size() == 1) {
         for (auto & device : session->devices) {
             if (!device->dead.load()) {
+                const int64_t t0 = ggml_time_us();
                 moe_cache_route_snapshot_locked(*device);
                 moe_cache_land_commit_locked(*session, *device);
+                const int64_t t1 = ggml_time_us();
                 // Fills finished since the last drain reach this evaluation.
                 moe_cache_route_flush_locked(*device);
                 if (!session->warmup) {
                     moe_cache_build_eager_locked(*session, *device);
                 }
+                device->enter_wait_us += t_locked - t_wait;
+                device->commit_us += t1 - t0;
+                device->enter_us += ggml_time_us() - t0;
+                device->n_enter++;
             }
         }
     }
@@ -4029,13 +4044,19 @@ static void moe_cache_session_leave(void * opaque) {
     moe_cache_session * active = found->active;
     g_session_stack.erase(std::next(found).base());
     if (active) {
+        const int64_t t_wait = ggml_time_us();
         std::lock_guard<std::mutex> lock(active->mu);
+        const int64_t t_locked = ggml_time_us();
         // The outermost scope snapshotted the routes at enter; its evaluation
         // is in flight, so this bookkeeping overlaps GPU work.
         if (g_session_stack.empty()) {
             for (auto & device : active->devices) {
                 if (!device->dead.load()) {
+                    const int64_t t0 = ggml_time_us();
                     moe_cache_route_drain_locked(*active, *device);
+                    device->leave_wait_us += t_locked - t_wait;
+                    device->drain_us += ggml_time_us() - t0;
+                    device->n_drain++;
                 }
             }
         }
