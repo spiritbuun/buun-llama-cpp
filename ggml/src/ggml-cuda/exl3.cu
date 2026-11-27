@@ -899,6 +899,8 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
     __shared__ int peer_floor[2];
     __shared__ int n_gated;
     __shared__ int n_lane;
+    __shared__ int n_pairs;
+    __shared__ int n_miss_pairs;
     int32_t * staged = (int32_t *) (used + (n_expert + 31) / 32);
     int32_t * fetched = staged + slots; // the landing record a prefetch left for the miss, else -1
     for (int pair = 0; y && pair < n_used * n_rows; pair++) {
@@ -918,6 +920,8 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
     }
     if (threadIdx.x == 0) {
         n_staged = 0;
+        n_pairs = 0;
+        n_miss_pairs = 0;
         if (lane.box) {
             lane.st->n_job = 0;
         }
@@ -940,6 +944,12 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
         }
         const char * p = (const char *) table[e];
         const uint32_t bit = 1u << (e % 32);
+        if (land) {
+            atomicAdd(&n_pairs, 1);
+            if (p >= lo && p < hi) {
+                atomicAdd(&n_miss_pairs, 1);
+            }
+        }
         if (p >= lo && p < hi && !(atomicOr(&used[e / 32], bit) & bit)) {
             const int k = atomicAdd(&n_staged, 1);
             if (k < slots) {
@@ -957,6 +967,12 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
         lane.census[1 + (at & (exl3_census_ring - 1))] = min(n_staged, slots);
         __threadfence_system();
         lane.census[0] = at + 1;
+    }
+    if (threadIdx.x == 0 && land) {
+        land->pairs += n_pairs;
+        land->miss_pairs += n_miss_pairs;
+        land->staged += n_staged;
+        land->unstaged += max(n_staged - slots, 0);
     }
     if (n_staged == 0) {
         if (threadIdx.x == 0 && lane.always) {
@@ -1009,6 +1025,7 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
         int taken = n_landed;
         const int offered = land ? land->n : 0;
         int hits = 0;
+        int n_scratch = 0;
         const int n_block = n_out / 128;
         const int block0 = (n_block * lane.link_num + 128) / 256;
         int n_job = 0;
@@ -1076,6 +1093,8 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
                 land->table[taken] = table;
                 land->expert[taken] = staged[k];
                 taken++;
+            } else if (land && fetched[k] == -1) {
+                n_scratch++;
             }
             out[staged[k]] = d;
             out[n_expert + slots + k] = d;
@@ -1089,6 +1108,9 @@ static __global__ void exl3_stage_plan(const void * const * table, const int32_t
         }
         if (n_gated) {
             land->gated += n_gated;
+        }
+        if (n_scratch) {
+            land->scratch += n_scratch;
         }
         n_lane = n_job;
     }

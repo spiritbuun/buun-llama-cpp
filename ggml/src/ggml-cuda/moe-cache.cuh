@@ -56,6 +56,13 @@ struct ggml_moe_cache_land {
     int32_t floor;                              // a miss lands only when its value + 1 exceeds this
     int32_t gated;                              // staged misses the floor kept out
     int32_t promoted;                           // EXP stat: CPU-share misses the gate sent to the bus to land
+    // EXP census, reset by each commit: routed pairs, pairs on host-resident experts, distinct host
+    // experts per launch, those past the stage slots (read in place), and copies to scratch with no offer left
+    int32_t pairs;
+    int32_t miss_pairs;
+    int32_t staged;
+    int32_t unstaged;
+    int32_t scratch;
 };
 
 #ifdef __CUDACC__

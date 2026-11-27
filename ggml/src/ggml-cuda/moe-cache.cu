@@ -136,6 +136,7 @@ struct moe_cache_slot {
     int next = -1;
     int readers = 0;
     uint16_t freq = 0; // aged probe count while resident (LFU admission)
+    uint32_t landed_seq = 0; // EXP: the commit that landed it (device.commit_seq)
     // EXP regret stats: the resident's swap (path, margin bin, when), and the expert this slot last evicted
     int8_t swap_path = -1;
     int8_t swap_bin = 0;
@@ -494,6 +495,11 @@ struct moe_cache_device {
     // EXP drain split (us): profile seed/observe, lookups, age + cool + flush; drains that found the
     // routed stream already idle (the drain then delays the next launch) / still busy at their end
     long long drain_profile_us = 0, drain_lookup_us = 0, drain_tail_us = 0, drain_idle_start = 0, drain_busy_end = 0;
+    // EXP device census (ggml_moe_cache_land) summed over commits; drain lookups of experts the same
+    // enter just landed (misses of the snapshotted evaluation, counted as misses, not hits)
+    long long census_pairs = 0, census_miss_pairs = 0, census_staged = 0, census_unstaged = 0, census_scratch = 0;
+    long long landed_lookups = 0;
+    uint32_t commit_seq = 0;
     long long insert_skips = 0;
     long long admission_skips = 0;
     long long dispatch_failures = 0;
@@ -3041,6 +3047,10 @@ static void moe_cache_log_stats(moe_cache_device & device) {
                 device.land_want_n ? (double) device.land_want_sum / device.land_want_n : 0.0,
                 device.floor_n ? (double) device.floor_sum / device.floor_n : 0.0, device.fetched, device.fetch_hits, device.land_short,
                 device.evict_steps, device.evictions ? (double) device.victim_freq_sum / device.evictions : 0.0);
+        MOE_CACHE_LOG("[moe-cache] CUDA%d device-census pairs=%lld miss-pairs=%lld (hit %.1f%%) staged=%lld unstaged=%lld scratch=%lld landed-lookups=%lld\n",
+                device.physical, device.census_pairs, device.census_miss_pairs,
+                device.census_pairs ? 100.0 * (1.0 - (double) device.census_miss_pairs / device.census_pairs) : 0.0,
+                device.census_staged, device.census_unstaged, device.census_scratch, device.landed_lookups);
         const double ne = (double) std::max(device.n_enter, 1LL), nd = (double) std::max(device.n_drain, 1LL);
         MOE_CACHE_LOG("[moe-cache] CUDA%d host-us/eval enters=%lld enter-wait=%.1f enter=%.1f commit=%.1f drains=%lld leave-wait=%.1f drain=%.1f (profile %.1f lookup %.1f tail %.1f) idle-at-start=%.1f%% busy-at-end=%.1f%%\n",
                 device.physical, device.n_enter, device.enter_wait_us / ne, device.enter_us / ne, device.commit_us / ne,
@@ -4979,6 +4989,7 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
     if (land_max <= 0) {
         return;
     }
+    device.commit_seq++;
     device.route_flush_deferred = true;
     for (auto & pool_ptr : device.pools) {
         moe_cache_pool & pool = *pool_ptr;
@@ -5044,6 +5055,7 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
             slot.key = key;
             slot.generation++;
             slot.freq = freq;
+            slot.landed_seq = device.commit_seq;
             slot.state = moe_cache_slot_state::valid;
             moe_cache_lru_push_back(pool, index);
             device.landed++;
@@ -5120,6 +5132,12 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
         device.fetch_hits += land.fetch_hits;
         device.land_gated += land.gated;
         device.land_promoted += land.promoted;
+        device.census_pairs += land.pairs;
+        device.census_miss_pairs += land.miss_pairs;
+        device.census_staged += land.staged;
+        device.census_unstaged += land.unstaged;
+        device.census_scratch += land.scratch;
+        land.pairs = land.miss_pairs = land.staged = land.unstaged = land.scratch = 0;
         land.gated = 0;
         land.promoted = 0;
         land.fetched = 0;
@@ -5255,7 +5273,13 @@ static void moe_cache_route_drain_locked(moe_cache_session & session, moe_cache_
             }
             moe_cache_lru_remove(pool, slot_index);
             moe_cache_lru_push_back(pool, slot_index);
-            device.hits++;
+            if (pool.slots[slot_index].landed_seq == device.commit_seq) {
+                // landed from this very snapshot's miss: the evaluation read it from host memory
+                device.landed_lookups++;
+                device.misses++;
+            } else {
+                device.hits++;
+            }
         }
         device.drain_lookup_us += ggml_time_us() - t_lookup;
     }
