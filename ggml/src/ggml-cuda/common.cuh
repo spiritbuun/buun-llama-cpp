@@ -1834,6 +1834,14 @@ struct ggml_backend_cuda_context {
 
     int64_t last_graph_eviction_sweep = 0;
 
+    // EXP GGML_CUDA_GRAPH_STATS: per-device graph cache churn and host time per outcome
+    struct graph_stats_t {
+        uint64_t calls = 0, n_new = 0, n_evict_lru = 0, n_evict_sweep = 0, n_evict_inst = 0, n_resets = 0;
+        uint64_t n[6] = {}; // replay, capture, warmup/changed, uncapturable, disabled, external
+        int64_t  us[6] = {};
+        int64_t  us_evict = 0;
+    } graph_stats;
+
     ggml_cuda_graph * cuda_graph(uint64_t graph_key) {
         const int64_t time_now = ggml_time_us();
 
@@ -1842,15 +1850,19 @@ struct ggml_backend_cuda_context {
             last_graph_eviction_sweep = time_now;
             for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
                 if (time_now - it->second->last_used_time >= 10'000'000) {
+                    graph_stats.n_evict_sweep++;
+                    graph_stats.n_evict_inst += it->second->instance != nullptr;
                     it = cuda_graphs.erase(it);
                 } else {
                     ++it;
                 }
             }
+            graph_stats.us_evict += ggml_time_us() - time_now;
         }
 
         auto it = cuda_graphs.find(graph_key);
         if (it == cuda_graphs.end()) {
+            const int64_t t_evict = ggml_time_us();
             while (cuda_graphs.size() >= max_cuda_graphs) {
                 auto lru = cuda_graphs.begin();
                 for (auto current = cuda_graphs.begin(); current != cuda_graphs.end(); ++current) {
@@ -1858,8 +1870,12 @@ struct ggml_backend_cuda_context {
                         lru = current;
                     }
                 }
+                graph_stats.n_evict_lru++;
+                graph_stats.n_evict_inst += lru->second->instance != nullptr;
                 cuda_graphs.erase(lru);
             }
+            graph_stats.us_evict += ggml_time_us() - t_evict;
+            graph_stats.n_new++;
             it = cuda_graphs.emplace(graph_key, std::make_unique<ggml_cuda_graph>()).first;
         }
         it->second->last_used_time = time_now;

@@ -2332,6 +2332,9 @@ struct ggml_backend_meta_context {
     };
     std::vector<step_record> step_records;
     ggml_backend_meta_thread_pool pool; // per-device launch/issue workers
+    // EXP GGML_CUDA_GRAPH_STATS: computes, subgraph rebuilds and their host time
+    uint64_t stats_calls = 0, stats_rebuilds = 0, stats_nodes = 0;
+    int64_t  stats_us = 0, stats_us_rebuild = 0;
     uint64_t                 step_last_sig    = 0;
     int                      step_same_sig    = 0;   // consecutive computes with the same signature (warmup)
     // sightings per signature over the whole run: a decode-class shape that recurs non-consecutively (the
@@ -2640,7 +2643,30 @@ static uint64_t ggml_backend_meta_step_sig(ggml_backend_meta_context * backend_c
     return sig;
 }
 
+static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t backend, struct ggml_cgraph * cgraph);
+
+// EXP GGML_CUDA_GRAPH_STATS=N: every N/8 computes, log the meta host time and how often the subgraphs are rebuilt
 static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+    static const int every = [] { const char * e = getenv("GGML_CUDA_GRAPH_STATS"); return e ? std::max(1, atoi(e) / 8) : 0; }();
+    if (every <= 0) {
+        return ggml_backend_meta_graph_compute_impl(backend, cgraph);
+    }
+    auto * ctx = (ggml_backend_meta_context *) backend->context;
+    const int64_t t0 = ggml_time_us();
+    const enum ggml_status status = ggml_backend_meta_graph_compute_impl(backend, cgraph);
+    ctx->stats_us += ggml_time_us() - t0;
+    ctx->stats_nodes += cgraph->n_nodes;
+    if (++ctx->stats_calls % every == 0) {
+        GGML_LOG_INFO("meta graph stats ctx %03x: calls %" PRIu64 " avg nodes %" PRIu64 " host %.1f ms (%.2f ms/call) rebuilds %" PRIu64 " %.1f ms subgraphs %zu\n",
+            (unsigned) (((uintptr_t) ctx >> 4) & 0xfff), ctx->stats_calls, ctx->stats_nodes / ctx->stats_calls, ctx->stats_us / 1e3, ctx->stats_us / 1e3 / ctx->stats_calls,
+            ctx->stats_rebuilds, ctx->stats_us_rebuild / 1e3, ctx->n_subgraphs);
+        ctx->stats_calls = ctx->stats_rebuilds = ctx->stats_nodes = 0;
+        ctx->stats_us = ctx->stats_us_rebuild = 0;
+    }
+    return status;
+}
+
+static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     // A CPU split can leave metadata-only views in this graph, including views
     // of computed embeddings. They have no per-device shards or GPU work.
     const auto is_host_view = [](const ggml_tensor * node) {
@@ -2756,7 +2782,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         assert(needs_rebuild);
     }
 
+    const int64_t t_rebuild = ggml_time_us();
     if (needs_rebuild) {
+        backend_ctx->stats_rebuilds++;
         size_t n_subgraphs  = 0;
         size_t max_tmp_size = 0;
         size_t min_reduce   = SIZE_MAX;
@@ -3057,6 +3085,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 cgraph_ij->uid = ggml_graph_next_uid();
             }
         }
+        backend_ctx->stats_us_rebuild += ggml_time_us() - t_rebuild;
     }
 
     size_t iga = 0; // i graph aux

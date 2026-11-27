@@ -10151,8 +10151,38 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, ui
 }
 #endif // USE_CUDA_GRAPH
 
+#ifdef USE_CUDA_GRAPH
+// EXP GGML_CUDA_GRAPH_STATS=N: every N graph computes per device, log the graph cache churn and the
+// host time spent per outcome
+static void ggml_cuda_graph_stats_add(ggml_backend_cuda_context * cuda_ctx, int outcome, int64_t t0) {
+    static const int every = [] { const char * e = getenv("GGML_CUDA_GRAPH_STATS"); return e ? atoi(e) : 0; }();
+    if (every <= 0) {
+        return;
+    }
+    auto & s = cuda_ctx->graph_stats;
+    s.n[outcome]++;
+    s.us[outcome] += ggml_time_us() - t0;
+    if (++s.calls % every != 0) {
+        return;
+    }
+    static const char * names[6] = { "replay", "capture", "warm", "uncap", "off", "ext" };
+    char buf[512];
+    int len = snprintf(buf, sizeof(buf), "cuda graph stats dev%d ctx %03x: calls %" PRIu64 " entries %zu new %" PRIu64 " evict lru %" PRIu64 " sweep %" PRIu64 " (inst %" PRIu64 ", %.1f ms) resets %" PRIu64 " |",
+        cuda_ctx->device, (unsigned) (((uintptr_t) cuda_ctx >> 4) & 0xfff), s.calls, cuda_ctx->cuda_graphs.size(), s.n_new, s.n_evict_lru, s.n_evict_sweep, s.n_evict_inst, s.us_evict/1e3, s.n_resets);
+    for (int i = 0; i < 6 && len > 0 && len < (int) sizeof(buf); i++) {
+        len += snprintf(buf + len, sizeof(buf) - len, " %s %" PRIu64 " %.1f ms", names[i], s.n[i], s.us[i]/1e3);
+    }
+    GGML_LOG_INFO("%s\n", buf);
+    s = {};
+}
+#endif
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+#ifdef USE_CUDA_GRAPH
+    const int64_t t_stats = ggml_time_us();
+    int stats_outcome = 4;
+#endif
 
     ggml_cuda_set_device(cuda_ctx->device);
     if (!cuda_ctx->external_capture) {
@@ -10204,6 +10234,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             GGML_LOG_ERROR("%s: CUDA pool allocation failed (out of VRAM) during step capture\n", __func__);
             return GGML_STATUS_ALLOC_FAILED;
         }
+#ifdef USE_CUDA_GRAPH
+        ggml_cuda_graph_stats_add(cuda_ctx, 5, t_stats);
+#endif
         return GGML_STATUS_SUCCESS;
     }
 
@@ -10242,6 +10275,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 // Post-warmup: normal CUDA graph operation
                 if (properties_changed) {
                     // Properties changed - reset warmup, execute directly until stable again
+                    cuda_ctx->graph_stats.n_resets++;
                     graph->warmup_complete = false;
                     GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
                 } else {
@@ -10261,6 +10295,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
     if (use_cuda_graph && cuda_graph_update_required) {
         graph->deferred_input_wait = cuda_ctx->deferred_input != nullptr;
+    }
+    if (graph->is_enabled()) {
+        stats_outcome = graph_key == ggml_cuda_graph_uncapturable_key ? 3 : !use_cuda_graph ? 2 : cuda_graph_update_required ? 1 : 0;
     }
 #endif // USE_CUDA_GRAPH
 
@@ -10304,6 +10341,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         return GGML_STATUS_ALLOC_FAILED;
     }
 
+#ifdef USE_CUDA_GRAPH
+    ggml_cuda_graph_stats_add(cuda_ctx, stats_outcome, t_stats);
+#endif
     return GGML_STATUS_SUCCESS;
 }
 
