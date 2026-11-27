@@ -2580,19 +2580,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.done_getting_tensors();
 
-    std::vector<ggml_tensor *> lookup_tables = { per_layer_tok_embd };
-    for (const auto & layer : layers) {
-        lookup_tables.push_back(layer.engram_embd);
-        lookup_tables.push_back(layer.engram_embd_s);
-    }
-    for (ggml_tensor * t : lookup_tables) {
-        if (t && ml.lazy.has(t)) {
-            LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, t->name);
-
-            can_prefetch.insert(t);
-        }
-    }
-
     // Tied NVFP4 output is valid when no separate LM-head scale tensors are present.
     // If sidecar scales exist, the output weight must be an actual output tensor.
     GGML_ASSERT(!(output && tok_embd &&
@@ -2611,6 +2598,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     ml.init_mappings(params.mmap_prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr,
                      params.progress_callback, params.progress_callback_user_data);
     pimpl->mappings.reserve(ml.mappings.size());
+
+    // lookup tables read from file pages get a per-ubatch readahead of their gathered rows
+    std::vector<ggml_tensor *> lookup_tables = { per_layer_tok_embd };
+    for (const auto & layer : layers) {
+        lookup_tables.push_back(layer.engram_embd);
+        lookup_tables.push_back(layer.engram_embd_s);
+    }
 
     // create the backend buffers
     std::vector<std::pair<ggml_context *, llama_buf_map>> ctx_buf_maps;
@@ -2664,6 +2658,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
                 bufs.emplace_back(buf);
                 buf_map.emplace(idx, buf);
+            }
+            for (ggml_tensor * t : lookup_tables) {
+                if (t && ggml_get_tensor(ctx, t->name) == t) {
+                    LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, t->name);
+
+                    can_prefetch.insert(t);
+                }
             }
         } else {
             ggml_backend_buffer_t buf;
