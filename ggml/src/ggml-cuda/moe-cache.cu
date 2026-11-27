@@ -1514,6 +1514,32 @@ static void moe_cache_profile_save(moe_cache_session & session) {
     }
 }
 
+// EXP routing trace (GGML_CUDA_MOE_TRACE=path): one record per looked-up batch, int32 words
+// {device, pool, tensor index, layer, n_expert, n, ids[n]}. Tensor indices follow first sight.
+// Called under session.mu.
+static void moe_cache_trace_locked(const moe_cache_device & device, int pool, const void * tensor,
+        int layer, int64_t n_expert, const int32_t * ids, int n) {
+    static FILE * out = nullptr;
+    static bool tried = false;
+    static std::unordered_map<const void *, int32_t> index;
+    if (!tried) {
+        tried = true;
+        const char * path = getenv("GGML_CUDA_MOE_TRACE");
+        out = path && *path ? fopen(path, "wb") : nullptr;
+    }
+    if (!out || n <= 0) {
+        return;
+    }
+    const int32_t id = index.emplace(tensor, (int32_t) index.size()).first->second;
+    const int32_t head[6] = {device.physical, pool, id, layer, (int32_t) n_expert, n};
+    fwrite(head, sizeof(head), 1, out);
+    fwrite(ids, sizeof(int32_t), n, out);
+    static uint32_t records = 0;
+    if (++records % 4096 == 0) {
+        fflush(out); // the server is stopped by a signal
+    }
+}
+
 static void moe_cache_profile_observe_locked(
         moe_cache_session & session, uint64_t tensor,
         const int32_t * experts, int n_experts, int64_t expert_count) {
@@ -5181,6 +5207,7 @@ static void moe_cache_route_drain_locked(moe_cache_session & session, moe_cache_
                 route.host_base, route.profile_key, route.expert_size,
                 route.n_expert, wake_worker);
         moe_cache_profile_observe_locked(session, route.profile_key, ids, n, route.n_expert);
+        moe_cache_trace_locked(device, route.pool_index, route.host_base, route.layer, route.n_expert, ids, n);
         int inserts_left = session.config.inserts_per_plan;
         for (int index = 0; index < n; index++) {
             const int32_t expert = ids[index];
@@ -5511,6 +5538,7 @@ static int moe_cache_plan(
             wake_worker);
     moe_cache_profile_observe_locked(
             session, node->profile_keys[0], ids, n_ids, node->n_expert);
+    moe_cache_trace_locked(device, node->pool_index, node->host_base, -1, node->n_expert, ids, n_ids);
     for (int index = 0; index < n_ids; index++) {
         const int32_t expert = ids[index];
         if (expert < 0 || expert >= node->n_expert || device.dead.load()) {
