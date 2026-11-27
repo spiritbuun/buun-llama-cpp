@@ -2841,6 +2841,18 @@ static void moe_cache_check_host_fit_locked(moe_cache_session & session) {
     session.config_announced.store(false);
 }
 
+// The RAM tier keeps no slots for the experts the device's pools can hold (their owned slots).
+static void moe_cache_tier_vram_locked(const moe_cache_device & device) {
+    if (!device.tier) {
+        return;
+    }
+    size_t slots = 0;
+    for (const auto & pool : device.pools) {
+        slots += (size_t)std::min(pool->n_slots, pool->first_shared);
+    }
+    ggml_moe_tier_set_vram_slots(device.tier, slots);
+}
+
 static void moe_cache_build_pending(
         moe_cache_session & session, moe_cache_device & device) {
     moe_cache_check_host_fit_locked(session);
@@ -2939,6 +2951,7 @@ static void moe_cache_build_pending(
             minimum_remaining -= minimum;
         }
     }
+    moe_cache_tier_vram_locked(device);
 }
 
 // Adds a tensor to the device's shape census; returns false when it was already counted.
@@ -5354,6 +5367,7 @@ static bool moe_cache_route_register(
         route->tier = ggml_moe_tier_route_add(device.tier, route->host_base, route->n_expert,
                 route->expert_size, route->table);
         error = route->tier ? cudaSuccess : cudaErrorInvalidValue;
+        moe_cache_tier_vram_locked(device);
     }
     if (error == cudaSuccess) {
         error = moe_cache_route_upload_host_table(*route);

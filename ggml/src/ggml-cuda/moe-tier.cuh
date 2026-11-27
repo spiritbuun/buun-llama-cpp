@@ -28,8 +28,8 @@ bool ggml_moe_tier_enabled();
 void ggml_moe_tier_set_default(bool enabled);
 // Null when disabled. Routed kernels must run on stream. The arena is sized at the
 // first resolve for the largest expert added by then, and pins at most one slot per expert
-// of the routes. An auto budget is a 1/n_share part of the host headroom, n_share the devices
-// that may route.
+// of the routes. An auto budget is claimed as a 1/n_share part of the host headroom, n_share the
+// devices that may route; the claims are then pinned by need (ggml_moe_tier_set_vram_slots).
 ggml_moe_tier * ggml_moe_tier_create(int device, int n_share, cudaStream_t stream);
 // The caller has synchronized every stream that read the arena.
 void ggml_moe_tier_free(ggml_moe_tier * tier);
@@ -49,6 +49,9 @@ const void * ggml_moe_tier_pin(ggml_moe_tier_route * route, int32_t expert);
 void ggml_moe_tier_unpin(ggml_moe_tier_route * route, int32_t expert);
 // VRAM-resident experts are the tier's first eviction choice.
 void ggml_moe_tier_set_vram(ggml_moe_tier_route * route, int32_t expert, bool vram);
+// The experts the device's cache pools can hold: auto budgets split between tiers by the experts
+// each holds beyond them.
+void ggml_moe_tier_set_vram_slots(ggml_moe_tier * tier, size_t slots);
 // True while the RAM arena holds the expert. A racy hint.
 bool ggml_moe_tier_in_ram(const ggml_moe_tier_route * route, int32_t expert);
 // EXP: the landing offer of the route's cache pool (device view): a hint may then copy
