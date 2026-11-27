@@ -187,6 +187,7 @@ struct ggml_moe_tier {
     int n_ready = 0;
     std::vector<int> free_slots[2]; // by node: [1] the far one (GGML_CUDA_MOE_TIER_NUMA=3)
     int hand = 0;
+    int vram_hand = 0; // GGML_CUDA_MOE_TIER_VRAM_FIRST's
     int n_pinned = 0; // slots with pins, kept clear of what a resolve may need
 
     std::vector<std::unique_ptr<ggml_moe_tier_route>> routes;
@@ -1010,6 +1011,11 @@ static int moe_tier_far_pct() {
     return pct;
 }
 
+static bool moe_tier_vram_first() {
+    static const bool on = getenv("GGML_CUDA_MOE_TIER_VRAM_FIRST") && atoi(getenv("GGML_CUDA_MOE_TIER_VRAM_FIRST")) != 0;
+    return on;
+}
+
 static int moe_tier_chunk_slots(const ggml_moe_tier * tier) {
     return (int) std::max<size_t>(1, moe_tier_chunk_bytes / tier->slot_bytes);
 }
@@ -1332,10 +1338,26 @@ static int moe_tier_take_slot(ggml_moe_tier * tier, const std::vector<uint32_t> 
         return slot.route < 0 || slot.loading || slot.pins > 0 ||
             std::binary_search(set.begin(), set.end(), moe_tier_key(slot.route, slot.expert));
     };
+    auto vram = [&](const moe_tier_slot & slot) {
+        return tier->routes[slot.route]->vram[slot.expert].load(std::memory_order_relaxed);
+    };
     // VRAM-resident experts are cold whatever their bit
     auto cold = [&](const moe_tier_slot & slot) {
-        return !slot.ref || tier->routes[slot.route]->vram[slot.expert].load(std::memory_order_relaxed);
+        return !slot.ref || vram(slot);
     };
+    // EXP GGML_CUDA_MOE_TIER_VRAM_FIRST=1: a VRAM-resident expert's copy goes before any other
+    // cold slot, so RAM and VRAM together hold every expert they have room for; its own hand
+    // looks a bounded way ahead and spends no second chance
+    if (moe_tier_vram_first()) {
+        for (int k = 0, n = std::min(tier->n_ready, 1024); k < n; k++) {
+            const int index = tier->vram_hand;
+            tier->vram_hand = (tier->vram_hand + 1) % tier->n_ready;
+            const moe_tier_slot & slot = tier->slots[index];
+            if (!held(slot) && vram(slot) && (moe_tier_far_pct() == 0 || moe_tier_slot_far(tier, index) == far)) {
+                return evict(index);
+            }
+        }
+    }
     for (int step = 0; step < 2*tier->n_ready; step++) {
         const int index = tier->hand;
         tier->hand = (tier->hand + 1) % tier->n_ready;
