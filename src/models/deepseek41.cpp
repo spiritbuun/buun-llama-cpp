@@ -850,6 +850,22 @@ llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_g
     auto inp41 = std::make_unique<llm_graph_input_dsv41>(model, inp_dsv4->mctx);
     // embedding input has no token ids: it skips Engram, like the reference's masked (image) positions
     // the gathers go right after the token embeddings, so they share the first graph split (the table stays on the host)
+    // EXP LLAMA_DSV41_ENGRAM_LATE: each gather right before its layer instead, so the rows' readahead overlaps the layers before it
+    static const bool engram_late = dsv41_env_on("LLAMA_DSV41_ENGRAM_LATE");
+    const llm_graph_input_dsv41 * in41 = inp41.get(); // (inp41 is moved into res before the layers)
+    const auto engram_gather = [&, in41](int e, int il) {
+        ggml_tensor * ids = in41->engram_ids[e];
+        ggml_tensor * rows = ggml_get_rows(ctx0, in41->engram_tables[e], ids);
+        if (ggml_tensor * scale = in41->engram_scales[e]) {
+            const int64_t nb = scale->ne[0];
+            ggml_tensor * s = ggml_get_rows(ctx0, scale, ids);
+            rows = ggml_mul(ctx0, ggml_reshape_3d(ctx0, rows, hparams.ple_head_dim/nb, nb, rows->ne[1]),
+                                  ggml_reshape_3d(ctx0, s, 1, nb, s->ne[1]));
+        }
+        rows = ggml_reshape_2d(ctx0, rows, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
+        cb(rows, "engram_rows", il);
+        return rows;
+    };
     std::vector<ggml_tensor *> engram_rows;
     for (int il = 0; ubatch.token && hparams.ple_n_heads > 0 && il < n_layer; ++il) {
         if (!hparams.is_ple(il)) {
@@ -864,16 +880,11 @@ llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_g
 
         inp41->engram_scales.push_back(model.layers[il].engram_embd_s);
 
-        ggml_tensor * rows = ggml_get_rows(ctx0, table, ids);
-        if (ggml_tensor * scale = model.layers[il].engram_embd_s) {
-            const int64_t nb = scale->ne[0];
-            ggml_tensor * s = ggml_get_rows(ctx0, scale, ids);
-            rows = ggml_mul(ctx0, ggml_reshape_3d(ctx0, rows, hparams.ple_head_dim/nb, nb, rows->ne[1]),
-                                  ggml_reshape_3d(ctx0, s, 1, nb, s->ne[1]));
+        ggml_tensor * rows = nullptr;
+        if (!engram_late) {
+            rows = engram_gather((int) engram_rows.size(), il);
+            ggml_build_forward_expand(gf, rows);
         }
-        rows = ggml_reshape_2d(ctx0, rows, hparams.ple_head_dim*hparams.ple_n_heads, n_tokens);
-        cb(rows, "engram_rows", il);
-        ggml_build_forward_expand(gf, rows);
         engram_rows.push_back(rows);
     }
     ggml_tensor * engram_keep = nullptr;
@@ -909,7 +920,7 @@ llama_model_deepseek41::graph::graph(const llama_model & model_base, const llm_g
 
         const int e = model.engram_index(il);
         if (e >= 0 && !engram_rows.empty()) {
-            inpL = build_engram(model, inpL, engram_rows[e], engram_keep, il);
+            inpL = build_engram(model, inpL, engram_rows[e] ? engram_rows[e] : engram_gather(e, il), engram_keep, il);
             cb(inpL, "engram_out", il);
         }
 
