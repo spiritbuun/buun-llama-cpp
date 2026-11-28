@@ -188,7 +188,7 @@ struct ggml_moe_tier {
     int n_ready = 0;
     std::vector<int> free_slots[2]; // by node: [1] the far one (GGML_CUDA_MOE_TIER_NUMA=3)
     int hand = 0;
-    int vram_hand = 0; // GGML_CUDA_MOE_TIER_VRAM_FIRST's and the backfill's
+    int vram_hand = 0; // the backfill's: next slot it checks for a VRAM-resident copy
     int n_pinned = 0; // slots with pins, kept clear of what a resolve may need
     // EXP GGML_CUDA_MOE_TIER_BACKFILL: the next expert it checks, its reads in flight
     int backfill_route = 0;
@@ -238,7 +238,6 @@ struct ggml_moe_tier {
     std::atomic<long long> loads{0};
     std::atomic<long long> load_failures{0};
     std::atomic<long long> evictions{0};
-    std::atomic<long long> vram_evictions{0}; // EXP: taken by the VRAM-first hand
     std::atomic<long long> backfills{0}; // EXP: experts the backfill read
     std::atomic<long long> sets{0};
     std::atomic<long long> miss_sets{0};
@@ -1019,17 +1018,6 @@ static int moe_tier_far_pct() {
     return pct;
 }
 
-static bool moe_tier_vram_first() {
-    static const bool on = [] {
-        const bool on = getenv("GGML_CUDA_MOE_TIER_VRAM_FIRST") && atoi(getenv("GGML_CUDA_MOE_TIER_VRAM_FIRST")) != 0;
-        if (on) {
-            GGML_LOG_INFO("moe tier: VRAM-resident copies are evicted first\n");
-        }
-        return on;
-    }();
-    return on;
-}
-
 static bool moe_tier_backfill_enabled() {
     static const bool on = [] {
         const bool on = moe_tier_env_on("GGML_CUDA_MOE_TIER_BACKFILL");
@@ -1375,27 +1363,10 @@ static int moe_tier_take_slot(ggml_moe_tier * tier, const std::vector<uint32_t> 
     auto held = [&](const moe_tier_slot & slot) {
         return moe_tier_held(slot, set);
     };
-    auto vram = [&](const moe_tier_slot & slot) {
-        return tier->routes[slot.route]->vram[slot.expert].load(std::memory_order_relaxed);
-    };
     // VRAM-resident experts are cold whatever their bit
     auto cold = [&](const moe_tier_slot & slot) {
-        return !slot.ref || vram(slot);
+        return !slot.ref || tier->routes[slot.route]->vram[slot.expert].load(std::memory_order_relaxed);
     };
-    // EXP GGML_CUDA_MOE_TIER_VRAM_FIRST=1: a VRAM-resident expert's copy goes before any other
-    // cold slot, so RAM and VRAM together hold every expert they have room for; its own hand
-    // looks a bounded way ahead and spends no second chance
-    if (moe_tier_vram_first()) {
-        for (int k = 0, n = std::min(tier->n_ready, 1024); k < n; k++) {
-            const int index = tier->vram_hand;
-            tier->vram_hand = (tier->vram_hand + 1) % tier->n_ready;
-            const moe_tier_slot & slot = tier->slots[index];
-            if (!held(slot) && vram(slot) && (moe_tier_far_pct() == 0 || moe_tier_slot_far(tier, index) == far)) {
-                tier->vram_evictions++;
-                return evict(index);
-            }
-        }
-    }
     for (int step = 0; step < 2*tier->n_ready; step++) {
         const int index = tier->hand;
         tier->hand = (tier->hand + 1) % tier->n_ready;
@@ -1931,8 +1902,8 @@ void ggml_moe_tier_log_stats(const ggml_moe_tier * tier, int device) {
             }
         }
         GGML_LOG_INFO("moe tier: device %d: %lld experts flagged VRAM-resident, %lld of them in RAM slots (%lld pinned), "
-                "%d slots pinned in all, %lld VRAM-first evictions, %lld backfilled\n",
-                device, flagged, copies, pinned, tier->n_pinned, tier->vram_evictions.load(), tier->backfills.load());
+                "%d slots pinned in all, %lld backfilled\n",
+                device, flagged, copies, pinned, tier->n_pinned, tier->backfills.load());
     }
     if (tier->prefill_us.load()) {
         GGML_LOG_INFO("moe tier: device %d: prefill %lld from RAM (%lld read into it), %lld read through the ring (%lld ahead), %.1f s\n",
