@@ -55,8 +55,8 @@ void ggml_moe_tier_set_vram_slots(ggml_moe_tier * tier, size_t slots);
 // True while the RAM arena holds the expert. A racy hint.
 bool ggml_moe_tier_in_ram(const ggml_moe_tier_route * route, int32_t expert);
 // EXP exclusive tier: copies the VRAM bytes src of an expert outside RAM into a free slot, else into
-// the slot of donor's copy, which must be VRAM-resident. 2: copying into the donor's slot, 1: into a
-// free one, 0: already loading (or the copy failed to start), -1: the donor cannot give its slot.
+// the slot of donor's copy, which must be VRAM-resident and of the same tier. 1: the donor's copy is
+// gone, 0: it stays (a free slot taken, or the expert already loading), -1: the donor cannot give it.
 int ggml_moe_tier_save(ggml_moe_tier_route * route, int32_t expert, const void * src,
         ggml_moe_tier_route * donor, int32_t donor_expert);
 // Waits for the copies ggml_moe_tier_save started.

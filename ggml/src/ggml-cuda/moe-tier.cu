@@ -1260,6 +1260,13 @@ static void moe_tier_slot_assign(ggml_moe_tier * tier, int index, int32_t route,
     tier->routes[route]->slot[expert] = index;
 }
 
+static void moe_tier_slot_release(ggml_moe_tier * tier, int index) {
+    moe_tier_slot & slot = tier->slots[index];
+    tier->routes[slot.route]->slot[slot.expert] = -1;
+    slot.route = -1;
+    tier->free_slots[moe_tier_slot_far(tier, index)].push_back(index);
+}
+
 static void moe_tier_loaded(void * user, bool ok) {
     moe_tier_slot & slot = *(moe_tier_slot *) user;
     ggml_moe_tier * tier = slot.tier;
@@ -1281,9 +1288,7 @@ static void moe_tier_loaded(void * user, bool ok) {
                 tier->load_us += std::chrono::duration_cast<std::chrono::microseconds>(now - slot.queued).count();
             }
         } else {
-            route.slot[slot.expert] = -1;
-            slot.route = -1;
-            tier->free_slots[moe_tier_slot_far(tier, index)].push_back(index);
+            moe_tier_slot_release(tier, index);
             tier->load_failures++;
             tier->retry = true;
         }
@@ -1348,6 +1353,17 @@ static bool moe_tier_admit(ggml_moe_tier * tier, ggml_moe_tier_route & route, in
 static bool moe_tier_held(const moe_tier_slot & slot, const std::vector<uint32_t> & set) {
     return slot.route < 0 || slot.loading || slot.pins > 0 ||
         std::binary_search(set.begin(), set.end(), moe_tier_key(slot.route, slot.expert));
+}
+
+// Called under tier->mu, once key's table entry is nulled: true when a set posted since seq names
+// key. A resolve that posts after the fence reads the null; one that posted before it is in the box.
+static bool moe_tier_named_since(const ggml_moe_tier * tier, uint32_t seq, std::vector<uint32_t> & set,
+        std::vector<uint32_t> & hints, uint32_t key) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    uint32_t posted;
+    while (!moe_tier_read_set(tier, posted, set, hints)) {
+    }
+    return posted != seq && std::binary_search(set.begin(), set.end(), key);
 }
 
 // Called under tier->mu. A free slot, or one taken by CLOCK from an expert outside
@@ -1567,11 +1583,7 @@ static void moe_tier_backfill(ggml_moe_tier * tier, std::vector<uint32_t> & set,
         }
         moe_tier_slot_assign(tier, index, route->id, expert, true);
         if (victim.slot >= 0) {
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            uint32_t posted;
-            while (!moe_tier_read_set(tier, posted, set, hints)) {
-            }
-            if (posted != seq && std::binary_search(set.begin(), set.end(), moe_tier_key(victim.route, victim.expert))) {
+            if (moe_tier_named_since(tier, seq, set, hints, moe_tier_key(victim.route, victim.expert))) {
                 route->slot[expert] = -1;
                 moe_tier_slot_assign(tier, index, victim.route, victim.expert, false);
                 moe_tier_publish(*tier->routes[victim.route], victim.expert, moe_tier_slot_data(tier, index));
@@ -1631,8 +1643,8 @@ void ggml_moe_tier_free(ggml_moe_tier * tier) {
         return;
     }
     // its callbacks take tier->mu
+    ggml_moe_tier_save_join(tier);
     if (tier->save_stream) {
-        cudaStreamSynchronize(tier->save_stream);
         cudaStreamDestroy(tier->save_stream);
     }
     {
@@ -2060,14 +2072,8 @@ static void moe_tier_saved(void * user) {
 int ggml_moe_tier_save(ggml_moe_tier_route * route, int32_t expert, const void * src,
         ggml_moe_tier_route * donor, int32_t donor_expert) {
     ggml_moe_tier * tier = route->tier;
-    static thread_local std::vector<uint32_t> set;
-    static thread_local std::vector<uint32_t> hints;
-    uint32_t seq;
-    if (donor->tier != tier || !moe_tier_read_set(tier, seq, set, hints)) {
-        return -1;
-    }
     int index;
-    int result = 1;
+    int result = 0;
     void * dst;
     {
         std::lock_guard<std::mutex> lock(tier->mu);
@@ -2076,23 +2082,22 @@ int ggml_moe_tier_save(ggml_moe_tier_route * route, int32_t expert, const void *
         }
         index = moe_tier_free_slot(tier, moe_tier_want_far(*route, expert));
         if (index < 0) {
+            static thread_local std::vector<uint32_t> set;
+            static thread_local std::vector<uint32_t> hints;
+            uint32_t seq;
             index = donor->slot[donor_expert];
-            if (index < 0 || moe_tier_held(tier->slots[index], set) ||
-                    !donor->vram[donor_expert].load(std::memory_order_relaxed)) {
+            if (index < 0 || !donor->vram[donor_expert].load(std::memory_order_relaxed) ||
+                    !moe_tier_read_set(tier, seq, set, hints) || moe_tier_held(tier->slots[index], set)) {
                 return -1;
             }
             moe_tier_publish(*donor, donor_expert, nullptr);
             donor->slot[donor_expert] = -1;
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            uint32_t posted;
-            while (!moe_tier_read_set(tier, posted, set, hints)) {
-            }
-            if (posted != seq && std::binary_search(set.begin(), set.end(), moe_tier_key(donor->id, donor_expert))) {
+            if (moe_tier_named_since(tier, seq, set, hints, moe_tier_key(donor->id, donor_expert))) {
                 donor->slot[donor_expert] = index;
                 moe_tier_publish(*donor, donor_expert, moe_tier_slot_data(tier, index));
                 return -1;
             }
-            result = 2;
+            result = 1;
         }
         moe_tier_slot_assign(tier, index, route->id, expert, true);
         tier->slots[index].ref = false;
@@ -2112,12 +2117,9 @@ int ggml_moe_tier_save(ggml_moe_tier_route * route, int32_t expert, const void *
             cudaStreamSynchronize(tier->save_stream);
         }
         std::lock_guard<std::mutex> lock(tier->mu);
-        route->slot[expert] = -1;
-        tier->slots[index].route = -1;
         tier->slots[index].loading = false;
-        tier->free_slots[moe_tier_slot_far(tier, index)].push_back(index);
+        moe_tier_slot_release(tier, index);
         tier->save_failures++;
-        return 0;
     }
     return result;
 }

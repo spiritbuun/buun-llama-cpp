@@ -2055,6 +2055,11 @@ static moe_cache_route * moe_cache_route_get(moe_cache_device & device, const vo
     return found == device.routes.end() ? nullptr : found->second.get();
 }
 
+static ggml_moe_tier_route * moe_cache_tier_route(moe_cache_device & device, const moe_cache_key & key) {
+    const moe_cache_route * route = moe_cache_route_get(device, key.tensor);
+    return route ? route->tier : nullptr;
+}
+
 // Publish an expert's demand count to the landing gate (0 once it is resident or queued).
 static void moe_cache_value_set(moe_cache_device & device, const moe_cache_key & key, uint16_t count) {
     moe_cache_route * route = moe_cache_route_get(device, key.tensor);
@@ -4597,8 +4602,8 @@ static int moe_cache_lru_victim_locked(
         if (!session.config.evict_ram) {
             return false;
         }
-        const moe_cache_route * route = moe_cache_route_get(device, key.tensor);
-        return route && route->tier && !ggml_moe_tier_in_ram(route->tier, key.expert);
+        const ggml_moe_tier_route * route = moe_cache_tier_route(device, key);
+        return route && !ggml_moe_tier_in_ram(route, key.expert);
     };
     const int sample = session.config.victim_sample > 0 ? session.config.victim_sample : INT_MAX;
     int best = -1;
@@ -4990,40 +4995,36 @@ static void moe_cache_route_snapshot_locked(moe_cache_device & device) {
 // copy into the tier instead, each taking the RAM slot of a recent expert's copy from the other end,
 // which then lives in VRAM alone until it ages to the LRU end itself.
 static void moe_cache_tier_save_locked(const moe_cache_session & session, moe_cache_device & device, moe_cache_pool & pool) {
-    const auto tier_route = [&](int index) -> ggml_moe_tier_route * {
-        const moe_cache_route * route = moe_cache_route_get(device, pool.slots[index].key.tensor);
-        return route ? route->tier : nullptr;
-    };
-    // donors come from past the last slot the walk saves
+    // donors come from past the last slot the walk saves, at most donor_steps of them
     int last = pool.lru_head;
     for (int k = 1; k < session.config.tier_save && last >= 0 && pool.slots[last].next >= 0; k++) {
         last = pool.slots[last].next;
     }
-    int donor = pool.lru_tail;
+    int donor = pool.lru_tail == last ? -1 : pool.lru_tail;
     int donor_steps = 4*session.config.tier_save + 64;
     for (int index = pool.lru_head; index >= 0; index = index == last ? -1 : pool.slots[index].next) {
         moe_cache_slot & slot = pool.slots[index];
-        ggml_moe_tier_route * route = tier_route(index);
+        ggml_moe_tier_route * route = moe_cache_tier_route(device, slot.key);
         if (index >= pool.first_shared || !route || ggml_moe_tier_in_ram(route, slot.key.expert)) {
             slot.saving = false;
             continue;
         }
         // out of donors: a copy in flight keeps its mark, the rest rotate as before
-        if (donor < 0 || donor == last || donor_steps <= 0) {
+        if (donor < 0) {
             continue;
         }
         int result = -1;
-        while (result < 0 && donor >= 0 && donor != last && donor_steps-- > 0) {
+        while (result < 0 && donor >= 0) {
             moe_cache_slot & d = pool.slots[donor];
-            ggml_moe_tier_route * donor_route = tier_route(donor);
+            ggml_moe_tier_route * donor_route = moe_cache_tier_route(device, d.key);
             result = donor_route && ggml_moe_tier_in_ram(donor_route, d.key.expert)
                 ? ggml_moe_tier_save(route, slot.key.expert, pool.slab + (size_t)index * pool.expert_size, donor_route, d.key.expert)
                 : -1;
-            if (result == 2) {
+            if (result > 0) {
                 d.saving = false;
             }
-            if (result < 0 || result == 2) {
-                donor = d.prev;
+            if (result != 0) {
+                donor = d.prev == last || --donor_steps <= 0 ? -1 : d.prev;
             }
         }
         slot.saving = result >= 0;
@@ -7862,6 +7863,8 @@ static void moe_cache_slots_take_locked(
         }
         return true;
     });
+    // EXP: no save may still read a slot taken below
+    ggml_moe_tier_save_join(device.tier);
     for (int index = first; index < last; index++) {
         moe_cache_slot & slot = pool.slots[index];
         GGML_ASSERT(slot.readers == 0);
