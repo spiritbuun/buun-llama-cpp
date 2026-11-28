@@ -118,7 +118,7 @@ struct moe_tier_slot {
     bool loading = false;
     bool ref = false;
     bool hinted = false; // read for a hint and not demanded since
-    bool backfill = false; // EXP: read by moe_tier_backfill, counted apart from demand loads
+    bool backfill = false; // read by moe_tier_backfill, counted apart from demand loads
     std::chrono::steady_clock::time_point queued; // for the demand latency stat
 };
 
@@ -190,7 +190,7 @@ struct ggml_moe_tier {
     int hand = 0;
     int vram_hand = 0; // the backfill's: next slot it checks for a VRAM-resident copy
     int n_pinned = 0; // slots with pins, kept clear of what a resolve may need
-    // EXP GGML_CUDA_MOE_TIER_BACKFILL: the next expert it checks, its reads in flight
+    // moe_tier_backfill's: the next expert it checks, its reads in flight
     int backfill_route = 0;
     int32_t backfill_expert = 0;
     std::atomic<int> backfill_inflight{0};
@@ -238,7 +238,7 @@ struct ggml_moe_tier {
     std::atomic<long long> loads{0};
     std::atomic<long long> load_failures{0};
     std::atomic<long long> evictions{0};
-    std::atomic<long long> backfills{0}; // EXP: experts the backfill read
+    std::atomic<long long> backfills{0}; // experts the backfill read
     std::atomic<long long> sets{0};
     std::atomic<long long> miss_sets{0};
     std::atomic<long long> load_us{0};
@@ -1489,11 +1489,11 @@ static void moe_tier_serve(ggml_moe_tier * tier, uint32_t seq, std::vector<uint3
     moe_tier_issue(tier, reads);
 }
 
-// EXP GGML_CUDA_MOE_TIER_BACKFILL=1: while no set arrives, an expert in neither RAM nor VRAM reads into
+// While no set arrives, an expert in neither RAM nor VRAM reads into
 // a free slot or into one holding a VRAM-resident expert's copy. The cache evicts only experts with a
 // RAM copy, so once RAM and VRAM cover every expert the copies left are the ones its evictions need,
 // and decode stops waiting on the store. A copy goes the way serve's victims go: nulled, then handed
-// back if a set posted before the fence names it.
+// back if a set posted before the fence names it. GGML_CUDA_MOE_TIER_BACKFILL=0 turns it off.
 static void moe_tier_backfill(ggml_moe_tier * tier, std::vector<uint32_t> & set, std::vector<uint32_t> & hints) {
     constexpr int inflight_max = 2;
     const auto now = std::chrono::steady_clock::now();
