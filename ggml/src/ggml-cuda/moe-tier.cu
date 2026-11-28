@@ -53,6 +53,13 @@ bool ggml_moe_tier_in_ram(const ggml_moe_tier_route *, int32_t) {
     return true;
 }
 
+int ggml_moe_tier_save(ggml_moe_tier_route *, int32_t, const void *, ggml_moe_tier_route *, int32_t) {
+    return -1;
+}
+
+void ggml_moe_tier_save_join(ggml_moe_tier *) {
+}
+
 void ggml_moe_tier_route_land(ggml_moe_tier_route *, ggml_moe_cache_land *) {
 }
 
@@ -218,6 +225,7 @@ struct ggml_moe_tier {
     cudaEvent_t sib_event[4] = {};
     int sib_route[4] = {-1, -1, -1, -1}; // route id whose experts sib_event lands
     int sib_group = -1;
+    cudaStream_t save_stream = nullptr; // EXP: ggml_moe_tier_save's copies
 
     // Prefill ring, taken in order: large launches read experts outside RAM from the
     // store through it rather than through the arena, which keeps the decode set.
@@ -239,6 +247,8 @@ struct ggml_moe_tier {
     std::atomic<long long> load_failures{0};
     std::atomic<long long> evictions{0};
     std::atomic<long long> backfills{0}; // experts the backfill read
+    std::atomic<long long> saves{0}; // EXP: VRAM-only experts copied in by ggml_moe_tier_save
+    std::atomic<long long> save_failures{0};
     std::atomic<long long> sets{0};
     std::atomic<long long> miss_sets{0};
     std::atomic<long long> load_us{0};
@@ -1620,6 +1630,11 @@ void ggml_moe_tier_free(ggml_moe_tier * tier) {
     if (!tier) {
         return;
     }
+    // its callbacks take tier->mu
+    if (tier->save_stream) {
+        cudaStreamSynchronize(tier->save_stream);
+        cudaStreamDestroy(tier->save_stream);
+    }
     {
         std::lock_guard<std::mutex> lock(tier->mu);
         tier->stopping = true;
@@ -1902,8 +1917,9 @@ void ggml_moe_tier_log_stats(const ggml_moe_tier * tier, int device) {
             }
         }
         GGML_LOG_INFO("moe tier: device %d: %lld experts flagged VRAM-resident, %lld of them in RAM slots (%lld pinned), "
-                "%d slots pinned in all, %lld backfilled\n",
-                device, flagged, copies, pinned, tier->n_pinned, tier->backfills.load());
+                "%d slots pinned in all, %lld backfilled, %lld saved (%lld failed)\n",
+                device, flagged, copies, pinned, tier->n_pinned, tier->backfills.load(),
+                tier->saves.load(), tier->save_failures.load());
     }
     if (tier->prefill_us.load()) {
         GGML_LOG_INFO("moe tier: device %d: prefill %lld from RAM (%lld read into it), %lld read through the ring (%lld ahead), %.1f s\n",
@@ -2023,6 +2039,93 @@ void ggml_moe_tier_set_vram(ggml_moe_tier_route * route, int32_t expert, bool vr
 
 bool ggml_moe_tier_in_ram(const ggml_moe_tier_route * route, int32_t expert) {
     return ((const void * const volatile *) route->ram)[expert] != nullptr;
+}
+
+// A stream callback: no CUDA calls.
+static void moe_tier_saved(void * user) {
+    moe_tier_slot & slot = *(moe_tier_slot *) user;
+    ggml_moe_tier * tier = slot.tier;
+    {
+        std::lock_guard<std::mutex> lock(tier->mu);
+        slot.loading = false;
+        moe_tier_publish(*tier->routes[slot.route], slot.expert, moe_tier_slot_data(tier, (int) (&slot - tier->slots.data())));
+        tier->saves++;
+    }
+    // a prefill may wait on it
+    tier->ring_cv.notify_all();
+}
+
+// The donor's copy goes the way backfill's victims go: nulled, then handed back if a set posted
+// before the fence names it.
+int ggml_moe_tier_save(ggml_moe_tier_route * route, int32_t expert, const void * src,
+        ggml_moe_tier_route * donor, int32_t donor_expert) {
+    ggml_moe_tier * tier = route->tier;
+    static thread_local std::vector<uint32_t> set;
+    static thread_local std::vector<uint32_t> hints;
+    uint32_t seq;
+    if (donor->tier != tier || !moe_tier_read_set(tier, seq, set, hints)) {
+        return -1;
+    }
+    int index;
+    int result = 1;
+    void * dst;
+    {
+        std::lock_guard<std::mutex> lock(tier->mu);
+        if (route->slot[expert] >= 0) {
+            return 0;
+        }
+        index = moe_tier_free_slot(tier, moe_tier_want_far(*route, expert));
+        if (index < 0) {
+            index = donor->slot[donor_expert];
+            if (index < 0 || moe_tier_held(tier->slots[index], set) ||
+                    !donor->vram[donor_expert].load(std::memory_order_relaxed)) {
+                return -1;
+            }
+            moe_tier_publish(*donor, donor_expert, nullptr);
+            donor->slot[donor_expert] = -1;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            uint32_t posted;
+            while (!moe_tier_read_set(tier, posted, set, hints)) {
+            }
+            if (posted != seq && std::binary_search(set.begin(), set.end(), moe_tier_key(donor->id, donor_expert))) {
+                donor->slot[donor_expert] = index;
+                moe_tier_publish(*donor, donor_expert, moe_tier_slot_data(tier, index));
+                return -1;
+            }
+            result = 2;
+        }
+        moe_tier_slot_assign(tier, index, route->id, expert, true);
+        tier->slots[index].ref = false;
+        tier->slots[index].hinted = false;
+        dst = (void *) moe_tier_slot_data(tier, index);
+    }
+    // outside tier->mu, which the callback takes
+    ggml_cuda_set_device(tier->device);
+    if (!tier->save_stream && cudaStreamCreateWithFlags(&tier->save_stream, cudaStreamNonBlocking) != cudaSuccess) {
+        tier->save_stream = nullptr;
+    }
+    const bool issued = tier->save_stream &&
+        cudaMemcpyAsync(dst, src, route->expert_size, cudaMemcpyDeviceToHost, tier->save_stream) == cudaSuccess;
+    if (!issued || cudaLaunchHostFunc(tier->save_stream, moe_tier_saved, &tier->slots[index]) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (issued) {
+            cudaStreamSynchronize(tier->save_stream);
+        }
+        std::lock_guard<std::mutex> lock(tier->mu);
+        route->slot[expert] = -1;
+        tier->slots[index].route = -1;
+        tier->slots[index].loading = false;
+        tier->free_slots[moe_tier_slot_far(tier, index)].push_back(index);
+        tier->save_failures++;
+        return 0;
+    }
+    return result;
+}
+
+void ggml_moe_tier_save_join(ggml_moe_tier * tier) {
+    if (tier && tier->save_stream) {
+        cudaStreamSynchronize(tier->save_stream);
+    }
 }
 
 void ggml_moe_tier_route_land(ggml_moe_tier_route * route, ggml_moe_cache_land * land) {
