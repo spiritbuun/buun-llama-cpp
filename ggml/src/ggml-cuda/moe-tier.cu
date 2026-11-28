@@ -232,6 +232,7 @@ struct ggml_moe_tier {
     std::atomic<long long> loads{0};
     std::atomic<long long> load_failures{0};
     std::atomic<long long> evictions{0};
+    std::atomic<long long> vram_evictions{0}; // EXP: taken by the VRAM-first hand
     std::atomic<long long> sets{0};
     std::atomic<long long> miss_sets{0};
     std::atomic<long long> load_us{0};
@@ -1012,7 +1013,13 @@ static int moe_tier_far_pct() {
 }
 
 static bool moe_tier_vram_first() {
-    static const bool on = getenv("GGML_CUDA_MOE_TIER_VRAM_FIRST") && atoi(getenv("GGML_CUDA_MOE_TIER_VRAM_FIRST")) != 0;
+    static const bool on = [] {
+        const bool on = getenv("GGML_CUDA_MOE_TIER_VRAM_FIRST") && atoi(getenv("GGML_CUDA_MOE_TIER_VRAM_FIRST")) != 0;
+        if (on) {
+            GGML_LOG_INFO("moe tier: VRAM-resident copies are evicted first\n");
+        }
+        return on;
+    }();
     return on;
 }
 
@@ -1354,6 +1361,7 @@ static int moe_tier_take_slot(ggml_moe_tier * tier, const std::vector<uint32_t> 
             tier->vram_hand = (tier->vram_hand + 1) % tier->n_ready;
             const moe_tier_slot & slot = tier->slots[index];
             if (!held(slot) && vram(slot) && (moe_tier_far_pct() == 0 || moe_tier_slot_far(tier, index) == far)) {
+                tier->vram_evictions++;
                 return evict(index);
             }
         }
@@ -1783,6 +1791,22 @@ void ggml_moe_tier_log_stats(const ggml_moe_tier * tier, int device) {
             tier->sets.load(), tier->miss_sets.load(), loads, tier->hint_loads.load(), tier->hint_used.load(),
             (double) loads * tier->slot_bytes / (1ull << 30), loads ? tier->load_us.load() / 1000.0 / loads : 0.0,
             tier->evictions.load(), tier->load_failures.load());
+    // EXP: how many experts the cache marks VRAM-resident, and how many of those still hold a RAM slot
+    {
+        std::lock_guard<std::mutex> lock(const_cast<std::mutex &>(tier->mu));
+        long long flagged = 0;
+        long long copies = 0;
+        for (const auto & route : tier->routes) {
+            for (int64_t e = 0; e < route->n_expert; e++) {
+                if (route->vram[e].load(std::memory_order_relaxed)) {
+                    flagged++;
+                    copies += route->slot[e] >= 0;
+                }
+            }
+        }
+        GGML_LOG_INFO("moe tier: device %d: %lld experts flagged VRAM-resident, %lld of them in RAM slots, %lld VRAM-first evictions\n",
+                device, flagged, copies, tier->vram_evictions.load());
+    }
     if (tier->prefill_us.load()) {
         GGML_LOG_INFO("moe tier: device %d: prefill %lld from RAM (%lld read into it), %lld read through the ring (%lld ahead), %.1f s\n",
                 device, tier->prefill_ram.load(), tier->prefill_admits.load(), tier->prefill_reads.load(), tier->prefill_ahead.load(),
