@@ -118,6 +118,7 @@ struct moe_tier_slot {
     bool loading = false;
     bool ref = false;
     bool hinted = false; // read for a hint and not demanded since
+    bool backfill = false; // EXP: read by moe_tier_backfill, counted apart from demand loads
     std::chrono::steady_clock::time_point queued; // for the demand latency stat
 };
 
@@ -187,8 +188,13 @@ struct ggml_moe_tier {
     int n_ready = 0;
     std::vector<int> free_slots[2]; // by node: [1] the far one (GGML_CUDA_MOE_TIER_NUMA=3)
     int hand = 0;
-    int vram_hand = 0; // GGML_CUDA_MOE_TIER_VRAM_FIRST's
+    int vram_hand = 0; // GGML_CUDA_MOE_TIER_VRAM_FIRST's and the backfill's
     int n_pinned = 0; // slots with pins, kept clear of what a resolve may need
+    // EXP GGML_CUDA_MOE_TIER_BACKFILL: the next expert it checks, its reads in flight
+    int backfill_route = 0;
+    int32_t backfill_expert = 0;
+    std::atomic<int> backfill_inflight{0};
+    std::chrono::steady_clock::time_point backfill_rest{};
 
     std::vector<std::unique_ptr<ggml_moe_tier_route>> routes;
     std::unordered_map<uint64_t, int> files; // store handle per mapped file
@@ -233,6 +239,7 @@ struct ggml_moe_tier {
     std::atomic<long long> load_failures{0};
     std::atomic<long long> evictions{0};
     std::atomic<long long> vram_evictions{0}; // EXP: taken by the VRAM-first hand
+    std::atomic<long long> backfills{0}; // EXP: experts the backfill read
     std::atomic<long long> sets{0};
     std::atomic<long long> miss_sets{0};
     std::atomic<long long> load_us{0};
@@ -1023,6 +1030,17 @@ static bool moe_tier_vram_first() {
     return on;
 }
 
+static bool moe_tier_backfill_enabled() {
+    static const bool on = [] {
+        const bool on = getenv("GGML_CUDA_MOE_TIER_BACKFILL") && atoi(getenv("GGML_CUDA_MOE_TIER_BACKFILL")) != 0;
+        if (on) {
+            GGML_LOG_INFO("moe tier: experts in neither RAM nor VRAM are read while the tier is idle\n");
+        }
+        return on;
+    }();
+    return on;
+}
+
 static int moe_tier_chunk_slots(const ggml_moe_tier * tier) {
     return (int) std::max<size_t>(1, moe_tier_chunk_bytes / tier->slot_bytes);
 }
@@ -1253,10 +1271,17 @@ static void moe_tier_loaded(void * user, bool ok) {
         std::lock_guard<std::mutex> lock(tier->mu);
         ggml_moe_tier_route & route = *tier->routes[slot.route];
         slot.loading = false;
+        const bool backfill = slot.backfill;
+        slot.backfill = false;
+        tier->backfill_inflight -= backfill;
         if (ok) {
             moe_tier_publish(route, slot.expert, moe_tier_slot_data(tier, index));
-            tier->loads++;
-            tier->load_us += std::chrono::duration_cast<std::chrono::microseconds>(now - slot.queued).count();
+            if (backfill) {
+                tier->backfills++;
+            } else {
+                tier->loads++;
+                tier->load_us += std::chrono::duration_cast<std::chrono::microseconds>(now - slot.queued).count();
+            }
         } else {
             route.slot[slot.expert] = -1;
             slot.route = -1;
@@ -1321,6 +1346,12 @@ static bool moe_tier_admit(ggml_moe_tier * tier, ggml_moe_tier_route & route, in
     return true;
 }
 
+// Called under tier->mu. A slot no eviction may take while set is posted.
+static bool moe_tier_held(const moe_tier_slot & slot, const std::vector<uint32_t> & set) {
+    return slot.route < 0 || slot.loading || slot.pins > 0 ||
+        std::binary_search(set.begin(), set.end(), moe_tier_key(slot.route, slot.expert));
+}
+
 // Called under tier->mu. A free slot, or one taken by CLOCK from an expert outside
 // set: VRAM-resident experts first, then any not referenced since the hand passed.
 // A hint takes only what CLOCK would, without spending other slots' second chance.
@@ -1342,8 +1373,7 @@ static int moe_tier_take_slot(ggml_moe_tier * tier, const std::vector<uint32_t> 
         return index;
     };
     auto held = [&](const moe_tier_slot & slot) {
-        return slot.route < 0 || slot.loading || slot.pins > 0 ||
-            std::binary_search(set.begin(), set.end(), moe_tier_key(slot.route, slot.expert));
+        return moe_tier_held(slot, set);
     };
     auto vram = [&](const moe_tier_slot & slot) {
         return tier->routes[slot.route]->vram[slot.expert].load(std::memory_order_relaxed);
@@ -1488,6 +1518,96 @@ static void moe_tier_serve(ggml_moe_tier * tier, uint32_t seq, std::vector<uint3
     moe_tier_issue(tier, reads);
 }
 
+// EXP GGML_CUDA_MOE_TIER_BACKFILL=1: while no set arrives, an expert in neither RAM nor VRAM reads into
+// a free slot or into one holding a VRAM-resident expert's copy. The cache evicts only experts with a
+// RAM copy, so once RAM and VRAM cover every expert the copies left are the ones its evictions need,
+// and decode stops waiting on the store. A copy goes the way serve's victims go: nulled, then handed
+// back if a set posted before the fence names it.
+static void moe_tier_backfill(ggml_moe_tier * tier, std::vector<uint32_t> & set, std::vector<uint32_t> & hints) {
+    constexpr int inflight_max = 2;
+    const auto now = std::chrono::steady_clock::now();
+    uint32_t seq;
+    if (now < tier->backfill_rest || tier->backfill_inflight.load() >= inflight_max ||
+        !moe_tier_read_set(tier, seq, set, hints)) {
+        return;
+    }
+    std::vector<moe_tier_read> reads;
+    {
+        std::lock_guard<std::mutex> lock(tier->mu);
+        if (tier->n_ready == 0) {
+            return;
+        }
+        ggml_moe_tier_route * route = nullptr;
+        int32_t expert = -1;
+        // one pass over every route's experts, plus a step per route change
+        for (size_t k = 0; k < tier->n_expert + tier->routes.size() && !route; k++) {
+            if (tier->backfill_route >= (int) tier->routes.size()) {
+                tier->backfill_route = 0;
+                tier->backfill_expert = 0;
+            }
+            ggml_moe_tier_route & r = *tier->routes[tier->backfill_route];
+            if (tier->backfill_expert >= r.n_expert) {
+                tier->backfill_route++;
+                tier->backfill_expert = 0;
+                continue;
+            }
+            const int32_t e = tier->backfill_expert++;
+            if (r.slot[e] < 0 && !r.vram[e].load(std::memory_order_relaxed)) {
+                route = &r;
+                expert = e;
+            }
+        }
+        if (!route) {
+            tier->backfill_rest = now + std::chrono::seconds(2);
+            return;
+        }
+        const bool far = moe_tier_want_far(*route, expert);
+        int index = moe_tier_free_slot(tier, far);
+        moe_tier_victim victim = {-1, -1, -1};
+        if (index < 0) {
+            for (int k = 0; k < tier->n_ready && index < 0; k++) {
+                const int i = tier->vram_hand;
+                tier->vram_hand = (tier->vram_hand + 1) % tier->n_ready;
+                const moe_tier_slot & slot = tier->slots[i];
+                if (!moe_tier_held(slot, set) && tier->routes[slot.route]->vram[slot.expert].load(std::memory_order_relaxed) &&
+                        (moe_tier_far_pct() == 0 || moe_tier_slot_far(tier, i) == far)) {
+                    index = i;
+                }
+            }
+            if (index < 0) {
+                tier->backfill_expert--; // this expert again, once copies free up
+                tier->backfill_rest = now + std::chrono::milliseconds(100);
+                return;
+            }
+            const moe_tier_slot & slot = tier->slots[index];
+            victim = {index, slot.route, slot.expert};
+            moe_tier_publish(*tier->routes[slot.route], slot.expert, nullptr);
+            tier->routes[slot.route]->slot[slot.expert] = -1;
+        }
+        moe_tier_slot_assign(tier, index, route->id, expert, true);
+        if (victim.slot >= 0) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            uint32_t posted;
+            while (!moe_tier_read_set(tier, posted, set, hints)) {
+            }
+            if (posted != seq && std::binary_search(set.begin(), set.end(), moe_tier_key(victim.route, victim.expert))) {
+                route->slot[expert] = -1;
+                moe_tier_slot_assign(tier, index, victim.route, victim.expert, false);
+                moe_tier_publish(*tier->routes[victim.route], victim.expert, moe_tier_slot_data(tier, index));
+                tier->backfill_expert--;
+                return;
+            }
+        }
+        moe_tier_slot & slot = tier->slots[index];
+        slot.ref = false;
+        slot.hinted = false;
+        slot.backfill = true;
+        tier->backfill_inflight++;
+        reads.push_back({route->file, moe_tier_expert_offset(*route, expert), route->expert_size, index, GGML_MOE_STORE_SEED});
+    }
+    moe_tier_issue(tier, reads);
+}
+
 // Polls the box: spins while sets arrive, then backs off to sleeps.
 static void moe_tier_thread(ggml_moe_tier * tier) {
     using clock = std::chrono::steady_clock;
@@ -1512,6 +1632,9 @@ static void moe_tier_thread(ggml_moe_tier * tier) {
             continue;
         }
         const auto idle = clock::now() - active;
+        if (moe_tier_backfill_enabled() && idle > std::chrono::microseconds(500)) {
+            moe_tier_backfill(tier, set, hints);
+        }
         if (idle > std::chrono::seconds(1)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         } else if (idle > std::chrono::milliseconds(100)) {
@@ -1808,8 +1931,8 @@ void ggml_moe_tier_log_stats(const ggml_moe_tier * tier, int device) {
             }
         }
         GGML_LOG_INFO("moe tier: device %d: %lld experts flagged VRAM-resident, %lld of them in RAM slots (%lld pinned), "
-                "%d slots pinned in all, %lld VRAM-first evictions\n",
-                device, flagged, copies, pinned, tier->n_pinned, tier->vram_evictions.load());
+                "%d slots pinned in all, %lld VRAM-first evictions, %lld backfilled\n",
+                device, flagged, copies, pinned, tier->n_pinned, tier->vram_evictions.load(), tier->backfills.load());
     }
     if (tier->prefill_us.load()) {
         GGML_LOG_INFO("moe tier: device %d: prefill %lld from RAM (%lld read into it), %lld read through the ring (%lld ahead), %.1f s\n",
