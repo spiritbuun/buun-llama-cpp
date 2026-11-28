@@ -1796,16 +1796,20 @@ void ggml_moe_tier_log_stats(const ggml_moe_tier * tier, int device) {
         std::lock_guard<std::mutex> lock(const_cast<std::mutex &>(tier->mu));
         long long flagged = 0;
         long long copies = 0;
+        long long pinned = 0;
         for (const auto & route : tier->routes) {
             for (int64_t e = 0; e < route->n_expert; e++) {
                 if (route->vram[e].load(std::memory_order_relaxed)) {
                     flagged++;
-                    copies += route->slot[e] >= 0;
+                    const int index = route->slot[e];
+                    copies += index >= 0;
+                    pinned += index >= 0 && tier->slots[index].pins > 0;
                 }
             }
         }
-        GGML_LOG_INFO("moe tier: device %d: %lld experts flagged VRAM-resident, %lld of them in RAM slots, %lld VRAM-first evictions\n",
-                device, flagged, copies, tier->vram_evictions.load());
+        GGML_LOG_INFO("moe tier: device %d: %lld experts flagged VRAM-resident, %lld of them in RAM slots (%lld pinned), "
+                "%d slots pinned in all, %lld VRAM-first evictions\n",
+                device, flagged, copies, pinned, tier->n_pinned, tier->vram_evictions.load());
     }
     if (tier->prefill_us.load()) {
         GGML_LOG_INFO("moe tier: device %d: prefill %lld from RAM (%lld read into it), %lld read through the ring (%lld ahead), %.1f s\n",
