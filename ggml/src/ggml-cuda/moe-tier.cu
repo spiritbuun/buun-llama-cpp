@@ -1032,7 +1032,7 @@ static bool moe_tier_vram_first() {
 
 static bool moe_tier_backfill_enabled() {
     static const bool on = [] {
-        const bool on = getenv("GGML_CUDA_MOE_TIER_BACKFILL") && atoi(getenv("GGML_CUDA_MOE_TIER_BACKFILL")) != 0;
+        const bool on = moe_tier_env_on("GGML_CUDA_MOE_TIER_BACKFILL");
         if (on) {
             GGML_LOG_INFO("moe tier: experts in neither RAM nor VRAM are read while the tier is idle\n");
         }
