@@ -173,6 +173,8 @@ struct moe_cache_pool {
     ggml_moe_cache_land * d_land = nullptr; // device view
     int land_slots[moe_cache_land_max] = {};
     int land_want = 0;                      // offers to hold, adapted per evaluation (0 = not yet sized)
+    // EXP tier save: landed slots (index, generation), newest last; their RAM copies are the donors
+    std::vector<std::pair<int, uint64_t>> donors;
 
     // Bytes this pool allocated. A VMM slab maps owned_bytes of its own memory and then
     // the scheduler compute buffer from shared_base + shared_offset: slots from first_shared
@@ -495,8 +497,8 @@ struct moe_cache_device {
     long long victim_freq_sum = 0; // victims' counts at eviction, for their mean
     long long evict_steps = 0;
     // EXP tier save stats: VRAM-only head slots seen, those still copying, those left without a donor;
-    // donor steps over copies outside RAM, donors refused; evictions of saved copies
-    long long save_cand = 0, save_inflight = 0, save_nodonor = 0, donor_notram = 0, donor_refused = 0, evict_saved = 0;
+    // donor steps over copies outside RAM, donors refused, donors from the landed stack; evictions of saved copies
+    long long save_cand = 0, save_inflight = 0, save_nodonor = 0, donor_notram = 0, donor_refused = 0, donor_landed = 0, evict_saved = 0;
     // EXP host time per evaluation (us): session.mu wait at enter / leave, landing commit + flush
     // + eager work at enter, the drain at leave
     long long enter_wait_us = 0, enter_us = 0, commit_us = 0, leave_wait_us = 0, drain_us = 0, n_enter = 0, n_drain = 0;
@@ -3079,9 +3081,9 @@ static void moe_cache_log_stats(moe_cache_device & device) {
                 device.floor_n ? (double) device.floor_sum / device.floor_n : 0.0, device.fetched, device.fetch_hits, device.land_short,
                 device.evict_steps, device.evictions ? (double) device.victim_freq_sum / device.evictions : 0.0);
         if (device.save_cand) {
-            MOE_CACHE_LOG("[moe-cache] CUDA%d tier-save cand=%lld inflight=%lld nodonor=%lld donor-notram=%lld donor-refused=%lld evict-saved=%lld of %lld\n",
+            MOE_CACHE_LOG("[moe-cache] CUDA%d tier-save cand=%lld inflight=%lld nodonor=%lld donor-notram=%lld donor-refused=%lld donor-landed=%lld evict-saved=%lld of %lld\n",
                     device.physical, device.save_cand, device.save_inflight, device.save_nodonor, device.donor_notram,
-                    device.donor_refused, device.evict_saved, device.evictions);
+                    device.donor_refused, device.donor_landed, device.evict_saved, device.evictions);
         }
         MOE_CACHE_LOG("[moe-cache] CUDA%d device-census pairs=%lld miss-pairs=%lld (hit %.1f%%) staged=%lld unstaged=%lld scratch=%lld landed-lookups=%lld\n",
                 device.physical, device.census_pairs, device.census_miss_pairs,
@@ -4601,7 +4603,8 @@ static void moe_cache_regret_tick(moe_cache_device & device) {
 
 // The slot the next eviction takes, or -1: the least-hit of the first victim_sample evictable
 // slots in LRU order. Slots that cannot go for now rotate to the tail, but one saving into
-// the RAM tier keeps its place.
+// the RAM tier keeps its place, as do those in reach of the next save (the first tier_save),
+// and once that reach is passed, the least-hit found so far goes.
 static int moe_cache_lru_victim_locked(
         const moe_cache_session & session, moe_cache_device & device, moe_cache_pool & pool, int index_end) {
     // A routed victim's table entry must leave the slot before it is refilled,
@@ -4616,14 +4619,17 @@ static int moe_cache_lru_victim_locked(
         return route && !ggml_moe_tier_in_ram(route, key.expert);
     };
     const int sample = session.config.victim_sample > 0 ? session.config.victim_sample : INT_MAX;
+    const int reach = session.config.evict_ram && device.tier ? session.config.tier_save : 0;
     int best = -1;
     int seen = 0;
     int candidate = pool.lru_head;
     int last = pool.lru_tail;
-    while (candidate >= 0 && seen < sample) {
+    for (int walked = 0; candidate >= 0 && seen < sample && !(best >= 0 && reach > 0 && walked >= reach); walked++) {
         const int next = candidate == last ? -1 : pool.slots[candidate].next;
         const bool later = candidate >= index_end || disk_only(pool.slots[candidate].key);
-        if (later && !pool.slots[candidate].saving) {
+        // the save passes over slots from first_shared on
+        const bool savable = walked < reach && candidate < index_end && candidate < pool.first_shared;
+        if (later && !pool.slots[candidate].saving && !savable) {
             // cannot go for now: out of the way of later walks
             moe_cache_lru_remove(pool, candidate);
             moe_cache_lru_push_back(pool, candidate);
@@ -5003,16 +5009,36 @@ static void moe_cache_route_snapshot_locked(moe_cache_device & device) {
 
 // EXP exclusive tier: once the RAM tier is full, a VRAM resident without a RAM copy never leaves,
 // as it would come back from disk. The VRAM-only experts among the pool's first tier_save LRU slots
-// copy into the tier instead, each taking the RAM slot of a recent expert's copy from the other end,
-// which then lives in VRAM alone until it ages to the LRU end itself.
+// copy into the tier instead, each taking the RAM slot of a recent landing's copy (else one from
+// the LRU tail), which then lives in VRAM alone until it ages to the LRU head itself.
 static void moe_cache_tier_save_locked(const moe_cache_session & session, moe_cache_device & device, moe_cache_pool & pool) {
-    // donors come from past the last slot the walk saves, at most donor_steps of them
+    // tail donors come from past the last slot the walk saves, at most tail_steps of them
     int last = pool.lru_head;
     for (int k = 1; k < session.config.tier_save && last >= 0 && pool.slots[last].next >= 0; k++) {
         last = pool.slots[last].next;
     }
-    int donor = pool.lru_tail == last ? -1 : pool.lru_tail;
-    int donor_steps = 4*session.config.tier_save + 64;
+    int tail = pool.lru_tail == last ? -1 : pool.lru_tail;
+    int tail_steps = 4*session.config.tier_save + 64;
+    bool stacked = false;
+    const auto next_donor = [&]() {
+        while (!pool.donors.empty()) {
+            const auto [d, generation] = pool.donors.back();
+            pool.donors.pop_back();
+            if (d < (int)pool.slots.size() && pool.slots[d].generation == generation &&
+                    pool.slots[d].state == moe_cache_slot_state::valid) {
+                device.donor_landed++;
+                stacked = true;
+                return d;
+            }
+        }
+        stacked = false;
+        const int d = tail;
+        if (d >= 0) {
+            tail = pool.slots[d].prev == last || --tail_steps <= 0 ? -1 : pool.slots[d].prev;
+        }
+        return d;
+    };
+    int donor = next_donor();
     for (int index = pool.lru_head; index >= 0; index = index == last ? -1 : pool.slots[index].next) {
         moe_cache_slot & slot = pool.slots[index];
         ggml_moe_tier_route * route = moe_cache_tier_route(device, slot.key);
@@ -5022,7 +5048,7 @@ static void moe_cache_tier_save_locked(const moe_cache_session & session, moe_ca
         }
         device.save_cand++;
         device.save_inflight += slot.saving;
-        // out of donors: a copy in flight keeps its mark, the rest rotate as before
+        // out of donors: a copy in flight keeps its mark, the rest wait for the next pass
         if (donor < 0) {
             device.save_nodonor += !slot.saving;
             continue;
@@ -5042,11 +5068,15 @@ static void moe_cache_tier_save_locked(const moe_cache_session & session, moe_ca
                 d.saved = false;
             }
             if (result != 0) {
-                donor = d.prev == last || --donor_steps <= 0 ? -1 : d.prev;
+                donor = next_donor();
             }
         }
         slot.saving = result >= 0;
         slot.saved = slot.saved || result >= 0;
+    }
+    // an unused landing goes back (into the room its pop left)
+    if (donor >= 0 && stacked) {
+        pool.donors.emplace_back(donor, pool.slots[donor].generation);
     }
 }
 
@@ -5147,6 +5177,15 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
             slot.state = moe_cache_slot_state::valid;
             moe_cache_lru_push_back(pool, index);
             device.landed++;
+            if (session.config.tier_save > 0) {
+                if (pool.donors.size() >= 2048) {
+                    pool.donors.erase(pool.donors.begin(), pool.donors.begin() + 1024);
+                }
+                try {
+                    pool.donors.emplace_back(index, slot.generation);
+                } catch (...) {
+                }
+            }
         }
         // a pool whose evaluation took every offer wants twice as many; one that left offers
         // unused gives back an eighth of the excess per evaluation
