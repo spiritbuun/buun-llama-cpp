@@ -138,6 +138,7 @@ struct moe_cache_slot {
     uint16_t freq = 0; // aged probe count while resident (LFU admission)
     uint32_t landed_seq = 0; // EXP: the commit that landed it (device.commit_seq)
     bool saving = false; // EXP: copying into the RAM tier (moe_cache_tier_save_locked)
+    bool saved = false; // EXP stats: its RAM copy came from a save
     // EXP regret stats: the resident's swap (path, margin bin, when), and the expert this slot last evicted
     int8_t swap_path = -1;
     int8_t swap_bin = 0;
@@ -493,6 +494,9 @@ struct moe_cache_device {
     long long floor_n = 0;
     long long victim_freq_sum = 0; // victims' counts at eviction, for their mean
     long long evict_steps = 0;
+    // EXP tier save stats: VRAM-only head slots seen, those still copying, those left without a donor;
+    // donor steps over copies outside RAM, donors refused; evictions of saved copies
+    long long save_cand = 0, save_inflight = 0, save_nodonor = 0, donor_notram = 0, donor_refused = 0, evict_saved = 0;
     // EXP host time per evaluation (us): session.mu wait at enter / leave, landing commit + flush
     // + eager work at enter, the drain at leave
     long long enter_wait_us = 0, enter_us = 0, commit_us = 0, leave_wait_us = 0, drain_us = 0, n_enter = 0, n_drain = 0;
@@ -1745,6 +1749,7 @@ static void moe_cache_slot_reset(moe_cache_pool & pool, int index, bool add_to_f
     slot.readers = 0;
     slot.freq = 0;
     slot.saving = false;
+    slot.saved = false;
     slot.swap_path = -1;
     slot.wait_event = nullptr;
     slot.state = moe_cache_slot_state::free;
@@ -3073,6 +3078,11 @@ static void moe_cache_log_stats(moe_cache_device & device) {
                 device.land_want_n ? (double) device.land_want_sum / device.land_want_n : 0.0,
                 device.floor_n ? (double) device.floor_sum / device.floor_n : 0.0, device.fetched, device.fetch_hits, device.land_short,
                 device.evict_steps, device.evictions ? (double) device.victim_freq_sum / device.evictions : 0.0);
+        if (device.save_cand) {
+            MOE_CACHE_LOG("[moe-cache] CUDA%d tier-save cand=%lld inflight=%lld nodonor=%lld donor-notram=%lld donor-refused=%lld evict-saved=%lld of %lld\n",
+                    device.physical, device.save_cand, device.save_inflight, device.save_nodonor, device.donor_notram,
+                    device.donor_refused, device.evict_saved, device.evictions);
+        }
         MOE_CACHE_LOG("[moe-cache] CUDA%d device-census pairs=%lld miss-pairs=%lld (hit %.1f%%) staged=%lld unstaged=%lld scratch=%lld landed-lookups=%lld\n",
                 device.physical, device.census_pairs, device.census_miss_pairs,
                 device.census_pairs ? 100.0 * (1.0 - (double) device.census_miss_pairs / device.census_pairs) : 0.0,
@@ -4661,6 +4671,7 @@ static int moe_cache_evict_lru_locked(
         }
         wait_event = device.route_event;
     }
+    device.evict_saved += pool.slots[candidate].saved;
     moe_cache_slot_reset(pool, candidate, false);
     moe_cache_regret_evicted(device, pool.slots[candidate], victim, victim_freq);
     device.evictions++;
@@ -5009,25 +5020,33 @@ static void moe_cache_tier_save_locked(const moe_cache_session & session, moe_ca
             slot.saving = false;
             continue;
         }
+        device.save_cand++;
+        device.save_inflight += slot.saving;
         // out of donors: a copy in flight keeps its mark, the rest rotate as before
         if (donor < 0) {
+            device.save_nodonor += !slot.saving;
             continue;
         }
         int result = -1;
         while (result < 0 && donor >= 0) {
             moe_cache_slot & d = pool.slots[donor];
             ggml_moe_tier_route * donor_route = moe_cache_tier_route(device, d.key);
-            result = donor_route && ggml_moe_tier_in_ram(donor_route, d.key.expert)
+            const bool in_ram = donor_route && ggml_moe_tier_in_ram(donor_route, d.key.expert);
+            result = in_ram
                 ? ggml_moe_tier_save(route, slot.key.expert, pool.slab + (size_t)index * pool.expert_size, donor_route, d.key.expert)
                 : -1;
+            device.donor_notram += !in_ram;
+            device.donor_refused += in_ram && result < 0;
             if (result > 0) {
                 d.saving = false;
+                d.saved = false;
             }
             if (result != 0) {
                 donor = d.prev == last || --donor_steps <= 0 ? -1 : d.prev;
             }
         }
         slot.saving = result >= 0;
+        slot.saved = slot.saved || result >= 0;
     }
 }
 
