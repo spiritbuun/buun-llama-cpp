@@ -108,8 +108,9 @@ static constexpr int       moe_tier_chunk_bits   = 16; // a slot's index: chunk 
 static constexpr size_t    moe_tier_piece_bytes  = 1u << 20;
 static constexpr int       moe_tier_readers      = 16;
 static constexpr long long moe_tier_wait_cycles  = 60000000000LL; // ~30 s: a read that never lands
-static constexpr int       moe_tier_hint_max     = 64;   // experts a decode token routes per layer
+static constexpr int       moe_tier_hint_max     = 128;  // experts a decode batch routes per layer
 static constexpr int       moe_tier_hint_experts = 1024; // routers wider than this are not hinted
+static constexpr int       moe_tier_hint_rows    = 16;   // tokens of a hinted batch (speculative verify)
 
 // Posted by resolve kernels, read by the tier thread; seq is odd while keys change.
 struct moe_tier_box {
@@ -231,7 +232,7 @@ struct ggml_moe_tier {
     moe_tier_box * box = nullptr;
     moe_tier_box * d_box = nullptr;
     uint32_t * d_seq = nullptr;
-    float * d_scores = nullptr;   // [moe_tier_hint_experts]
+    float * d_scores = nullptr;   // [moe_tier_hint_rows][moe_tier_hint_experts]
     int32_t * d_hint = nullptr;   // [moe_tier_hint_max]
 
     // EXP prefetch: a hint's experts copy from RAM into landing slots on side
@@ -497,6 +498,7 @@ void ggml_moe_tier_forget(const void * base, size_t size) {
 struct moe_tier_hint_args {
     moe_tier_router router;
     const float * x;
+    int64_t x_stride; // floats between rows
     float * scores;
     int32_t * hint;
     int k;
@@ -510,7 +512,7 @@ static __device__ __forceinline__ float moe_tier_hint_load(const char * row, ggm
     }
 }
 
-// One warp per router row.
+// One warp per router row, grid (router rows, tokens).
 static __global__ void moe_tier_hint_scores(const moe_tier_hint_args a) {
     const moe_tier_router & router = a.router;
     const int e = blockIdx.x * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE;
@@ -518,23 +520,24 @@ static __global__ void moe_tier_hint_scores(const moe_tier_hint_args a) {
         return;
     }
     const char * row = router.weight + (size_t) e * router.nb1;
+    const float * x = a.x + blockIdx.y * a.x_stride;
     float sum = 0.0f;
     for (int i = threadIdx.x % WARP_SIZE; i < router.n_embd; i += WARP_SIZE) {
-        sum += moe_tier_hint_load(row, router.type, i) * a.x[i];
+        sum += moe_tier_hint_load(row, router.type, i) * x[i];
     }
     sum = warp_reduce_sum(sum);
     if (threadIdx.x % WARP_SIZE == 0) {
-        a.scores[e] = router.bias ? 1.0f / (1.0f + expf(-sum)) + router.bias[e] : sum;
+        a.scores[blockIdx.y * router.n_expert + e] = router.bias ? 1.0f / (1.0f + expf(-sum)) + router.bias[e] : sum;
     }
 }
 
-// One warp: the k best scores, by repeated argmax.
+// One warp per token: its k best scores, by repeated argmax.
 static __global__ void moe_tier_hint_top(const moe_tier_hint_args a) {
     __shared__ float scores[moe_tier_hint_experts];
     const int n_expert = a.router.n_expert;
     const int lane = threadIdx.x;
     for (int e = lane; e < n_expert; e += WARP_SIZE) {
-        scores[e] = a.scores[e];
+        scores[e] = a.scores[blockIdx.x * n_expert + e];
     }
     __syncwarp();
     for (int k = 0; k < a.k; k++) {
@@ -557,7 +560,7 @@ static __global__ void moe_tier_hint_top(const moe_tier_hint_args a) {
         }
         if (lane == 0) {
             const bool found = index < n_expert;
-            a.hint[k] = found ? index : -1;
+            a.hint[blockIdx.x * a.k + k] = found ? index : -1;
             if (found) {
                 scores[index] = -INFINITY;
             }
@@ -836,17 +839,20 @@ static void moe_tier_fetch(ggml_moe_tier * tier, int group, int hinted, int n_hi
     tier->fetching = group;
 }
 
-// At decode, the first resolve of a layer predicts the next layer's experts by running
-// that layer's router on this layer's input. Returns the hinted group, else -1.
+// At decode (or a speculative verify batch), the first resolve of a layer predicts the next
+// layer's experts by running that layer's router on this layer's input, per token. Returns
+// the hinted group, else -1; n_hint gets the predictions' count.
 static int moe_tier_hint(ggml_moe_tier * tier, int group, const ggml_tensor * input, const ggml_tensor * ids,
-        cudaStream_t stream) {
+        cudaStream_t stream, int & n_hint) {
     if (!moe_tier_hint_enabled() || group < 0 || group == tier->hinted) {
         return -1;
     }
     // the layer's later launches (down) skip; the next layer, hinted or not, resets
     tier->hinted = group;
-    if (!input || input->type != GGML_TYPE_F32 ||
-        input->nb[0] != sizeof(float) || ids->ne[1] != 1 || ids->ne[0] > moe_tier_hint_max ||
+    const int64_t n_rows = ids->ne[1];
+    if (!input || input->type != GGML_TYPE_F32 || input->nb[0] != sizeof(float) ||
+        n_rows > moe_tier_hint_rows || ids->ne[0] * n_rows > moe_tier_hint_max ||
+        (n_rows > 1 && (input->ne[2] != n_rows || input->ne[3] != 1 || input->nb[2] % sizeof(float) != 0)) ||
         tier->groups.find(group + 1) == tier->groups.end()) {
         return -1;
     }
@@ -865,12 +871,15 @@ static int moe_tier_hint(ggml_moe_tier * tier, int group, const ggml_tensor * in
     moe_tier_hint_args a;
     a.router = router;
     a.x = (const float *) input->data;
+    a.x_stride = input->nb[2] / sizeof(float);
     a.scores = tier->d_scores;
     a.hint = tier->d_hint;
     a.k = (int) ids->ne[0];
     const int rows_per_block = 8;
-    moe_tier_hint_scores<<<(router.n_expert + rows_per_block - 1) / rows_per_block, rows_per_block*WARP_SIZE, 0, stream>>>(a);
-    moe_tier_hint_top<<<1, WARP_SIZE, 0, stream>>>(a);
+    const dim3 grid((router.n_expert + rows_per_block - 1) / rows_per_block, (unsigned) n_rows);
+    moe_tier_hint_scores<<<grid, rows_per_block*WARP_SIZE, 0, stream>>>(a);
+    moe_tier_hint_top<<<(unsigned) n_rows, WARP_SIZE, 0, stream>>>(a);
+    n_hint = a.k * (int) n_rows;
     return group + 1;
 }
 
@@ -925,10 +934,11 @@ void ggml_moe_tier_resolve(const ggml_moe_cache_route_table & x, const ggml_moe_
         // the sibling prefetch copies from RAM right after this resolve
         a.n_wait = a.n_routes;
     }
-    const int hinted = moe_tier_hint(tier, group, input, ids, stream);
+    int n_hint = 0;
+    const int hinted = moe_tier_hint(tier, group, input, ids, stream, n_hint);
     if (hinted >= 0) {
         a.hint = tier->d_hint;
-        a.n_hint = (int) ids->ne[0];
+        a.n_hint = n_hint;
         for (const ggml_moe_tier_route * route : tier->groups[hinted]) {
             add(*route);
         }
@@ -1940,7 +1950,7 @@ ggml_moe_tier * ggml_moe_tier_create(int device, int n_share, cudaStream_t strea
         error = cudaMemset(tier->d_seq, 0, sizeof(uint32_t));
     }
     if (error == cudaSuccess) {
-        error = cudaMalloc((void **) &tier->d_scores, moe_tier_hint_experts * sizeof(float));
+        error = cudaMalloc((void **) &tier->d_scores, moe_tier_hint_rows * moe_tier_hint_experts * sizeof(float));
     }
     if (error == cudaSuccess) {
         error = cudaMalloc((void **) &tier->d_hint, moe_tier_hint_max * sizeof(int32_t));
