@@ -4935,7 +4935,11 @@ static void moe_cache_profile_seed_locked(
     }
     const std::vector<int32_t> & hot = moe_cache_profile_hot_experts(
             session, tensor_profile);
-    moe_cache_profile_advise(host_base, expert_size, hot, n_expert);
+    const moe_cache_route * route = moe_cache_route_get(device, host_base);
+    if (!route || !route->tier) {
+        // a tiered route reads its experts from the store with direct I/O, never through the mapping
+        moe_cache_profile_advise(host_base, expert_size, hot, n_expert);
+    }
     if (session.config.seed && moe_cache_source_registered(device, host_base)) {
         return; // the warm start fills every free slot from the whole ranking
     }
