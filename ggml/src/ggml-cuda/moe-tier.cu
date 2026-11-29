@@ -124,6 +124,7 @@ struct moe_tier_slot {
     int pins = 0;
     bool loading = false;
     bool ref = false;
+    bool keep = false; // a saved copy: a second chance that its expert's VRAM copy doesn't void
     bool hinted = false; // read for a hint and not demanded since
     bool backfill = false; // read by moe_tier_backfill, counted apart from demand loads
     std::chrono::steady_clock::time_point queued; // for the demand latency stat
@@ -1239,6 +1240,7 @@ static void moe_tier_slot_assign(ggml_moe_tier * tier, int index, int32_t route,
     slot.route = route;
     slot.expert = expert;
     slot.loading = loading;
+    slot.keep = false;
     tier->routes[route]->slot[expert] = index;
 }
 
@@ -1371,11 +1373,11 @@ static int moe_tier_take_slot(ggml_moe_tier * tier, const std::vector<uint32_t> 
     auto held = [&](const moe_tier_slot & slot) {
         return moe_tier_held(slot, set);
     };
-    // VRAM-resident experts are cold whatever their bit
+    // VRAM-resident experts are cold whatever their ref bit, but not their keep bit
     auto cold = [&](const moe_tier_slot & slot) {
-        return !slot.ref || tier->routes[slot.route]->vram[slot.expert].load(std::memory_order_relaxed);
+        return !slot.keep && (!slot.ref || tier->routes[slot.route]->vram[slot.expert].load(std::memory_order_relaxed));
     };
-    for (int step = 0; step < 2*tier->n_ready; step++) {
+    for (int step = 0; step < 3*tier->n_ready; step++) {
         const int index = tier->hand;
         tier->hand = (tier->hand + 1) % tier->n_ready;
         moe_tier_slot & slot = tier->slots[index];
@@ -1383,7 +1385,11 @@ static int moe_tier_take_slot(ggml_moe_tier * tier, const std::vector<uint32_t> 
             continue;
         }
         if (!cold(slot)) {
-            slot.ref = hint;
+            if (!hint) {
+                // a kept copy gets one more pass, as a ref, for its expert's VRAM copy to go
+                slot.ref = slot.keep;
+                slot.keep = false;
+            }
             continue;
         }
         if (moe_tier_far_pct() > 0 && moe_tier_slot_far(tier, index) != far) {
@@ -1548,7 +1554,7 @@ static void moe_tier_backfill(ggml_moe_tier * tier, std::vector<uint32_t> & set,
                 const int i = tier->vram_hand;
                 tier->vram_hand = (tier->vram_hand + 1) % tier->n_ready;
                 const moe_tier_slot & slot = tier->slots[i];
-                if (!moe_tier_held(slot, set) && tier->routes[slot.route]->vram[slot.expert].load(std::memory_order_relaxed) &&
+                if (!moe_tier_held(slot, set) && !slot.keep && tier->routes[slot.route]->vram[slot.expert].load(std::memory_order_relaxed) &&
                         (moe_tier_far_pct() == 0 || moe_tier_slot_far(tier, i) == far)) {
                     index = i;
                 }
@@ -2068,7 +2074,8 @@ int ggml_moe_tier_save(ggml_moe_tier_route * route, int32_t expert, const void *
             static thread_local std::vector<uint32_t> hints;
             uint32_t seq;
             index = donor->slot[donor_expert];
-            if (index < 0 || !donor->vram[donor_expert].load(std::memory_order_relaxed) ||
+            // a kept donor would trade one expert leaving VRAM for another
+            if (index < 0 || !donor->vram[donor_expert].load(std::memory_order_relaxed) || tier->slots[index].keep ||
                     !moe_tier_read_set(tier, seq, set, hints) || moe_tier_held(tier->slots[index], set)) {
                 return -1;
             }
@@ -2083,6 +2090,7 @@ int ggml_moe_tier_save(ggml_moe_tier_route * route, int32_t expert, const void *
         }
         moe_tier_slot_assign(tier, index, route->id, expert, true);
         tier->slots[index].ref = false;
+        tier->slots[index].keep = true;
         tier->slots[index].hinted = false;
         dst = (void *) moe_tier_slot_data(tier, index);
     }
