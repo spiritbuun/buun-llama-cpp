@@ -5130,6 +5130,10 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
     if (land_max <= 0) {
         return;
     }
+    // a prefill enters while the previous ubatch's plans may still be claiming slots from the records
+    if (device.route_stream) {
+        cudaStreamSynchronize(device.route_stream);
+    }
     device.commit_seq++;
     device.route_flush_deferred = true;
     for (auto & pool_ptr : device.pools) {
