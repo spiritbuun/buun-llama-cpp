@@ -166,6 +166,7 @@ struct moe_cache_pool {
     // Evicted ahead of demand by a drain; refills wait only for that drain's repoint.
     std::vector<int> cooled;
     int cool_used = 0; // full-pool admissions since the last drain
+    bool no_victim = false; // this drain's walk found nothing to evict, so its later misses skip it
     std::unordered_map<moe_cache_key, int, moe_cache_key_hash> map;
     int lru_head = -1;
     int lru_tail = -1;
@@ -4718,7 +4719,7 @@ static bool moe_cache_enqueue_locked(
         moe_cache_session & session, moe_cache_device & device,
         moe_cache_pool & pool, int pool_index, const void * host_base,
         int32_t expert, size_t expert_size, int & inserts_left,
-        bool & wake_worker, bool allow_eviction, uint16_t freq, bool contest, bool seed = false) {
+        bool & wake_worker, bool allow_eviction, uint16_t freq, bool contest, bool seed = false, bool drain = false) {
     const moe_cache_key key{host_base, expert};
     const size_t queue_limit = session.config.queue_mb << 20;
     if (inserts_left <= 0 || (int)device.queue.size() >= session.config.queue_max ||
@@ -4739,8 +4740,10 @@ static bool moe_cache_enqueue_locked(
         wait_event = pool.slots[slot_index].wait_event;
         pool.cool_used++;
     } else if (allow_eviction) {
-        slot_index = moe_cache_evict_lru_locked(session, device, pool, contest, freq, wait_event);
+        // a drain makes no resident evictable (saves publish later): a failed walk is not repeated
+        slot_index = drain && pool.no_victim ? -1 : moe_cache_evict_lru_locked(session, device, pool, contest, freq, wait_event);
         if (slot_index < 0) {
+            pool.no_victim = drain && slot_index == -1;
             (slot_index == -2 ? device.admission_skips : device.insert_skips)++;
             return false;
         }
@@ -4795,7 +4798,7 @@ static int moe_cache_lookup_or_queue_locked(
         moe_cache_session & session, moe_cache_device & device,
         moe_cache_pool & pool, int pool_index, const void * host_base,
         int32_t expert, size_t expert_size, int & inserts_left,
-        bool & wake_worker) {
+        bool & wake_worker, bool drain = false) {
     const moe_cache_key key{host_base, expert};
     auto found = pool.map.find(key);
     device.freq_probes++;
@@ -4844,7 +4847,7 @@ static int moe_cache_lookup_or_queue_locked(
     // The slot carries the count from here; enqueue may rehash demand_count.
     const bool queued = moe_cache_enqueue_locked(
             session, device, pool, pool_index, host_base, expert,
-            expert_size, inserts_left, wake_worker, true, count, contest);
+            expert_size, inserts_left, wake_worker, true, count, contest, false, drain);
     moe_cache_value_set(device, key, queued ? 0 : count);
     if (queued && session.config.lfu) {
         device.demand_count.erase(key);
@@ -5232,6 +5235,7 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
                 pool.free_slots.push_back(pool.land_slots[i]);
             }
         }
+        bool short_of_victims = false;
         while (n < want) {
             int index = -1;
             for (size_t f = pool.free_slots.size(); f-- > 0;) {
@@ -5246,6 +5250,7 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
                 index = moe_cache_evict_lru_locked(session, device, pool, false, 0, wait_event, pool.first_shared);
                 if (index < 0) {
                     device.land_short++;
+                    short_of_victims = true;
                     break;
                 }
             }
@@ -5265,7 +5270,8 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
             land.floor = 0;
             if (std::none_of(pool.free_slots.begin(), pool.free_slots.end(),
                     [&](int f) { return f < pool.first_shared; })) {
-                const int victim = moe_cache_lru_victim_locked(session, device, pool, pool.first_shared);
+                // a refill that just found no victim walked the same slots
+                const int victim = short_of_victims ? -1 : moe_cache_lru_victim_locked(session, device, pool, pool.first_shared);
                 // nothing evictable: the next refill costs no resident; a resident above the published
                 // range keeps out every value (value + 1 <= moe_cache_value_max + 1)
                 land.floor = victim < 0 ? 0 : std::min<int>(pool.slots[victim].freq, moe_cache_value_max + 1);
@@ -5360,6 +5366,9 @@ static void moe_cache_route_drain_locked(moe_cache_session & session, moe_cache_
     bool wake_worker = false;
     const long long evictions_before = device.evictions;
     device.route_flush_deferred = true;
+    for (auto & pool : device.pools) {
+        pool->no_victim = false;
+    }
     for (auto & entry : device.routes) {
         moe_cache_route & route = *entry.second;
         const int n = route.n_snap;
@@ -5413,7 +5422,7 @@ static void moe_cache_route_drain_locked(moe_cache_session & session, moe_cache_
             }
             const int slot_index = moe_cache_lookup_or_queue_locked(
                     session, device, pool, route.pool_index, route.host_base,
-                    expert, route.expert_size, inserts_left, wake_worker);
+                    expert, route.expert_size, inserts_left, wake_worker, true);
             if (slot_index < 0) {
                 device.misses++;
                 continue;
