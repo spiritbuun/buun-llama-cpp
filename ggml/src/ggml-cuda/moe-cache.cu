@@ -507,9 +507,9 @@ struct moe_cache_device {
     // EXP host time per evaluation (us): session.mu wait at enter / leave, landing commit + flush
     // + eager work at enter, the drain at leave
     long long enter_wait_us = 0, enter_us = 0, commit_us = 0, leave_wait_us = 0, drain_us = 0, n_enter = 0, n_drain = 0;
-    // EXP drain split (us): profile seed/observe, lookups, age + cool + flush; drains that found the
-    // routed stream already idle (the drain then delays the next launch) / still busy at their end
-    long long drain_profile_us = 0, drain_lookup_us = 0, drain_tail_us = 0, drain_idle_start = 0, drain_busy_end = 0;
+    // EXP drain split (us): profile seed/observe, lookups, age + cool + flush, tier save; drains that found
+    // the routed stream already idle (the drain then delays the next launch) / still busy at their end
+    long long drain_profile_us = 0, drain_lookup_us = 0, drain_tail_us = 0, drain_save_us = 0, drain_idle_start = 0, drain_busy_end = 0;
     // EXP device census (ggml_moe_cache_land) summed over commits; drain lookups of experts the same
     // enter just landed (misses of the snapshotted evaluation, counted as misses, not hits)
     long long census_pairs = 0, census_miss_pairs = 0, census_staged = 0, census_unstaged = 0, census_scratch = 0;
@@ -3109,10 +3109,10 @@ static void moe_cache_log_stats(moe_cache_device & device) {
                 device.census_pairs ? 100.0 * (1.0 - (double) device.census_miss_pairs / device.census_pairs) : 0.0,
                 device.census_staged, device.census_unstaged, device.census_scratch, device.landed_lookups);
         const double ne = (double) std::max(device.n_enter, 1LL), nd = (double) std::max(device.n_drain, 1LL);
-        MOE_CACHE_LOG("[moe-cache] CUDA%d host-us/eval enters=%lld enter-wait=%.1f enter=%.1f commit=%.1f drains=%lld leave-wait=%.1f drain=%.1f (profile %.1f lookup %.1f tail %.1f) idle-at-start=%.1f%% busy-at-end=%.1f%%\n",
+        MOE_CACHE_LOG("[moe-cache] CUDA%d host-us/eval enters=%lld enter-wait=%.1f enter=%.1f commit=%.1f drains=%lld leave-wait=%.1f drain=%.1f (profile %.1f lookup %.1f tail %.1f save %.1f) idle-at-start=%.1f%% busy-at-end=%.1f%%\n",
                 device.physical, device.n_enter, device.enter_wait_us / ne, device.enter_us / ne, device.commit_us / ne,
                 device.n_drain, device.leave_wait_us / nd, device.drain_us / nd, device.drain_profile_us / nd,
-                device.drain_lookup_us / nd, device.drain_tail_us / nd,
+                device.drain_lookup_us / nd, device.drain_tail_us / nd, device.drain_save_us / nd,
                 100.0 * device.drain_idle_start / nd, 100.0 * device.drain_busy_end / nd);
     }
     if (device.regret) {
@@ -5232,10 +5232,6 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
                 pool.free_slots.push_back(pool.land_slots[i]);
             }
         }
-        // ahead of the refill, which then passes over the slots saving instead of rotating them
-        if (session.config.tier_save > 0 && session.config.evict_ram && device.tier) {
-            moe_cache_tier_save_locked(session, device, pool);
-        }
         while (n < want) {
             int index = -1;
             for (size_t f = pool.free_slots.size(); f-- > 0;) {
@@ -5452,6 +5448,17 @@ static void moe_cache_route_drain_locked(moe_cache_session & session, moe_cache_
         }
     }
     device.drain_tail_us += ggml_time_us() - t_tail;
+    // after the lookups' LRU moves, while the evaluation runs: the refill at the next enter passes over
+    // the slots saving instead of rotating them
+    if (session.config.tier_save > 0 && session.config.evict_ram && device.tier && !moe_cache_route_capturing(device)) {
+        const int64_t t_save = ggml_time_us();
+        for (auto & pool : device.pools) {
+            if (pool->slab) {
+                moe_cache_tier_save_locked(session, device, *pool);
+            }
+        }
+        device.drain_save_us += ggml_time_us() - t_save;
+    }
     if (session.config.stats_every > 0 && ++device.route_drains % session.config.stats_every == 0) {
         moe_cache_log_stats(device);
     }
