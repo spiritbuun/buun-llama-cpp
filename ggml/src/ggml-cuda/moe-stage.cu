@@ -67,10 +67,12 @@ struct moe_stage_plan_mat {
     ggml_moe_cache_land_peers peers;
     float * y;
     int n_out;
+    int block; // the plan block of the matrices that land through land
 };
 
 struct moe_stage_plan_args {
     moe_stage_plan_mat m[ggml_moe_stage_max_mats];
+    int n_mats;
     const int32_t * ids;
     int n_used;
     int n_rows;
@@ -113,14 +115,14 @@ int ggml_moe_stage_slots(const ggml_moe_cache_route_table & route, int64_t pairs
     return moe_stage_slots(route, lo, pairs);
 }
 
-// One block per matrix: copies the table to out, then points up to slots distinct selected experts
+// Per matrix: copies the table to out, then points up to slots distinct selected experts
 // that live in host memory [lo, hi) at their destinations and lists their sources after the table
 // (null past the last), the destinations and the byte counts after those.
 // A prefetch that already landed the expert leaves no copy; an expert not wanted more than the
 // resident its landing slot would evict goes to scratch.
 // Expert window (y set): the table holds the experts from id_lo on, and the n_out wide output rows
 // of pairs routed outside it are zeroed here, since the launch skips them.
-static __global__ void moe_stage_plan(const moe_stage_plan_args a) {
+static __device__ __forceinline__ void moe_stage_plan_one(const moe_stage_plan_args & a, const int j) {
     extern __shared__ uint32_t used[];
     __shared__ int n_staged;
     __shared__ int n_landed;
@@ -129,7 +131,7 @@ static __global__ void moe_stage_plan(const moe_stage_plan_args a) {
     __shared__ int n_gated;
     __shared__ int n_pairs;
     __shared__ int n_miss_pairs;
-    const moe_stage_plan_mat & m = a.m[blockIdx.x];
+    const moe_stage_plan_mat & m = a.m[j];
     const int n_expert = m.n_expert, slots = m.slots, n_pair = a.n_used * a.n_rows;
     ggml_moe_cache_land * land = m.land;
     const void ** out = m.out;
@@ -138,12 +140,8 @@ static __global__ void moe_stage_plan(const moe_stage_plan_args a) {
     const auto idx = [&](int pair) { return (pair / a.n_used) * a.stride + pair % a.n_used; };
     const auto id = [&](int pair) { return a.ids[idx(pair)]; };
     if (threadIdx.x == 0) {
-        if (blockIdx.x == 0) {
-            a.clock->t0 = ~0ull;
-            a.clock->n_blocks = 0;
-        }
-        a.clock->slots[blockIdx.x] = slots;
-        a.clock->list[blockIdx.x] = out + n_expert;
+        a.clock->slots[j] = slots;
+        a.clock->list[j] = out + n_expert;
     }
     for (int pair = 0; m.y && pair < n_pair; pair++) {
         const int32_t e = id(pair) - a.id_lo;
@@ -217,7 +215,7 @@ static __global__ void moe_stage_plan(const moe_stage_plan_args a) {
     }
     if (n_staged == 0) {
         if (threadIdx.x == 0) {
-            a.clock->n_copy[blockIdx.x] = 0;
+            a.clock->n_copy[j] = 0;
         }
         return;
     }
@@ -284,7 +282,7 @@ static __global__ void moe_stage_plan(const moe_stage_plan_args a) {
         out[n_expert + slots + k] = d;
         out[n_expert + 2 * slots + k] = (const void *) m.expert_size;
     }
-    a.clock->n_copy[blockIdx.x] = n - hits;
+    a.clock->n_copy[j] = n - hits;
     if (land && taken != n_landed) {
         land->count = taken;
     }
@@ -296,6 +294,20 @@ static __global__ void moe_stage_plan(const moe_stage_plan_args a) {
     }
     if (n_scratch) {
         land->scratch += n_scratch;
+    }
+}
+
+// One block per landing record: the matrices landing through it claim its slots from its count in turn.
+static __global__ void moe_stage_plan(const moe_stage_plan_args a) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        a.clock->t0 = ~0ull;
+        a.clock->n_blocks = 0;
+    }
+    for (int j = 0; j < a.n_mats; j++) {
+        if (a.m[j].block == int(blockIdx.x)) {
+            moe_stage_plan_one(a, j);
+            __syncthreads();
+        }
     }
 }
 
@@ -469,8 +481,17 @@ void ggml_moe_stage(ggml_moe_stage_bufs & bufs, ggml_moe_stage_mat * mats, int n
     }
     const void ** out = bufs.table.get() + moe_stage_clock_words;
     char * scratch = bufs.scratch.get();
+    int n_blocks = 0;
     for (int j = 0; j < copy.n_mats; j++) {
         moe_stage_plan_mat & p = plan.m[j];
+        p.block = n_blocks;
+        for (int i = 0; p.land && i < j; i++) {
+            if (plan.m[i].land == p.land) {
+                p.block = plan.m[i].block;
+                break;
+            }
+        }
+        n_blocks += p.block == n_blocks;
         if (j == j_ahead) {
             p.out = (const void **) ahead.buf;
             p.scratch = ahead.buf + moe_stage_ahead_table_bytes(p.n_expert, p.slots);
@@ -482,6 +503,7 @@ void ggml_moe_stage(ggml_moe_stage_bufs & bufs, ggml_moe_stage_mat * mats, int n
         }
         mats[staged[j]].table = p.out;
     }
+    plan.n_mats = copy.n_mats;
     plan.ids = static_cast<const int32_t *>(ids->data);
     plan.n_used = int(ids->ne[0]);
     plan.n_rows = int(ids->ne[1]);
@@ -490,7 +512,7 @@ void ggml_moe_stage(ggml_moe_stage_bufs & bufs, ggml_moe_stage_mat * mats, int n
     plan.host_skip = host_skip;
     plan.clock = copy.clock = (moe_stage_clock *) bufs.table.get();
     copy.cost = moe_stage_cost_device(ggml_cuda_get_device());
-    moe_stage_plan<<<copy.n_mats, 256, smem, stream>>>(plan);
+    moe_stage_plan<<<n_blocks, 256, smem, stream>>>(plan);
     moe_stage_copy<<<dim3(64, max_slots, copy.n_mats), 256, 0, stream>>>(copy);
     CUDA_CHECK(cudaGetLastError());
     if (j_ahead >= 0) {
