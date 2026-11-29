@@ -343,9 +343,12 @@ struct moe_cache_config {
     bool regret = false; // EXP swap payoff / regret stats
     // Evict only experts the RAM tier still holds, so a victim never comes back from disk.
     bool evict_ram = true;
-    // EXP exclusive tier: per evaluation, the VRAM-only experts among each pool's first tier_save
-    // LRU slots copy into the RAM tier, taking recent experts' copies once it is full.
-    int tier_save = 0;
+    // Exclusive tier: per evaluation, the VRAM-only experts among each pool's first tier_save
+    // LRU slots copy into the RAM tier, taking recent experts' copies once it is full. Only while
+    // at least tier_save_frozen percent of the VRAM residents hold no RAM copy (0: always): below
+    // that the eviction walk finds RAM-backed victims and the copies only cost host bandwidth.
+    int tier_save = 256;
+    int tier_save_frozen = 60;
     // Most fills the worker copies per stream synchronization.
     int fill_batch = 16;
     // Fill every free slot after the pools are built (warm start), not only on demand.
@@ -505,6 +508,10 @@ struct moe_cache_device {
     // EXP tier save stats: VRAM-only head slots seen, those still copying, those left without a donor;
     // donor steps over copies outside RAM, donors refused, donors from the landed stack; evictions of saved copies
     long long save_cand = 0, save_inflight = 0, save_nodonor = 0, donor_notram = 0, donor_refused = 0, donor_landed = 0, evict_saved = 0;
+    // the tier save runs (moe_cache_config::tier_save_frozen), as of the last frozen percent read
+    bool tier_saving = false;
+    int tier_frozen = -1;
+    int tier_save_wait = 0; // drains until the next read
     // EXP host time (us) since the last stats line: session.mu wait at enter / leave, landing commit + flush
     // + eager work at enter, the drain at leave and its split (profile seed/observe, lookups, age + cool +
     // flush, tier save); drains that found the routed stream already idle (the drain then delays the next
@@ -1150,6 +1157,9 @@ static moe_cache_config moe_cache_read_config() {
     }
     if (moe_cache_env_i64("GGML_CUDA_MOE_TIER_SAVE", 0, 4096, value)) {
         config.tier_save = (int)value;
+    }
+    if (moe_cache_env_i64("GGML_CUDA_MOE_TIER_SAVE_FROZEN", 0, 100, value)) {
+        config.tier_save_frozen = (int)value;
     }
     if (moe_cache_env_i64("GGML_CUDA_MOE_CACHE_COOL", 0, 4096, value)) {
         config.cool = (int)value;
@@ -3106,10 +3116,10 @@ static void moe_cache_log_stats(moe_cache_device & device) {
                 device.land_want_n ? (double) device.land_want_sum / device.land_want_n : 0.0,
                 device.floor_n ? (double) device.floor_sum / device.floor_n : 0.0, device.fetched, device.fetch_hits, device.land_short,
                 device.evict_steps, device.evictions ? (double) device.victim_freq_sum / device.evictions : 0.0);
-        if (device.save_cand) {
-            MOE_CACHE_LOG("[moe-cache] CUDA%d tier-save cand=%lld inflight=%lld nodonor=%lld donor-notram=%lld donor-refused=%lld donor-landed=%lld evict-saved=%lld of %lld\n",
-                    device.physical, device.save_cand, device.save_inflight, device.save_nodonor, device.donor_notram,
-                    device.donor_refused, device.donor_landed, device.evict_saved, device.evictions);
+        if (device.tier_frozen >= 0) {
+            MOE_CACHE_LOG("[moe-cache] CUDA%d tier-save %s (frozen %d%%) cand=%lld inflight=%lld nodonor=%lld donor-notram=%lld donor-refused=%lld donor-landed=%lld evict-saved=%lld of %lld\n",
+                    device.physical, device.tier_saving ? "on" : "off", device.tier_frozen, device.save_cand, device.save_inflight,
+                    device.save_nodonor, device.donor_notram, device.donor_refused, device.donor_landed, device.evict_saved, device.evictions);
         }
         MOE_CACHE_LOG("[moe-cache] CUDA%d device-census pairs=%lld miss-pairs=%lld (hit %.1f%%) staged=%lld unstaged=%lld scratch=%lld landed-lookups=%lld\n",
                 device.physical, device.census_pairs, device.census_miss_pairs,
@@ -4648,7 +4658,7 @@ static int moe_cache_lru_victim_locked(
         return route && !ggml_moe_tier_in_ram(route, key.expert);
     };
     const int sample = session.config.victim_sample > 0 ? session.config.victim_sample : INT_MAX;
-    const int reach = session.config.evict_ram && device.tier ? session.config.tier_save : 0;
+    const int reach = session.config.evict_ram && device.tier_saving ? session.config.tier_save : 0;
     int best = -1;
     int seen = 0;
     int candidate = pool.lru_head;
@@ -5212,7 +5222,7 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
             slot.state = moe_cache_slot_state::valid;
             moe_cache_lru_push_back(pool, index);
             device.landed++;
-            if (session.config.tier_save > 0) {
+            if (device.tier_saving) {
                 if (pool.donors.size() >= 2048) {
                     pool.donors.erase(pool.donors.begin(), pool.donors.begin() + 1024);
                 }
@@ -5473,9 +5483,26 @@ static void moe_cache_route_drain_locked(moe_cache_session & session, moe_cache_
     // the slots saving instead of rotating them
     if (session.config.tier_save > 0 && session.config.evict_ram && device.tier && !moe_cache_route_capturing(device)) {
         const int64_t t_save = ggml_time_us();
-        for (auto & pool : device.pools) {
-            if (pool->slab) {
-                moe_cache_tier_save_locked(session, device, *pool);
+        // a save trades a RAM copy between two VRAM residents, so it leaves the frozen share as it is
+        if (--device.tier_save_wait <= 0) {
+            device.tier_save_wait = 64;
+            device.tier_frozen = ggml_moe_tier_frozen_pct(device.tier);
+            const bool saving = session.config.tier_save_frozen == 0 || device.tier_frozen >= session.config.tier_save_frozen;
+            if (device.tier_saving && !saving) {
+                for (auto & pool : device.pools) {
+                    pool->donors.clear();
+                    for (auto & slot : pool->slots) {
+                        slot.saving = false;
+                    }
+                }
+            }
+            device.tier_saving = saving;
+        }
+        if (device.tier_saving) {
+            for (auto & pool : device.pools) {
+                if (pool->slab) {
+                    moe_cache_tier_save_locked(session, device, *pool);
+                }
             }
         }
         device.host.drain_save_us += ggml_time_us() - t_save;

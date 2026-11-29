@@ -60,6 +60,10 @@ int ggml_moe_tier_save(ggml_moe_tier_route *, int32_t, const void *, ggml_moe_ti
 void ggml_moe_tier_save_join(ggml_moe_tier *) {
 }
 
+int ggml_moe_tier_frozen_pct(ggml_moe_tier *) {
+    return -1;
+}
+
 void ggml_moe_tier_route_land(ggml_moe_tier_route *, ggml_moe_cache_land *) {
 }
 
@@ -2376,6 +2380,21 @@ void ggml_moe_tier_save_join(ggml_moe_tier * tier) {
     if (tier && tier->save_stream) {
         cudaStreamSynchronize(tier->save_stream);
     }
+}
+
+int ggml_moe_tier_frozen_pct(ggml_moe_tier * tier) {
+    long long flagged = 0;
+    long long frozen = 0;
+    std::lock_guard<std::mutex> lock(tier->mu);
+    for (const auto & route : tier->routes) {
+        for (int64_t e = 0; e < route->n_expert; e++) {
+            if (route->vram[e].load(std::memory_order_relaxed)) {
+                flagged++;
+                frozen += route->slot[e] < 0;
+            }
+        }
+    }
+    return flagged ? (int) (100 * frozen / flagged) : -1;
 }
 
 void ggml_moe_tier_route_land(ggml_moe_tier_route * route, ggml_moe_cache_land * land) {

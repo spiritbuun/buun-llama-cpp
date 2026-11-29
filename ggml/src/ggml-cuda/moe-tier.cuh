@@ -65,6 +65,8 @@ int ggml_moe_tier_save(ggml_moe_tier_route * route, int32_t expert, const void *
         ggml_moe_tier_route * donor, int32_t donor_expert);
 // Waits for the copies ggml_moe_tier_save started.
 void ggml_moe_tier_save_join(ggml_moe_tier * tier);
+// Percent of the experts the cache flags VRAM-resident that hold no RAM copy, -1 when none is flagged.
+int ggml_moe_tier_frozen_pct(ggml_moe_tier * tier);
 // EXP: the landing offer of the route's cache pool (device view): a hint may then copy
 // the next layer's predicted experts into it on a side stream.
 void ggml_moe_tier_route_land(ggml_moe_tier_route * route, ggml_moe_cache_land * land);
