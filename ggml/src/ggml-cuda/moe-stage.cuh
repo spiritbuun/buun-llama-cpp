@@ -18,6 +18,9 @@ struct ggml_moe_stage_mat {
     bool log = false;                   // the launch does not log its own pairs: the stage writes the route log
     float * y = nullptr;                // expert window: output rows of pairs routed outside it are zeroed
     int n_out = 0;                      // their width
+    // staged for the next launch of the same ids, which takes it with ggml_moe_stage_take: one copy
+    // for both launches (a tiered matrix resolves at its own launch and is left to it)
+    bool ahead = false;
     const void * const * table = nullptr;
 };
 
@@ -37,6 +40,9 @@ int ggml_moe_stage_slots(const ggml_moe_cache_route_table & route, int64_t pairs
 // host_skip (indexed like ids, may be null): pairs the host computes, neither copied nor read.
 void ggml_moe_stage(ggml_moe_stage_bufs & bufs, ggml_moe_stage_mat * mats, int n_mats, const ggml_tensor * ids,
         int id_lo, const uint8_t * host_skip, cudaStream_t stream);
+
+// The table an earlier launch staged ahead for this one of the route's matrix, else null.
+const void * const * ggml_moe_stage_take(const ggml_moe_cache_route_table & route, const ggml_tensor * ids);
 
 // Mapped: GPU timer ticks per byte of the device's last stage copy, 0 until it has copied.
 const volatile float * ggml_moe_stage_cost(int device);

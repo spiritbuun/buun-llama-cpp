@@ -3128,7 +3128,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
         (src0->type == GGML_TYPE_NVFP4 && fusion && fusion->residual &&
             ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_BLACKWELL);
 
-    ggml_moe_cache_route_table x_route, gate_route;
+    ggml_moe_cache_route_table x_route, gate_route, down_route;
     ggml_moe_stage_bufs stage(ctx.pool());
     if (ids && ggml_moe_cache_route_find(src0->data, x_route)) {
         fusion_local.x_route_log = x_route.log;
@@ -3140,12 +3140,19 @@ static void ggml_cuda_mul_mat_vec_q_impl(
         } else if (!fusion) {
             fusion_local.share = ggml_moe_cpu_share_down(src0, ids, dst);
         }
-        ggml_moe_stage_mat mats[2];
-        mats[0].route = &x_route;
-        mats[1].route = gate_routed ? &gate_route : nullptr;
-        ggml_moe_stage(stage, mats, 2, ids, 0, fusion_local.share.skip, stream);
-        fusion_local.x_table = mats[0].table;
-        fusion_local.gate_table = mats[1].table;
+        fusion_local.x_table = gate_routed ? nullptr : ggml_moe_stage_take(x_route, ids);
+        if (!fusion_local.x_table) {
+            // the layer's down launch reads the same ids: one copy stages its experts with these
+            ggml_moe_stage_mat mats[3];
+            mats[0].route = &x_route;
+            mats[1].route = gate_routed ? &gate_route : nullptr;
+            mats[2].route = gate_routed && x_route.down && ggml_moe_cache_route_find(x_route.down, down_route) ?
+                &down_route : nullptr;
+            mats[2].ahead = true;
+            ggml_moe_stage(stage, mats, 3, ids, 0, fusion_local.share.skip, stream);
+            fusion_local.x_table = mats[0].table;
+            fusion_local.gate_table = mats[1].table;
+        }
     }
 
     // If src0 is a temporary compute buffer, clear any potential padding.

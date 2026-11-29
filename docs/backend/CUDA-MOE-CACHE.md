@@ -74,7 +74,10 @@ Per layer, everything runs on the backend stream with no host sync:
    near link rate, while zero-copy reads through the IOMMU fall to about 4 GB/s. The copy goes to
    a **landing slot** if one is offered, in which case the copy itself becomes the cache fill
    (see below). Otherwise it goes to per-launch scratch and is discarded. Experts the CPU share
-   takes are neither copied nor read by the gemv.
+   takes are neither copied nor read by the gemv. One copy stages every matrix of a launch. An
+   MMVQ up/gate launch also stages its layer's untiered down matrix, into a persistent per-device
+   buffer that the down launch takes (same ids, no table repoint in between), so a layer pays one
+   copy ramp rather than two.
 4. A grouped or fused gemv runs, and the output stays on the device.
 
 **A routed miss therefore always pays a PCIe transfer of the whole expert in the current token**,

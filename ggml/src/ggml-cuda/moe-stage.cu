@@ -13,6 +13,10 @@ void ggml_moe_stage(ggml_moe_stage_bufs &, ggml_moe_stage_mat * mats, int n_mats
     }
 }
 
+const void * const * ggml_moe_stage_take(const ggml_moe_cache_route_table &, const ggml_tensor *) {
+    return nullptr;
+}
+
 const volatile float * ggml_moe_stage_cost(int) {
     return nullptr;
 }
@@ -352,13 +356,58 @@ const volatile float * ggml_moe_stage_cost(int device) {
     return g_stage_cost[device].load(std::memory_order_acquire);
 }
 
+// Per device, the matrix staged ahead: its launch table and scratch live in buf, which only grows,
+// since graphs captured with a smaller one may still replay into it.
+struct moe_stage_ahead {
+    const void * const * route = nullptr; // the matrix's route table
+    const void * ids = nullptr;
+    const void * const * table = nullptr;
+    uint64_t epoch = 0;
+    char * buf = nullptr;
+    size_t size = 0;
+};
+static moe_stage_ahead g_ahead[GGML_CUDA_MAX_DEVICES];
+
+static size_t moe_stage_ahead_table_bytes(int64_t n_expert, int slots) {
+    return GGML_PAD((n_expert + 3 * size_t(slots)) * sizeof(void *), 256);
+}
+
+static bool moe_stage_ahead_fit(moe_stage_ahead & a, size_t size, cudaStream_t stream) {
+    if (size <= a.size) {
+        return true;
+    }
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    char * buf = nullptr;
+    if (cudaStreamIsCapturing(stream, &status) != cudaSuccess || status != cudaStreamCaptureStatusNone ||
+            cudaMalloc((void **) &buf, size) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    a.buf = buf;
+    a.size = size;
+    return true;
+}
+
+const void * const * ggml_moe_stage_take(const ggml_moe_cache_route_table & route, const ggml_tensor * ids) {
+    moe_stage_ahead & a = g_ahead[ggml_cuda_get_device()];
+    if (!a.table || a.route != route.table) {
+        return nullptr;
+    }
+    const void * const * table = a.table;
+    a.table = nullptr;
+    // a repoint since the copy was taken may have refilled a slot it holds
+    return a.ids == ids->data && a.epoch == ggml_moe_cache_route_epoch() ? table : nullptr;
+}
+
 void ggml_moe_stage(ggml_moe_stage_bufs & bufs, ggml_moe_stage_mat * mats, int n_mats, const ggml_tensor * ids,
         int id_lo, const uint8_t * host_skip, cudaStream_t stream) {
     GGML_ASSERT(n_mats > 0 && n_mats <= ggml_moe_stage_max_mats);
     const int64_t pairs = ids->ne[0] * ids->ne[1];
+    moe_stage_ahead & ahead = g_ahead[ggml_cuda_get_device()];
     moe_stage_plan_args plan = {};
     moe_stage_copy_args copy = {};
     int staged[ggml_moe_stage_max_mats];
+    int j_ahead = -1;
     size_t n_table = moe_stage_clock_words;
     size_t n_scratch = 0;
     size_t smem = 0;
@@ -377,6 +426,16 @@ void ggml_moe_stage(ggml_moe_stage_bufs & bufs, ggml_moe_stage_mat * mats, int n
         if (slots <= 0) {
             continue;
         }
+        if (m.ahead) {
+            if (j_ahead >= 0 || route.tier || !moe_stage_ahead_fit(ahead,
+                    moe_stage_ahead_table_bytes(route.n_expert, slots) + size_t(slots) * route.expert_size, stream)) {
+                continue;
+            }
+            j_ahead = copy.n_mats;
+        } else {
+            n_table += route.n_expert + 3 * size_t(slots);
+            n_scratch += size_t(slots) * route.expert_size;
+        }
         moe_stage_plan_mat & p = plan.m[copy.n_mats];
         p.table = route.table;
         p.lo = lo;
@@ -392,8 +451,6 @@ void ggml_moe_stage(ggml_moe_stage_bufs & bufs, ggml_moe_stage_mat * mats, int n
         p.n_out = m.n_out;
         copy.slots[copy.n_mats] = slots;
         staged[copy.n_mats++] = i;
-        n_table += route.n_expert + 3 * size_t(slots);
-        n_scratch += size_t(slots) * route.expert_size;
         smem = std::max(smem, ((route.n_expert + 31) / 32 + 2 * size_t(slots)) * sizeof(uint32_t));
         max_slots = std::max(max_slots, slots);
     }
@@ -401,17 +458,24 @@ void ggml_moe_stage(ggml_moe_stage_bufs & bufs, ggml_moe_stage_mat * mats, int n
         return;
     }
     bufs.table.alloc(n_table);
-    bufs.scratch.alloc(n_scratch);
+    if (n_scratch) {
+        bufs.scratch.alloc(n_scratch);
+    }
     const void ** out = bufs.table.get() + moe_stage_clock_words;
     char * scratch = bufs.scratch.get();
     for (int j = 0; j < copy.n_mats; j++) {
         moe_stage_plan_mat & p = plan.m[j];
-        p.out = out;
-        p.scratch = scratch;
-        copy.list[j] = out + p.n_expert;
-        mats[staged[j]].table = out;
-        out += p.n_expert + 3 * size_t(p.slots);
-        scratch += size_t(p.slots) * p.expert_size;
+        if (j == j_ahead) {
+            p.out = (const void **) ahead.buf;
+            p.scratch = ahead.buf + moe_stage_ahead_table_bytes(p.n_expert, p.slots);
+        } else {
+            p.out = out;
+            p.scratch = scratch;
+            out += p.n_expert + 3 * size_t(p.slots);
+            scratch += size_t(p.slots) * p.expert_size;
+        }
+        copy.list[j] = p.out + p.n_expert;
+        mats[staged[j]].table = p.out;
     }
     plan.ids = static_cast<const int32_t *>(ids->data);
     plan.n_used = int(ids->ne[0]);
@@ -424,6 +488,12 @@ void ggml_moe_stage(ggml_moe_stage_bufs & bufs, ggml_moe_stage_mat * mats, int n
     moe_stage_plan<<<copy.n_mats, 256, smem, stream>>>(plan);
     moe_stage_copy<<<dim3(64, max_slots, copy.n_mats), 256, 0, stream>>>(copy);
     CUDA_CHECK(cudaGetLastError());
+    if (j_ahead >= 0) {
+        ahead.route = plan.m[j_ahead].table;
+        ahead.ids = ids->data;
+        ahead.table = plan.m[j_ahead].out;
+        ahead.epoch = ggml_moe_cache_route_epoch();
+    }
 }
 
 #endif

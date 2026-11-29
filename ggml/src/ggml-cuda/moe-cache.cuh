@@ -119,10 +119,15 @@ struct ggml_moe_cache_route_table {
     ggml_moe_cache_land * land = nullptr; // device view, null until the route's pool offers slots
     const uint8_t * value = nullptr;      // device view: per expert, the miss count it has built while not resident
     ggml_moe_cache_land_peers peers;
+    const void * down = nullptr;          // up and gate of a plain triple: the host base of the layer's down matrix
 };
 
 // False when the host expert tensor at host_base is not device-routed.
 bool ggml_moe_cache_route_find(const void * host_base, ggml_moe_cache_route_table & route);
+
+// Changes with each evaluation and each repoint of this device's tables: a copy of a table taken
+// before a change may hold a slot since refilled.
+uint64_t ggml_moe_cache_route_epoch(void);
 
 // CUDA buffers this thread allocates inside the scope are VMM mappings that the
 // cache can alias (cuMemRetainAllocationHandle). No-op without VMM.

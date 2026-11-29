@@ -22,6 +22,10 @@ bool ggml_moe_cache_route_find(const void * host_base, ggml_moe_cache_route_tabl
     return false;
 }
 
+uint64_t ggml_moe_cache_route_epoch(void) {
+    return 0;
+}
+
 #else
 
 #include "common.cuh"
@@ -249,6 +253,7 @@ struct moe_cache_route {
     uint8_t * d_value = nullptr;  // device view of value
     char * d_scales = nullptr;    // VRAM copy of host src[3] then src[4] (EXL3 expert scales)
     int64_t n_expert = 0;
+    int64_t ne0 = 0, ne1 = 0;
     size_t expert_size = 0;
     int wtype = -1;
     uint64_t profile_key = 0;
@@ -2042,6 +2047,7 @@ static std::mutex g_route_mu;
 // one table per device: under tensor split every device routes the same host
 // experts through its own table, which another device cannot read
 static std::unordered_map<const void *, ggml_moe_cache_route_table> g_routes[GGML_CUDA_MAX_DEVICES];
+static std::atomic<uint64_t> g_route_epoch[GGML_CUDA_MAX_DEVICES];
 
 bool ggml_moe_cache_route_find(const void * host_base, ggml_moe_cache_route_table & route) {
     const int device = ggml_cuda_get_device();
@@ -2052,6 +2058,10 @@ bool ggml_moe_cache_route_find(const void * host_base, ggml_moe_cache_route_tabl
     }
     route = found->second;
     return true;
+}
+
+uint64_t ggml_moe_cache_route_epoch(void) {
+    return g_route_epoch[ggml_cuda_get_device()].load(std::memory_order_relaxed);
 }
 
 static moe_cache_route * moe_cache_route_get(moe_cache_device & device, const void * host_base) {
@@ -2090,6 +2100,9 @@ static void moe_cache_route_link_peers_locked(moe_cache_device & device, int lay
         // only the plain up/gate/down triple: with grouped banks, equal local ids may be different experts
         ggml_moe_cache_land_peers peers;
         int n = 0;
+        // the down matrix maps the up/gate output back: the one sibling of transposed shape
+        const void * down = nullptr;
+        int n_down = 0;
         for (auto & b : device.routes) {
             auto peer = published.find(b.first);
             if (b.first != a.first && b.second->layer == layer && b.second->n_expert == a.second->n_expert &&
@@ -2099,9 +2112,14 @@ static void moe_cache_route_link_peers_locked(moe_cache_device & device, int lay
                     peers.land[n] = peer->second.land;
                 }
                 n++;
+                if (b.second->ne0 == a.second->ne1 && b.second->ne1 == a.second->ne0) {
+                    down = b.first;
+                    n_down++;
+                }
             }
         }
         entry->second.peers = n == 2 ? peers : ggml_moe_cache_land_peers{};
+        entry->second.down = n == 2 && n_down == 1 ? down : nullptr;
     }
 }
 
@@ -2159,6 +2177,7 @@ static bool moe_cache_route_flush_locked(moe_cache_device & device) {
         return false;
     }
     device.route_pending.clear();
+    g_route_epoch[device.physical]++;
     return true;
 }
 
@@ -4061,6 +4080,7 @@ static void moe_cache_session_enter(void * opaque) {
                 const int64_t t1 = ggml_time_us();
                 // Fills finished since the last drain reach this evaluation.
                 moe_cache_route_flush_locked(*device);
+                g_route_epoch[device->physical]++;
                 if (!session->warmup) {
                     moe_cache_build_eager_locked(*session, *device);
                 }
@@ -5476,6 +5496,8 @@ static bool moe_cache_route_register(
     route->host_base = weights->data;
     route->device_base = (const char *)attributes.devicePointer;
     route->n_expert = weights->ne[2];
+    route->ne0 = weights->ne[0];
+    route->ne1 = weights->ne[1];
     route->expert_size = weights->nb[2];
     route->wtype = weights->type;
     route->profile_key = moe_cache_tensor_profile_key(session, weights->name, route->expert_size, route->wtype, route->n_expert);
