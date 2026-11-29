@@ -64,6 +64,7 @@
 #include <random>
 #include <filesystem>
 #include <numeric>
+#include <regex>
 #include <string>
 #include <type_traits>
 #include <thread>
@@ -1200,13 +1201,12 @@ static bool server_has_cpu_dspark_backbone(const common_params & params) {
 }
 
 static void server_append_tensor_override(
-        common_params & params, llama_model_tensor_buft_override tensor_override) {
-    if (!params.tensor_buft_overrides.empty() &&
-        params.tensor_buft_overrides.back().pattern == nullptr) {
-        params.tensor_buft_overrides.pop_back();
+        std::vector<llama_model_tensor_buft_override> & overrides, llama_model_tensor_buft_override tensor_override) {
+    if (!overrides.empty() && overrides.back().pattern == nullptr) {
+        overrides.pop_back();
     }
-    params.tensor_buft_overrides.push_back(tensor_override);
-    params.tensor_buft_overrides.push_back({ nullptr, nullptr });
+    overrides.push_back(tensor_override);
+    overrides.push_back({ nullptr, nullptr });
 }
 
 static std::vector<ggml_backend_dev_t> server_configured_devices(const common_params & params) {
@@ -1436,6 +1436,111 @@ static server_shared_draft_device_config server_prepare_shared_draft_devices(con
     return result;
 }
 
+struct server_draft_bytes {
+    size_t device  = 0; // tensors whose first matching override (the loader's rule) is not the CPU buffer type
+    size_t experts = 0; // routed expert tensors
+};
+
+// A GGUF drafter's bytes by placement; false when its tensor table cannot be read.
+static bool server_draft_tensor_bytes(const common_params_speculative_draft & draft, server_draft_bytes & bytes) {
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(
+        llama_model_load_metadata(draft.mparams.path.c_str()), gguf_free);
+    const int64_t n_tensors = metadata ? gguf_get_n_tensors(metadata.get()) : 0;
+    if (n_tensors == 0) {
+        return false;
+    }
+    std::vector<std::pair<std::regex, bool>> overrides;
+    for (const auto & o : draft.tensor_buft_overrides) {
+        if (o.pattern != nullptr) {
+            overrides.emplace_back(std::regex(o.pattern), o.buft == ggml_backend_cpu_buffer_type());
+        }
+    }
+    const std::regex experts(LLM_FFN_EXPS_REGEX);
+    bytes = {};
+    for (int64_t i = 0; i < n_tensors; i++) {
+        const char * name = gguf_get_tensor_name(metadata.get(), i);
+        const size_t size = gguf_get_tensor_size(metadata.get(), i);
+        const auto match = std::find_if(overrides.begin(), overrides.end(),
+            [name](const auto & o) { return std::regex_search(name, o.first); });
+        if (match == overrides.end() || !match->second) {
+            bytes.device += size;
+        }
+        if (std::regex_search(name, experts)) {
+            bytes.experts += size;
+        }
+    }
+    return true;
+}
+
+// Bytes of a model's files: every split of a GGUF, or the files of a safetensors directory.
+static size_t server_model_file_bytes(const std::string & path) {
+    std::error_code ec;
+    size_t bytes = 0;
+    if (std::filesystem::is_directory(path, ec)) {
+        for (const auto & entry : std::filesystem::directory_iterator(path, ec)) {
+            if (entry.is_regular_file(ec)) {
+                bytes += entry.file_size(ec);
+            }
+        }
+        return bytes;
+    }
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(llama_model_load_metadata(path.c_str()), gguf_free);
+    const int64_t count_id = metadata ? gguf_find_key(metadata.get(), "split.count") : -1;
+    const int count = count_id >= 0 && gguf_get_kv_type(metadata.get(), count_id) == GGUF_TYPE_UINT16
+        ? gguf_get_val_u16(metadata.get(), count_id) : 1;
+    const std::string first = string_format("-%05d-of-%05d.gguf", 1, count);
+    if (count <= 1 || path.size() <= first.size() ||
+            path.compare(path.size() - first.size(), first.size(), first) != 0) {
+        const auto size = std::filesystem::file_size(path, ec);
+        return ec ? 0 : size;
+    }
+    const std::string prefix = path.substr(0, path.size() - first.size());
+    for (int i = 1; i <= count; i++) {
+        const auto size = std::filesystem::file_size(string_format("%s-%05d-of-%05d.gguf", prefix.c_str(), i, count), ec);
+        bytes += ec ? 0 : size;
+    }
+    return bytes;
+}
+
+// A MoE drafter's experts take VRAM from the target's expert cache. When the target streams host experts and the
+// drafter's experts would fill a large share of the target devices' free memory, they stay on the host too (as
+// --cpu-moe-draft), so the target's cache holds more of the experts every token needs. Explicit drafter overrides,
+// CPU drafters and targets that fit in VRAM keep their placement.
+static void server_default_host_draft_experts(common_params & params) {
+    constexpr size_t min_free_share = 8; // drafter experts above 1/8 of the free memory go to the host
+    auto & draft = params.speculative.draft;
+    const auto has_pattern = [](const llama_model_tensor_buft_override & o) { return o.pattern != nullptr; };
+    if (!params.speculative.has_dft() || params.moe_cache.mode == COMMON_MOE_CACHE_MODE_OFF ||
+            draft.n_gpu_layers == 0 ||
+            std::any_of(draft.tensor_buft_overrides.begin(), draft.tensor_buft_overrides.end(), has_pattern)) {
+        return;
+    }
+    server_draft_bytes bytes;
+    if (!server_draft_tensor_bytes(draft, bytes) || bytes.experts == 0) {
+        return;
+    }
+    size_t free_bytes = 0;
+    for (ggml_backend_dev_t device : server_configured_devices(params)) {
+        size_t free = 0;
+        size_t total = 0;
+        ggml_backend_dev_memory(device, &free, &total);
+        free_bytes += free;
+    }
+    const bool target_host_experts =
+        std::any_of(params.tensor_buft_overrides.begin(), params.tensor_buft_overrides.end(),
+            [](const llama_model_tensor_buft_override & o) {
+                return o.pattern != nullptr && o.buft == ggml_backend_cpu_buffer_type();
+            }) ||
+        server_model_file_bytes(params.model.path) > free_bytes;
+    if (!target_host_experts || bytes.experts * min_free_share < free_bytes) {
+        return;
+    }
+    server_append_tensor_override(draft.tensor_buft_overrides, llm_ffn_exps_cpu_override());
+    SRV_INF("[spec] keeping the drafter's %.2f GiB of experts on the host for the target's expert cache "
+            "(%.1f GiB free VRAM; place them with -otd)\n",
+            bytes.experts / (1024.0 * 1024.0 * 1024.0), free_bytes / (1024.0 * 1024.0 * 1024.0));
+}
+
 // Tensor parallelism gives every device a range of the routed host experts and an expert cache sized by its
 // free memory. A drafter that loads later takes its weights out of one device's cache, and the other devices
 // then wait on that device's misses every layer, so it takes a smaller range up front.
@@ -1444,8 +1549,10 @@ static void server_set_host_expert_shares(const common_params & params, const se
             params.speculative.draft.n_gpu_layers == 0) {
         return;
     }
+    server_draft_bytes bytes;
     std::error_code ec;
-    const auto draft_bytes = std::filesystem::file_size(params.speculative.draft.mparams.path, ec);
+    const size_t draft_bytes = server_draft_tensor_bytes(params.speculative.draft, bytes)
+        ? bytes.device : std::filesystem::file_size(params.speculative.draft.mparams.path, ec);
     const std::vector<ggml_backend_dev_t> devices = server_configured_devices(params);
     if (ec || devices.size() < 2) {
         return;
@@ -9682,6 +9789,7 @@ private:
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end()
                             || params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE);
         const bool has_spec = has_draft || spec_mtp;
+        server_default_host_draft_experts(params_base);
         const server_shared_draft_device_config shared_draft_devices = server_prepare_shared_draft_devices(params_base);
         server_set_host_expert_shares(params_base, shared_draft_devices);
 
@@ -9714,7 +9822,7 @@ private:
                     // expert tensors are several GiB. Keep those experts on CPU so GPU
                     // assist moves only the inexpensive dense/tail tensors. User
                     // overrides remain first in the list and retain precedence.
-                    server_append_tensor_override(params_dft, llm_ffn_exps_cpu_override());
+                    server_append_tensor_override(params_dft.tensor_buft_overrides, llm_ffn_exps_cpu_override());
                     params_dft.n_gpu_layers = 4;
                     SRV_INF("[spec] enabling DSpark GPU assist on %s (disable with --no-spec-dspark-gpu-assist)\n",
                             ggml_backend_dev_name(shared_draft_devices.devices[0]));
@@ -9727,7 +9835,7 @@ private:
                 // An explicit --spec-draft-device none remains fully CPU-resident.
                 if (params_dft.n_gpu_layers == 0 &&
                     shared_draft_devices.n_weight_devices > 0) {
-                    server_append_tensor_override(params_dft, {
+                    server_append_tensor_override(params_dft.tensor_buft_overrides, {
                             "^(markov_w[12]|conf_proj)\\.",
                             ggml_backend_dev_buffer_type(shared_draft_devices.devices[0]) });
                     if (params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) {
