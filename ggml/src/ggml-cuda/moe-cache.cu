@@ -513,12 +513,13 @@ struct moe_cache_device {
     int tier_frozen = -1;
     int tier_save_wait = 0; // drains until the next read
     // EXP host time (us) since the last stats line: session.mu wait at enter / leave, landing commit + flush
-    // + eager work at enter, the drain at leave and its split (profile seed/observe, lookups, age + cool +
-    // flush, tier save); drains that found the routed stream already idle (the drain then delays the next
-    // launch) / still busy at their end
+    // + eager work at enter, the drain at leave and its split (profile seed + observe, of it the seed, lookups,
+    // age + cool + flush, tier save); drains that found the routed stream already idle (the drain then delays
+    // the next launch) / still busy at their end
     struct {
         long long enter_wait_us = 0, enter_us = 0, commit_us = 0, leave_wait_us = 0, drain_us = 0, n_enter = 0, n_drain = 0;
-        long long drain_profile_us = 0, drain_lookup_us = 0, drain_tail_us = 0, drain_save_us = 0, drain_idle_start = 0, drain_busy_end = 0;
+        long long drain_profile_us = 0, drain_seed_us = 0, drain_lookup_us = 0, drain_tail_us = 0, drain_save_us = 0;
+        long long drain_idle_start = 0, drain_busy_end = 0;
     } host;
     // EXP device census (ggml_moe_cache_land) summed over commits; drain lookups of experts the same
     // enter just landed (misses of the snapshotted evaluation, counted as misses, not hits)
@@ -3127,10 +3128,10 @@ static void moe_cache_log_stats(moe_cache_device & device) {
                 device.census_staged, device.census_unstaged, device.census_scratch, device.landed_lookups);
         const auto & h = device.host;
         const double ne = (double) std::max(h.n_enter, 1LL), nd = (double) std::max(h.n_drain, 1LL);
-        MOE_CACHE_LOG("[moe-cache] CUDA%d host-us/eval (window) enters=%lld enter-wait=%.1f enter=%.1f commit=%.1f drains=%lld leave-wait=%.1f drain=%.1f (profile %.1f lookup %.1f tail %.1f save %.1f) idle-at-start=%.1f%% busy-at-end=%.1f%%\n",
+        MOE_CACHE_LOG("[moe-cache] CUDA%d host-us/eval (window) enters=%lld enter-wait=%.1f enter=%.1f commit=%.1f drains=%lld leave-wait=%.1f drain=%.1f (profile %.1f seed %.1f lookup %.1f tail %.1f save %.1f) idle-at-start=%.1f%% busy-at-end=%.1f%%\n",
                 device.physical, h.n_enter, h.enter_wait_us / ne, h.enter_us / ne, h.commit_us / ne,
                 h.n_drain, h.leave_wait_us / nd, h.drain_us / nd, h.drain_profile_us / nd,
-                h.drain_lookup_us / nd, h.drain_tail_us / nd, h.drain_save_us / nd,
+                h.drain_seed_us / nd, h.drain_lookup_us / nd, h.drain_tail_us / nd, h.drain_save_us / nd,
                 100.0 * h.drain_idle_start / nd, 100.0 * h.drain_busy_end / nd);
         device.host = {};
     }
@@ -5432,6 +5433,7 @@ static void moe_cache_route_drain_locked(moe_cache_session & session, moe_cache_
         moe_cache_profile_seed_locked(session, device, pool, route.pool_index,
                 route.host_base, route.profile_key, route.expert_size,
                 route.n_expert, wake_worker);
+        device.host.drain_seed_us += ggml_time_us() - t_profile;
         moe_cache_profile_observe_locked(session, route.profile_key, ids, n, route.n_expert);
         moe_cache_trace_locked(device, route.pool_index, route.host_base, route.layer, route.n_expert, ids, n);
         const int64_t t_lookup = ggml_time_us();
