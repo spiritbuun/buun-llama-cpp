@@ -26,18 +26,18 @@ void ggml_moe_tier_forget(const void * base, size_t size);
 bool ggml_moe_tier_enabled();
 // The tier's state while GGML_CUDA_MOE_TIER is unset: on runs it with the auto budget.
 void ggml_moe_tier_set_default(bool enabled);
-// Null when disabled. Routed kernels must run on stream. The arena is sized at the
-// first resolve for the largest expert added by then, and pins at most one slot per expert
-// of the routes. An auto budget is claimed as a 1/n_share part of the host headroom, n_share the
-// devices that may route; the claims are then pinned by need (ggml_moe_tier_set_vram_slots).
+// Null when disabled. Routed kernels must run on stream. The arena keeps slots of a few sizes,
+// one per class of expert sizes, and pins at most one slot per expert of the routes. An auto
+// budget is claimed as a 1/n_share part of the host headroom, n_share the devices that may route;
+// the claims are then pinned by need (ggml_moe_tier_set_shapes).
 ggml_moe_tier * ggml_moe_tier_create(int device, int n_share, cudaStream_t stream);
 // The caller has synchronized every stream that read the arena.
 void ggml_moe_tier_free(ggml_moe_tier * tier);
 void ggml_moe_tier_log_stats(const ggml_moe_tier * tier, int device);
 
 // table is the route's device table (entries outside VRAM null); null when RAM cannot
-// hold the minimum arena of these experts, when they outgrow the slots of an arena
-// already sized, or when they lie outside a registered mapping.
+// hold the minimum arena of these experts, when no slot class can hold them, or when they
+// lie outside a registered mapping.
 ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier * tier, const void * host_base,
         int64_t n_expert, size_t expert_size, const void ** table);
 // Once the route's table is live: routes of one group (a layer) share ids, so a
@@ -49,9 +49,13 @@ const void * ggml_moe_tier_pin(ggml_moe_tier_route * route, int32_t expert);
 void ggml_moe_tier_unpin(ggml_moe_tier_route * route, int32_t expert);
 // VRAM-resident experts are the tier's first eviction choice.
 void ggml_moe_tier_set_vram(ggml_moe_tier_route * route, int32_t expert, bool vram);
-// The experts the device's cache pools can hold: auto budgets split between tiers by the experts
-// each holds beyond them.
-void ggml_moe_tier_set_vram_slots(ggml_moe_tier * tier, size_t slots);
+// An expert size of the device's routed tensors, and the experts of that size its cache pools
+// can hold. Budgets split between tiers, and between a tier's slot sizes, by the experts beyond them.
+struct ggml_moe_tier_shape {
+    size_t expert_size;
+    size_t vram_slots;
+};
+void ggml_moe_tier_set_shapes(ggml_moe_tier * tier, const ggml_moe_tier_shape * shapes, int n_shapes);
 // True while the RAM arena holds the expert. A racy hint.
 bool ggml_moe_tier_in_ram(const ggml_moe_tier_route * route, int32_t expert);
 // EXP exclusive tier: copies the VRAM bytes src of an expert outside RAM into a free slot, else into
@@ -69,18 +73,24 @@ void ggml_moe_tier_join(int device, cudaStream_t stream);
 // Device view of the RAM arena RAM tier copies live in, empty before the first resolve.
 void ggml_moe_tier_arena(const ggml_moe_tier_route * route, const char ** lo, const char ** hi);
 
-// EXP GGML_CUDA_MOE_TIER_NUMA=3: every arena slot comes whole from one NUMA node, in chunks of
-// chunk_slots slots, and far_pct % of the chunks (GGML_CUDA_MOE_TIER_FAR_PCT, default 50) from
-// node 1, away from the GPUs on node 0. far_pct is 0 in the other modes.
+// The arena's slots sit in chunks this far apart, each holding slots of one size.
+static constexpr size_t ggml_moe_tier_chunk_bytes = 1ull << 30;
+
+// EXP GGML_CUDA_MOE_TIER_NUMA=3: every arena chunk comes whole from one NUMA node, and far_pct % of
+// the chunks (GGML_CUDA_MOE_TIER_FAR_PCT, default 50) from node 1, away from the GPUs on node 0.
+// far_pct is 0 in the other modes.
 struct ggml_moe_tier_layout {
-    size_t slot_bytes = 0;
-    int chunk_slots = 0;
     int far_pct = 0;
 };
 void ggml_moe_tier_layout_get(const ggml_moe_tier_route * route, ggml_moe_tier_layout & layout);
 
 static __host__ __device__ __forceinline__ bool ggml_moe_tier_chunk_far(long long chunk, int far_pct) {
     return (chunk + 1)*far_pct/100 > chunk*far_pct/100;
+}
+
+// p lies in the arena that starts at base.
+static __host__ __device__ __forceinline__ bool ggml_moe_tier_far(const void * p, const char * base, int far_pct) {
+    return ggml_moe_tier_chunk_far((long long) ((size_t) ((const char *) p - base) / ggml_moe_tier_chunk_bytes), far_pct);
 }
 
 // Copies experts want marks into dst, the route's tensor, on stream after its earlier

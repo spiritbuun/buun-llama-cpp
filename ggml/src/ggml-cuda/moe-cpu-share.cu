@@ -164,11 +164,6 @@ static __device__ __forceinline__ bool share_is_host(const void * const * table,
     return (size_t)((const char *) table[expert] - base) < span;
 }
 
-static __device__ __forceinline__ bool share_is_far(const void * p, const char * base, const ggml_moe_tier_layout & far) {
-    const long long slot = (long long) (((const char *) p - base)/far.slot_bytes);
-    return ggml_moe_tier_chunk_far(slot/far.chunk_slots, far.far_pct);
-}
-
 static __global__ void share_doorbell(const share_doorbell_args a) {
     __shared__ int s_expert[share_max_entries];
     __shared__ int s_score[share_max_entries];
@@ -198,7 +193,7 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
         for (int i = 0; i < 3 && expert >= 0; ++i) {
             if (share_is_host(a.table[i], a.base[i], a.span[i], expert)) {
                 score++;
-                far = far && share_is_far(a.table[i][expert], a.base[i], a.far);
+                far = far && ggml_moe_tier_far(a.table[i][expert], a.base[i], a.far.far_pct);
                 if (!promote && s_floor[i] != INT_MAX && ggml_moe_cache_land_wanted(a.value[i][expert], s_floor[i])) {
                     promote = i + 1;
                 }

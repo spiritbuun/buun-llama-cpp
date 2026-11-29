@@ -2881,16 +2881,20 @@ static void moe_cache_check_host_fit_locked(moe_cache_session & session) {
     session.config_announced.store(false);
 }
 
-// The RAM tier keeps no slots for the experts the device's pools can hold (their owned slots).
+// The RAM tier sizes its slots by the census's expert sizes, and keeps no slots for the experts
+// the device's pools can hold (their owned slots).
 static void moe_cache_tier_vram_locked(const moe_cache_device & device) {
     if (!device.tier) {
         return;
     }
-    size_t slots = 0;
-    for (const auto & pool : device.pools) {
-        slots += (size_t)std::min(pool->n_slots, pool->first_shared);
+    std::vector<ggml_moe_tier_shape> shapes;
+    for (const moe_cache_shape & shape : device.shapes) {
+        shapes.push_back({shape.expert_size, 0});
     }
-    ggml_moe_tier_set_vram_slots(device.tier, slots);
+    for (const auto & pool : device.pools) {
+        shapes.push_back({pool->expert_size, (size_t)std::min(pool->n_slots, pool->first_shared)});
+    }
+    ggml_moe_tier_set_shapes(device.tier, shapes.data(), (int)shapes.size());
 }
 
 static void moe_cache_build_pending(
