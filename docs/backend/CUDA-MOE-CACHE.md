@@ -226,7 +226,7 @@ Linux + CUDA only.
   - `TIER_PREFILL` serves prompt-sized launches through a pinned ring (`TIER_RING_MB`, default
     1024).
 
-## Host share of routed misses (non-EXL3)
+## Host share of routed misses
 
 - For a fused up·GLU(gate)·down layer (SWIGLU or SWIGLU_CLAMP, at most 8 tokens, at most 64
   pairs, CPU type traits with nrows == 1), host workers compute some missing experts' whole FFN.
@@ -237,6 +237,9 @@ Linux + CUDA only.
 - Setting `GGML_CUDA_MOE_CPU_SHARE` pins the fraction; a value of 1 or more disables the share.
 - The misses the GPU keeps are staged by the launch's stage copy, whose measured speed is the
   bus ns/byte the balance uses.
+- EXL3 layers share the same doorbell, balance and merge (EXP, `GGML_CUDA_MOE_CPU_SHARE_EXL3=1`).
+  Their host reads the experts through the route tables, so it takes only experts with all three
+  matrices in RAM, and under `TIER_NUMA=3` the far-node ones.
 
 ## Multi-GPU
 
