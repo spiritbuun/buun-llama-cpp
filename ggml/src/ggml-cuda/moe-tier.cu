@@ -718,7 +718,7 @@ static bool moe_tier_fetch_enabled() {
 }
 
 static std::mutex g_moe_tier_device_mu;
-static std::unordered_map<int, ggml_moe_tier *> g_moe_tier_devices;
+static std::vector<ggml_moe_tier *> g_moe_tiers;
 
 static void moe_tier_fetch_join(ggml_moe_tier * tier, cudaStream_t stream) {
     if (tier->fetching < 0) {
@@ -798,16 +798,12 @@ void ggml_moe_tier_join(int device, cudaStream_t stream) {
     if (!moe_tier_fetch_enabled() && !moe_tier_sibfetch_enabled()) {
         return;
     }
-    ggml_moe_tier * tier = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_moe_tier_device_mu);
-        auto it = g_moe_tier_devices.find(device);
-        if (it != g_moe_tier_devices.end()) {
-            tier = it->second;
+    // a device has a tier per cache session: join only the one whose routes run on this stream
+    std::lock_guard<std::mutex> lock(g_moe_tier_device_mu);
+    for (ggml_moe_tier * tier : g_moe_tiers) {
+        if (tier->device == device && tier->stream == stream) {
+            moe_tier_fetch_join(tier, stream);
         }
-    }
-    if (tier) {
-        moe_tier_fetch_join(tier, stream);
     }
 }
 
@@ -1032,6 +1028,16 @@ static size_t moe_tier_budget(int n_share, size_t & claimed) {
     claimed = std::min(left, g_moe_tier_pool / (size_t) n_share);
     g_moe_tier_claimed += claimed;
     return claimed;
+}
+
+// The most a tier may pin: an auto budget grows past its claim by need (moe_tier_retarget), up to
+// the whole pool, so a session that starts after the pool is claimed still gets its share.
+static size_t moe_tier_capacity(const ggml_moe_tier * tier) {
+    if (!moe_tier_auto()) {
+        return tier->budget;
+    }
+    std::lock_guard<std::mutex> lock(g_moe_tier_claim_mu);
+    return std::max(tier->budget, g_moe_tier_pool);
 }
 
 static int moe_tier_numa_mode() {
@@ -1851,10 +1857,7 @@ void ggml_moe_tier_free(ggml_moe_tier * tier) {
     }
     {
         std::lock_guard<std::mutex> lock(g_moe_tier_device_mu);
-        auto it = g_moe_tier_devices.find(tier->device);
-        if (it != g_moe_tier_devices.end() && it->second == tier) {
-            g_moe_tier_devices.erase(it);
-        }
+        g_moe_tiers.erase(std::remove(g_moe_tiers.begin(), g_moe_tiers.end(), tier), g_moe_tiers.end());
     }
     (void) cudaGetLastError();
     {
@@ -1905,8 +1908,7 @@ static void moe_tier_retarget() {
     auto need_of = [](const moe_tier_class & cls, bool any) {
         return (long double) (any ? cls.n_expert - std::min(cls.vram_slots, cls.n_expert) : cls.n_expert) * cls.slot_bytes;
     };
-    for (const auto & entry : g_moe_tier_devices) {
-        ggml_moe_tier * tier = entry.second;
+    for (ggml_moe_tier * tier : g_moe_tiers) {
         std::lock_guard<std::mutex> lock(tier->mu);
         long double need = 0.0;
         for (int c = 0; c < tier->n_classes; c++) {
@@ -1976,7 +1978,7 @@ ggml_moe_tier * ggml_moe_tier_create(int device, int n_share, cudaStream_t strea
     }
     {
         std::lock_guard<std::mutex> lock(g_moe_tier_device_mu);
-        g_moe_tier_devices[device] = tier;
+        g_moe_tiers.push_back(tier);
     }
     return tier;
 }
@@ -2027,12 +2029,7 @@ static void moe_tier_ring_init(ggml_moe_tier * tier) {
 // Reserves the arena and pins the minimum of every class with routes so far.
 static void moe_tier_start(ggml_moe_tier * tier) {
     moe_tier_ring_init(tier);
-    // an auto budget may grow past its claim by need (moe_tier_retarget), up to the whole pool
-    size_t reserve = tier->budget;
-    if (moe_tier_auto()) {
-        std::lock_guard<std::mutex> lock(g_moe_tier_claim_mu);
-        reserve = std::max(reserve, g_moe_tier_pool);
-    }
+    size_t reserve = moe_tier_capacity(tier);
     // chunks for the pins at most: each class fills three quarters of a chunk but its last, and
     // mode 3 may leave a chunk per class on the other node
     size_t fill = ggml_moe_tier_chunk_bytes / 4 * 3;
@@ -2161,7 +2158,7 @@ ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier * tier, const void *
     uint64_t file_id = 0;
     uint64_t offset = 0;
     const size_t slot_bytes = moe_tier_slot_bytes(expert_size);
-    if (n_expert > 0x10000 || tier->budget / slot_bytes < (size_t) std::min<int64_t>(moe_tier_box_max, n_expert) + 64 ||
+    if (n_expert > 0x10000 || moe_tier_capacity(tier) / slot_bytes < (size_t) std::min<int64_t>(moe_tier_box_max, n_expert) + 64 ||
         !ggml_moe_store_find(host_base, (size_t) n_expert * expert_size, path, sizeof(path), &file_id, &offset)) {
         return nullptr;
     }
