@@ -42,8 +42,8 @@
 #include "exl3-moe-fused.cuh"
 #include "moe-cache.cuh"
 #include "moe-tier.cuh"
-#include "exl3-cpu-lane.cuh"
 #include "moe-cpu-share.cuh"
+#include "moe-stage.cuh"
 #if !defined(GGML_USE_HIP)
 #include "exl3-gemm.cuh"
 #include "exl3-head.cuh"
@@ -863,523 +863,13 @@ bool ggml_cuda_exl3_mul_mat_id_fast(const ggml_tensor * dst) {
     return exl3_int8_mode() != 0 && exl3_mul_mat_id_fast_shape(dst);
 }
 
-// The grouped kernel keeps few loads in flight: reading zero-copy host memory through an IOMMU
-// it pays a translation miss per page and falls to ~4 GB/s, while a streaming copy runs near
-// link rate. Routed launches therefore copy their host-resident experts into VRAM scratch first.
-static int exl3_stage_slots(int64_t pairs, int64_t n_expert, size_t expert_size) {
-    static const int slots = [] {
-        int64_t value = 16;
-        moe_cache_env_i64("GGML_CUDA_MOE_STAGE", 0, 256, value);
-        return int(value);
-    }();
-    if (expert_size % sizeof(int4) != 0) {
-        return 0;
-    }
-    return int(std::min<int64_t>({slots, pairs, n_expert}));
-}
-
-// One block: copies the table to out, then points up to slots distinct selected experts that live
-// in host memory [lo, hi) at scratch and lists their sources after the table (null past the last).
-// A launch that does not log its own pairs passes the moe-cache route log.
-// The copy destinations follow the sources: a landing slot while the pool offers one
-// (the copy is then the expert's cache fill), else scratch.
-// Expert window (y set): the table holds the experts from id_lo on, and the n_out wide output rows
-// of pairs routed outside it are zeroed here, since the launch skips them.
-// CPU lane (lane.box set): a staged miss may be split by output block instead. The bus then copies
-// only the first blocks to scratch, and each pair on that expert becomes a host job for the rest.
-// The byte count of each copy follows the destinations.
-static __global__ void exl3_stage_plan(const void * const * table, const int32_t * ids, int n_used, int n_rows,
-        int64_t stride, int n_expert, const char * lo, const char * hi, char * scratch, size_t expert_size, int slots,
-        const void ** out, int32_t * log, ggml_moe_cache_land * land, const uint8_t * value, ggml_moe_cache_land_peers peers,
-        int id_lo, float * y, int n_out, exl3_lane_args lane, const uint8_t * host_skip) {
-    extern __shared__ uint32_t used[];
-    __shared__ int n_staged;
-    __shared__ int n_landed;
-    __shared__ int land_floor;
-    __shared__ int peer_floor[2];
-    __shared__ int n_gated;
-    __shared__ int n_lane;
-    __shared__ int n_pairs;
-    __shared__ int n_miss_pairs;
-    int32_t * staged = (int32_t *) (used + (n_expert + 31) / 32);
-    int32_t * fetched = staged + slots; // the landing record a prefetch left for the miss, else -1
-    for (int pair = 0; y && pair < n_used * n_rows; pair++) {
-        const int32_t e = ids[(pair / n_used) * stride + pair % n_used] - id_lo;
-        if (e >= 0 && e < n_expert) {
-            continue;
-        }
-        for (int i = threadIdx.x; i < n_out; i += blockDim.x) {
-            y[size_t(pair) * n_out + i] = 0.0f;
-        }
-    }
-    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
-        out[e] = table[e];
-    }
-    for (int i = threadIdx.x; i < (n_expert + 31) / 32; i += blockDim.x) {
-        used[i] = 0;
-    }
-    if (threadIdx.x == 0) {
-        n_staged = 0;
-        n_pairs = 0;
-        n_miss_pairs = 0;
-        if (lane.box) {
-            lane.st->n_job = 0;
-        }
-        if (log) {
-            log[0] = n_used * n_rows;
-        }
-    }
-    __syncthreads();
-    for (int i = threadIdx.x; i < n_used * n_rows; i += blockDim.x) {
-        const int32_t e = ids[(i / n_used) * stride + i % n_used] - id_lo;
-        if (log) {
-            log[1 + i] = e;
-        }
-        if (e < 0 || e >= n_expert) {
-            continue;
-        }
-        if (host_skip && host_skip[(i / n_used) * stride + i % n_used]) {
-            out[e] = nullptr; // the host computes it: no copy, the launch skips it
-            continue;
-        }
-        const char * p = (const char *) table[e];
-        const uint32_t bit = 1u << (e % 32);
-        if (land) {
-            atomicAdd(&n_pairs, 1);
-            if (p >= lo && p < hi) {
-                atomicAdd(&n_miss_pairs, 1);
-            }
-        }
-        if (p >= lo && p < hi && !(atomicOr(&used[e / 32], bit) & bit)) {
-            const int k = atomicAdd(&n_staged, 1);
-            if (k < slots) {
-                out[n_expert + k] = p;
-                staged[k] = e;
-            }
-        }
-    }
-    __syncthreads();
-    for (int k = n_staged + threadIdx.x; k < slots; k += blockDim.x) {
-        out[n_expert + k] = nullptr;
-    }
-    if (threadIdx.x == 0 && lane.census) {
-        const int at = lane.census[0];
-        lane.census[1 + (at & (exl3_census_ring - 1))] = min(n_staged, slots);
-        __threadfence_system();
-        lane.census[0] = at + 1;
-    }
-    if (threadIdx.x == 0 && land) {
-        land->pairs += n_pairs;
-        land->miss_pairs += n_miss_pairs;
-        land->staged += n_staged;
-        land->unstaged += max(n_staged - slots, 0);
-    }
-    if (n_staged == 0) {
-        if (threadIdx.x == 0 && lane.always) {
-            lane.box->n_job = 0;
-            const uint32_t ticket = ++lane.st->ticket;
-            __threadfence_system();
-            lane.box->seq = ticket;
-        }
-        return;
-    }
-    const int n = min(n_staged, slots);
-    for (int k = threadIdx.x; k < n; k += blockDim.x) {
-        fetched[k] = -1;
-    }
-    if (threadIdx.x == 0) {
-        n_landed = land ? land->count : 0;
-        land_floor = land && value ? land->floor : 0;
-        n_gated = 0;
-    } else if (threadIdx.x <= 2) {
-        peer_floor[threadIdx.x - 1] = ggml_moe_cache_land_floor(peers.land[threadIdx.x - 1], peers.value[threadIdx.x - 1]);
-    }
-    __syncthreads();
-    for (int k = threadIdx.x; land_floor > 0 && k < n; k += blockDim.x) {
-        const int e = staged[k];
-        bool wanted = value[e] + 1 > land_floor;
-        // one decision per expert: a sibling matrix with demand of its own that earned its slot lands this one too
-        for (int m = 0; m < 2 && !wanted; ++m) {
-            const int v = peer_floor[m] != INT_MAX ? peers.value[m][e] : 0;
-            wanted = v > 0 && v + 1 > peer_floor[m];
-        }
-        if (!wanted) {
-            fetched[k] = -2; // not wanted more than the resident its slot would evict: scratch, no landing
-            atomicAdd(&n_gated, 1);
-        }
-    }
-    __syncthreads();
-    for (int i = threadIdx.x; i < n_landed; i += blockDim.x) {
-        if (land->table[i] != table) {
-            continue;
-        }
-        const int32_t e = land->expert[i];
-        for (int k = 0; k < n; k++) {
-            if (staged[k] == e) {
-                fetched[k] = i;
-            }
-        }
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        int taken = n_landed;
-        const int offered = land ? land->n : 0;
-        int hits = 0;
-        int n_scratch = 0;
-        const int n_block = n_out / 128;
-        const int block0 = (n_block * lane.link_num + 128) / 256;
-        int n_job = 0;
-        for (int k = 0; k < n; k++) {
-            char * d = scratch + k * expert_size;
-            size_t bytes = expert_size;
-            int n_pair = 0;
-            out[n_expert + 3 * slots + k] = (const void *) intptr_t(-1);
-            if (lane.box && fetched[k] < 0 && (block0 < n_block || lane.meet)) {
-                for (int i = 0; i < n_used * n_rows; i++) {
-                    n_pair += ids[(i / n_used) * stride + i % n_used] - id_lo == staged[k];
-                }
-                if (n_job + n_pair > exl3_lane_max_jobs ||
-                        (lane.land_every > 0 && lane.st->misses++ % lane.land_every == 0)) {
-                    n_pair = 0;
-                }
-            }
-            if (n_pair == 1 && lane.meet) {
-                // the copy and the host meet somewhere in the matrix; the fetch reads where
-                for (int i = 0; i < n_used * n_rows; i++) {
-                    if (ids[(i / n_used) * stride + i % n_used] - id_lo == staged[k]) {
-                        lane.st->pair[n_job] = i;
-                    }
-                }
-                lane.st->expert[n_job] = staged[k];
-                lane.st->block0[n_job] = 0;
-                lane.st->meet[n_job] = 1;
-                lane.st->tail[n_job] = nullptr;
-                if (lane.meet_land > 0 && taken < offered && lane.st->met++ % lane.meet_land == 0) {
-                    d = land->slot[taken];
-                    land->table[taken] = table;
-                    land->expert[taken] = staged[k];
-                    taken++;
-                    lane.st->tail[n_job] = d;
-                }
-                lane.st->claim[n_job] = 0;
-                lane.box->w[n_job] = out[n_expert + k];
-                lane.box->block0[n_job] = 0;
-                lane.box->meet[n_job] = 1;
-                lane.box->cpu_low[n_job] = n_block;
-                lane.box->gpu_next[n_job] = 0;
-                out[n_expert + 3 * slots + k] = (const void *) intptr_t(n_job);
-                n_job++;
-            } else if (n_pair > 0 && block0 < n_block && !lane.meet) {
-                for (int i = 0; i < n_used * n_rows; i++) {
-                    if (ids[(i / n_used) * stride + i % n_used] - id_lo != staged[k]) {
-                        continue;
-                    }
-                    lane.st->pair[n_job] = i;
-                    lane.st->expert[n_job] = staged[k];
-                    lane.st->block0[n_job] = block0;
-                    lane.st->meet[n_job] = 0;
-                    lane.box->w[n_job] = out[n_expert + k];
-                    lane.box->block0[n_job] = block0;
-                    lane.box->meet[n_job] = 0;
-                    n_job++;
-                }
-                bytes = block0 * (expert_size / n_block);
-            } else if (fetched[k] >= 0) {
-                d = land->slot[fetched[k]];
-                out[n_expert + k] = nullptr;
-                hits++;
-            } else if (taken < offered && fetched[k] == -1) {
-                d = land->slot[taken];
-                land->table[taken] = table;
-                land->expert[taken] = staged[k];
-                taken++;
-            } else if (land && fetched[k] == -1) {
-                n_scratch++;
-            }
-            out[staged[k]] = d;
-            out[n_expert + slots + k] = d;
-            out[n_expert + 2 * slots + k] = (const void *) bytes;
-        }
-        if (land && taken != n_landed) {
-            land->count = taken;
-        }
-        if (hits) {
-            land->fetch_hits += hits;
-        }
-        if (n_gated) {
-            land->gated += n_gated;
-        }
-        if (n_scratch) {
-            land->scratch += n_scratch;
-        }
-        n_lane = n_job;
-    }
-    if (!lane.box) {
-        return;
-    }
-    __syncthreads();
-    // each job's inputs: the pair's activation row and its expert's scale rows
-    for (int j = 0; j < n_lane; j++) {
-        const int pair = lane.st->pair[j], e = lane.st->expert[j];
-        const float * x = lane.x + (pair / n_used) * lane.x_nb2 + (lane.ne11 == 1 ? 0 : (pair % n_used) * lane.x_nb1);
-        char * in = lane.in + j * exl3_lane_in_bytes;
-        float * jx = (float *) in;
-        uint16_t * jsuh = (uint16_t *) (in + size_t(exl3_lane_max_dim) * 4);
-        uint16_t * jsvh = (uint16_t *) (in + size_t(exl3_lane_max_dim) * 6);
-        for (int i = threadIdx.x; i < lane.k; i += blockDim.x) {
-            jx[i] = x[i];
-            jsuh[i] = lane.suh[size_t(e) * lane.k + i];
-        }
-        for (int i = threadIdx.x; i < n_out; i += blockDim.x) {
-            jsvh[i] = lane.svh[size_t(e) * n_out + i];
-        }
-    }
-    __syncthreads();
-    if (threadIdx.x == 0 && (n_lane > 0 || lane.always)) {
-        lane.box->n_job = n_lane;
-        lane.box->type = lane.type;
-        lane.box->k = lane.k;
-        lane.box->n = n_out;
-        lane.st->n_job = n_lane;
-        const uint32_t ticket = ++lane.st->ticket;
-        __threadfence_system();
-        lane.box->seq = ticket;
-    }
-}
-
-// grid (blocks per expert, slots): four independent 16-byte loads in flight per thread
-static __global__ void exl3_stage_copy(const void * const * src) {
-    const int4 * s = (const int4 *) src[blockIdx.y];
-    if (!s) {
-        return;
-    }
-    int4 * d = (int4 *) src[gridDim.y + blockIdx.y];
-    const size_t n = (size_t) src[2 * gridDim.y + blockIdx.y] / sizeof(int4);
-    const size_t step = size_t(gridDim.x) * blockDim.x;
-    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += 4 * step) {
-        int4 v[4];
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-            if (i + j * step < n) {
-                v[j] = s[i + j * step];
-            }
-        }
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-            if (i + j * step < n) {
-                d[i + j * step] = v[j];
-            }
-        }
-    }
-}
-
-// Meet mode copy, grid (blocks per expert, slots): a met slot's first meet_ctas blocks claim 16 KiB
-// chunks in order and stop at the host's watermark; other slots copy whole as exl3_stage_copy does.
-// table: sources, destinations, byte counts, then each slot's meet job (-1 = none).
-static __global__ void exl3_stage_copy_meet(const void * const * src, exl3_lane_box * box, exl3_lane_state * st,
-        size_t expert_size, int n_block, int meet_ctas) {
-    const int slots = gridDim.y;
-    const int m = int(intptr_t(src[3 * slots + blockIdx.y]));
-    const int4 * s = (const int4 *) src[blockIdx.y];
-    if (!s) {
-        return;
-    }
-    int4 * d = (int4 *) src[slots + blockIdx.y];
-    if (m < 0) {
-        const size_t n = (size_t) src[2 * slots + blockIdx.y] / sizeof(int4);
-        const size_t step = size_t(gridDim.x) * blockDim.x;
-        for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += 4 * step) {
-            int4 v[4];
-#pragma unroll
-            for (int j = 0; j < 4; j++) {
-                if (i + j * step < n) {
-                    v[j] = s[i + j * step];
-                }
-            }
-#pragma unroll
-            for (int j = 0; j < 4; j++) {
-                if (i + j * step < n) {
-                    d[i + j * step] = v[j];
-                }
-            }
-        }
-        return;
-    }
-    if (int(blockIdx.x) >= meet_ctas) {
-        return;
-    }
-    constexpr int chunk = 32768 / sizeof(int4);
-    const size_t block_n = expert_size / n_block / sizeof(int4);
-    const int per_block = int((block_n + chunk - 1) / chunk);
-    __shared__ int claim[2];
-    // a claim stops at the host's watermark; the next claim (atomic + mapped read) overlaps the loads
-    auto take = [&]() {
-        int c = atomicAdd(&st->claim[m], 1);
-        const int b = c / per_block;
-        if (b >= n_block || b >= box->cpu_low[m]) {
-            return -1;
-        }
-        box->gpu_next[m] = b + 1;
-        return c;
-    };
-    if (threadIdx.x == 0) {
-        claim[0] = take();
-    }
-    __syncthreads();
-    for (int it = 0; ; it ^= 1) {
-        const int c = claim[it];
-        if (c < 0) {
-            return;
-        }
-        const size_t lo = size_t(c / per_block) * block_n + size_t(c % per_block) * chunk;
-        const size_t hi = min(lo + chunk, size_t(c / per_block + 1) * block_n);
-        int4 v[chunk / 256];
-#pragma unroll
-        for (int j = 0; j < chunk / 256; j++) {
-            const size_t i = lo + j * 256 + threadIdx.x;
-            if (i < hi) {
-                v[j] = s[i];
-            }
-        }
-        if (threadIdx.x == 0) {
-            claim[it ^ 1] = take();
-        }
-#pragma unroll
-        for (int j = 0; j < chunk / 256; j++) {
-            const size_t i = lo + j * 256 + threadIdx.x;
-            if (i < hi) {
-                d[i] = v[j];
-            }
-        }
-        __syncthreads();
-    }
-}
-
-// Peer lane, on the serving device: waits for the peer's plan of the same launch, then lays its jobs
-// out as a grouped launch of exl3_lane_max_jobs pairs (job j = pair j = expert j, -1 past the last).
-// table: [jobs] weight bases, then the stage copy's sources, destinations and byte counts.
-// ids: [jobs] then each job's first block.
-static __global__ void exl3_peer_plan(const exl3_lane_state * st, const exl3_lane_box * box, const char * in, char * scratch,
-        size_t expert_size, const void ** table, int32_t * ids, float * x, uint16_t * suh, uint16_t * svh, int k, int n) {
-    __shared__ int n_job;
-    if (threadIdx.x == 0) {
-        const uint32_t ticket = st->ticket;
-        const long long t0 = clock64();
-        while (*(const volatile uint32_t *) &box->seq != ticket) {
-            if (clock64() - t0 > 20000000000ll) {
-                __trap(); // the peer never planned this launch
-            }
-        }
-        n_job = box->n_job;
-        const size_t block_bytes = expert_size / (n / 128);
-        for (int j = 0; j < exl3_lane_max_jobs; j++) {
-            const bool on = j < n_job;
-            const int b0 = on ? box->block0[j] : 0;
-            char * d = scratch + j * expert_size;
-            ids[j] = on ? j : -1;
-            ids[exl3_lane_max_jobs + j] = b0;
-            table[j] = d;
-            table[exl3_lane_max_jobs + j] = on ? (const char *) box->w[j] + b0 * block_bytes : nullptr;
-            table[2 * exl3_lane_max_jobs + j] = d + b0 * block_bytes;
-            table[3 * exl3_lane_max_jobs + j] = (const void *) ((n / 128 - b0) * block_bytes);
-        }
-    }
-    __syncthreads();
-    for (int j = 0; j < n_job; j++) {
-        const char * job = in + j * exl3_lane_in_bytes;
-        const float * jx = (const float *) job;
-        const uint16_t * jsuh = (const uint16_t *) (job + size_t(exl3_lane_max_dim) * 4);
-        const uint16_t * jsvh = (const uint16_t *) (job + size_t(exl3_lane_max_dim) * 6);
-        for (int i = threadIdx.x; i < k; i += blockDim.x) {
-            x[size_t(j) * k + i] = jx[i];
-            suh[size_t(j) * k + i] = jsuh[i];
-        }
-        for (int i = threadIdx.x; i < n; i += blockDim.x) {
-            svh[size_t(j) * n + i] = jsvh[i];
-        }
-    }
-}
-
-// grid (n / 256, jobs): the served columns go to the peer's mailbox
-static __global__ void exl3_peer_post(const int32_t * ids, const float * y, float * y_peer, int n) {
-    const int j = blockIdx.y;
-    const int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (ids[j] < 0 || col >= n || col < ids[exl3_lane_max_jobs + j] * 128) {
-        return;
-    }
-    y_peer[size_t(j) * exl3_lane_max_dim + col] = y[size_t(j) * n + col];
-}
-
-static __global__ void exl3_peer_done(const exl3_lane_state * st, exl3_lane_box * box) {
-    __threadfence_system();
-    box->done = st->ticket;
-}
-
-template <int bits, int cb>
-static void exl3_peer_run(ggml_backend_cuda_context & ctx, const exl3_lane_args & lane, int k, int n, size_t expert_size,
-        cudaStream_t stream) {
-    const int jobs = exl3_lane_max_jobs;
-    ggml_cuda_pool_alloc<const void *> table(ctx.pool(), 4 * jobs);
-    ggml_cuda_pool_alloc<int32_t> ids(ctx.pool(), 2 * jobs);
-    ggml_cuda_pool_alloc<float> x(ctx.pool(), size_t(jobs) * k);
-    ggml_cuda_pool_alloc<float> y(ctx.pool(), size_t(jobs) * n);
-    ggml_cuda_pool_alloc<uint16_t> scales(ctx.pool(), size_t(jobs) * (k + n));
-    ggml_cuda_pool_alloc<char> scratch(ctx.pool(), size_t(jobs) * expert_size);
-    uint16_t * suh = scales.get(), * svh = scales.get() + size_t(jobs) * k;
-    exl3_peer_plan<<<1, 256, 0, stream>>>(lane.st, lane.peer_box, lane.peer_in, scratch.get(), expert_size, table.get(),
-            ids.get(), x.get(), suh, svh, k, n);
-    exl3_stage_copy<<<dim3(64, jobs), 256, 0, stream>>>(table.get() + jobs);
-    exl3_int8::grouped_args ga;
-    ga.ids           = ids.get();
-    ga.ids_nb1       = jobs;
-    ga.n_expert_used = jobs;
-    ga.ne11          = jobs;
-    ga.x_nb1         = k;
-    ga.x_nb2         = size_t(jobs) * k;
-    ga.expert_stride = expert_size;
-    ga.table         = table.get();
-    exl3_moe_run<bits, cb>(ctx, x.get(), reinterpret_cast<const half *>(suh), nullptr, reinterpret_cast<const half *>(svh),
-            y.get(), k, n, jobs, ga, stream);
-    exl3_peer_post<<<dim3((n + 255) / 256, jobs), 256, 0, stream>>>(ids.get(), y.get(), lane.peer_y, n);
-    exl3_peer_done<<<1, 1, 0, stream>>>(lane.st, const_cast<exl3_lane_box *>(lane.peer_box));
-    CUDA_CHECK(cudaGetLastError());
-}
-
-// The resolved route's per-expert pointers for one launch, its host-resident experts staged.
-static const void * const * exl3_route_stage(ggml_moe_cache_route_table & route, const ggml_tensor * w, const ggml_tensor * ids,
-        int32_t * log, ggml_cuda_pool_alloc<const void *> & table, ggml_cuda_pool_alloc<char> & scratch, cudaStream_t stream,
-        int id_lo = 0, float * y = nullptr, const exl3_lane_args & lane = {}, const uint8_t * host_skip = nullptr) {
-    const int64_t n_expert = w->ne[2];
-    const int slots = exl3_stage_slots(ids->ne[0] * ids->ne[1], n_expert, w->nb[2]);
-    if (slots <= 0) {
-        return route.table;
-    }
-    if (route.tier) {
-        ggml_moe_tier_arena(route.tier, &route.host_lo, &route.host_hi);
-    }
-    table.alloc(n_expert + 4 * slots);
-    scratch.alloc(size_t(slots) * w->nb[2]);
-    exl3_stage_plan<<<1, 256, ((n_expert + 31) / 32 + 2 * slots) * sizeof(uint32_t), stream>>>(route.table,
-            static_cast<const int32_t *>(ids->data), int(ids->ne[0]), int(ids->ne[1]), ids->nb[1] / sizeof(int32_t),
-            int(n_expert), route.host_lo, route.host_hi, scratch.get(), w->nb[2], slots, table.get(), log, route.land,
-            route.value, route.peers,
-            id_lo, y, int(w->ne[1]), lane, host_skip);
-    if (lane.box && lane.meet) {
-        exl3_stage_copy_meet<<<dim3(64, slots), 256, 0, stream>>>(table.get() + n_expert, lane.box, lane.st, w->nb[2],
-                int(w->ne[1] / 128), lane.meet_ctas);
-    } else {
-        exl3_stage_copy<<<dim3(64, slots), 256, 0, stream>>>(table.get() + n_expert);
-    }
-    return table.get();
-}
-
-// Expert windows this file's launch takes whole: the plan zeroes the rows of other devices' experts.
+// Expert windows this file's launch takes whole: the stage plan zeroes the rows of other devices' experts.
 bool ggml_cuda_exl3_mul_mat_id_window(const ggml_tensor * dst) {
     const ggml_tensor * w = dst->src[0], * ids = dst->src[2];
     ggml_moe_cache_route_table route;
     return ggml_cuda_is_exl3(w->type) && ggml_cuda_exl3_mul_mat_id_fast(dst) &&
-        ggml_mmid_window_n_local(dst) == w->ne[2] && exl3_stage_slots(ids->ne[0] * ids->ne[1], w->ne[2], w->nb[2]) > 0 &&
-        ggml_moe_cache_route_find(w->data, route);
+        ggml_mmid_window_n_local(dst) == w->ne[2] && ggml_moe_cache_route_find(w->data, route) &&
+        ggml_moe_stage_slots(route, ids->ne[0] * ids->ne[1]) > 0;
 }
 
 void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -1403,10 +893,7 @@ void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     cudaStream_t stream = ctx.stream();
     const int pairs = int(ids->ne[0] * ids->ne[1]);
     ggml_moe_cache_route_table route;
-    ggml_cuda_pool_alloc<const void *> stage_table(ctx.pool());
-    ggml_cuda_pool_alloc<char> stage_scratch(ctx.pool());
-    exl3_lane_args lane;
-    const uint8_t * host_skip = nullptr;
+    ggml_moe_stage_bufs stage(ctx.pool());
     if (ggml_moe_cache_route_find(w->data, route)) {
         // EXP: GGML_EXL3_ID_TRACE=<file> appends one text line of routed expert ids per row (synchronous readback)
         static FILE * id_trace = getenv("GGML_EXL3_ID_TRACE") ? fopen(getenv("GGML_EXL3_ID_TRACE"), "a") : nullptr;
@@ -1431,40 +918,18 @@ void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             suh_data = route.scales[1];
         }
         ggml_moe_tier_resolve(route, nullptr, ids, x, stream, ga.id_lo);
-        // meet-land: the last side copy finishes before this plan reuses the lane state or reads its slots
-        ggml_cuda_exl3_lane_wait_tail(ctx.device, stream);
         // EXP moe-cpu-share: the layer's host-assigned misses run on the host, uncopied
-        host_skip = ggml_moe_cpu_share_exl3_launch(dst, route, stream, ga.id_lo, ga.n_local);
-        // decode-sized launches only: a prefill launch has more misses than the host can take
-        if (pairs <= 64 && cb == 2 && !host_skip) {
-            lane = ggml_cuda_exl3_lane_begin(ctx.device, w->type, k, n, w->nb[2]);
-            lane.x     = static_cast<const float *>(x->data);
-            lane.x_nb1 = ga.x_nb1;
-            lane.x_nb2 = ga.x_nb2;
-            lane.ne11  = ga.ne11;
-            lane.suh   = static_cast<const uint16_t *>(suh_data);
-            lane.svh   = static_cast<const uint16_t *>(svh_data);
-            lane.census = ggml_cuda_exl3_miss_census(ctx.device);
-            // a peer lane pairs the devices' launches by order: only launches every device makes
-            if (lane.always && ga.n_local == 0) {
-                lane = {};
-            }
-            static std::atomic<int> traced{0};
-            if (getenv("GGML_EXL3_PEER_TRACE") && traced.fetch_add(1) < 80) {
-                GGML_LOG_WARN("EXP exl3 lane launch dev=%d %s pairs=%d n_local=%d lo=%d lane=%d\n", ctx.device, w->name, pairs,
-                    ga.n_local, ga.id_lo, int(lane.box != nullptr));
-            }
-        }
-        ga.table = exl3_route_stage(route, w, ids, nullptr, stage_table, stage_scratch, stream, ga.id_lo,
-                ga.n_local != 0 ? static_cast<float *>(dst->data) : nullptr, lane, host_skip);
+        const uint8_t * host_skip = ggml_moe_cpu_share_exl3_launch(dst, route, stream, ga.id_lo, ga.n_local);
+        ggml_moe_stage_mat mat;
+        mat.route = &route;
+        mat.y = ga.n_local != 0 ? static_cast<float *>(dst->data) : nullptr;
+        mat.n_out = n;
+        ggml_moe_stage(stage, &mat, 1, ids, ga.id_lo, host_skip, stream);
+        ga.table = mat.table;
     }
     GGML_ASSERT(ga.n_local == 0 || ga.table != route.table); // a window's foreign rows are zeroed by the stage plan
     EXL3_DISPATCH(exl3_moe_run, bits, cb, ctx, static_cast<const float *>(x->data), static_cast<const half *>(suh_data),
         static_cast<const uint8_t *>(w->data), static_cast<const half *>(svh_data), static_cast<float *>(dst->data), k, n, pairs, ga, stream);
-    if (lane.peer_box) {
-        EXL3_DISPATCH(exl3_peer_run, bits, cb, ctx, lane, k, n, w->nb[2], stream);
-    }
-    ggml_cuda_exl3_lane_fetch(lane, static_cast<float *>(dst->data), n, stream, w->nb[2]);
 }
 
 template <int BG, int BD, int BS>
@@ -1537,25 +1002,19 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int n_shared = sh_gate ? n_tok : 0, pairs = n_shared + n_used * n_tok;
     for (const ggml_tensor * mm : { up, gate, down }) {
         ggml_moe_cache_route_table route;
-        {
-            // EXP: why a layer stays unfused
+        const bool r = ggml_moe_cache_route_find(mm->src[0]->data, route);
+        // routed experts are read through staged tables, and the stage's route log holds every pair
+        const bool unstaged = r && (ggml_moe_stage_slots(route, pairs) <= 0 || n_used * n_tok > moe_cache_route_log_max);
+        // EXP: why a layer stays unfused
+        const int why = !ggml_cuda_is_exl3(mm->src[0]->type) ? 1 : ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 ? 2 :
+            !exl3_mul_mat_id_fast_shape(mm) ? 3 : ggml_mmid_window_n_local(mm) != 0 ? 4 : unstaged ? 5 :
+            exl3_int8_resid(ggml_cuda_exl3_bits(mm->src[0]->type), false) ? 7 : 0;
+        if (why) {
             static int said = 0;
-            const bool r = ggml_moe_cache_route_find(mm->src[0]->data, route);
-            const int why = !ggml_cuda_is_exl3(mm->src[0]->type) ? 1 : ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 ? 2 :
-                !exl3_mul_mat_id_fast_shape(mm) ? 3 : ggml_mmid_window_n_local(mm) != 0 ? 4 :
-                r && exl3_stage_slots(pairs, mm->src[0]->ne[2], mm->src[0]->nb[2]) <= 0 ? 5 : r && n_used * n_tok > moe_cache_route_log_max ? 6 :
-                exl3_int8_resid(ggml_cuda_exl3_bits(mm->src[0]->type), false) ? 7 : 0;
-            if (why && said < 8) {
+            if (said < 8) {
                 said++;
                 GGML_LOG_WARN("EXP exl3 fused reject why=%d routed=%d %s n_tok=%d\n", why, int(r), mm->src[0]->name, n_tok);
             }
-        }
-        if (!ggml_cuda_is_exl3(mm->src[0]->type) || ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 ||
-                !exl3_mul_mat_id_fast_shape(mm) || ggml_mmid_window_n_local(mm) != 0 ||
-                // routed experts are read through staged tables, and the route log holds every pair
-                (ggml_moe_cache_route_find(mm->src[0]->data, route) &&
-                    (exl3_stage_slots(pairs, mm->src[0]->ne[2], mm->src[0]->nb[2]) <= 0 || n_used * n_tok > moe_cache_route_log_max)) ||
-                exl3_int8_resid(ggml_cuda_exl3_bits(mm->src[0]->type), false)) {
             return false;
         }
     }
@@ -1604,15 +1063,7 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     // device-routed experts: gate and up resolve together (their launch input hints the next layer), then down
     ggml_moe_cache_route_table routes[3];
-    // declared in allocation order: the pool frees strictly last-in first-out
-    ggml_cuda_pool_alloc<const void *> table_g(ctx.pool());
-    ggml_cuda_pool_alloc<char> scratch_g(ctx.pool());
-    ggml_cuda_pool_alloc<const void *> table_u(ctx.pool());
-    ggml_cuda_pool_alloc<char> scratch_u(ctx.pool());
-    ggml_cuda_pool_alloc<const void *> table_d(ctx.pool());
-    ggml_cuda_pool_alloc<char> scratch_d(ctx.pool());
-    ggml_cuda_pool_alloc<const void *> * stage_table[3] = { &table_g, &table_u, &table_d };
-    ggml_cuda_pool_alloc<char> * stage_scratch[3] = { &scratch_g, &scratch_u, &scratch_d };
+    ggml_moe_stage_bufs stage(ctx.pool());
     bool routed[3];
     for (int m = 0; m < 3; ++m) {
         routed[m] = ggml_moe_cache_route_find(mats[0][m]->src[0]->data, routes[m]);
@@ -1624,15 +1075,20 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (routed[2]) {
         ggml_moe_tier_resolve(routes[2], nullptr, ids, nullptr, ctx.stream());
     }
+    ggml_moe_stage_mat stage_mats[3];
     for (int m = 0; m < 3; ++m) {
-        if (!routed[m]) {
-            continue;
+        if (routed[m]) {
+            if (routes[m].scales[0]) {
+                a.m[0][m].svh = static_cast<const half *>(routes[m].scales[0]);
+                a.m[0][m].suh = static_cast<const half *>(routes[m].scales[1]);
+            }
+            stage_mats[m].route = &routes[m];
+            stage_mats[m].log = true;
         }
-        if (routes[m].scales[0]) {
-            a.m[0][m].svh = static_cast<const half *>(routes[m].scales[0]);
-            a.m[0][m].suh = static_cast<const half *>(routes[m].scales[1]);
-        }
-        a.m[0][m].table = exl3_route_stage(routes[m], mats[0][m]->src[0], ids, routes[m].log, *stage_table[m], *stage_scratch[m], ctx.stream());
+    }
+    ggml_moe_stage(stage, stage_mats, 3, ids, 0, nullptr, ctx.stream());
+    for (int m = 0; m < 3; ++m) {
+        a.m[0][m].table = stage_mats[m].table;
     }
     a.x = static_cast<const float *>(x->data);           a.x_nb1 = int(x->nb[2] / sizeof(float));
     a.ids = static_cast<const int32_t *>(ids->data);     a.ids_nb1 = int(ids->nb[1] / sizeof(int32_t));

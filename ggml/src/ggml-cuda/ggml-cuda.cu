@@ -40,7 +40,6 @@
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/exl3.cuh"
-#include "ggml-cuda/exl3-cpu-lane.cuh"
 #include "ggml-cuda/mmvq-post-silu-match.h"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/moe-cpu-share.cuh"
@@ -2085,7 +2084,6 @@ static void * ggml_backend_cuda_step_capture_end(ggml_backend_t backend) {
     ggml_cuda_set_device(cuda_ctx->device);
     cuda_ctx->external_capture = false;
     cudaGraph_t graph = nullptr;
-    ggml_cuda_exl3_lane_join(cuda_ctx->stream()); // EXP meet-land: rejoin a forked side copy
     const cudaError_t err = cudaStreamEndCapture(cuda_ctx->stream(), &graph);
     {
         std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -9974,7 +9972,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (seg_every > 0 && i >= seg_next && !is_concurrent_event_active) {
                     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
                     cudaGraph_t seg = nullptr;
-                    ggml_cuda_exl3_lane_join(cuda_ctx->stream()); // EXP meet-land: rejoin a forked side copy
                     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &seg));
                     if (n_head < graph->head.size()) {
                         CUDA_CHECK(cudaGraphDestroy(graph->head[n_head].graph));
@@ -10089,7 +10086,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 graph->graph = nullptr;
             }
 
-            ggml_cuda_exl3_lane_join(cuda_ctx->stream()); // EXP meet-land: rejoin a forked side copy
             CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &graph->graph));
             graph_evaluated_or_captured = true; // CUDA graph has been captured
             for (size_t s = n_head; s < graph->head.size(); s++) {
@@ -10321,7 +10317,6 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             // A capture owns one global CUDA-pool lock count until EndCapture. The
             // normal evaluator releases it; the exceptional path must do the same.
             cudaGraph_t captured_graph = nullptr;
-            ggml_cuda_exl3_lane_join(cuda_ctx->stream()); // EXP meet-land: rejoin a forked side copy
             const cudaError_t err = cudaStreamEndCapture(cuda_ctx->stream(), &captured_graph);
             if (err == cudaSuccess && captured_graph != nullptr) {
                 // This is already a recoverable allocation-failure path. Do not

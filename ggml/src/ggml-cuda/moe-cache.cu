@@ -5530,6 +5530,8 @@ static bool moe_cache_route_register(
         entry.table = route->table;
         entry.log = route->d_log;
         entry.value = route->d_value;
+        entry.n_expert = int(route->n_expert);
+        entry.expert_size = route->expert_size;
         entry.tier = route->tier;
         entry.host_lo = (const char *) moe_cache_route_host_entry(*route, 0);
         entry.host_hi = (const char *) moe_cache_route_host_entry(*route, route->n_expert);
@@ -5548,7 +5550,7 @@ static bool moe_cache_route_register(
         ggml_moe_tier_route_link(route->tier, route->layer);
     }
     if (!route->tier) {
-        ggml_moe_cpu_share_note(weights, route->device_base, &session);
+        ggml_moe_cpu_share_note(weights, &session);
     }
     const int layer = route->layer;
     device.routes.emplace(route->host_base, std::move(route));

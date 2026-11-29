@@ -3,7 +3,7 @@
 
 #if defined(GGML_USE_MUSA)
 
-void ggml_moe_cpu_share_note(const ggml_tensor *, const void *, const void *) {}
+void ggml_moe_cpu_share_note(const ggml_tensor *, const void *) {}
 
 ggml_moe_cpu_share_args ggml_moe_cpu_share_begin(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *,
         const ggml_tensor *, const ggml_cuda_mm_fusion_args_host *, cudaStream_t) {
@@ -31,6 +31,7 @@ const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor *, const ggml_m
 #else
 
 #include "moe-cache.cuh"
+#include "moe-stage.cuh"
 #include "moe-tier.cuh"
 #include "ggml-cpu.h"
 #include "../ggml-backend-moe-cache.h"
@@ -77,7 +78,6 @@ static constexpr int share_max_tokens  = 8;
 static constexpr int share_max_experts = 16;   // host experts per layer
 static constexpr int share_max_routes  = 8192; // ids index space: row stride * tokens
 static constexpr int share_max_layers  = 512;
-static constexpr int share_max_staged  = 8;    // GPU-streamed experts staged in VRAM per layer
 // Each device's tickets stay in their own residue class, so devices that take turns on the
 // one mailbox never repeat each other's ticket.
 static constexpr uint32_t share_ticket_step = GGML_CUDA_MAX_DEVICES;
@@ -89,7 +89,6 @@ struct share_mailbox {
     uint32_t pad0[31];
     volatile uint32_t done;
     uint32_t pad1[31];
-    volatile float stage_cost;                  // GPU-set: timer ticks per byte of the last staging copy
     volatile int16_t host_num[GGML_TYPE_COUNT]; // host-set: host share of a layer's misses by up type, in 1/256
     int32_t layer;
     int32_t n_tok;
@@ -102,39 +101,15 @@ struct share_mailbox {
     const void * w[3][share_max_experts];    // [up, gate, down]: each host expert's weights, as the routes resolved them
 };
 
-struct share_copy {
-    const uint4 * src;
-    uint4 * dst;
-    size_t n16;
-};
-
-// Device memory, written by the doorbell and read by the stage copy and the matvecs.
+// Device memory, written by the doorbell and read by the matvecs.
 struct share_state {
     uint32_t ticket;
     uint8_t skip[share_max_routes];
-    // [up, gate, down][route]: staged weights of a GPU-streamed miss, else null
-    const void * stage[3][share_max_routes];
-    int n_copy;
-    share_copy copy[3*share_max_staged];
-    uint64_t t_ring;            // timer when the copies were set up
-    unsigned int n_copy_blocks; // stage copy blocks finished
-    uint32_t n_rings;           // layers with misses
+    uint32_t n_rings; // layers with misses
 };
-
-static __device__ __forceinline__ uint64_t share_ticks() {
-#if defined(GGML_USE_HIP)
-    return wall_clock64();
-#else
-    uint64_t t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-    return t;
-#endif
-}
 
 struct share_tensor {
     const char * host = nullptr;
-    const char * device = nullptr;
-    size_t span = 0;
     size_t nb1 = 0;
     size_t nb2 = 0;
     int64_t ne0 = 0;
@@ -166,9 +141,6 @@ struct share_doorbell_args {
     const void * const * table[3];
     const char * base[3];
     size_t span[3];
-    size_t nb2[3];
-    char * stage;          // share_max_staged slots of 3 tensors x stage_stride bytes, or null
-    size_t stage_stride;
     int layer;
     int up_type;
     bool probe;            // the share is balanced, not pinned
@@ -197,16 +169,10 @@ static __device__ __forceinline__ bool share_is_far(const void * p, const char *
     return ggml_moe_tier_chunk_far(slot/far.chunk_slots, far.far_pct);
 }
 
-static __device__ __forceinline__ const void * share_stage_ptr(const share_doorbell_args & a, int i, int expert, int slot) {
-    return slot >= 0 && a.nb2[i] <= a.stage_stride && share_is_host(a.table[i], a.base[i], a.span[i], expert)
-        ? a.stage + ((size_t) slot*3 + i)*a.stage_stride : nullptr;
-}
-
 static __global__ void share_doorbell(const share_doorbell_args a) {
     __shared__ int s_expert[share_max_entries];
     __shared__ int s_score[share_max_entries];
     __shared__ int s_pick[share_max_entries];
-    __shared__ int s_stage[share_max_entries];
     __shared__ int s_promote[share_max_entries];
     __shared__ bool s_far[share_max_entries];
     __shared__ int s_floor[3];
@@ -233,7 +199,7 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
             if (share_is_host(a.table[i], a.base[i], a.span[i], expert)) {
                 score++;
                 far = far && share_is_far(a.table[i][expert], a.base[i], a.far);
-                if (!promote && s_floor[i] != INT_MAX && a.value[i][expert] + 1 > s_floor[i]) {
+                if (!promote && s_floor[i] != INT_MAX && ggml_moe_cache_land_wanted(a.value[i][expert], s_floor[i])) {
                     promote = i + 1;
                 }
             }
@@ -248,12 +214,6 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
         if (r < n) {
             const int route = r % a.n_k + (r / a.n_k)*a.ids_stride;
             a.st->skip[route] = 0;
-            for (int i = 0; i < 3; ++i) {
-                a.st->stage[i][route] = nullptr;
-            }
-        }
-        if (r == 0) {
-            a.st->n_copy = 0;
         }
         return;
     }
@@ -337,47 +297,12 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
             mb->glu_limit = a.glu_limit;
         }
         s_n_entry = n_entry;
-
-        // The GPU's misses are copied once each into VRAM slots with wide loads, instead of
-        // every routed matvec block reading host memory through narrow zero-copy loads.
-        int staged[share_max_staged];
-        int n_staged = 0;
-        int n_copy = 0;
-        for (int j = 0; j < n_miss && a.stage && n_staged < share_max_staged; ++j) {
-            bool host = false;
-            for (int p = 0; p < n_pick && !host; ++p) {
-                host = picked[p] == miss_expert[j];
-            }
-            if (host) {
-                continue;
-            }
-            for (int i = 0; i < 3; ++i) {
-                const void * dst = share_stage_ptr(a, i, miss_expert[j], n_staged);
-                if (dst) {
-                    st->copy[n_copy++] = { (const uint4 *) a.table[i][miss_expert[j]], (uint4 *) dst, a.nb2[i]/16 };
-                }
-            }
-            staged[n_staged++] = miss_expert[j];
-        }
-        st->n_copy = n_copy;
-        st->t_ring = share_ticks();
-        for (int i = 0; i < n; ++i) {
-            s_stage[i] = -1;
-            for (int j = 0; j < n_staged && s_pick[i] < 0; ++j) {
-                if (staged[j] == s_expert[i]) {
-                    s_stage[i] = j;
-                }
-            }
-        }
     }
     __syncthreads();
 
     if (r < n) {
         const int route = r % a.n_k + (r / a.n_k)*a.ids_stride;
         a.st->skip[route] = s_pick[r] + 1;
-        for (int i = 0; i < 3; ++i) {
-            a.st->stage[i][route] = share_stage_ptr(a, i, s_expert[r], s_stage[r]);
-        }
     }
     if (!s_n_entry) {
         return;
@@ -392,36 +317,9 @@ static __global__ void share_doorbell(const share_doorbell_args a) {
     }
 }
 
-// Copies the doorbell's staged experts; a no-op launch when the layer streams nothing.
-static __global__ void share_stage_copy(share_state * st, share_mailbox * mb) {
-    const int n_copy = st->n_copy;
-    if (!n_copy) {
-        return;
-    }
-    const size_t step = (size_t) gridDim.x*blockDim.x;
-    for (int c = 0; c < n_copy; ++c) {
-        const uint4 * __restrict__ src = st->copy[c].src;
-        uint4 * __restrict__ dst = st->copy[c].dst;
-        const size_t n16 = st->copy[c].n16;
-        for (size_t i = blockIdx.x*blockDim.x + threadIdx.x; i < n16; i += step) {
-            dst[i] = src[i];
-        }
-    }
-    // the last block to finish times the copy, the bus speed the host balances its share against
-    if (ggml_cuda_block_ticket(&st->n_copy_blocks) == gridDim.x - 1 && threadIdx.x == 0) {
-        size_t n16 = 0;
-        for (int c = 0; c < n_copy; ++c) {
-            n16 += st->copy[c].n16;
-        }
-        mb->stage_cost = (float) (share_ticks() - st->t_ring)/(16.0f*n16);
-    }
-}
-
 // Per-device state: devices of a layer split take turns on the host share, one layer at a time.
 struct share_dev {
     share_state * st = nullptr;
-    char * stage = nullptr;
-    size_t stage_stride = 0;
     bool said = false; // logged its first EXL3 doorbell
 };
 
@@ -441,7 +339,7 @@ struct share_host {
     int n_threads = 0;
 
     double ns_per_tick = 1.0; // of the GPU timer
-    // leader-only: measured ns per byte of the staging copy and of a host job by up type, 0 = unknown
+    // leader-only: measured ns per byte of the routed launches' stage copy and of a host job by up type, 0 = unknown
     double bus_cost = 0.0;
     int stat_jobs = 0;
     int stat_gen = 0;
@@ -816,8 +714,6 @@ static void share_wait(F ready) {
     }
 }
 
-static bool share_exl3_enabled();
-
 // ns per byte of a pinned host-to-device copy on the current device, 0 if it cannot tell;
 // GGML_CUDA_MOE_SHARE_BUS_NS overrides it.
 static double share_measure_bus() {
@@ -855,9 +751,18 @@ static void share_balance(share_host & h, double ns) {
         cost = cost > 0.0 ? cost + (sample - cost)/8 : sample;
     };
     ema(h.host_cost[h.cur.up.type], ns/(h.n_expert*(double) (h.cur.up.nb2 + h.cur.gate.nb2 + h.cur.down.nb2)));
-    const float stage_cost = h.mb->stage_cost;
-    if (stage_cost > 0.0f) {
-        ema(h.bus_cost, stage_cost*h.ns_per_tick);
+    // the routed launches' stage copies time the bus; the devices' last ones are averaged
+    double stage_cost = 0.0;
+    int n_cost = 0;
+    for (int device = 0; device < ggml_cuda_info().device_count; ++device) {
+        const volatile float * cost = ggml_moe_stage_cost(device);
+        if (cost && *cost > 0.0f) {
+            stage_cost += *cost;
+            n_cost++;
+        }
+    }
+    if (n_cost) {
+        ema(h.bus_cost, stage_cost/n_cost*h.ns_per_tick);
     }
     if (h.bus_cost <= 0.0) {
         return;
@@ -1308,8 +1213,8 @@ static bool share_init(share_host & h, int n_embd) {
     }
     h.n_threads = share_pool() ? 1 : std::max(1, n_total/n_devices);
     h.device = ggml_cuda_get_device();
-    if (share_exl3_enabled() && !share_pinned()) {
-        // EXL3 stages through its own copy, not the doorbell's timed one: measure the bus once
+    if (!share_pinned()) {
+        // a seed until the routed launches' stage copies time the bus
         h.bus_cost = share_measure_bus();
     }
     std::thread(share_leader, std::ref(h)).detach();
@@ -1355,7 +1260,7 @@ static bool share_dev_init(share_host & h) {
     return true;
 }
 
-void ggml_moe_cpu_share_note(const ggml_tensor * weights, const void * device_base, const void * owner) {
+void ggml_moe_cpu_share_note(const ggml_tensor * weights, const void * owner) {
     int layer = -1;
     if (share_gpu_fraction() < 0.0f || !ggml_moe_cache_cpu_traits || !ggml_moe_cache_cpu_rows ||
         sscanf(weights->name, "blk.%d.", &layer) != 1 || layer < 0 || layer >= share_max_layers) {
@@ -1363,8 +1268,6 @@ void ggml_moe_cpu_share_note(const ggml_tensor * weights, const void * device_ba
     }
     share_tensor t;
     t.host = (const char *) weights->data;
-    t.device = (const char *) device_base;
-    t.span = weights->nb[2]*weights->ne[2];
     t.nb1 = weights->nb[1];
     t.nb2 = weights->nb[2];
     t.ne0 = weights->ne[0];
@@ -1401,6 +1304,16 @@ static bool share_traits_ok(ggml_type type, int64_t n) {
     }
     const ggml_type_traits_cpu * q = ggml_moe_cache_cpu_traits(t->vec_dot_type);
     return q && q->from_float && n % ggml_blck_size(t->vec_dot_type) == 0;
+}
+
+// The doorbell's view of matrix i (up, gate, down) of the layer, as its route resolved it.
+static void share_set_route(share_doorbell_args & a, int i, const ggml_moe_cache_route_table & route) {
+    const char * hi;
+    a.table[i] = route.table;
+    ggml_moe_route_host_range(route, &a.base[i], &hi);
+    a.span[i] = a.base[i] && hi > a.base[i] ? (size_t) (hi - a.base[i]) : 0;
+    a.value[i] = route.value;
+    a.land[i] = route.land;
 }
 
 ggml_moe_cpu_share_args ggml_moe_cpu_share_begin(
@@ -1449,21 +1362,6 @@ ggml_moe_cpu_share_args ggml_moe_cpu_share_begin(
         reg.up = found_up->second.second;
         reg.gate = found_gate->second.second;
         l = reg;
-        // sized once by the largest routed expert; graph capture is relaxed, so this may run inside one
-        if (!d.stage && getenv("GGML_CUDA_MOE_STAGE_OFF") == nullptr) {
-            size_t stride = 0;
-            for (const auto & t : h.tensors) {
-                stride = std::max(stride, GGML_PAD(t.second.second.nb2, 256));
-            }
-            if (cudaMalloc((void **) &d.stage, (size_t) share_max_staged*3*stride) == cudaSuccess) {
-                d.stage_stride = stride;
-                GGML_LOG_INFO("%s: moe miss staging: %d experts x %.2f MiB per layer\n",
-                    __func__, share_max_staged, 3.0*stride/(1024.0*1024.0));
-            } else {
-                (void) cudaGetLastError();
-                d.stage = nullptr;
-            }
-        }
     }
     ggml_moe_cache_route_table up_route, gate_route, down_route;
     if (l.up.ne0 != h.n_embd || l.down.ne1 != h.n_embd || l.gate.ne0 != l.up.ne0 ||
@@ -1485,28 +1383,16 @@ ggml_moe_cpu_share_args ggml_moe_cpu_share_begin(
     a.x = (const float *) x->data;
     a.x_stride = x->nb[2]/sizeof(float);
     a.n_embd = h.n_embd;
-    const share_tensor * tensors[3] = { &l.up, &l.gate, &l.down };
     const ggml_moe_cache_route_table * routes[3] = { &up_route, &gate_route, &down_route };
     for (int i = 0; i < 3; ++i) {
-        a.table[i] = routes[i]->table;
-        a.base[i] = tensors[i]->device;
-        a.span[i] = tensors[i]->span;
-        // the copy moves 16-byte words: an unaligned tensor stays zero-copy
-        const bool aligned = tensors[i]->nb2 % 16 == 0 && (uintptr_t) tensors[i]->device % 16 == 0;
-        a.nb2[i] = aligned ? tensors[i]->nb2 : SIZE_MAX;
+        share_set_route(a, i, *routes[i]);
     }
-    a.stage = d.stage;
-    a.stage_stride = d.stage_stride;
     a.layer = layer;
     a.up_type = l.up.type;
     a.probe = !share_pinned();
     a.min_score = 1;
     a.id_lo = 0;
     a.n_local = 0;
-    for (int i = 0; i < 3; ++i) {
-        a.value[i] = nullptr;
-        a.land[i] = nullptr;
-    }
     // Pass the activation with the GPU job, so captured graphs replay their own
     // limit rather than observing mutable launch-time state from another layer.
     a.glu_limit = fusion->glu_limit;
@@ -1515,10 +1401,6 @@ ggml_moe_cpu_share_args ggml_moe_cpu_share_begin(
     a.st = d.st;
     share_doorbell<<<1, 256, 0, stream>>>(a);
     CUDA_CHECK(cudaGetLastError());
-    if (d.stage) {
-        share_stage_copy<<<2*ggml_cuda_info().devices[device].nsm, 256, 0, stream>>>(d.st, h.d_mb);
-        CUDA_CHECK(cudaGetLastError());
-    }
 
     h.pending_ids = ids->data;
     h.pending_device = device;
@@ -1526,10 +1408,6 @@ ggml_moe_cpu_share_args ggml_moe_cpu_share_begin(
     h.pending_ids_stride = (int) ids_stride;
     ggml_moe_cpu_share_args args;
     args.skip = d.st->skip;
-    if (d.stage) {
-        args.stage_x = d.st->stage[0];
-        args.stage_gate = d.st->stage[1];
-    }
     return args;
 }
 
@@ -1550,9 +1428,6 @@ ggml_moe_cpu_share_args ggml_moe_cpu_share_down(const ggml_tensor * down, const 
     const share_dev & d = h.devs[h.pending_device];
     ggml_moe_cpu_share_args args;
     args.skip = d.st->skip;
-    if (d.stage) {
-        args.stage_x = d.st->stage[2];
-    }
     return args;
 }
 
@@ -1611,16 +1486,6 @@ static bool share_exl3_tensor(const ggml_tensor * dst, share_tensor & t) {
     t.suh = (const ggml_fp16_t *) suh->data;
     t.svh = (const ggml_fp16_t *) svh->data;
     return true;
-}
-
-// The host range a resolved route's non-resident entries point into.
-static void share_exl3_host_range(const ggml_moe_cache_route_table & route, const char ** base, size_t * span) {
-    const char * lo = route.host_lo, * hi = route.host_hi;
-    if (route.tier) {
-        ggml_moe_tier_arena(route.tier, &lo, &hi);
-    }
-    *base = lo;
-    *span = lo && hi > lo ? (size_t) (hi - lo) : 0;
 }
 
 const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor * dst, const ggml_moe_cache_route_table & route, cudaStream_t stream,
@@ -1699,22 +1564,14 @@ const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor * dst, const gg
     a.x_stride = x->nb[2]/sizeof(float);
     a.n_embd = h.n_embd;
     for (int i = 0; i < 3; ++i) {
-        a.table[i] = routes[i].table;
-        share_exl3_host_range(routes[i], &a.base[i], &a.span[i]);
-        a.nb2[i] = SIZE_MAX;
+        share_set_route(a, i, routes[i]);
     }
-    a.stage = nullptr;
-    a.stage_stride = 0;
     a.layer = layer;
     a.up_type = l.up.type;
     a.probe = !share_pinned();
     a.min_score = 3;
     a.id_lo = id_lo;
     a.n_local = n_local;
-    for (int i = 0; i < 3; ++i) {
-        a.value[i] = routes[i].value;
-        a.land[i] = routes[i].land;
-    }
     if (routes[0].tier) {
         ggml_moe_tier_layout_get(routes[0].tier, a.far);
     }

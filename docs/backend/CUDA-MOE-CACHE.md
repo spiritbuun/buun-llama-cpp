@@ -68,14 +68,13 @@ Per layer, everything runs on the backend stream with no host sync:
 1. The router computes top-k on the GPU.
 2. Tiered routes only: `ggml_moe_tier_resolve` points null table entries at RAM-tier copies,
    blocking in-kernel on a store read if the expert is only on disk.
-3. **EXL3:** `exl3_stage_plan` finds the distinct selected experts that are still in host
-   memory, and `exl3_stage_copy` streams up to `GGML_CUDA_MOE_STAGE` (default 16) of them into
-   VRAM before the gemv. A streaming copy runs near link rate, while zero-copy reads through the
-   IOMMU fall to about 4 GB/s. The copy goes to a **landing slot** if one is offered, in which
-   case the copy itself becomes the cache fill (see below). Otherwise it goes to per-launch
-   scratch and is discarded.
-   **Other types:** MMVQ reads missing experts zero-copy through the table, or the CPU share takes
-   some of them.
+3. **Stage** (`moe-stage.cu`, shared by the EXL3 and MMVQ launches): `moe_stage_plan` finds the
+   distinct selected experts that are still in host memory, and `moe_stage_copy` streams up to
+   `GGML_CUDA_MOE_STAGE` (default 16) of them into VRAM before the gemv. A streaming copy runs
+   near link rate, while zero-copy reads through the IOMMU fall to about 4 GB/s. The copy goes to
+   a **landing slot** if one is offered, in which case the copy itself becomes the cache fill
+   (see below). Otherwise it goes to per-launch scratch and is discarded. Experts the CPU share
+   takes are neither copied nor read by the gemv.
 4. A grouped or fused gemv runs, and the output stays on the device.
 
 **A routed miss therefore always pays a PCIe transfer of the whole expert in the current token**,
@@ -236,8 +235,8 @@ Linux + CUDA only.
   bus ns/byte, probing the starved side every 64th launch. The host takes the experts with the
   most bytes left on the bus.
 - Setting `GGML_CUDA_MOE_CPU_SHARE` pins the fraction; a value of 1 or more disables the share.
-- GPU-streamed misses are staged once into 8 VRAM slots per matrix (`GGML_CUDA_MOE_STAGE_OFF`
-  disables staging).
+- The misses the GPU keeps are staged by the launch's stage copy, whose measured speed is the
+  bus ns/byte the balance uses.
 
 ## Multi-GPU
 
@@ -461,7 +460,7 @@ creates its session.
 | --- | ---: | --- |
 | `GGML_CUDA_MOE_ROUTE` | `1` | Device-routed `MUL_MAT_ID` for pinned or tiered experts at decode sizes |
 | `GGML_CUDA_MOE_ROUTE_META` | `1` | Routed EXL3 under tensor split |
-| `GGML_CUDA_MOE_STAGE` | `16` | EXL3 routed misses staged into VRAM per launch (0..256) |
+| `GGML_CUDA_MOE_STAGE` | `16` | Routed misses staged into VRAM per launch and matrix (0..256; 0 reads them in place) |
 | `GGML_CUDA_MOE_LAND` | auto | Landing slots per pool: 64 with a RAM-tiered route, else 0; max 256 |
 | `GGML_CUDA_MOE_EVICT_RAM` | `1` | Skip tiered victims that have no RAM-tier copy |
 | `GGML_CUDA_MOE_CACHE_SEED` | `1` | Warm-start seed of every free slot (pinned or registered sources) |
@@ -497,14 +496,13 @@ creates its session.
 | `GGML_CUDA_MOE_TIER_HINT` / `_SIBLINGS` / `_PREFILL` | `1` | Next-layer router hint; sibling resolve; prefill ring |
 | `GGML_CUDA_MOE_CPU_SHARE` | adaptive from 0.4 | GPU fraction of routed misses (non-EXL3); a value of 1 or more disables the share |
 | `GGML_CUDA_MOE_CPU_SHARE_THREADS` | min(hw/2, clamp(hw/6, 6, 32)) | Host share workers |
-| `GGML_CUDA_MOE_STAGE_OFF` / `GGML_CUDA_MOE_SHARE_HOIST` | unset / `1` | Host-share miss staging off; hoist past the reduction |
+| `GGML_CUDA_MOE_SHARE_HOIST` | `1` | Host share: hoist past the reduction |
 | `GGML_SCHED_OFFLOAD_LOCAL` | local for EXL3 | `MUL_MAT_ID` prefers the device that produced its input |
 | `GGML_META_EXPERT_SHARES` | unset | Tensor-split expert range weights |
 | `ASYNC_OUT`, `DEFER_OUT`, `MULTI_ASYNC_OUT`, `ZC_OUT`, `ZC_IN`, `DISPATCH_GRAPH`, `DEVICE_CV` (each `GGML_CUDA_MOE_CACHE_*`) | on (CUDA), opt-in (HIP) | Output and dispatch fast paths; `=0` disables |
 
 **Experimental.** These are not defaults: `GGML_CUDA_MOE_TIER_NUMA` (per-node RAM arenas),
-`GGML_CUDA_MOE_SIBFETCH`, `GGML_CUDA_MOE_PREFETCH`, `GGML_EXL3_PLANES`, the EXL3 host lane
-(`GGML_EXL3_CPU_LANE*`) and the peer lane (`GGML_EXL3_PEER_LANE`).
+`GGML_CUDA_MOE_SIBFETCH`, `GGML_CUDA_MOE_PREFETCH` and `GGML_EXL3_PLANES`.
 
 **Fallback testing.** `GGML_CUDA_MOE_CACHE_FAIL=dispatch,collect,insert,slab|all` exercises the
 fallback paths (`test-moe-cache`).

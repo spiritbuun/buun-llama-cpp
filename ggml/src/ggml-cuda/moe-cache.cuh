@@ -71,6 +71,32 @@ struct ggml_moe_cache_land {
 static __device__ __forceinline__ int ggml_moe_cache_land_floor(const ggml_moe_cache_land * land, const uint8_t * value) {
     return land && value && land->n > 0 ? land->floor : INT_MAX;
 }
+
+// The landing gate: a miss with this value lands past that floor.
+static __device__ __forceinline__ bool ggml_moe_cache_land_wanted(int value, int floor) {
+    return value + 1 > floor;
+}
+
+// n 16-byte words, this thread's share of a copy spread over the grid's x dimension:
+// four independent loads in flight per thread.
+static __device__ __forceinline__ void ggml_moe_cache_copy_words(const int4 * s, int4 * d, size_t n) {
+    const size_t step = size_t(gridDim.x) * blockDim.x;
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += 4 * step) {
+        int4 v[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (i + j * step < n) {
+                v[j] = s[i + j * step];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            if (i + j * step < n) {
+                d[i + j * step] = v[j];
+            }
+        }
+    }
+}
 #endif
 
 // The other expert matrices of a route's layer (up/gate/down): an expert lands whole when any of
@@ -84,6 +110,8 @@ struct ggml_moe_cache_route_table {
     const void * const * table = nullptr;
     int32_t * log = nullptr;
     const void * scales[2] = {nullptr, nullptr};
+    int n_expert = 0;
+    size_t expert_size = 0;
     ggml_moe_tier_route * tier = nullptr;
     // device view of an untiered route's host expert bytes (tiered: null, the tier arena holds them)
     const char * host_lo = nullptr;

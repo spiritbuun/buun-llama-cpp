@@ -651,29 +651,11 @@ static __global__ void moe_tier_fetch_plan(const moe_tier_fetch_args a) {
     }
 }
 
-// grid (blocks per expert, jobs), as exl3_stage_copy
+// grid (blocks per expert, jobs)
 static __global__ void moe_tier_fetch_copy(const moe_tier_fetch_jobs * jobs) {
     const int4 * s = jobs->src[blockIdx.y];
-    if (!s) {
-        return;
-    }
-    int4 * d = jobs->dst[blockIdx.y];
-    const size_t n = jobs->size[blockIdx.y] / sizeof(int4);
-    const size_t step = size_t(gridDim.x) * blockDim.x;
-    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += 4 * step) {
-        int4 v[4];
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-            if (i + j * step < n) {
-                v[j] = s[i + j * step];
-            }
-        }
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-            if (i + j * step < n) {
-                d[i + j * step] = v[j];
-            }
-        }
+    if (s) {
+        ggml_moe_cache_copy_words(s, jobs->dst[blockIdx.y], jobs->size[blockIdx.y] / sizeof(int4));
     }
 }
 
