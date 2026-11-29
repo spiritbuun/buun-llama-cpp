@@ -45,6 +45,10 @@ struct moe_stage_clock {
     unsigned long long t0;
     unsigned int n_blocks;
     int n_copy[ggml_moe_stage_max_mats];
+    // the plan's lists, read here by the copy: indexing its by-value arguments with blockIdx would copy
+    // them to every thread's stack before the first empty slot can return
+    int slots[ggml_moe_stage_max_mats];
+    const void * const * list[ggml_moe_stage_max_mats];
 };
 static constexpr int moe_stage_clock_words = (sizeof(moe_stage_clock) + sizeof(void *) - 1) / sizeof(void *);
 
@@ -77,8 +81,6 @@ struct moe_stage_plan_args {
 };
 
 struct moe_stage_copy_args {
-    const void * const * list[ggml_moe_stage_max_mats];
-    int slots[ggml_moe_stage_max_mats];
     int n_mats;
     moe_stage_clock * clock;
     float * cost;
@@ -135,9 +137,13 @@ static __global__ void moe_stage_plan(const moe_stage_plan_args a) {
     int32_t * fetched = staged + slots; // the landing record a prefetch left for the miss, else -1
     const auto idx = [&](int pair) { return (pair / a.n_used) * a.stride + pair % a.n_used; };
     const auto id = [&](int pair) { return a.ids[idx(pair)]; };
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        a.clock->t0 = ~0ull;
-        a.clock->n_blocks = 0;
+    if (threadIdx.x == 0) {
+        if (blockIdx.x == 0) {
+            a.clock->t0 = ~0ull;
+            a.clock->n_blocks = 0;
+        }
+        a.clock->slots[blockIdx.x] = slots;
+        a.clock->list[blockIdx.x] = out + n_expert;
     }
     for (int pair = 0; m.y && pair < n_pair; pair++) {
         const int32_t e = id(pair) - a.id_lo;
@@ -296,16 +302,16 @@ static __global__ void moe_stage_plan(const moe_stage_plan_args a) {
 // grid (blocks per expert, slots, matrices). The last copying block to finish times the copy, the
 // bus speed the CPU share balances against.
 static __global__ void moe_stage_copy(const moe_stage_copy_args a) {
-    const int z = blockIdx.z;
-    const int slots = a.slots[z];
-    const int4 * s = int(blockIdx.y) < slots ? (const int4 *) a.list[z][blockIdx.y] : nullptr;
+    const int slots = a.clock->slots[blockIdx.z];
+    const void * const * list = a.clock->list[blockIdx.z];
+    const int4 * s = int(blockIdx.y) < slots ? (const int4 *) list[blockIdx.y] : nullptr;
     if (!s) {
         return;
     }
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         atomicMin(&a.clock->t0, (unsigned long long) moe_stage_ticks());
     }
-    ggml_moe_cache_copy_words(s, (int4 *) a.list[z][slots + blockIdx.y], (size_t) a.list[z][2 * slots + blockIdx.y] / sizeof(int4));
+    ggml_moe_cache_copy_words(s, (int4 *) list[slots + blockIdx.y], (size_t) list[2 * slots + blockIdx.y] / sizeof(int4));
     __syncthreads();
     if (threadIdx.x != 0) {
         return;
@@ -321,9 +327,10 @@ static __global__ void moe_stage_copy(const moe_stage_copy_args a) {
     }
     size_t bytes = 0;
     for (int i = 0; i < a.n_mats; i++) {
-        for (int k = 0; k < a.slots[i]; k++) {
-            if (a.list[i][k]) {
-                bytes += (size_t) a.list[i][2 * a.slots[i] + k];
+        const void * const * l = a.clock->list[i];
+        for (int k = 0; k < a.clock->slots[i]; k++) {
+            if (l[k]) {
+                bytes += (size_t) l[2 * a.clock->slots[i] + k];
             }
         }
     }
@@ -449,7 +456,6 @@ void ggml_moe_stage(ggml_moe_stage_bufs & bufs, ggml_moe_stage_mat * mats, int n
         p.peers = route.peers;
         p.y = m.y;
         p.n_out = m.n_out;
-        copy.slots[copy.n_mats] = slots;
         staged[copy.n_mats++] = i;
         smem = std::max(smem, ((route.n_expert + 31) / 32 + 2 * size_t(slots)) * sizeof(uint32_t));
         max_slots = std::max(max_slots, slots);
@@ -474,7 +480,6 @@ void ggml_moe_stage(ggml_moe_stage_bufs & bufs, ggml_moe_stage_mat * mats, int n
             out += p.n_expert + 3 * size_t(p.slots);
             scratch += size_t(p.slots) * p.expert_size;
         }
-        copy.list[j] = p.out + p.n_expert;
         mats[staged[j]].table = p.out;
     }
     plan.ids = static_cast<const int32_t *>(ids->data);
