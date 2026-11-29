@@ -1505,7 +1505,7 @@ static size_t server_model_file_bytes(const std::string & path) {
 // A MoE drafter's experts take VRAM from the target's expert cache. When the target streams host experts and the
 // drafter's experts would fill a large share of the target devices' free memory, they stay on the host too (as
 // --cpu-moe-draft), so the target's cache holds more of the experts every token needs. Explicit drafter overrides,
-// CPU drafters and targets that fit in VRAM keep their placement.
+// drafters on other devices and targets that fit in VRAM keep their placement.
 static void server_default_host_draft_experts(common_params & params) {
     constexpr size_t min_free_share = 8; // drafter experts above 1/8 of the free memory go to the host
     auto & draft = params.speculative.draft;
@@ -1515,12 +1515,17 @@ static void server_default_host_draft_experts(common_params & params) {
             std::any_of(draft.tensor_buft_overrides.begin(), draft.tensor_buft_overrides.end(), has_pattern)) {
         return;
     }
+    const std::vector<ggml_backend_dev_t> devices = server_configured_devices(params);
+    const auto on_target = [&devices](ggml_backend_dev_t device) {
+        return std::find(devices.begin(), devices.end(), device) != devices.end();
+    };
     server_draft_bytes bytes;
-    if (!server_draft_tensor_bytes(draft, bytes) || bytes.experts == 0) {
+    if ((!draft.devices.empty() && std::none_of(draft.devices.begin(), draft.devices.end(), on_target)) ||
+            !server_draft_tensor_bytes(draft, bytes) || bytes.experts == 0) {
         return;
     }
     size_t free_bytes = 0;
-    for (ggml_backend_dev_t device : server_configured_devices(params)) {
+    for (ggml_backend_dev_t device : devices) {
         size_t free = 0;
         size_t total = 0;
         ggml_backend_dev_memory(device, &free, &total);
