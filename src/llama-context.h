@@ -836,8 +836,11 @@ public:
     ggml_context_ptr           dflash_stage_ctx;
     ggml_backend_buffer_ptr    dflash_stage_buf;
     int32_t                    dflash_stage_valid_n = 0;
+    // the stage as the drafter sees it: the stage itself, or under tensor split its
+    // replica on the drafter's device
+    ggml_tensor *              dflash_stage_dft     = nullptr;
 
-    // phase-C carry: deferred-inject row storage
+    // phase-C carry: deferred-inject row storage (drafter-side, like dflash_stage_dft)
     ggml_tensor *              dflash_stage_carry   = nullptr;
 
     // greedy MTP draft chain stages + pinned token history

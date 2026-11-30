@@ -10491,7 +10491,7 @@ private:
                 // only when it sees the spare seq, so ONEGRAPH=0 also skips this.
                 // DSV4-backbone drafters carry their own kill switch on top
                 // (GGML_DFLASH_ONEGRAPH_DSV4=0 restores their two-decode path — do not
-                // reshape their cache then); stage-init failures (CPU/TP targets) are
+                // reshape their cache then); stage-init failures (CPU targets) are
                 // not knowable here and leave a harmless unused seq.
                 {
                     const char * env_og   = getenv("GGML_DFLASH_ONEGRAPH");
