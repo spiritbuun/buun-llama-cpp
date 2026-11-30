@@ -1269,6 +1269,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     // dspark speculators
     bool sample_from_anchor = true;
+    // EXP LLAMA_DSPARK_P_CUM: also stop once the product of the confidences so far drops below this
+    float p_cum = 0.0f;
 
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
@@ -1345,7 +1347,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             this->params.n_max = block_size > 1 ? block_size - 1 : 12;
         }
 
-        if (is_dspark && this->params.p_min > 0.0f) {
+        if (is_dspark) {
+            if (const char * v = std::getenv("LLAMA_DSPARK_P_CUM")) {
+                p_cum = std::max(0.0f, (float) std::atof(v));
+            }
+        }
+        if (is_dspark && (this->params.p_min > 0.0f || p_cum > 0.0f)) {
             char buf[16] = {};
             const bool has_conf =
                 llama_model_meta_val_str(model_dft, "dflash.has_confidence_head", buf, sizeof(buf)) < 0 ||
@@ -1356,7 +1363,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
-        LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
+        LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f, p_cum=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min, p_cum);
         LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u, sample_from_anchor=%s\n", __func__,
                 block_size, mask_token_id, target_layer_ids_n, sample_from_anchor ? "true" : "false");
 
@@ -2357,14 +2364,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (is_dspark) {
                 // DSpark predicts the next token from position 0 and optionally truncates
                 // at the first position below the confidence threshold.
-                const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
+                const float * conf = params.p_min > 0.0f || p_cum > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
                 const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
+                float cum = 1.0f;
                 for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                     const int32_t idx = beg + i;
                     const int32_t row = idx - out_off; // conf/argmax rows are output rows
 
-                    if (conf && conf[(size_t) row * n_embd_dec] < params.p_min) {
-                        break;
+                    if (conf) {
+                        const float c = conf[(size_t) row * n_embd_dec];
+                        if (c < params.p_min || (cum *= c) < p_cum) {
+                            break;
+                        }
                     }
 
                     if (g_ids) {
