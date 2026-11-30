@@ -302,6 +302,19 @@ llama_context::llama_context(
             cparams.moe_cache_max_devices = 1;
         }
     }
+    // EXP: LLAMA_DRAFT_MOE_CACHE_MIB caps the expert cache of a drafter context (one that names its target
+    // through ctx_other) on one device, like the MTP cap above, instead of an even split of what is left
+    if (params.ctx_other != nullptr && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && cparams.moe_cache_budget_mib == 0 &&
+        cparams.moe_cache_mode != LLAMA_MOE_CACHE_MODE_OFF) {
+        if (const char * env = getenv("LLAMA_DRAFT_MOE_CACHE_MIB")) {
+            const long mib = atol(env);
+            if (mib > 0) {
+                cparams.moe_cache_budget_mib  = (size_t) mib;
+                cparams.moe_cache_max_devices = 1;
+                LLAMA_LOG_INFO("%s: drafter expert cache capped at %ld MiB (LLAMA_DRAFT_MOE_CACHE_MIB)\n", __func__, mib);
+            }
+        }
+    }
     cparams.rope_scaling_type = params.rope_scaling_type;
     cparams.pooling_type      = params.pooling_type;
 
