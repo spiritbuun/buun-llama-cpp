@@ -524,6 +524,7 @@ struct moe_cache_device {
         long long drain_profile_us = 0, drain_seed_us = 0, drain_lookup_us = 0, drain_tail_us = 0, drain_save_us = 0;
         long long drain_idle_start = 0, drain_busy_end = 0;
         long long commit_sync_us = 0, commit_refill_us = 0, commit_evicts = 0;
+        long long victim_calls = 0, victim_walked = 0, victim_us = 0; // eviction victim picks (commit + drain)
     } host;
     // EXP device census (ggml_moe_cache_land) summed over commits; drain lookups of experts the same
     // enter just landed (misses of the snapshotted evaluation, counted as misses, not hits)
@@ -3132,9 +3133,10 @@ static void moe_cache_log_stats(moe_cache_device & device) {
                 device.census_staged, device.census_unstaged, device.census_scratch, device.landed_lookups);
         const auto & h = device.host;
         const double ne = (double) std::max(h.n_enter, 1LL), nd = (double) std::max(h.n_drain, 1LL);
-        MOE_CACHE_LOG("[moe-cache] CUDA%d host-us/eval (window) enters=%lld enter-wait=%.1f enter=%.1f commit=%.1f (sync %.1f refill %.1f evicts %.1f) drains=%lld leave-wait=%.1f drain=%.1f (profile %.1f seed %.1f lookup %.1f tail %.1f save %.1f) idle-at-start=%.1f%% busy-at-end=%.1f%%\n",
+        MOE_CACHE_LOG("[moe-cache] CUDA%d host-us/eval (window) enters=%lld enter-wait=%.1f enter=%.1f commit=%.1f (sync %.1f refill %.1f evicts %.1f) victims=%.1f (walked %.1f/call, %.1f us) drains=%lld leave-wait=%.1f drain=%.1f (profile %.1f seed %.1f lookup %.1f tail %.1f save %.1f) idle-at-start=%.1f%% busy-at-end=%.1f%%\n",
                 device.physical, h.n_enter, h.enter_wait_us / ne, h.enter_us / ne, h.commit_us / ne,
-                h.commit_sync_us / ne, h.commit_refill_us / ne, h.commit_evicts / ne, h.n_drain, h.leave_wait_us / nd, h.drain_us / nd, h.drain_profile_us / nd,
+                h.commit_sync_us / ne, h.commit_refill_us / ne, h.commit_evicts / ne,
+                h.victim_calls / ne, (double) h.victim_walked / std::max(h.victim_calls, 1LL), h.victim_us / ne, h.n_drain, h.leave_wait_us / nd, h.drain_us / nd, h.drain_profile_us / nd,
                 h.drain_seed_us / nd, h.drain_lookup_us / nd, h.drain_tail_us / nd, h.drain_save_us / nd,
                 100.0 * h.drain_idle_start / nd, 100.0 * h.drain_busy_end / nd);
         device.host = {};
@@ -4664,11 +4666,14 @@ static int moe_cache_lru_victim_locked(
     };
     const int sample = session.config.victim_sample > 0 ? session.config.victim_sample : INT_MAX;
     const int reach = session.config.evict_ram && device.tier_saving ? session.config.tier_save : 0;
+    const int64_t t0 = ggml_time_us();
+    device.host.victim_calls++;
     int best = -1;
     int seen = 0;
     int candidate = pool.lru_head;
     int last = pool.lru_tail;
     for (int walked = 0; candidate >= 0 && seen < sample && !(best >= 0 && reach > 0 && walked >= reach); walked++) {
+        device.host.victim_walked++;
         const int next = candidate == last ? -1 : pool.slots[candidate].next;
         const bool later = candidate >= index_end || disk_only(pool.slots[candidate].key);
         // the save passes over slots from first_shared on
@@ -4690,6 +4695,7 @@ static int moe_cache_lru_victim_locked(
         }
         candidate = next;
     }
+    device.host.victim_us += ggml_time_us() - t0;
     return best;
 }
 
