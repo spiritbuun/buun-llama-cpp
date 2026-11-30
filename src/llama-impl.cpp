@@ -21,10 +21,19 @@ struct llama_logger_state {
 
 static llama_logger_state g_logger_state;
 
+static thread_local int64_t g_prefetch_rows_us = 0;
+
+int64_t llama_prefetch_rows_take_us() {
+    const int64_t us = g_prefetch_rows_us;
+    g_prefetch_rows_us = 0;
+    return us;
+}
+
 void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows) {
     if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer) || n_rows == 0) {
         return;
     }
+    time_meas tm(g_prefetch_rows_us);
 
     GGML_ASSERT(ggml_is_matrix(tensor));
 

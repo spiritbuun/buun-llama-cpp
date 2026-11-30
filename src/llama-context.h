@@ -720,6 +720,24 @@ private:
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
 
+    // EXP: LLAMA_DECODE_TRACE=N logs this context's host time per decode phase,
+    // averaged over N single-ubatch decodes (see decode())
+    enum { DTR_GAP, DTR_SYNC, DTR_PREP, DTR_MEM, DTR_INIT, DTR_APPLY, DTR_REUSE, DTR_BUILD,
+           DTR_INPUT, DTR_PREFETCH, DTR_COMPUTE, DTR_OUT, DTR_TAIL, DTR_COUNT };
+    int     dtr_every = 0;
+    int     dtr_n     = 0;
+    int     dtr_ubatches = 0;
+    int     dtr_builds   = 0;
+    int64_t dtr_tokens   = 0;
+    int64_t dtr_t = 0;
+    int64_t dtr_cur[DTR_COUNT] = {};
+    int64_t dtr_win[DTR_COUNT] = {};
+    std::vector<std::pair<const char *, int64_t>> dtr_inputs_cur;
+    std::vector<std::pair<const char *, int64_t>> dtr_inputs_win;
+    void dtr_mark(int phase);
+    void dtr_begin();
+    void dtr_end(uint32_t n_tokens);
+
 public:
     // --- fork: DFlash / tree speculative decoding ---
 
