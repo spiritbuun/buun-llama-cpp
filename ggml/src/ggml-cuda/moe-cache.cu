@@ -474,6 +474,9 @@ struct moe_cache_device {
     // Set while a drain holds session.mu: the worker cannot take its refills before
     // the drain's closing flush, so victim repoints batch into that one flush.
     bool route_flush_deferred = false;
+    // Set while a landing commit or a drain holds session.mu with route_stream known not to
+    // be capturing: victim picks skip the per-call capture query.
+    bool route_uncaptured = false;
     cudaStream_t route_stream = nullptr;
     cudaEvent_t route_event = nullptr;
     // RAM tier for routes over file mappings, created with the first one
@@ -520,6 +523,7 @@ struct moe_cache_device {
         long long enter_wait_us = 0, enter_us = 0, commit_us = 0, leave_wait_us = 0, drain_us = 0, n_enter = 0, n_drain = 0;
         long long drain_profile_us = 0, drain_seed_us = 0, drain_lookup_us = 0, drain_tail_us = 0, drain_save_us = 0;
         long long drain_idle_start = 0, drain_busy_end = 0;
+        long long commit_sync_us = 0, commit_refill_us = 0, commit_evicts = 0;
     } host;
     // EXP device census (ggml_moe_cache_land) summed over commits; drain lookups of experts the same
     // enter just landed (misses of the snapshotted evaluation, counted as misses, not hits)
@@ -3128,9 +3132,9 @@ static void moe_cache_log_stats(moe_cache_device & device) {
                 device.census_staged, device.census_unstaged, device.census_scratch, device.landed_lookups);
         const auto & h = device.host;
         const double ne = (double) std::max(h.n_enter, 1LL), nd = (double) std::max(h.n_drain, 1LL);
-        MOE_CACHE_LOG("[moe-cache] CUDA%d host-us/eval (window) enters=%lld enter-wait=%.1f enter=%.1f commit=%.1f drains=%lld leave-wait=%.1f drain=%.1f (profile %.1f seed %.1f lookup %.1f tail %.1f save %.1f) idle-at-start=%.1f%% busy-at-end=%.1f%%\n",
+        MOE_CACHE_LOG("[moe-cache] CUDA%d host-us/eval (window) enters=%lld enter-wait=%.1f enter=%.1f commit=%.1f (sync %.1f refill %.1f evicts %.1f) drains=%lld leave-wait=%.1f drain=%.1f (profile %.1f seed %.1f lookup %.1f tail %.1f save %.1f) idle-at-start=%.1f%% busy-at-end=%.1f%%\n",
                 device.physical, h.n_enter, h.enter_wait_us / ne, h.enter_us / ne, h.commit_us / ne,
-                h.n_drain, h.leave_wait_us / nd, h.drain_us / nd, h.drain_profile_us / nd,
+                h.commit_sync_us / ne, h.commit_refill_us / ne, h.commit_evicts / ne, h.n_drain, h.leave_wait_us / nd, h.drain_us / nd, h.drain_profile_us / nd,
                 h.drain_seed_us / nd, h.drain_lookup_us / nd, h.drain_tail_us / nd, h.drain_save_us / nd,
                 100.0 * h.drain_idle_start / nd, 100.0 * h.drain_busy_end / nd);
         device.host = {};
@@ -4649,7 +4653,7 @@ static int moe_cache_lru_victim_locked(
         const moe_cache_session & session, moe_cache_device & device, moe_cache_pool & pool, int index_end) {
     // A routed victim's table entry must leave the slot before it is refilled,
     // which cannot be ordered into a stream that is being captured.
-    const bool route_blocked = !device.routes.empty() && moe_cache_route_capturing(device);
+    const bool route_blocked = !device.routes.empty() && !device.route_uncaptured && moe_cache_route_capturing(device);
     // EXP: a tiered victim without a RAM copy would come back from disk
     const auto disk_only = [&](const moe_cache_key & key) {
         if (!session.config.evict_ram) {
@@ -5154,11 +5158,14 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
         return;
     }
     // a prefill enters while the previous ubatch's plans may still be claiming slots from the records
+    const int64_t t_sync = ggml_time_us();
     if (device.route_stream) {
         cudaStreamSynchronize(device.route_stream);
     }
+    device.host.commit_sync_us += ggml_time_us() - t_sync;
     device.commit_seq++;
     device.route_flush_deferred = true;
+    device.route_uncaptured = true;
     for (auto & pool_ptr : device.pools) {
         moe_cache_pool & pool = *pool_ptr;
         if (!pool.slab) {
@@ -5263,6 +5270,7 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
             }
         }
         bool short_of_victims = false;
+        const int64_t t_refill = ggml_time_us();
         while (n < want) {
             int index = -1;
             for (size_t f = pool.free_slots.size(); f-- > 0;) {
@@ -5275,6 +5283,7 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
             if (index < 0) {
                 cudaEvent_t wait_event = nullptr;
                 index = moe_cache_evict_lru_locked(session, device, pool, false, 0, wait_event, pool.first_shared);
+                device.host.commit_evicts++;
                 if (index < 0) {
                     device.land_short++;
                     short_of_victims = true;
@@ -5304,6 +5313,7 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
                 land.floor = victim < 0 ? 0 : std::min<int>(pool.slots[victim].freq, moe_cache_value_max + 1);
             }
         }
+        device.host.commit_refill_us += ggml_time_us() - t_refill;
         if (land.floor != INT32_MAX) {
             device.floor_sum += land.floor;
             device.floor_n++;
@@ -5324,6 +5334,7 @@ static void moe_cache_land_commit_locked(const moe_cache_session & session, moe_
         land.fetch_hits = 0;
     }
     device.route_flush_deferred = false;
+    device.route_uncaptured = false;
     for (auto & entry : device.routes) {
         moe_cache_route & route = *entry.second;
         if (route.land_published || route.pool_index < 0 || !device.pools[route.pool_index]->d_land) {
@@ -5393,6 +5404,7 @@ static void moe_cache_route_drain_locked(moe_cache_session & session, moe_cache_
     bool wake_worker = false;
     const long long evictions_before = device.evictions;
     device.route_flush_deferred = true;
+    device.route_uncaptured = !moe_cache_route_capturing(device);
     for (auto & pool : device.pools) {
         pool->no_victim = false;
     }
@@ -5471,6 +5483,7 @@ static void moe_cache_route_drain_locked(moe_cache_session & session, moe_cache_
     moe_cache_freq_age_locked(session, device);
     cudaEvent_t cool_event = moe_cache_cool_locked(session, device);
     device.route_flush_deferred = false;
+    device.route_uncaptured = false;
     if (!moe_cache_route_flush_locked(device) && evictions_before != device.evictions) {
         // refills of evicted slots are queued: repoint every table synchronously first
         moe_cache_route_reset_locked(device);
