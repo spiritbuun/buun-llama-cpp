@@ -982,8 +982,11 @@ struct ggml_backend_cuda_buffer_context {
     }
 };
 
+static bool ggml_cuda_land_uploads(int device, const void * ptr, size_t size);
+
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_land_uploads(ctx->device, ctx->dev_ptr, ggml_backend_buffer_get_size(buffer));
     if (ggml_moe_tier_enabled()) {
         ggml_moe_tier_forget(ctx->dev_ptr, ggml_backend_buffer_get_size(buffer));
     }
@@ -1186,6 +1189,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_land_uploads(ctx->device, (char *) tensor->data + offset, size);
 #if !defined(GGML_USE_HIP)
     ggml_tensor * owner = ggml_cuda_tensor_owner(tensor);
     if (tensor == owner && offset == 0 && size == ggml_nbytes(owner)) {
@@ -1202,15 +1206,27 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 // copies) are staged through a per-thread pinned ring and issued without a
 // synchronize; graph compute waits once on the thread's upload stream.  At
 // decode this replaces ~13 synchronizing copies per token with one event.
+// The copies are deferred and land together: one kernel reads the ring in
+// place and scatters every pending chunk (a tensor split mirrors each of a
+// decode's ~45 inputs to every device, one copy call apiece otherwise).
 namespace {
+struct ggml_cuda_upload_chunk {
+    char *   dst;
+    uint32_t src; // ring offset
+    uint32_t size;
+};
 struct ggml_cuda_upload_ring {
     static constexpr size_t size       = size_t(8) << 20;
     static constexpr size_t max_upload = size_t(1) << 20;
+    static constexpr size_t chunk      = 4096; // one 256-thread block, 16 B per thread
+    static constexpr size_t max_chunks = 2048;
     char *      host     = nullptr;
+    char *      dev_host = nullptr; // the ring as kernels see it; null = copy each upload
     size_t      offset   = 0;
     bool        disabled = false;
     cudaEvent_t event    = nullptr;
     uint64_t    n_uploads = 0;
+    std::vector<ggml_cuda_upload_chunk> pending; // its table lands after the data: ring space is reserved for it
     std::vector<std::pair<cudaStream_t, uint64_t>> waited; // stream -> n_uploads it is ordered after
 };
 // One ring per (thread, device): cudaStreamPerThread and the event belong to the current device's
@@ -1219,26 +1235,97 @@ struct ggml_cuda_upload_ring {
 thread_local ggml_cuda_upload_ring ggml_cuda_uploads[GGML_CUDA_MAX_DEVICES];
 }
 
-static bool ggml_cuda_upload_async(void * dst, const void * data, size_t size) {
+static __global__ void k_upload_scatter(const char * __restrict__ ring, const ggml_cuda_upload_chunk * __restrict__ chunks) {
+    const ggml_cuda_upload_chunk c = chunks[blockIdx.x];
+    const uint32_t i = threadIdx.x * 16;
+    if (i >= c.size) {
+        return;
+    }
+    const char * __restrict__ src = ring + c.src + i; // 16 B aligned
+    char * __restrict__ dst = c.dst + i;
+    if (i + 16 <= c.size && ((uintptr_t) dst & 15) == 0) {
+        *(uint4 *) dst = *(const uint4 *) src;
+        return;
+    }
+    for (uint32_t k = 0; k < 16 && i + k < c.size; k++) {
+        dst[k] = src[k];
+    }
+}
+
+static bool ggml_cuda_upload_coalesce() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_UPLOAD_COALESCE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// Issue the current device's deferred uploads on cudaStreamPerThread.
+static void ggml_cuda_flush_uploads(ggml_cuda_upload_ring & ring) {
+    if (ring.pending.empty()) {
+        return;
+    }
+    const size_t bytes = ring.pending.size() * sizeof(ggml_cuda_upload_chunk);
+    memcpy(ring.host + ring.offset, ring.pending.data(), bytes);
+    k_upload_scatter<<<(unsigned) ring.pending.size(), (unsigned) (ring.chunk / 16), 0, cudaStreamPerThread>>>(
+        ring.dev_host, (const ggml_cuda_upload_chunk *) (ring.dev_host + ring.offset));
+    CUDA_CHECK(cudaGetLastError());
+    ring.offset += GGML_PAD(bytes, 16);
+    ring.pending.clear();
+}
+
+// Issue this thread's deferred uploads to a device before an op touches [ptr, ptr + size) there.
+// Returns whether it did: the device is then current, its cudaStreamPerThread ordered after them.
+static bool ggml_cuda_land_uploads(int device, const void * ptr, size_t size) {
+    auto & ring = ggml_cuda_uploads[ggml_cuda_get_physical_device(device)];
+    const char * p = (const char *) ptr;
+    for (const auto & c : ring.pending) {
+        if (c.dst < p + size && p < c.dst + c.size) {
+            ggml_cuda_set_device(device);
+            ggml_cuda_flush_uploads(ring);
+            return true;
+        }
+    }
+    return false;
+}
+
+// defer: only graph inputs (compute buffers), which a compute on this thread lands before reading;
+// a deferred weight upload from a loader thread could otherwise never land.
+static bool ggml_cuda_upload_async(void * dst, const void * data, size_t size, bool defer) {
     auto & ring = ggml_cuda_uploads[ggml_cuda_get_device()];
     if (ring.disabled || size > ring.max_upload) {
         return false;
     }
     if (ring.host == nullptr) {
-        if (cudaHostAlloc(&ring.host, ring.size, cudaHostAllocPortable) != cudaSuccess) {
+        if (cudaHostAlloc(&ring.host, ring.size, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
             (void) cudaGetLastError();
             ring.host = nullptr;
             ring.disabled = true;
             return false;
         }
+        if (ggml_cuda_upload_coalesce() && cudaHostGetDevicePointer((void **) &ring.dev_host, ring.host, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ring.dev_host = nullptr;
+        }
     }
-    if (ring.offset + size > ring.size) {
+    const size_t n_chunks = defer && ring.dev_host != nullptr ? (size + ring.chunk - 1) / ring.chunk : 0;
+    if (ring.pending.size() + n_chunks > ring.max_chunks) {
+        ggml_cuda_flush_uploads(ring);
+    }
+    if (ring.offset + GGML_PAD(size, 16) + (ring.pending.size() + n_chunks) * sizeof(ggml_cuda_upload_chunk) > ring.size) {
+        ggml_cuda_flush_uploads(ring);
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
         ring.offset = 0;
     }
     memcpy(ring.host + ring.offset, data, size);
-    CUDA_CHECK(cudaMemcpyAsync(dst, ring.host + ring.offset, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
-    ring.offset += size;
+    if (n_chunks > 0) {
+        for (size_t i = 0; i < size; i += ring.chunk) {
+            ring.pending.push_back({ (char *) dst + i, uint32_t(ring.offset + i), uint32_t(std::min(ring.chunk, size - i)) });
+        }
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(dst, ring.host + ring.offset, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
+    }
+    ring.offset += GGML_PAD(size, 16);
     ring.n_uploads++;
     return true;
 }
@@ -1249,6 +1336,7 @@ static void ggml_cuda_wait_uploads(cudaStream_t stream) {
     if (ring.host == nullptr) {
         return;
     }
+    ggml_cuda_flush_uploads(ring);
     // a wait captured into a graph does not order the live stream: never consult or record it
     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
     CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
@@ -1272,10 +1360,18 @@ static void ggml_cuda_wait_uploads(cudaStream_t stream) {
     }
 }
 
+// Order a backend's stream after this thread's deferred uploads to [ptr, ptr + size).
+static void ggml_cuda_land_uploads(ggml_backend_cuda_context * cuda_ctx, const void * ptr, size_t size) {
+    if (ggml_cuda_land_uploads(cuda_ctx->device, ptr, size)) {
+        ggml_cuda_wait_uploads(cuda_ctx->stream());
+    }
+}
+
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_land_uploads(ctx->device, (char *) tensor->data + offset, size);
 #if !defined(GGML_USE_HIP)
     ggml_tensor * owner = ggml_cuda_tensor_owner(tensor);
     const bool full_owner = tensor == owner && offset == 0 && size == ggml_nbytes(owner);
@@ -1326,7 +1422,8 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
         return;
     }
 #endif
-    if (ggml_cuda_upload_async((char *) tensor->data + offset, data, size)) {
+    if (ggml_cuda_upload_async((char *) tensor->data + offset, data, size,
+            ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE)) {
         return;
     }
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
@@ -1337,6 +1434,7 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_land_uploads(ctx->device, (const char *) tensor->data + offset, size);
 #if !defined(GGML_USE_HIP)
     const ggml_tensor * owner = ggml_cuda_tensor_owner(tensor);
     if (owner != tensor &&
@@ -1377,6 +1475,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_land_uploads(ctx->device, (char *) tensor->data + offset, n_copies * std::max(size, stride_tensor));
 #if !defined(GGML_USE_HIP)
     ggml_cuda_canonicalize_repacked(ctx, tensor);
 #endif
@@ -1390,6 +1489,7 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_land_uploads(ctx->device, (const char *) tensor->data + offset, n_copies * std::max(size, stride_tensor));
 #if !defined(GGML_USE_HIP)
     const ggml_tensor * owner = ggml_cuda_tensor_owner(tensor);
     if (owner != tensor &&
@@ -1416,6 +1516,13 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+        // the copy runs on whichever device ends up current: complete deferred uploads to either side
+        if (ggml_cuda_land_uploads(src_ctx->device, src->data, ggml_nbytes(src))) {
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
+        if (ggml_cuda_land_uploads(dst_ctx->device, dst->data, ggml_nbytes(dst))) {
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
 #if !defined(GGML_USE_HIP)
         const ggml_tensor * src_owner = ggml_cuda_tensor_owner(src);
         ggml_tensor * dst_owner = ggml_cuda_tensor_owner(dst);
@@ -1487,6 +1594,7 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     ctx->marlin_q8_g128_repacked.clear();
 #endif
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_land_uploads(ctx->device, ctx->dev_ptr, buffer->size);
     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -4251,6 +4359,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     // calling thread most recently used. This matters for background and
     // multi-device transfers that visit backends without a graph launch.
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_land_uploads(cuda_ctx, (char *) tensor->data + offset, size);
 #if !defined(GGML_USE_HIP)
     auto * buf_ctx = static_cast<ggml_backend_cuda_buffer_context *>(buf->context);
     ggml_tensor * owner = ggml_cuda_tensor_owner(tensor);
@@ -4272,6 +4381,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_land_uploads(cuda_ctx, (const char *) tensor->data + offset, size);
 #if !defined(GGML_USE_HIP)
     auto * buf_ctx = static_cast<ggml_backend_cuda_buffer_context *>(buf->context);
     const ggml_tensor * owner = ggml_cuda_tensor_owner(tensor);
@@ -4296,6 +4406,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_land_uploads(cuda_ctx, (char *) tensor->data + offset, n_copies * std::max(size, stride_tensor));
 #if !defined(GGML_USE_HIP)
     auto * buf_ctx = static_cast<ggml_backend_cuda_buffer_context *>(buf->context);
     ggml_cuda_set_device(buf_ctx->device);
@@ -4313,6 +4424,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_land_uploads(cuda_ctx, (const char *) tensor->data + offset, n_copies * std::max(size, stride_tensor));
 #if !defined(GGML_USE_HIP)
     auto * buf_ctx = static_cast<ggml_backend_cuda_buffer_context *>(buf->context);
     const ggml_tensor * owner = ggml_cuda_tensor_owner(tensor);
@@ -4345,7 +4457,10 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     // device -> device copy
     ggml_backend_cuda_context * cuda_ctx_src = (ggml_backend_cuda_context *) backend_src->context;
     ggml_backend_cuda_context * cuda_ctx_dst = (ggml_backend_cuda_context *) backend_dst->context;
-    // the upload rings are per device: wait on the source's
+    // the upload rings are per device: wait on the source's, and complete any deferred to the destination
+    if (ggml_cuda_land_uploads(cuda_ctx_dst->device, dst->data, ggml_nbytes(dst))) {
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    }
     ggml_cuda_set_device(cuda_ctx_src->device);
     ggml_cuda_wait_uploads(cuda_ctx_src->stream());
 
