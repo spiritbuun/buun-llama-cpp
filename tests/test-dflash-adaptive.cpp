@@ -22,7 +22,7 @@ static int settle(common_speculative_dflash_adaptive & policy, int maximum, int 
 int main() {
     // Reuse hardware cost, never a prior request's acceptance or chosen depth.
     common_speculative_dflash_adaptive::calibration timing;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 8; ++i) {
         timing.record(12, 100000);
         timing.record(7, 40000);
         timing.record(2, 30000);
@@ -45,7 +45,7 @@ int main() {
     }
     assert(reject.depth(12, 1, &timing) == 2);
     common_speculative_dflash_adaptive::calibration recovery_timing;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 8; ++i) {
         recovery_timing.record(12, 24000);
         recovery_timing.record(7, 15000);
         recovery_timing.record(2, 10000);
@@ -150,6 +150,21 @@ int main() {
     assert(policy.depth(2) == 2);
     common_speculative_dflash_adaptive reset;
     assert(reset.depth(12) == 12);
+    // Offloaded MoE verification varies per cycle. Depth three is slower on
+    // average (105 ms per 2.5 tokens vs 87 ms per 2.25) but has cheap cycles;
+    // the depth that runs most must not win on its luckiest cycle.
+    common_speculative_dflash_adaptive::calibration noisy_timing;
+    int late = -1;
+    for (int request = 0; request < 6; ++request) {
+        common_speculative_dflash_adaptive noisy;
+        for (int i = 0; i < 300; ++i) {
+            const int depth = noisy.depth(3, 1, &noisy_timing);
+            const int accepted = std::min(depth, i % 4);
+            noisy.observe(depth == 3 ? (i % 2 ? 150000 : 60000) : 87000, depth, accepted, accepted + 1);
+        }
+        late = noisy.depth(3, 1, &noisy_timing);
+    }
+    assert(common_speculative_dflash_adaptive::cost_min() || late == 2);
     // Exercise changing limits, request resets, warm timing reuse, CopySpec
     // progress, and clipped proposals independently of GPU scheduling.
     common_speculative_dflash_adaptive walk;

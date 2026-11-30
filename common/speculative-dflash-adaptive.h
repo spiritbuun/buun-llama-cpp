@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <vector>
 
@@ -11,15 +12,34 @@
 // speculation beats target-only.
 class common_speculative_dflash_adaptive {
 public:
+    // Shape costs are steady-cycle means. Verification cost varies per cycle
+    // (offloaded MoE experts miss or hit), so a lifetime minimum keeps the
+    // luckiest cycle of whichever depth ran most and makes that depth sticky.
+    // GGML_DFLASH_DRAFT_COST_MIN=1 restores lifetime-minimum costs.
+    static bool cost_min() {
+        static const bool on = getenv("GGML_DFLASH_DRAFT_COST_MIN") && atoi(getenv("GGML_DFLASH_DRAFT_COST_MIN")) != 0;
+        return on;
+    }
+
     struct calibration {
-        struct sample { int64_t us = 0; int count = 0; };
+        struct sample { double us = 0; int count = 0; };
         std::vector<sample> costs;
         void record(int depth, int64_t us) {
             if (depth >= (int) costs.size()) { costs.resize(depth + 1); }
             auto & s = costs[depth];
-            s.us = s.count ? std::min(s.us, us) : us;
-            s.count = std::min(s.count + 1, 3);
+            if (cost_min()) {
+                s.us = s.count ? std::min(s.us, double(us)) : us;
+                s.count = std::min(s.count + 1, 3);
+                return;
+            }
+            s.count = std::min(s.count + 1, 32);
+            s.us += (us - s.us) / s.count;
         }
+        int count(int depth) const { return depth < (int) costs.size() ? costs[depth].count : 0; }
+        // Sweeps reuse a trusted cost without probing it again; a mean needs
+        // more cycles than a minimum. Ranking uses every steady cycle so far.
+        bool trusted(int depth) const { return count(depth) >= (cost_min() ? 3 : 8); }
+        bool known(int depth) const { return count(depth) >= (cost_min() ? 3 : 1); }
     };
 
     int depth(int maximum, int minimum = 1, calibration * timing = nullptr) {
@@ -41,10 +61,14 @@ public:
     // supplied by another implementation. Emitted includes the target token and
     // any CopySpec extension; accepted counts only our own proposal prefix.
     void observe(int64_t elapsed_us, int drafted, int accepted, int emitted) {
+        // The first cycle at a new shape pays graph/carry setup; it prices the
+        // shape only until a steady cycle replaces it.
+        const bool steady = drafted == last_drafted || cost_min();
+        last_drafted = drafted;
         if (drafted != cap || emitted <= 0 || elapsed_us <= 0) {
             return;
         }
-        if (hardware) { hardware->record(cap, elapsed_us); }
+        if (hardware && steady) { hardware->record(cap, elapsed_us); }
         accepts += accepted;
         saturated += cap > 0 && accepted == cap;
         ++cycles;
@@ -54,12 +78,16 @@ public:
         }
         if (sweep) {
             auto & sample = costs[candidate];
-            // Graph/carry setup inflates the first cycles at a new shape. Rank
-            // using its observed steady-cost envelope, not the startup penalty.
-            sample.us = sample.cycles ? std::min(sample.us, elapsed_us) : elapsed_us;
+            if (cost_min()) {
+                sample.us = sample.cycles ? std::min(sample.us, double(elapsed_us)) : elapsed_us;
+            } else if (steady) {
+                sample.us += (elapsed_us - sample.us) / ++sample.steady;
+            } else if (sample.steady == 0) {
+                sample.us = elapsed_us;
+            }
             ++sample.cycles;
             sample.extra += std::max(0, emitted - accepted - 1);
-            const bool timed = hardware && cap < (int) hardware->costs.size() && hardware->costs[cap].count >= 3;
+            const bool timed = hardware && hardware->trusted(cap);
             const int required = recovering && timed ? 1 : candidate == 0 ? 4 : 3;
             if (cycles < required) {
                 return;
@@ -149,7 +177,7 @@ public:
 
 private:
     double measured_us(int depth) const {
-        if (hardware && depth < (int) hardware->costs.size() && hardware->costs[depth].count >= 3) {
+        if (hardware && hardware->known(depth)) {
             return hardware->costs[depth].us;
         }
         for (int j = 0; j < n_candidates; ++j) {
@@ -192,7 +220,7 @@ private:
                 accepted += survival;
             }
             const double emitted = 1.0 + accepted + double(sample.extra) / sample.cycles;
-            const double cost = double(sample.us) / emitted;
+            const double cost = measured_us(candidates[j]) / emitted;
             if (cost < best_cost * 0.97) {
                 best_cost = cost;
                 selected = candidates[j];
@@ -265,7 +293,7 @@ private:
             if (hardware) {
                 for (int j = 0; j < n_candidates; ++j) {
                     const int d = candidates[j];
-                    if (d < (int) hardware->costs.size() && hardware->costs[d].count >= 3) {
+                    if (hardware->trusted(d)) {
                         costs[j].us = hardware->costs[d].us;
                         costs[j].cycles = 1;
                     }
@@ -277,7 +305,7 @@ private:
 
     std::array<int, 6> candidates{};
     calibration * hardware = nullptr;
-    struct cost_sample { int64_t us = 0; int cycles = 0, extra = 0; };
+    struct cost_sample { double us = 0; int cycles = 0, extra = 0, steady = 0; };
     std::array<cost_sample, 6> costs{};
     std::vector<double> attempts, matches;
     int ceiling = -1, floor = 1, cap = 0, selected = 0;
@@ -288,6 +316,7 @@ private:
     int recovery_wait = 0;
     bool saturated_native = false;
     int cycles = 0, accepts = 0, saturated = 0;
+    int last_drafted = -1;
     double selected_acceptance = 0.0;
     double prior_decay = 1.0;
 };
