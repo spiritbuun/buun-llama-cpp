@@ -37,13 +37,15 @@ int main() {
     common_speculative_dflash_adaptive fresh;
     assert(fresh.depth(12, 1, &timing) == 12 && fresh.searching());
     // An entirely rejected observed prefix must extinguish the tail allowance.
-    // The prior is not permission to fabricate acceptance in low-match prose.
+    // The prior is not permission to fabricate acceptance in low-match prose;
+    // the known target-only cost then beats even the cheapest drafting shape.
+    const bool offramp = common_speculative_dflash_adaptive::offramp();
     common_speculative_dflash_adaptive reject;
     for (int i = 0; i < 4; ++i) {
         reject.depth(12, 1, &timing);
         reject.observe(100000, 12, 0, 1);
     }
-    assert(reject.depth(12, 1, &timing) == 2);
+    assert(reject.depth(12, 1, &timing) == (offramp ? 0 : 2));
     common_speculative_dflash_adaptive::calibration recovery_timing;
     for (int i = 0; i < 8; ++i) {
         recovery_timing.record(12, 24000);
@@ -165,6 +167,24 @@ int main() {
         late = noisy.depth(3, 1, &noisy_timing);
     }
     assert(common_speculative_dflash_adaptive::cost_min() || late == 2);
+    // Offloaded MoE at 3 GPUs: a target-only token (33 ms) beats drafting at
+    // ~1.5 tokens per verify (52-58 ms/token), so the controller stops drafting.
+    // A high-match phase must win drafting back although every drafting cost is
+    // already trusted and target-only cycles observe no acceptance.
+    if (offramp) {
+        common_speculative_dflash_adaptive::calibration ramp_timing;
+        common_speculative_dflash_adaptive ramp;
+        int zero = 0, drafting = 0;
+        for (int i = 0; i < 3000; ++i) {
+            const bool easy = i >= 1000;
+            const int depth = ramp.depth(3, 1, &ramp_timing);
+            const int accepted = easy ? depth : std::min(depth, i % 2);
+            ramp.observe(depth == 0 ? 33000 : 60000 + 9000 * depth, depth, accepted, accepted + 1);
+            if (i >= 500 && i < 1000) { zero += depth == 0; }
+            if (i >= 2000) { drafting += depth == 3; }
+        }
+        assert(zero >= 450 && drafting >= 900);
+    }
     // Exercise changing limits, request resets, warm timing reuse, CopySpec
     // progress, and clipped proposals independently of GPU scheduling.
     common_speculative_dflash_adaptive walk;
@@ -180,7 +200,7 @@ int main() {
         }
         const int depth = walk.depth(maximum, floor, &walk_timing);
         assert(depth >= 0 && depth <= maximum);
-        assert(maximum == 0 ? depth == 0 : depth >= floor);
+        assert(depth == 0 ? maximum == 0 || offramp : depth >= floor);
         const int accepted = random % (depth + 1);
         if (i % 7 == 0) {
             walk.observe(1, depth - 1, std::max(0, accepted - 1), accepted + 1);

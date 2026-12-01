@@ -21,6 +21,14 @@ public:
         return on;
     }
 
+    // Target-only competes like any depth: an offloaded MoE target whose verify
+    // rows cost more than the drafts return decodes faster without drafting.
+    // GGML_DFLASH_DRAFT_OFFRAMP=0 keeps zero a calibration arm only.
+    static bool offramp() {
+        static const bool on = !getenv("GGML_DFLASH_DRAFT_OFFRAMP") || atoi(getenv("GGML_DFLASH_DRAFT_OFFRAMP")) != 0;
+        return on;
+    }
+
     struct calibration {
         struct sample { double us = 0; int count = 0; };
         std::vector<sample> costs;
@@ -113,7 +121,9 @@ public:
             }
             clear_sample();
             ++candidate;
-            while (candidate < n_candidates && costs[candidate].cycles) {
+            // a trusted cost spares a probe, but acceptance needs at least one drafting shape per sweep
+            while (candidate < n_candidates && costs[candidate].cycles &&
+                    (candidates[candidate] == 0 || attempts[1] > 0)) {
                 ++candidate;
             }
             if (saturated_native) {
@@ -128,7 +138,8 @@ public:
                 cap = selected;
                 sweep = false;
                 initial = false;
-                hold = cap == 0 ? 32 : 256;
+                hold = cap == 0 ? idle_hold() : 256;
+                idle = cap == 0 ? idle + 1 : 0;
                 recovery_wait = recovering && selected == candidates[0] ? 256 : cap >= 7 ? 8 : 16;
             }
             return;
@@ -160,7 +171,7 @@ public:
             }
             choose();
             cap = selected;
-            if (cap == 0) { hold = std::min(hold, 32); }
+            if (cap == 0) { hold = std::min(hold, idle_hold()); }
             for (int i = 1; i <= ceiling; ++i) {
                 attempts[i] *= 0.5;
                 matches[i] *= 0.5;
@@ -176,6 +187,12 @@ public:
     }
 
 private:
+    // Target-only holds double while consecutive sweeps keep choosing it: each
+    // recheck drafts at a losing depth.
+    int idle_hold() const {
+        return 32 << std::min(idle, 3);
+    }
+
     double measured_us(int depth) const {
         if (hardware && hardware->known(depth)) {
             return hardware->costs[depth].us;
@@ -271,10 +288,7 @@ private:
             // short-block drafters (DSpark) have no native landmark between 2 and
             // their ceiling; measure the midpoint too
             if (ceiling < 7) { add((ceiling + 2) / 2); }
-            // Preserve the existing persistent choices: target-only was a
-            // calibration arm, not an off-ramp. Zero is only for an explicit
-            // zero ceiling or incompatible minimum/maximum constraints.
-            if (n_candidates == 0) { add(0); }
+            if (offramp() || n_candidates == 0) { add(0); }
         }
         // The hold window already supplied observations of the incumbent. An
         // upward probe should measure the unseen tail immediately, not spend
@@ -310,6 +324,7 @@ private:
     std::vector<double> attempts, matches;
     int ceiling = -1, floor = 1, cap = 0, selected = 0;
     int candidate = 0, n_candidates = 0, hold = 0;
+    int idle = 0; // consecutive sweeps that chose target-only
     bool sweep = false;
     bool initial = true;
     bool recovering = false;
