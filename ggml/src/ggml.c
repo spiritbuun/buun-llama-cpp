@@ -1446,6 +1446,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GATED_DELTA_NET_TREE",
     "SSM_CONV_TREE",
     "TURBO_WHT",
+    "HOST_FEED",
 
     "UNARY",
 
@@ -1463,7 +1464,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1567,6 +1568,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "gated_delta_net_tree(q, k, v, g, beta, s)",
     "ssm_conv_tree(x)",
     "turbo_wht(a)",
+    "host_feed(seq)",
 
     "unary(x)",
 
@@ -1584,7 +1586,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6985,6 +6987,26 @@ struct ggml_tensor * ggml_turbo_wht(
 
     // Store direction in op_params: 0 = forward, 1 = inverse
     memcpy(result->op_params, &direction, sizeof(int));
+
+    return result;
+}
+
+// ggml_host_feed
+
+struct ggml_tensor * ggml_host_feed(
+        struct ggml_context   * ctx,
+        struct ggml_host_feed_ring * feed,
+        struct ggml_tensor    * seq,
+        int64_t                 ne0,
+        int64_t                 ne1) {
+    GGML_ASSERT(seq->type == GGML_TYPE_I32 && ggml_nelements(seq) == 1);
+    GGML_ASSERT((size_t) (ne0*ne1)*sizeof(float) <= feed->slot_size);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+
+    result->op     = GGML_OP_HOST_FEED;
+    result->src[0] = seq;
+    ggml_set_op_params(result, &feed, sizeof(feed));
 
     return result;
 }

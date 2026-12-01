@@ -11755,6 +11755,21 @@ void ggml_compute_forward_turbo_wht(
     }
 }
 
+// ggml_compute_forward_host_feed
+
+void ggml_compute_forward_host_feed(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+    ggml_host_feed_ring * feed;
+    memcpy(&feed, dst->op_params, sizeof(feed));
+    const int32_t seq = *(const int32_t *) dst->src[0]->data;
+    memcpy(dst->data, ggml_host_feed_wait(feed, GGML_HOST_FEED_CPU, seq), ggml_nbytes(dst));
+    ggml_host_feed_ack(feed, GGML_HOST_FEED_CPU, seq);
+}
+
 // ggml_compute_forward_dsv4_hc_comb
 
 static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps) {
