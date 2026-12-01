@@ -20254,6 +20254,8 @@ private:
                 dp.result   = &batched_drafts[slot.id];
                 batched_draft_attempted[slot.id] = true;
                 batch_slot_ids.push_back(slot.id);
+                // the verify starts with the sampled token: read its lookup-table rows while the drafter runs
+                llama_prefetch_tokens(ctx_tgt, slot.id, dp.pos0, &slot.sampled, 1);
             }
 
             if (!batch_slot_ids.empty()) {
@@ -20314,6 +20316,7 @@ private:
                     dp.id_last  = slot.sampled;
                     dp.prompt   = &cached_text_tokens;
                     dp.result   = &draft;
+                    llama_prefetch_tokens(ctx_tgt, slot.id, dp.pos0, &slot.sampled, 1);
                     common_speculative_draft(spec.get());
 
                     // Only block-diffusion proposals need this immediate trim. MTP's
@@ -20326,6 +20329,7 @@ private:
                     const llama_tokens & cached_text_tokens = slot.prompt.tokens.get_text_tokens();
                     const auto & params_spec = slot.task->params.speculative;
                     const llama_pos n_past = slot.prompt.tokens.pos_next();
+                    llama_prefetch_tokens(ctx_tgt, slot.id, n_past, &slot.sampled, 1);
                     draft = common_speculative_draft(slot.get_spec(), params_spec, cached_text_tokens, slot.sampled, nullptr, n_past);
                 }
                 if (batched_draft_decode_succeeded[slot.id] ||

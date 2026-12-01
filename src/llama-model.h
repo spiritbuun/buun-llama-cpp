@@ -918,6 +918,9 @@ struct llama_model {
 
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 
+    // start reading, in the background, the host lookup-table rows these tokens will gather (see llama_prefetch_tokens)
+    virtual void prefetch_tokens(const llama_ubatch & ubatch, const llama_memory_i * mem) const { GGML_UNUSED(ubatch); GGML_UNUSED(mem); }
+
     virtual void load_stats  (llama_model_loader & ml) = 0;
     virtual void load_hparams(llama_model_loader & ml) = 0;
     virtual void load_vocab  (llama_model_loader & ml) = 0;

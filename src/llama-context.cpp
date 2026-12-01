@@ -1542,11 +1542,11 @@ void llama_context::dtr_end(uint32_t n_tokens) {
     }
     const double n = dtr_n;
     LLAMA_LOG_INFO("decode-trace %s/%u n=%d tok=%.1f builds=%d us: gap %.0f sync %.0f prep %.0f mem %.0f init %.0f "
-            "apply %.0f reuse %.0f build %.0f input %.0f (prefetch %.0f) compute %.0f out %.0f tail %.0f |%s\n",
+            "apply %.0f reuse %.0f build %.0f input %.0f (prefetch %.0f rows %.1f cold %.1f seen %.1f) compute %.0f out %.0f tail %.0f |%s\n",
             llm_arch_name(model.arch), model.hparams.n_layer(), dtr_n, dtr_tokens/n, dtr_builds,
             dtr_win[DTR_GAP]/n, dtr_win[DTR_SYNC]/n, dtr_win[DTR_PREP]/n, dtr_win[DTR_MEM]/n, dtr_win[DTR_INIT]/n,
             dtr_win[DTR_APPLY]/n, dtr_win[DTR_REUSE]/n, dtr_win[DTR_BUILD]/n, dtr_win[DTR_INPUT]/n,
-            dtr_win[DTR_PREFETCH]/n, dtr_win[DTR_COMPUTE]/n, dtr_win[DTR_OUT]/n, dtr_win[DTR_TAIL]/n, inputs.c_str());
+            dtr_win[DTR_PREFETCH]/n, dtr_win[DTR_ROWS]/n, dtr_win[DTR_COLD]/n, dtr_win[DTR_SEEN]/n, dtr_win[DTR_COMPUTE]/n, dtr_win[DTR_OUT]/n, dtr_win[DTR_TAIL]/n, inputs.c_str());
     std::fill(std::begin(dtr_win), std::end(dtr_win), 0);
     dtr_inputs_win.clear();
     dtr_n = 0;
@@ -4756,7 +4756,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             dtr_inputs_cur.emplace_back(typeid(*input).name(), ggml_time_us() - t);
         }
         dtr_mark(DTR_INPUT);
-        dtr_cur[DTR_PREFETCH] += llama_prefetch_rows_take_us();
+        int64_t stats[3];
+        dtr_cur[DTR_PREFETCH] += llama_prefetch_rows_take_us(stats);
+        dtr_cur[DTR_ROWS] += stats[0];
+        dtr_cur[DTR_COLD] += stats[1];
+        dtr_cur[DTR_SEEN] += stats[2];
     } else {
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
@@ -8317,6 +8321,38 @@ void llama_set_dflash_proposal_uniforms(
         return;
     }
     ctx->set_dflash_proposal_uniforms(seq_id, values, n);
+}
+
+void llama_prefetch_tokens(
+        llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_pos pos,
+        const llama_token * tokens,
+        int32_t n_tokens) {
+    static const bool enabled = !getenv("LLAMA_PREFETCH_HINT") || atoi(getenv("LLAMA_PREFETCH_HINT")) != 0;
+    if (!enabled || !ctx || seq_id < 0 || seq_id >= LLAMA_MAX_SEQ || pos < 0 || !tokens || n_tokens <= 0) {
+        return;
+    }
+    std::vector<llama_token>    token(tokens, tokens + n_tokens);
+    std::vector<llama_pos>      positions(n_tokens);
+    std::vector<int32_t>        n_seq_id(n_tokens, 1);
+    std::vector<llama_seq_id *> seq_ids(n_tokens, &seq_id);
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        positions[i] = pos + i;
+    }
+    llama_ubatch ub = {};
+    ub.b_equal_seqs = 1;
+    ub.n_tokens     = n_tokens;
+    ub.n_seq_tokens = n_tokens;
+    ub.n_seqs       = 1;
+    ub.n_seqs_unq   = 1;
+    ub.n_pos        = 1;
+    ub.token        = token.data();
+    ub.pos          = positions.data();
+    ub.n_seq_id     = n_seq_id.data();
+    ub.seq_id       = seq_ids.data();
+    ub.seq_id_unq   = &seq_id;
+    ctx->get_model().prefetch_tokens(ub, ctx->get_memory());
 }
 
 float * llama_get_embeddings(llama_context * ctx) {

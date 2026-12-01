@@ -723,7 +723,9 @@ private:
     // EXP: LLAMA_DECODE_TRACE=N logs this context's host time per decode phase,
     // averaged over N single-ubatch decodes (see decode())
     enum { DTR_GAP, DTR_SYNC, DTR_PREP, DTR_MEM, DTR_INIT, DTR_APPLY, DTR_REUSE, DTR_BUILD,
-           DTR_INPUT, DTR_PREFETCH, DTR_COMPUTE, DTR_OUT, DTR_TAIL, DTR_COUNT };
+           DTR_INPUT, DTR_PREFETCH, DTR_COMPUTE, DTR_OUT, DTR_TAIL,
+           DTR_ROWS, DTR_COLD, DTR_SEEN, // LLAMA_PREFETCH_STATS row counts, not times
+           DTR_COUNT };
     int     dtr_every = 0;
     int     dtr_n     = 0;
     int     dtr_ubatches = 0;
