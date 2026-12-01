@@ -1309,6 +1309,7 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
 
 static json render_message_to_json_inkling(
         const std::vector<common_chat_msg> &               messages,
+        bool                                               supports_typed_content,
         std::vector<std::pair<std::string, std::string>> & media_nonces,
         bool &                                             has_typed_content) {
     // Choose a nonce prefix absent from every message text so typed media parts can
@@ -1349,7 +1350,7 @@ static json render_message_to_json_inkling(
                     std::string nonce = prefix + std::to_string(media_nonces.size()) + "__";
                     media_nonces.emplace_back(nonce, part.text);
                     parts.push_back({
-                        {"type", "text"},
+                        {"type", supports_typed_content ? "text" : "media_marker"},
                         {"text", nonce},
                     });
                 } else {
@@ -1396,7 +1397,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     params.messages              = src.find("｜DSML｜ calls>") != std::string::npos ?
                                        render_message_to_json_deepseek_v4_1(*messages_to_render, tmpl.original_caps()) :
                                    is_inkling_template(src) ?
-                                       render_message_to_json_inkling(*messages_to_render, params.media_nonces, params.has_typed_content) :
+                                       render_message_to_json_inkling(*messages_to_render, tmpl.original_caps().supports_typed_content, params.media_nonces, params.has_typed_content) :
                                        render_message_to_json(*messages_to_render, tmpl.original_caps());
     params.tool_choice           = inputs.tool_choice;
     params.reasoning_format      = inputs.reasoning_format;

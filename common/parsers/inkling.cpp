@@ -7,12 +7,34 @@ bool is_inkling_template(const std::string & src) {
 
 // the template makes one message block per content part, but a media marker comes inside the text of a message
 // <header><|content_text|>{media}text<|end_message|> --> <header>{media}<|end_message|><header><|content_text|>text<|end_message|>
-static void inkling_split_media(std::string & prompt) {
-    const std::string TEXT   = "<|content_text|>";
-    const std::string END    = "<|end_message|>";
-    const std::string MARKER = "<__media__>";
+static void inkling_split_media(
+        std::string & prompt,
+        const std::vector<std::pair<std::string, std::string>> & replacements) {
+    const std::string TEXT = "<|content_text|>";
+    const std::string END  = "<|end_message|>";
 
-    if (prompt.find(MARKER) == std::string::npos) {
+    if (replacements.empty()) {
+        return;
+    }
+
+    auto find_next = [&](const std::string & s, size_t start, size_t limit, size_t & match_idx) -> size_t {
+        size_t best = std::string::npos;
+        for (size_t i = 0; i < replacements.size(); ++i) {
+            const auto & needle = replacements[i].first;
+            if (needle.empty()) {
+                continue;
+            }
+            const size_t p = s.find(needle, start);
+            if (p != std::string::npos && p + needle.size() <= limit && p < best) {
+                best      = p;
+                match_idx = i;
+            }
+        }
+        return best;
+    };
+
+    size_t dummy = 0;
+    if (find_next(prompt, 0, prompt.size(), dummy) == std::string::npos) {
         return;
     }
 
@@ -31,8 +53,9 @@ static void inkling_split_media(std::string & prompt) {
             break;
         }
 
-        const size_t media_beg = prompt.find(MARKER, body_pos);
-        const bool   has_media = media_beg != std::string::npos && media_beg + MARKER.size() <= end_pos;
+        size_t first_idx = 0;
+        const size_t media_beg = find_next(prompt, body_pos, end_pos, first_idx);
+        const bool   has_media = media_beg != std::string::npos;
 
         const size_t header_pos = has_media ? prompt.rfind("<|message_", text_pos) : std::string::npos;
         if (!has_media || header_pos == std::string::npos || header_pos < pos) {
@@ -47,15 +70,18 @@ static void inkling_split_media(std::string & prompt) {
 
         size_t cur = 0;
         while (cur < body.size()) {
-            const size_t beg      = body.find(MARKER, cur);
+            size_t idx = 0;
+            const size_t beg      = find_next(body, cur, body.size(), idx);
             const bool   is_media = beg == cur;
-            const size_t len      = is_media ? MARKER.size()
+            const size_t len      = is_media ? replacements[idx].first.size()
                                              : (beg == std::string::npos ? body.size() - cur : beg - cur);
             out += header;
-            if (!is_media) {
+            if (is_media) {
+                out += replacements[idx].second;
+            } else {
                 out += TEXT;
+                out.append(body, cur, len);
             }
-            out.append(body, cur, len);
             out += END;
             cur += len;
         }
@@ -81,18 +107,9 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
     data.supports_thinking = true;
 
     if (!inputs.media_nonces.empty()) {
-        // Typed media parts were rendered as `<|content_text|><nonce><|end_message|>`;
-        // strip `<|content_text|>` and restore the exact caller media marker for each nonce.
-        const std::string TEXT_TAG = "<|content_text|>";
-        for (const auto & kv : inputs.media_nonces) {
-            const std::string needle = TEXT_TAG + kv.first;
-            const size_t pos = data.prompt.find(needle);
-            if (pos != std::string::npos) {
-                data.prompt.replace(pos, needle.size(), kv.second);
-            }
-        }
+        inkling_split_media(data.prompt, inputs.media_nonces);
     } else if (!inputs.has_typed_content) {
-        inkling_split_media(data.prompt);
+        inkling_split_media(data.prompt, { { "<__media__>", "<__media__>" } });
     }
 
     const std::string HEADER    = "<|message_model|>";
