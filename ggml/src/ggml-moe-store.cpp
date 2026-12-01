@@ -12,7 +12,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <queue>
 #include <string>
 #include <thread>
 #include <vector>
@@ -60,7 +59,7 @@ struct store_piece {
     store_request * request = nullptr;
 
     bool operator<(const store_piece & other) const {
-        // std::priority_queue pops the largest element first.
+        // the heap's front is its largest element
         return priority != other.priority ? priority > other.priority : seq > other.seq;
     }
 };
@@ -73,7 +72,7 @@ struct ggml_moe_store {
     std::vector<std::thread> threads;
     std::mutex mu;
     std::condition_variable cv;
-    std::priority_queue<store_piece> queue;
+    std::vector<store_piece> queue; // a heap: front() is served next
     uint64_t next_seq = 0;
     bool stopping = false;
 };
@@ -174,8 +173,9 @@ static void moe_store_worker(ggml_moe_store * store) {
             if (store->stopping) {
                 break;
             }
-            piece = store->queue.top();
-            store->queue.pop();
+            std::pop_heap(store->queue.begin(), store->queue.end());
+            piece = store->queue.back();
+            store->queue.pop_back();
         }
 #if defined(_WIN32)
         const bool ok = event && moe_store_read_piece(*piece.file, piece, event);
@@ -220,10 +220,10 @@ void ggml_moe_store_free(struct ggml_moe_store * store) {
     for (std::thread & thread : store->threads) {
         thread.join();
     }
-    while (!store->queue.empty()) {
-        moe_store_finish(store->queue.top().request, false);
-        store->queue.pop();
+    for (const store_piece & piece : store->queue) {
+        moe_store_finish(piece.request, false);
     }
+    store->queue.clear();
     for (auto & file : store->files) {
 #if defined(_WIN32)
         if (file->handle != INVALID_HANDLE_VALUE) CloseHandle(file->handle);
@@ -297,8 +297,9 @@ void * ggml_moe_store_read(
             request->pieces_left.store(n_pieces);
             for (size_t i = 0; i < n_pieces; i++) {
                 const size_t begin = i * store->piece_bytes;
-                store->queue.push({priority, store->next_seq++, store->files[file].get(), start + begin,
+                store->queue.push_back({priority, store->next_seq++, store->files[file].get(), start + begin,
                         std::min(store->piece_bytes, span - begin), (char *)dst + begin, request});
+                std::push_heap(store->queue.begin(), store->queue.end());
             }
         }
     }
@@ -312,6 +313,20 @@ void * ggml_moe_store_read(
         store->cv.notify_one();
     }
     return (char *)dst + (offset - start);
+}
+
+void ggml_moe_store_promote(struct ggml_moe_store * store, void * user, int priority) {
+    std::lock_guard<std::mutex> lock(store->mu);
+    bool changed = false;
+    for (store_piece & piece : store->queue) {
+        if (piece.request->user == user && piece.priority > priority) {
+            piece.priority = priority;
+            changed = true;
+        }
+    }
+    if (changed) {
+        std::make_heap(store->queue.begin(), store->queue.end());
+    }
 }
 
 namespace {

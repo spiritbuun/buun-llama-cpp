@@ -280,6 +280,7 @@ struct ggml_moe_tier {
     std::atomic<long long> load_bytes{0};
     std::atomic<long long> hint_loads{0};
     std::atomic<long long> hint_used{0}; // hinted slots a demand then found
+    std::atomic<long long> promoted{0}; // speculative reads a demand found still loading
     std::atomic<long long> prefill_ram{0};   // prefill experts copied from the arena
     std::atomic<long long> prefill_admits{0}; // prefill reads into free arena slots
     std::atomic<long long> prefill_reads{0}; // prefill experts read into the ring
@@ -415,6 +416,13 @@ static bool moe_tier_prefill_enabled() {
 
 static bool moe_tier_hint_enabled() {
     static const bool enabled = moe_tier_env_on("GGML_CUDA_MOE_TIER_HINT");
+    return enabled;
+}
+
+// A hint, prefill or backfill read that a set demands while it is still queued moves up to demand
+// priority; else it waits behind every demand read queued after it.
+static bool moe_tier_promote_enabled() {
+    static const bool enabled = moe_tier_env_on("GGML_CUDA_MOE_TIER_PROMOTE");
     return enabled;
 }
 
@@ -1582,6 +1590,7 @@ static void moe_tier_serve(ggml_moe_tier * tier, uint32_t seq, std::vector<uint3
     std::vector<std::pair<int, bool>> loading; // slot, hinted
     std::vector<moe_tier_victim> victims;
     std::vector<moe_tier_read> reads;
+    std::vector<int> promote; // speculative reads in flight that the set demands
     long long hint_reads = 0;
     {
         std::lock_guard<std::mutex> lock(tier->mu);
@@ -1598,6 +1607,9 @@ static void moe_tier_serve(ggml_moe_tier * tier, uint32_t seq, std::vector<uint3
             if (route.slot[expert] >= 0) {
                 moe_tier_slot & slot = moe_tier_slot_at(tier, route.slot[expert]);
                 if (!hint) {
+                    if (slot.loading && !slot.ref) {
+                        promote.push_back(route.slot[expert]);
+                    }
                     slot.ref = true;
                     tier->hint_used += slot.hinted ? 1 : 0;
                     slot.hinted = false;
@@ -1673,6 +1685,12 @@ static void moe_tier_serve(ggml_moe_tier * tier, uint32_t seq, std::vector<uint3
     tier->sets++;
     tier->miss_sets += (long long) reads.size() > hint_reads;
     tier->hint_loads += hint_reads;
+    tier->promoted += (long long) promote.size();
+    if (moe_tier_promote_enabled()) {
+        for (const int index : promote) {
+            ggml_moe_store_promote(tier->store, &moe_tier_slot_at(tier, index), GGML_MOE_STORE_DEMAND);
+        }
+    }
     moe_tier_issue(tier, reads);
 }
 
@@ -2120,9 +2138,9 @@ void ggml_moe_tier_log_stats(const ggml_moe_tier * tier, int device) {
     }
     const long long loads = tier->loads.load();
     GGML_LOG_INFO("moe tier: device %d: %d slots pinned (target %lld of %zu experts, %zu in VRAM), %lld sets (%lld missed), "
-            "%lld loads (%lld hinted, %lld used, %.1f GiB, %.2f ms avg), %lld evictions, %lld failed\n",
+            "%lld loads (%lld hinted, %lld used, %lld promoted, %.1f GiB, %.2f ms avg), %lld evictions, %lld failed\n",
             device, n_ready, target, tier->n_expert, vram,
-            tier->sets.load(), tier->miss_sets.load(), loads, tier->hint_loads.load(), tier->hint_used.load(),
+            tier->sets.load(), tier->miss_sets.load(), loads, tier->hint_loads.load(), tier->hint_used.load(), tier->promoted.load(),
             (double) tier->load_bytes.load() / (1ull << 30), loads ? tier->load_us.load() / 1000.0 / loads : 0.0,
             tier->evictions.load(), tier->load_failures.load());
     // EXP: how many experts the cache marks VRAM-resident, and how many of those still hold a RAM slot
