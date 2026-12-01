@@ -1915,13 +1915,16 @@ mtmd_image_preproc_out mtmd_image_preprocessor_inkling2v::preprocess(const clip_
     auto size = input.get_size();
     clip_image_u8 resized;
     const bool too_large = hparams.image_max_pixels > 0 &&
-        int64_t(CLIP_ALIGN(size.width, align)) * CLIP_ALIGN(size.height, align) > hparams.image_max_pixels;
+        int64_t(CLIP_ALIGN(size.width, align)) * int64_t(CLIP_ALIGN(size.height, align)) > hparams.image_max_pixels;
     if (too_large) {
         // the reference does not resize; this only bounds the number of image tokens
-        img_tool::calc_size_opt opts;
-        opts.align_size = align;
-        opts.max_pixels = hparams.image_max_pixels;
-        size = img_tool::calc_size_preserved_ratio(size, opts);
+        // enforce the cap in aligned grid cells so wide/tall strips never exceed the token budget
+        const int64_t cell_area = int64_t(align) * int64_t(align);
+        const int64_t max_cells = std::max<int64_t>(1, int64_t(hparams.image_max_pixels) / cell_area);
+        const double  aspect    = size.height > 0 ? double(size.width) / double(size.height) : 1.0;
+        const int64_t cells_h   = std::clamp<int64_t>((int64_t) std::floor(std::sqrt(double(max_cells) / aspect)), 1, max_cells);
+        const int64_t cells_w   = std::max<int64_t>(1, max_cells / cells_h);
+        size = clip_image_size{ int(cells_w * align), int(cells_h * align) };
         img_tool::resize(input, resized, size, hparams.image_resize_algo, PAD_NONE);
     }
     const clip_image_u8 & img = too_large ? resized : input;

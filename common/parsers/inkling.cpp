@@ -8,12 +8,11 @@ bool is_inkling_template(const std::string & src) {
 // the template makes one message block per content part, but a media marker comes inside the text of a message
 // <header><|content_text|>{media}text<|end_message|> --> <header>{media}<|end_message|><header><|content_text|>text<|end_message|>
 static void inkling_split_media(std::string & prompt) {
-    const std::string TEXT      = "<|content_text|>";
-    const std::string END       = "<|end_message|>";
-    const std::string MEDIA_BEG = "<__media";
-    const std::string MEDIA_END = "__>";
+    const std::string TEXT   = "<|content_text|>";
+    const std::string END    = "<|end_message|>";
+    const std::string MARKER = "<__media__>";
 
-    if (prompt.find(MEDIA_BEG) == std::string::npos) {
+    if (prompt.find(MARKER) == std::string::npos) {
         return;
     }
 
@@ -32,11 +31,8 @@ static void inkling_split_media(std::string & prompt) {
             break;
         }
 
-        const size_t media_beg = prompt.find(MEDIA_BEG, body_pos);
-        const size_t media_end = (media_beg != std::string::npos && media_beg < end_pos)
-            ? prompt.find(MEDIA_END, media_beg + MEDIA_BEG.size())
-            : std::string::npos;
-        const bool has_media = media_end != std::string::npos && media_end < end_pos;
+        const size_t media_beg = prompt.find(MARKER, body_pos);
+        const bool   has_media = media_beg != std::string::npos && media_beg + MARKER.size() <= end_pos;
 
         const size_t header_pos = has_media ? prompt.rfind("<|message_", text_pos) : std::string::npos;
         if (!has_media || header_pos == std::string::npos || header_pos < pos) {
@@ -51,11 +47,10 @@ static void inkling_split_media(std::string & prompt) {
 
         size_t cur = 0;
         while (cur < body.size()) {
-            const size_t beg      = body.find(MEDIA_BEG, cur);
-            const size_t end      = beg == std::string::npos ? std::string::npos : body.find(MEDIA_END, beg + MEDIA_BEG.size());
-            const bool   is_media = beg == cur && end != std::string::npos;
-            const size_t len      = is_media ? (end + MEDIA_END.size() - cur)
-                                             : (end == std::string::npos ? body.size() - cur : beg - cur);
+            const size_t beg      = body.find(MARKER, cur);
+            const bool   is_media = beg == cur;
+            const size_t len      = is_media ? MARKER.size()
+                                             : (beg == std::string::npos ? body.size() - cur : beg - cur);
             out += header;
             if (!is_media) {
                 out += TEXT;
@@ -151,7 +146,7 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
         auto tool_json = p.literal(TOOL_JSON);
         auto tool_body = [&](const common_peg_parser & json_name) {
             return p.tool_open(p.literal("{")) << p.json_member("name", p.literal("\"") + p.tool_name(json_name) + p.literal("\"")) << p.literal(",")
-                                               << p.json_member("args", p.tool_args(p.json())) << p.tool_close(p.literal("}")) + end;
+                                               << p.json_member("args", p.tool_args(p.json_object())) << p.tool_close(p.literal("}")) + end;
         };
 
         if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {

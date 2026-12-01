@@ -157,7 +157,7 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(params);
+    return std::make_unique<graph>(*this, params);
 }
 
 // scale each row down to an L2 norm of at most threshold, after the optional per-channel scale
@@ -348,10 +348,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // self-attention
     {
-        ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0], layer.wq_s);
-        ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1], layer.wk_s), layer.attn_k_conv,
+        ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0], layer.wq_s, layer.wq_in_s);
+        ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1], layer.wk_s, layer.wk_in_s), layer.attn_k_conv,
                 is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
-        ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2], layer.wv_s), layer.attn_v_conv,
+        ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2], layer.wv_s, layer.wv_in_s), layer.attn_v_conv,
                 is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
         ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
 
@@ -388,8 +388,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 nullptr, nullptr,
                 Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
 
-        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0], layer.wqkv_gate_s)));
-        cur = convolve(build_lora_mm(layer.wo, cur, layer.wo_s), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
+        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0], layer.wqkv_gate_s, layer.wqkv_gate_in_s)));
+        cur = convolve(build_lora_mm(layer.wo, cur, layer.wo_s, layer.wo_in_s), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
         cb(cur, "attn_out", il);
     }
 
@@ -453,8 +453,7 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
     res->t_embd = cur;
 
     // lm_head
-    cur = build_lora_mm(model.output, cur, model.output_s);
-    ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
+    cur = build_lora_mm(model.output, cur, model.output_s, model.output_in_s, GGML_PREC_F32);
 
     if (hparams.f_final_logit_softcapping != 0.0f) {
         const float cap = hparams.f_final_logit_softcapping;
@@ -467,9 +466,11 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
+
+    ggml_build_forward_expand(gf, cur);
 }
 
-llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+llama_model_inkling2::graph::graph(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params), model(model) {
     ggml_tensor * cur = build_inputs();
 
     std::vector<ggml_tensor *> blocks;

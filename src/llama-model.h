@@ -950,6 +950,10 @@ struct llama_model {
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 
+    // number of distinct physical weight layers and mapping from logical cache slot to physical weight layer
+    virtual int n_layer_weight() const { return hparams.n_layer_all; }
+    virtual int layer_weight_idx(int il) const { return il; }
+
 protected:
     llama_model_params params;
 

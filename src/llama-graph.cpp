@@ -2091,10 +2091,15 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
           ggml_tensor * w_s,
-          ggml_tensor * in_s) const {
+          ggml_tensor * in_s,
+          ggml_prec     prec) const {
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
 
     ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
+
+    if (prec != GGML_PREC_DEFAULT) {
+        ggml_prec_set_acc(res, prec);
+    }
 
     if (in_s) {
         const bool fp8_scale = w->type == GGML_TYPE_F8_E4M3 &&
@@ -2783,10 +2788,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * logits = nullptr;
 
     if (probs_in == nullptr) {
-        logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
-        if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS || hparams.expert_router_f32) {
-            ggml_mul_mat_set_prec(logits, GGML_PREC_F32);
-        }
+        const ggml_prec router_prec =
+            (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS || hparams.expert_router_f32)
+                ? GGML_PREC_F32 : GGML_PREC_DEFAULT;
+        logits = build_lora_mm(gate_inp, cur, nullptr, nullptr, router_prec); // [n_expert, n_tokens]
         cb(logits, "ffn_moe_logits", il);
     } else {
         logits = probs_in;
@@ -4858,10 +4863,30 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
+    // Pad Q to match K's padded head_dim (turbo FWHT requires 128-aligned heads)
+    const int64_t orig_head_v = hparams.n_embd_head_v(il);
+    const int64_t n_head_q    = q->ne[1];
+    if (q->ne[0] < k->ne[0]) {
+        q = ggml_pad(ctx0, q, k->ne[0] - q->ne[0], 0, 0, 0);
+    }
+
     ggml_tensor * cur = build_attn_mha(q, k, v, bias, kq_mask, sinks, nullptr, 0, kq_scale, il, false, bias_idxs);
     cb(cur, "kqv_out", il);
 
-    cur = build_attn_v_unrotate(cur, v, v_rot, use_kv_cur ? nullptr : attn->self_vmean, il);
+    // V-mean tap assumes attention weights over real V rows sum to 1 (invalid when sinks take probability mass).
+    cur = build_attn_v_unrotate(cur, v, v_rot, (use_kv_cur || sinks != nullptr) ? nullptr : attn->self_vmean, il);
+
+    // Crop V output back to original head_dim_v independently of K padding / V layout.
+    const int64_t actual_head_v = n_head_q > 0 ? cur->ne[0] / n_head_q : orig_head_v;
+    if (actual_head_v > orig_head_v) {
+        const int64_t n_tok = cur->ne[1];
+        cur = ggml_reshape_3d(ctx0, cur, actual_head_v, n_head_q, n_tok);
+        cur = ggml_view_3d(ctx0, cur,
+            orig_head_v, n_head_q, n_tok,
+            cur->nb[1], cur->nb[2], 0);
+        cur = ggml_cont(ctx0, cur);
+        cur = ggml_reshape_2d(ctx0, cur, orig_head_v * n_head_q, n_tok);
+    }
 
     if (wo) {
         cur = build_lora_mm(wo, cur);

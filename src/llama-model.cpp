@@ -2137,8 +2137,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         splits[i] /= split_sum;
     }
 
-    const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
-    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
+    const int n_layer_w = n_layer_weight();
+    const int i_gpu_start = std::max(n_layer_w + 1 - n_gpu_layers, 0);
+    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_w + 1);
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
         const bool is_swa = il < n_layer_all && hparams.is_swa(il);
         if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
@@ -2156,13 +2157,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
 
     // assign the repeating layers to the devices according to the splits
+    // looped architectures share physical weights across later virtual visit slots
     pimpl->dev_layer.resize(n_layer_all);
-    for (int il = 0; il < n_layer_all; ++il) {
+    for (int il = 0; il < n_layer_w; ++il) {
         pimpl->dev_layer[il] = get_layer_buft_list(il);
+    }
+    for (int il = n_layer_w; il < n_layer_all; ++il) {
+        pimpl->dev_layer[il] = pimpl->dev_layer[layer_weight_idx(il)];
     }
 
     // assign the output layer
-    pimpl->dev_output = get_layer_buft_list(n_layer_all);
+    pimpl->dev_output = get_layer_buft_list(n_layer_w);
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 
@@ -3419,8 +3424,15 @@ bool llama_model::supports_turbo_vbr() const {
         const uint32_t head_v = hparams.n_embd_head_v(il);
         const uint32_t padded_k = ((head_k + 127u) / 128u) * 128u;
         const uint32_t padded_v = ((head_v + 127u) / 128u) * 128u;
-        if (padded_k != padded_v ||
-                (padded_k != 128u && padded_k != 256u && padded_k != 512u)) {
+        if (padded_k != padded_v) {
+            return false;
+        }
+        if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+            // Indexed FA on CUDA currently supports head width 128 only under Turbo padding.
+            if (padded_k != 128u) {
+                return false;
+            }
+        } else if (padded_k != 128u && padded_k != 256u && padded_k != 512u) {
             return false;
         }
     }

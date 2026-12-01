@@ -2515,8 +2515,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     // fork: rocWMMA FA kept after upstream #26046 removed it (RDNA4 f16 prefill widening rides it).
-    // Use the WMMA kernel if possible:
-    if (ggml_cuda_should_use_wmma_fattn(cc) && K->ne[1] % FATTN_KQ_STRIDE == 0 && Q->ne[0] != 40 && Q->ne[0] != 72 && Q->ne[0] != 192 && Q->ne[0] != 512 && Q->ne[0] != 576) {
+    // Use the WMMA kernel if possible (per-head masks require TILE/MMA/VEC):
+    if ((!mask || mask->ne[2] == 1) && ggml_cuda_should_use_wmma_fattn(cc) && K->ne[1] % FATTN_KQ_STRIDE == 0 && Q->ne[0] != 40 && Q->ne[0] != 72 && Q->ne[0] != 192 && Q->ne[0] != 512 && Q->ne[0] != 576) {
         // (master's can_use_vector_kernel predicate, inlined — upstream's refactor
         //  dissolved the named flag; the stride term lives in the outer condition)
         if (Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[1] <= 2) {
@@ -2990,11 +2990,16 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
         case BEST_FATTN_KERNEL_VEC: {
             // Turbo scratch remains separately boundary-reserved. Standard omitted pairs
             // use launch_fattn's graph-backed conversion, which must be sized here too.
+            // Mixed standard+Turbo indexed bias prefill materializes the Turbo side to F16
+            // on scratch and re-dispatches to TILE, which converts the standard side in-graph.
             const bool standard = !ggml_is_turbo_kv_type(K->type) && !ggml_is_turbo_kv_type(V->type);
             const bool fallback = standard &&
                 !ggml_cuda_get_fattn_vec_case(dst->src[0]->ne[0], K->type, V->type);
-            need_f16_K = K->type == GGML_TYPE_F32 || fallback;
-            need_f16_V = V->type == GGML_TYPE_F32 || fallback;
+            const bool turbo_mixed_bias = ggml_flash_attn_ext_has_bias(dst) && !standard;
+            need_f16_K = K->type == GGML_TYPE_F32 || fallback ||
+                (turbo_mixed_bias && !ggml_is_turbo_kv_type(K->type) && K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_BF16);
+            need_f16_V = V->type == GGML_TYPE_F32 || fallback ||
+                (turbo_mixed_bias && !ggml_is_turbo_kv_type(V->type) && V->type != GGML_TYPE_F16 && V->type != GGML_TYPE_BF16);
         } break;
         case BEST_FATTN_KERNEL_NONE:
             break;

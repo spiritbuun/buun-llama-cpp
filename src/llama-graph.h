@@ -1287,7 +1287,8 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur,
               ggml_tensor * w_s = nullptr,
-              ggml_tensor * in_s = nullptr) const;
+              ggml_tensor * in_s = nullptr,
+              ggml_prec     prec = GGML_PREC_DEFAULT) const;
 
     // FR-Spec draft-vocab head: map logits over d2t's draft rows back to the target vocab
     ggml_tensor * build_d2t_logits(
