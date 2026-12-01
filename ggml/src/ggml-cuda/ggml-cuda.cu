@@ -3138,6 +3138,13 @@ static bool ggml_cuda_should_fuse_mmvq_post_silu(const ggml_tensor * mm) {
         ggml_cuda_q8_0_mmv_post_silu_supported(cc, mm->src[0]->ne[0]);
 }
 
+// Host experts the moe cache routes are only readable through its table, which MMVQ reads at any batch.
+static bool ggml_cuda_mmid_host_routed(const ggml_tensor * src0) {
+    ggml_moe_cache_route_table route;
+    return ggml_is_quantized(src0->type) && src0->buffer && ggml_backend_buffer_is_host(src0->buffer) &&
+        ggml_moe_cache_route_find(src0->data, route);
+}
+
 static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
@@ -3174,7 +3181,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
         return false;
     }
 
-    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc)) {
+    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc) &&
+            !ggml_cuda_mmid_host_routed(src0)) {
         return false;
     }
 
@@ -3668,6 +3676,9 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return true;
     }
+    if (ggml_cuda_mmid_host_routed(src0)) {
+        return false;
+    }
 
     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
         if (ggml_is_quantized(src0->type)) {
@@ -3710,9 +3721,12 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && !ggml_cuda_is_exl3(src0->type)) {
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
+        if (ggml_cuda_mmid_host_routed(src0)) {
+            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
+            return;
+        }
         if (ne2 <= MMVQ_MAX_BATCH_SIZE) {
-            // experts in host memory (pinned, or tiered from a file mapping) are read by MMVQ
-            // (through the moe-cache table when routed) at any batch it takes: MMQ's crossover
+            // unrouted pinned host experts are read by MMVQ at any batch it takes: MMQ's crossover
             // is tuned for VRAM-resident weights
             const bool host_experts = ggml_is_quantized(src0->type) && src0->buffer &&
                 ggml_backend_buffer_is_host(src0->buffer);

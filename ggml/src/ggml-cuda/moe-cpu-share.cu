@@ -74,7 +74,7 @@ static int64_t share_thread_cpu_ns() {
 }
 
 static constexpr int share_max_entries = 64;   // routed (token, expert) pairs per layer
-static constexpr int share_max_tokens  = 8;
+static constexpr int share_max_tokens  = 16;   // routed batches pass the mmid cap (drafter blocks)
 static constexpr int share_max_experts = 16;   // host experts per layer
 static constexpr int share_max_routes  = 8192; // ids index space: row stride * tokens
 static constexpr int share_max_layers  = 512;

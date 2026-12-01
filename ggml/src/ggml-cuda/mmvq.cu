@@ -2135,7 +2135,7 @@ static __global__ void mul_mat_vec_q_moe(
             return;
         }
     } else {
-        token_idx = threadIdx.y;
+        token_idx = blockIdx.z*blockDim.y + threadIdx.y;
         channel_dst = shared_expert ? 0 : blockIdx.y;
         route_idx = channel_dst + token_idx*ids_stride;
         if (token_idx >= ncols_dst) {
@@ -2415,8 +2415,10 @@ static void mul_mat_vec_q_moe_launch(
         return;
     }
 
-    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
-    const dim3 block_dims(warp_size, ncols_dst);
+    // routed host experts take batches past the mmid cap: z walks the tokens in chunks of the cap
+    const int cols_per_block = std::min<int>(ncols_dst, get_mmvq_mmid_max_batch(type, ggml_cuda_info().devices[ggml_cuda_get_device()].cc));
+    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr), (ncols_dst + cols_per_block - 1) / cols_per_block);
+    const dim3 block_dims(warp_size, cols_per_block);
     if (use_fusion) {
         launch(mul_mat_vec_q_moe<type, rows_per_block, true, has_clamp>, block_nums, block_dims, ncols_dst);
     } else {
@@ -2487,7 +2489,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const int ids_stride, cudaStream_t stream, bool allow_small_k) {
 
     GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
-    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
+    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE || (ids && fusion.x_table));
 
     const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
     const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
@@ -3019,7 +3021,9 @@ static void ggml_cuda_mul_mat_vec_q_impl(
     GGML_ASSERT(        nb0        == ts_dst);
     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
 
-    GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
+    ggml_moe_cache_route_table x_route, gate_route, down_route;
+    const bool x_routed = ids && ggml_moe_cache_route_find(src0->data, x_route);
+    GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE || x_routed);
 
 #if !defined(GGML_USE_HIP)
     if (!fp8_marker && ggml_cuda_mul_mat_humming_fp8(ctx, src0, src1, ids, dst, fusion)) {
@@ -3043,7 +3047,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
 
     if (fusion) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
+        GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc) || x_routed);
         GGML_ASSERT(  ids || dst->ne[1] == 1);
         // Restrict scale fusion to NVFP4/FP8: checking this at run-time in the prologue is
         // non-negligible for some models such as gpt-oss-20b
@@ -3128,9 +3132,8 @@ static void ggml_cuda_mul_mat_vec_q_impl(
         (src0->type == GGML_TYPE_NVFP4 && fusion && fusion->residual &&
             ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_BLACKWELL);
 
-    ggml_moe_cache_route_table x_route, gate_route, down_route;
     ggml_moe_stage_bufs stage(ctx.pool());
-    if (ids && ggml_moe_cache_route_find(src0->data, x_route)) {
+    if (x_routed) {
         fusion_local.x_route_log = x_route.log;
         const bool gate_routed = fusion && fusion->gate && ggml_moe_cache_route_find(fusion->gate->data, gate_route);
         ggml_moe_tier_resolve(x_route, gate_routed ? &gate_route : nullptr, ids, src1, stream);
