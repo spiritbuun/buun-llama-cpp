@@ -1439,6 +1439,7 @@ static server_shared_draft_device_config server_prepare_shared_draft_devices(con
 struct server_draft_bytes {
     size_t device  = 0; // tensors whose first matching override (the loader's rule) is not the CPU buffer type
     size_t experts = 0; // routed expert tensors
+    size_t host_experts = 0; // routed expert tensors on the CPU buffer type
 };
 
 // A GGUF drafter's bytes by placement; false when its tensor table cannot be read.
@@ -1467,6 +1468,7 @@ static bool server_draft_tensor_bytes(const common_params_speculative_draft & dr
         }
         if (std::regex_search(name, experts)) {
             bytes.experts += size;
+            bytes.host_experts += match != overrides.end() && match->second ? size : 0;
         }
     }
     return true;
@@ -1563,7 +1565,7 @@ static void server_set_host_expert_shares(const common_params & params, const se
         return;
     }
     const float draft_split_sum = std::accumulate(draft.tensor_split.begin(), draft.tensor_split.end(), 0.0f);
-    std::vector<float> shares;
+    std::vector<double> rooms;
     for (ggml_backend_dev_t device : devices) {
         size_t free = 0;
         size_t total = 0;
@@ -1574,6 +1576,20 @@ static void server_set_host_expert_shares(const common_params & params, const se
                 room -= (double) draft_bytes * draft.tensor_split[i] / draft_split_sum;
             }
         }
+        rooms.push_back(room);
+    }
+    // EXP: a drafter expert cache capped by LLAMA_DRAFT_MOE_CACHE_MIB claims one device after these ranges are set,
+    // the one with the most free memory (the cache's max_devices rule), so its cap comes out of that device's room
+    const char * cap_env = getenv("LLAMA_DRAFT_MOE_CACHE_MIB");
+    const long cap_mib = cap_env ? atol(cap_env) : 0;
+    if (cap_mib > 0 && bytes.host_experts > 0 && params.moe_cache.mode != COMMON_MOE_CACHE_MODE_OFF) {
+        auto most = std::max_element(rooms.begin(), rooms.end());
+        *most -= (double) std::min(((size_t) cap_mib) << 20, bytes.host_experts);
+        SRV_INF("[spec] drafter expert cache cap taken from %s's host expert range\n",
+                ggml_backend_dev_name(devices[most - rooms.begin()]));
+    }
+    std::vector<float> shares;
+    for (double room : rooms) {
         shares.push_back(room > 0.0 ? (float) (room / (1024.0 * 1024.0)) : 0.0f);
     }
     ggml_backend_meta_set_host_expert_shares(shares.data(), shares.size());
