@@ -3262,6 +3262,8 @@ static void * moe_cache_session_create(
 
         std::unordered_set<int> seen_devices;
         const ggml_cuda_device_info & info = ggml_cuda_info();
+        const ggml_backend_dev_t preferred = supplied_config ? supplied_config->preferred_device : nullptr;
+        int preferred_logical = -1;
         const auto add_backend = [&](ggml_backend_t backend) {
             if (!backend || !ggml_backend_is_cuda(backend)) {
                 return;
@@ -3289,6 +3291,9 @@ static void * moe_cache_session_create(
             session->devices.emplace_back(new moe_cache_device(logical, physical));
             session->devices.back()->automatic_reserve_bytes =
                 moe_cache_recommended_reserve_bytes(info.devices[logical].total_vram);
+            if (preferred && ggml_backend_get_device(backend) == preferred) {
+                preferred_logical = logical;
+            }
         };
         for (int index = 0; index < n_backends; index++) {
             ggml_backend_t backend = (ggml_backend_t)backends[index];
@@ -3302,8 +3307,8 @@ static void * moe_cache_session_create(
             }
         }
         if ((int) session->devices.size() > session->config.max_devices) {
-            // Keep the devices with the most free memory beyond their reserve, in
-            // scheduler order; one that cannot report its free memory sorts last.
+            // Keep the preferred device, then those with the most free memory beyond their
+            // reserve, in scheduler order; one that cannot report its free memory sorts last.
             std::vector<size_t> free_memory(session->devices.size(), 0);
             std::vector<int> order(session->devices.size());
             for (size_t index = 0; index < order.size(); ++index) {
@@ -3316,6 +3321,9 @@ static void * moe_cache_session_create(
                 if (moe_cache_free_memory(device, &free_bytes) &&
                     free_bytes > reserve_bytes) {
                     free_memory[index] = free_bytes - reserve_bytes;
+                }
+                if (device.logical == preferred_logical) {
+                    free_memory[index] = SIZE_MAX;
                 }
                 order[index] = (int) index;
             }

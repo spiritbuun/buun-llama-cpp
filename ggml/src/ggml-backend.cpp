@@ -2841,7 +2841,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
 void ggml_backend_sched_set_moe_cache(
         ggml_backend_sched_t sched, enum ggml_moe_cache_mode mode,
-        size_t budget_mib, int max_devices, int expert_parallel, int cpu_overlap,
+        size_t budget_mib, int max_devices, ggml_backend_dev_t preferred_device, int expert_parallel, int cpu_overlap,
         const char * profile_path) {
     GGML_ASSERT(sched);
     GGML_ASSERT(cpu_overlap >= -2 && cpu_overlap <= 8);
@@ -2870,6 +2870,7 @@ void ggml_backend_sched_set_moe_cache(
     }
     if (cpu_overlap != -2) config.overlap_cpu_rows = cpu_overlap;
     config.max_devices = max_devices;
+    config.preferred_device = preferred_device;
 
     void * cache_backends[GGML_SCHED_MAX_BACKENDS];
     for (int index = 0; index < sched->n_backends; index++) {

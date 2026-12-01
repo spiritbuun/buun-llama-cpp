@@ -1578,15 +1578,15 @@ static void server_set_host_expert_shares(const common_params & params, const se
         }
         rooms.push_back(room);
     }
-    // EXP: a drafter expert cache capped by LLAMA_DRAFT_MOE_CACHE_MIB claims one device after these ranges are set,
-    // the one with the most free memory (the cache's max_devices rule), so its cap comes out of that device's room
+    // EXP: a drafter expert cache capped by LLAMA_DRAFT_MOE_CACHE_MIB claims the device running the drafter's
+    // first layers after these ranges are set, so its cap comes out of that device's room
     const char * cap_env = getenv("LLAMA_DRAFT_MOE_CACHE_MIB");
     const long cap_mib = cap_env ? atol(cap_env) : 0;
-    if (cap_mib > 0 && bytes.host_experts > 0 && params.moe_cache.mode != COMMON_MOE_CACHE_MODE_OFF) {
-        auto most = std::max_element(rooms.begin(), rooms.end());
-        *most -= (double) std::min(((size_t) cap_mib) << 20, bytes.host_experts);
-        SRV_INF("[spec] drafter expert cache cap taken from %s's host expert range\n",
-                ggml_backend_dev_name(devices[most - rooms.begin()]));
+    const auto cap_device = std::find(devices.begin(), devices.end(), draft.devices[0]);
+    if (cap_mib > 0 && bytes.host_experts > 0 && params.moe_cache.mode != COMMON_MOE_CACHE_MODE_OFF &&
+            cap_device != devices.end()) {
+        rooms[cap_device - devices.begin()] -= (double) std::min(((size_t) cap_mib) << 20, bytes.host_experts);
+        SRV_INF("[spec] drafter expert cache cap taken from %s's host expert range\n", ggml_backend_dev_name(*cap_device));
     }
     std::vector<float> shares;
     for (double room : rooms) {

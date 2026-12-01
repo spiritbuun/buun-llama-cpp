@@ -59,6 +59,9 @@ struct ggml_moe_cache_config {
     // 0 selects the provider policy; otherwise the session keeps at most this many
     // devices, preferring those with the most free memory.
     int32_t max_devices;
+    // with max_devices, kept ahead of the others: the device that runs the context's expert layers,
+    // the only one the scheduler asks to route them
+    ggml_backend_dev_t preferred_device;
     // 1 when the device route also serves file-mapped experts (the RAM tier is on).
     int32_t route_mapped;
     const char * profile_path;
@@ -240,7 +243,7 @@ GGML_API int  ggml_cpu_budget(void);
 GGML_API void ggml_moe_cache_unregister(const void * owner);
 GGML_API void ggml_backend_sched_set_moe_cache(
         ggml_backend_sched_t sched, enum ggml_moe_cache_mode mode,
-        size_t budget_mib, int max_devices, int expert_parallel, int cpu_overlap,
+        size_t budget_mib, int max_devices, ggml_backend_dev_t preferred_device, int expert_parallel, int cpu_overlap,
         const char * profile_path);
 GGML_API void ggml_backend_sched_set_moe_cache_warmup(ggml_backend_sched_t sched, bool warmup);
 // Resolved provider admission, including no_alloc graph reservation. A session

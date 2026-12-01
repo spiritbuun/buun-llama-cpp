@@ -146,6 +146,19 @@ static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     throw std::runtime_error("Unsupported ctx type");
 }
 
+// The device running a layer (>= min_layer) with routed experts. An expert cache kept on one device must
+// sit there: the scheduler asks only the device running a layer's activations to route its experts.
+static ggml_backend_dev_t llama_moe_layer_device(const llama_model & model, int64_t min_layer) {
+    std::vector<llama_moe_tensor_info> info(llama_model_get_moe_tensor_info(&model, nullptr, 0));
+    llama_model_get_moe_tensor_info(&model, info.data(), info.size());
+    for (const auto & t : info) {
+        if (t.layer >= min_layer && t.layer < (int64_t) model.hparams.n_layer_all) {
+            return model.dev_layer(t.layer);
+        }
+    }
+    return nullptr;
+}
+
 static bool turbo_vbr_layer_schedule_enabled() {
     const char * e = getenv("VBR_LAYER_SCHEDULE");
     return e && e[0];
@@ -253,6 +266,7 @@ llama_context::llama_context(
     cparams.moe_cache_mode          = params.moe_cache_mode;
     cparams.moe_cache_budget_mib    = params.moe_cache_budget_mib;
     cparams.moe_cache_max_devices   = 0;
+    cparams.moe_cache_device        = nullptr;
     cparams.moe_cache_expert_parallel = params.moe_cache_expert_parallel;
     cparams.moe_cache_cpu_overlap = params.moe_cache_cpu_overlap;
     cparams.moe_cache_profile_path = params.moe_cache_profile_path
@@ -300,6 +314,7 @@ llama_context::llama_context(
             cparams.moe_cache_budget_mib = (std::max(nextn_expert_bytes, moe_cache_provider.minimum_slab_bytes) >> 20) +
                 mtp_moe_cache_scratch_mib;
             cparams.moe_cache_max_devices = 1;
+            cparams.moe_cache_device      = llama_moe_layer_device(model, hparams.n_layer());
         }
     }
     // EXP: LLAMA_DRAFT_MOE_CACHE_MIB caps the expert cache of a drafter context (one that names its target
@@ -311,7 +326,9 @@ llama_context::llama_context(
             if (mib > 0) {
                 cparams.moe_cache_budget_mib  = (size_t) mib;
                 cparams.moe_cache_max_devices = 1;
-                LLAMA_LOG_INFO("%s: drafter expert cache capped at %ld MiB (LLAMA_DRAFT_MOE_CACHE_MIB)\n", __func__, mib);
+                cparams.moe_cache_device      = llama_moe_layer_device(model, 0);
+                LLAMA_LOG_INFO("%s: drafter expert cache capped at %ld MiB on %s (LLAMA_DRAFT_MOE_CACHE_MIB)\n", __func__, mib,
+                        cparams.moe_cache_device ? ggml_backend_dev_name(cparams.moe_cache_device) : "the device with the most free memory");
             }
         }
     }
@@ -1302,6 +1319,7 @@ void llama_context::sched_reserve() {
             sched.get(), moe_cache_mode,
             cparams.moe_cache_budget_mib,
             cparams.moe_cache_max_devices,
+            cparams.moe_cache_device,
             moe_cache_expert_parallel,
             cparams.moe_cache_cpu_overlap,
             cparams.moe_cache_profile_path.empty() ? nullptr :
@@ -1375,6 +1393,7 @@ void llama_context::sched_reserve() {
                         sched.get(), moe_cache_mode,
                         cparams.moe_cache_budget_mib,
                         cparams.moe_cache_max_devices,
+                        cparams.moe_cache_device,
                         moe_cache_expert_parallel,
                         cparams.moe_cache_cpu_overlap,
                         cparams.moe_cache_profile_path.empty() ? nullptr :
