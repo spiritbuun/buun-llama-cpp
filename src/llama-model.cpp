@@ -27,6 +27,7 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-moe-store.h"
 
 #include <algorithm>
 #include <cctype>
@@ -2744,6 +2745,36 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
         ml.validate_source_complete();
+
+        // A lookup table gathers a few random rows per token. When it is small, copy it to anonymous memory,
+        // where page-cache reclaim cannot evict it, instead of reading rows back from the file every ubatch.
+        static const bool resident = !getenv("LLAMA_RESIDENT_TABLES") || atoi(getenv("LLAMA_RESIDENT_TABLES")) != 0;
+        const size_t room = ggml_moe_store_host_room();
+        if (resident && !use_mlock && room != SIZE_MAX) {
+            const int64_t t_start = ggml_time_us();
+            size_t total = 0;
+            for (ggml_tensor * t : lookup_tables) {
+                const size_t n = t ? ggml_nbytes(t) : 0;
+                if (!t || !can_prefetch.count(t) || n > room/32 || total + n > room/16) {
+                    continue;
+                }
+                for (size_t idx = 0; idx < ml.mappings.size(); ++idx) {
+                    const auto & m = ml.mappings[idx];
+                    const size_t off = (const char *) t->data - (const char *) m->addr();
+                    if ((const char *) t->data >= (const char *) m->addr() && off + n <= m->size()) {
+                        if (m->make_resident(ml.files[idx].get(), off, off + n)) {
+                            can_prefetch.erase(t);
+                            total += n;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (total > 0) {
+                LLAMA_LOG_INFO("%s: %.2f GiB of lookup tables copied to resident memory in %.2f s\n",
+                        __func__, total / 1073741824.0, (ggml_time_us() - t_start) / 1e6);
+            }
+        }
 
         if (use_mmap_buffer) {
             for (auto & mapping : ml.mappings) {

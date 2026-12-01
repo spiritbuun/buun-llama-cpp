@@ -70,6 +70,9 @@ struct llama_mmap {
     void advise_random(size_t first, size_t last, bool enabled) const;
     // Best-effort: map [first, last) now if it is page-cached, so its first touch does not fault.
     bool populate(size_t first, size_t last) const;
+    // Linux: replace the pages of [first, last) with an anonymous copy read from file, at the same
+    // addresses, so page-cache reclaim cannot evict them; false leaves the mapping as it was.
+    bool make_resident(const struct llama_file * file, size_t first, size_t last);
 
     static const bool SUPPORTED;
 
