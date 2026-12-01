@@ -5146,6 +5146,7 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
     args.delayed_softmax = false;
     args.prob_bias       = false;
     args.norm            = false;
+    args.norm_bias       = false;
 
     const int      n_nodes = cgraph->n_nodes;
     ggml_tensor ** nodes   = cgraph->nodes;
@@ -5257,8 +5258,8 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
     }
 
     if (nodes[node_idx]->op == GGML_OP_RESHAPE) {
-        //check RESHAPE->SUM_ROWS->CLAMP->DIV->RESHAPE
-        static const std::vector<ggml_op> norm_ops = { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP };
+        //check RESHAPE->SUM_ROWS->CLAMP|SCALE->DIV->RESHAPE
+        static const std::vector<ggml_op> norm_ops = { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS };
 
         args.norm = true;
         for (const ggml_op op : norm_ops) {
@@ -5270,7 +5271,18 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
             }
         }
 
-        // DIV <- CLAMP, RESHAPE
+        // the sum is clamped from below, or a SCALE with scale 1 adds a bias (DeepSeek-V4.1, Inkling 2)
+        const ggml_tensor * denom = node_idx < n_nodes ? nodes[node_idx] : nullptr;
+        const bool is_clamp = denom && denom->op == GGML_OP_CLAMP;
+        const bool is_bias  = denom && denom->op == GGML_OP_SCALE && ggml_get_op_params_f32(denom, 0) == 1.0f;
+        if ((!is_clamp && !is_bias) || denom->src[0] != nodes[node_idx - 1]) {
+            args.norm = false;
+            return true;
+        }
+        args.norm_bias = is_bias;
+        node_idx++;
+
+        // DIV <- CLAMP|SCALE, RESHAPE
         if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_DIV || nodes[node_idx]->src[1] != nodes[node_idx - 1] ||
             nodes[node_idx]->src[0] != nodes[node_idx - 3]) {
             args.norm = false;
@@ -5397,7 +5409,7 @@ static int ggml_cuda_try_fuse_topk_moe(ggml_backend_cuda_context & ctx, const gg
 
         if (args.norm) {
             ops.insert(ops.end(),
-                       { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE });
+                       { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, args.norm_bias ? GGML_OP_SCALE : GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE });
             clamp = cgraph->nodes[i + ops.size() - 3];
         }
         if (args.scale) {

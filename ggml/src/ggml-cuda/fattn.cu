@@ -389,7 +389,8 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
 
     // Edge cases like no mask, ALiBi, unpadded K/V, or misaligned addresses for large data transfers
     //     are put into the template specialization without GQA optimizations.
-    bool use_gqa_opt = mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    // a mask with a head dimension is not shared by the Q heads of a K/V head
+    bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -2341,8 +2342,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
     // The effective batch size for the kernel can be increased by gqa_ratio.
-    // The kernel versions without this optimization are also used for ALiBi, if there is no mask, or if the KV cache is not padded,
-    bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask has a head dimension,
+    //     or if the KV cache is not padded,
+    bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
@@ -2410,8 +2412,34 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
+    // the tile and vec kernels implement the indexed bias, the mma kernel does not
+    if (ggml_flash_attn_ext_has_bias(dst)) {
+        if (!ggml_flash_attn_ext_bias_is_indexed(dst)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        float logit_softcap;
+        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+        if (Q->ne[0] != 128 && !(Q->ne[0] == 64 && logit_softcap == 0.0f)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        // Turbo KV materializes to F16 via ctx.fattn_scratch; returning VEC keeps graph alloc size accurate.
+        if (ggml_is_turbo_kv_type(K->type) || ggml_is_turbo_kv_type(V->type)) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
+        if (logit_softcap == 0.0f && Q->ne[1] == 1 && K->ne[1] % FATTN_KQ_STRIDE == 0 &&
+                ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
+        return BEST_FATTN_KERNEL_TILE;
+    }
+
     if (mask && mask->ne[2] != 1) {
-        return BEST_FATTN_KERNEL_NONE;
+        // the logit softcap kernels are compiled for these head sizes only
+        float logit_softcap;
+        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+        if (logit_softcap != 0.0f && Q->ne[0] != 128 && Q->ne[0] != 256) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
     }
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
@@ -2472,7 +2500,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     const int ncols2_max = Q->ne[0] == 320 ? 32 : ((Q->ne[0] == 576 || Q->ne[0] == 192) ? 16 : 8);
     int gqa_ratio_eff = 1;
-    while (max_bias == 0.0f && gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {
+    while (max_bias == 0.0f && (!mask || mask->ne[2] == 1) && gqa_ratio % (2*gqa_ratio_eff) == 0 && gqa_ratio_eff < ncols2_max) {
         gqa_ratio_eff *= 2;
     }
 
@@ -2742,6 +2770,10 @@ static ggml_cuda_fattn_bounded_plan ggml_cuda_fattn_bounded_prefill_plan(const i
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
     if (max_bias != 0.0f) {
+        return p;
+    }
+    // indexed bias uses tile/vec, not the f16 MMA kernel
+    if (ggml_flash_attn_ext_has_bias(dst)) {
         return p;
     }
     // one mask shared by every head (per-head masks excluded)
@@ -3014,7 +3046,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         if (e) fprintf(stderr, "TURBO_PREFILL_VEC=%s: forcing vec prefill for turbo types\n", e);
         return e != nullptr;
     }();
-    const bool turbo_kv = ggml_is_turbo_kv_type(K->type) || ggml_is_turbo_kv_type(V->type);
+    const bool has_bias      = ggml_flash_attn_ext_has_bias(dst);
+    const bool per_head_mask = dst->src[3] != nullptr && dst->src[3]->ne[2] != 1;
+    const bool turbo_kv      = ggml_is_turbo_kv_type(K->type) || ggml_is_turbo_kv_type(V->type);
 
     // Fused MMA turbo: reads raw turbo bytes directly in the MMA kernel, no intermediate fp16 buffers.
     // Phase 1: turbo4_0 matched K/V at D=128. Set GGML_TURBO_MMA_FUSED=0 to disable.
@@ -3069,7 +3103,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     {
         const bool q8_k_fused = K->type == GGML_TYPE_Q8_0 && (V->type == GGML_TYPE_TURBO3_0 || V->type == GGML_TYPE_Q8_0);
         // cp.async: these pairs stage KV tiles (ggml_cuda_fattn_turbo_stage), Ampere+ only
-        if (ggml_cuda_q8_turbo3_mma_fused() && q8_k_fused && Q->ne[0] == 256 && V->ne[0] == 256 &&
+        if (!has_bias && !per_head_mask && ggml_cuda_q8_turbo3_mma_fused() && q8_k_fused && Q->ne[0] == 256 && V->ne[0] == 256 &&
             Q->ne[1] >= ggml_cuda_q8_turbo3_mma_min_q() && Q->ne[1] <= ggml_cuda_q8_turbo3_mma_max_q() && wide_ok &&
             cp_async_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
             if (V->type == GGML_TYPE_TURBO3_0) {
@@ -3108,7 +3142,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const bool turbo4_matched_wide = K->type == GGML_TYPE_TURBO4_0 && V->type == GGML_TYPE_TURBO4_0 &&
         Q->ne[0] == 256 && V->ne[0] == 256 && Q->ne[1] >= 5 && Q->ne[1] <= t4_mma_fused_max_q && wide_ok;
 
-    if (turbo_mma_fused && (turbo_matched || turbo_fused_asym || turbo1_tcq_matched) &&
+    if (!has_bias && !per_head_mask && turbo_mma_fused && (turbo_matched || turbo_fused_asym || turbo1_tcq_matched) &&
         (Q->ne[1] <= 4 || turbo4_matched_wide) &&
         (Q->ne[0] == 128 || Q->ne[0] == 256) &&
         (turing_mma_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) ||
@@ -3305,7 +3339,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         // and MMA template instances.
         const bool coupled_kv_tensor = V->data == K->data && V->type == K->type;
         const bool do_decode_dequant =
-            (((!turbo_decode_native || turbo8_involved) || coupled_kv_tensor) && turbo_kv &&
+            (((!turbo_decode_native || turbo8_involved || has_bias || per_head_mask) || coupled_kv_tensor) && turbo_kv &&
              (Q->ne[0] <= 256 || (Q->ne[0] <= 512 && both_dequantable_512)))
             || quant_kv_pre_volta;
         half * k_fp16_dec = nullptr;

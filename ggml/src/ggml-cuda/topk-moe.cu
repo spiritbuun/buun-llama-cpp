@@ -8,10 +8,11 @@
 
 // Kernel config struct - passed by value to CUDA kernel
 struct topk_moe_config {
-    bool use_sigmoid;
-    bool use_sqrt_softplus;
-    bool with_norm;
-    bool delayed_softmax;
+    bool  use_sigmoid;
+    bool  use_sqrt_softplus;
+    bool  with_norm;
+    bool  delayed_softmax;
+    float norm_bias;
 };
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
@@ -216,7 +217,7 @@ static __device__ __forceinline__ void topk_moe_select(float (&wt)[topk_moe_expe
 
     if (config.with_norm) {
         wt_sum              = warp_reduce_sum(wt_sum);
-        wt_sum              = max(wt_sum, clamp_val);
+        wt_sum              = max(wt_sum, clamp_val) + config.norm_bias;
         const float inv_sum = 1.0f / wt_sum;
 
         for (int i = 0; i < experts_per_thread; i++) {
@@ -466,16 +467,24 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
     }
 }
 
-static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args, const ggml_tensor * clamp,
+static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args, const ggml_tensor * denom,
         const ggml_tensor * scale, float & clamp_val, float & scale_val) {
-    clamp_val = clamp ? ggml_get_op_params_f32(clamp, 0) : -INFINITY;
+    // the sum is clamped from below (CLAMP) or gets an additive bias (SCALE with scale 1)
+    clamp_val = -INFINITY;
+    float norm_bias = 0.0f;
+    if (denom && denom->op == GGML_OP_SCALE) {
+        norm_bias = ggml_get_op_params_f32(denom, 1);
+    } else if (denom) {
+        clamp_val = ggml_get_op_params_f32(denom, 0);
+    }
     scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
 
     topk_moe_config config;
     config.use_sigmoid       = args.sigmoid;
     config.use_sqrt_softplus = args.sqrt_softplus;
-    config.with_norm         = clamp != nullptr;
+    config.with_norm         = denom != nullptr;
     config.delayed_softmax   = args.delayed_softmax;
+    config.norm_bias         = norm_bias;
     GGML_ASSERT(!(config.with_norm && config.delayed_softmax) &&
                 "delayed softmax is not supported with weight normalization");
     return config;
@@ -586,7 +595,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if ((cc == 860 || cc == 750) && n_rows >= 256 &&
             n_experts == 512 && n_expert_used > 0 && n_expert_used <= 32 &&
-            args.softmax && with_norm && !args.sigmoid && !args.sqrt_softplus &&
+            args.softmax && with_norm && !args.norm_bias && !args.sigmoid && !args.sqrt_softplus &&
             !args.delayed_softmax && !bias && !scale) {
         topk_moe_softmax512_prefill<<<n_rows, 512, 0, ctx.stream()>>>(
                 logits_d, weights_d, ids_d, n_expert_used, clamp_val);
