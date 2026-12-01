@@ -1,0 +1,1255 @@
+#include "llama-safetensors-inkling2.h"
+
+#include "llama-safetensors-metadata.h"
+#include "llama-safetensors-names.h"
+#include "llama-safetensors-tensor.h"
+
+#include "ggml-backend.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <regex>
+#include <stdexcept>
+#include <thread>
+#include <unordered_set>
+#include <utility>
+
+namespace {
+
+enum class target_kind {
+    NONE,
+    PLAIN,                 // verbatim copy or F16/BF16 -> F32 promotion
+    PROJECTION,            // quant_adapters bound projection (EXL3, etc.)
+    EXPERTS,               // split per-expert EXL3 stacked along expert dim
+    EXPERT_MAP,            // routing ID -> precision-group-local ID
+    EXL3_ROW_EMBED,        // exllamav3 256-block tail-biting row-trellis + signs -> BF16
+    EXL3_TILE_EMBED,       // 2D 16x16 tile EXL3 embedding (per-row suh + 128-FWHT svh) -> BF16
+    FP8_BLOCK_WEIGHT,      // 128x128 block-FP8 weight (F8_E4M3) inside EXL3 checkpoint
+    FP8_BLOCK_SCALE,       // 128x128 block-FP8 scale transposed to [n_out/128, n_in/128] F32
+    FP8_BLOCK_DEQUANT_BF16,// ceil-divided block-FP8 (non-128-aligned dims, e.g. unembed) -> BF16
+    CONV_SQUEEZE,          // [C, 1, K] -> ggml {K, C} F32
+    CONV_STATIC,           // [K, C] flipped on dim 0 + transposed -> ggml {K, C} F32
+    REL_BIAS_TRANSPOSE,    // [d_rel, extent] transposed -> ggml {d_rel, extent} F32
+    LOOP_MSG_QUERY,        // stack [q[2k], kv[2k], kv[2k+1], q[2k+1]] -> ggml {n_embd, 4} F32
+};
+
+struct target_spec {
+    target_kind kind = target_kind::NONE;
+    std::string source;
+    std::string aux;
+    std::optional<llama_safetensors_quant_binding> quant;
+    llama_safetensors_quant_role role = llama_safetensors_quant_role::WEIGHT;
+    std::string expert_projection;
+    bool force_f32 = false;
+    int group = -1;
+    uint32_t layer_idx = 0;
+};
+
+const llama_safetensors_json & text_config(const llama_safetensors_json & config) {
+    return config.contains("text_config") ? config.at("text_config") : config;
+}
+
+const llama_safetensors_tensor & require_tensor(
+        const llama_safetensors_registry & registry, const std::string & name) {
+    const auto * tensor = registry.find(name);
+    if (tensor == nullptr) {
+        throw std::runtime_error("missing Inkling2 source tensor '" + name + "'");
+    }
+    return *tensor;
+}
+
+bool ends_with(const std::string & value, const char * suffix) {
+    const size_t n = std::strlen(suffix);
+    return value.size() >= n && value.compare(value.size() - n, n, suffix) == 0;
+}
+
+std::vector<int64_t> reverse_shape(const llama_safetensors_tensor & tensor) {
+    std::vector<int64_t> result;
+    result.reserve(tensor.shape.size());
+    for (auto it = tensor.shape.rbegin(); it != tensor.shape.rend(); ++it) {
+        if (*it > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            throw std::runtime_error("Inkling2 tensor dimension exceeds runtime limits: '" + tensor.name + "'");
+        }
+        result.push_back(static_cast<int64_t>(*it));
+    }
+    return result;
+}
+
+ggml_type plain_type(const llama_safetensors_tensor & tensor, bool force_f32) {
+    if (force_f32) {
+        return GGML_TYPE_F32;
+    }
+    switch (tensor.dtype) {
+        case llama_safetensors_dtype::BF16: return tensor.shape.size() >= 2 ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+        case llama_safetensors_dtype::F16:  return tensor.shape.size() >= 2 ? GGML_TYPE_F16  : GGML_TYPE_F32;
+        case llama_safetensors_dtype::F32:  return GGML_TYPE_F32;
+        case llama_safetensors_dtype::I32:  return GGML_TYPE_I32;
+        default:
+            throw std::runtime_error("unsupported plain Inkling2 dtype for '" + tensor.name + "'");
+    }
+}
+
+std::vector<float> read_as_f32(const llama_safetensors_registry & registry, const llama_safetensors_tensor & t) {
+    std::vector<uint8_t> raw = registry.read(t);
+    std::vector<uint8_t> f32_bytes;
+    switch (t.dtype) {
+        case llama_safetensors_dtype::F32:  f32_bytes = std::move(raw); break;
+        case llama_safetensors_dtype::BF16: f32_bytes = llama_safetensors_bf16_to_f32(raw); break;
+        case llama_safetensors_dtype::F16:  f32_bytes = llama_safetensors_f16_to_f32(raw); break;
+        default:
+            throw std::runtime_error("cannot promote Inkling2 tensor '" + t.name + "' to F32");
+    }
+    std::vector<float> out(f32_bytes.size() / sizeof(float));
+    std::memcpy(out.data(), f32_bytes.data(), f32_bytes.size());
+    return out;
+}
+
+inline ggml_bf16_t f32_to_bf16(float x) {
+    return ggml_fp32_to_bf16(x);
+}
+
+inline float fp16_bits_to_f32(uint16_t h) {
+    return ggml_fp16_to_fp32(static_cast<ggml_fp16_t>(h));
+}
+
+inline float fp8_e4m3_to_f32(uint8_t v) {
+    const uint32_t sign = (v >> 7) & 1u;
+    const uint32_t exp  = (v >> 3) & 0xFu;
+    const uint32_t man  = v & 0x7u;
+    if (exp == 0xFu && man == 0x7u) {
+        return 0.0f; // NaN
+    }
+    float val;
+    if (exp == 0) {
+        val = std::ldexp(static_cast<float>(man), -9);
+    } else {
+        val = std::ldexp(static_cast<float>(8u + man), static_cast<int>(exp) - 10);
+    }
+    return sign ? -val : val;
+}
+
+float exl3_codebook_value(uint32_t state, int cb) {
+    if (cb == 2) {
+        // mul1
+        const uint32_t x = state * 0x83DCD12Du;
+        const uint32_t s = (x & 255u) + ((x >> 8) & 255u) + ((x >> 16) & 255u) + (x >> 24);
+        const float h      = static_cast<float>(1024u + s);
+        const float k_inv  = fp16_bits_to_f32(0x1eee);
+        const float k_bias = fp16_bits_to_f32(0xc931);
+        return ggml_fp16_to_fp32(ggml_fp32_to_fp16(h * k_inv + k_bias));
+    }
+    // mcg (1) or 3inst (0)
+    uint32_t x = (cb == 1) ? (state * 0xCBAC1FEDu) : (state * 89226354u + 64248484u);
+    x = (x & 0x8fff8fffu) ^ 0x3b603b60u;
+    const float a = fp16_bits_to_f32(static_cast<uint16_t>(x & 0xFFFFu));
+    const float b = fp16_bits_to_f32(static_cast<uint16_t>(x >> 16));
+    return ggml_fp16_to_fp32(ggml_fp32_to_fp16(a + b));
+}
+
+const float * exl3_codebook_lut(int cb) {
+    struct tables {
+        float values[3][65536];
+        tables() {
+            for (int c = 0; c < 3; ++c) {
+                for (int i = 0; i < 65536; ++i) {
+                    values[c][i] = exl3_codebook_value(static_cast<uint32_t>(i), c);
+                }
+            }
+        }
+    };
+    static const tables lut;
+    return lut.values[cb];
+}
+
+void fwht_inplace(float * x, int n) {
+    for (int d = 1; d < n; d <<= 1) {
+        for (int i = 0; i < n; i += 2 * d) {
+            for (int j = 0; j < d; ++j) {
+                const float a = x[i + j];
+                const float b = x[i + j + d];
+                x[i + j]     = a + b;
+                x[i + j + d] = a - b;
+            }
+        }
+    }
+}
+
+// ExLlamaV3 256-block tail-biting row-trellis embedding decoder:
+// trellis: I16 [n_vocab, n_blk * (1 + 16*K)], signs: F16 [n_blk, 256], n_embd = n_blk * 256.
+std::vector<uint8_t> decode_exl3_row_embed_bf16(
+        const llama_safetensors_registry & registry,
+        const llama_safetensors_tensor & trellis_t,
+        const llama_safetensors_tensor & signs_t,
+        size_t target_size) {
+    if (trellis_t.dtype != llama_safetensors_dtype::I16 || trellis_t.shape.size() != 2 ||
+        signs_t.dtype != llama_safetensors_dtype::F16 || signs_t.shape.size() != 2 ||
+        signs_t.shape[1] != 256) {
+        throw std::runtime_error("invalid Inkling2 EXL3 row-trellis embedding contract");
+    }
+    const size_t n_vocab = static_cast<size_t>(trellis_t.shape[0]);
+    const size_t n_blk   = static_cast<size_t>(signs_t.shape[0]);
+    const size_t n_embd  = n_blk * 256;
+    if (n_blk == 0 || trellis_t.shape[1] % n_blk != 0) {
+        throw std::runtime_error("Inkling2 EXL3 row-trellis width is not divisible by block count");
+    }
+    const size_t words_per_blk = static_cast<size_t>(trellis_t.shape[1] / n_blk);
+    if (words_per_blk < 33 || (words_per_blk - 1) % 16 != 0) {
+        throw std::runtime_error("unsupported Inkling2 EXL3 row-trellis block width");
+    }
+    const int K = static_cast<int>((words_per_blk - 1) / 16);
+    if (K < 2 || K > 8) {
+        throw std::runtime_error("unsupported Inkling2 EXL3 row-trellis bit width");
+    }
+    if (target_size != n_vocab * n_embd * sizeof(ggml_bf16_t)) {
+        throw std::runtime_error("Inkling2 EXL3 row-trellis output size mismatch");
+    }
+
+    const std::vector<uint8_t> tr_bytes = registry.read(trellis_t);
+    const std::vector<float>   signs    = read_as_f32(registry, signs_t);
+    const uint16_t * tr_u16 = reinterpret_cast<const uint16_t *>(tr_bytes.data());
+    const float * lut = exl3_codebook_lut(2); // mul1
+
+    std::vector<uint8_t> out_bytes(target_size);
+    auto * out_bf16 = reinterpret_cast<ggml_bf16_t *>(out_bytes.data());
+
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const size_t n_threads = std::min<size_t>(hw, std::max<size_t>(1, n_vocab / 1024));
+    std::vector<std::thread> pool;
+    pool.reserve(n_threads);
+
+    auto worker = [&](size_t r0, size_t r1) {
+        float buf[256];
+        for (size_t row = r0; row < r1; ++row) {
+            const uint16_t * row_tr = tr_u16 + row * (n_blk * words_per_blk);
+            ggml_bf16_t * row_out = out_bf16 + row * n_embd;
+            for (size_t b = 0; b < n_blk; ++b) {
+                const uint16_t * blk = row_tr + b * words_per_blk;
+                const float scale = fp16_bits_to_f32(blk[0]);
+                const uint16_t * bits = blk + 1;
+                for (int i = 0; i < 256; ++i) {
+                    uint32_t state = 0;
+                    for (int m = 0; m < 16; ++m) {
+                        const int pos = (i - m / K) & 255;
+                        const int bit_idx = pos * K + (m % K);
+                        state |= static_cast<uint32_t>((bits[bit_idx >> 4] >> (bit_idx & 15)) & 1u) << m;
+                    }
+                    buf[i] = lut[state] * scale;
+                }
+                fwht_inplace(buf, 256);
+                const float * s = signs.data() + b * 256;
+                for (int i = 0; i < 256; ++i) {
+                    row_out[b * 256 + i] = f32_to_bf16(buf[i] * (1.0f / 16.0f) * s[i]);
+                }
+            }
+        }
+    };
+
+    const size_t chunk = (n_vocab + n_threads - 1) / n_threads;
+    for (size_t t = 0; t < n_threads; ++t) {
+        const size_t r0 = t * chunk;
+        const size_t r1 = std::min(n_vocab, r0 + chunk);
+        if (r0 < r1) {
+            pool.emplace_back(worker, r0, r1);
+        }
+    }
+    for (auto & th : pool) th.join();
+    return out_bytes;
+}
+
+// 2D 16x16 tile EXL3 embedding decoder (per-row suh scale + 128-wide column FWHT * svh):
+// trellis: I16 [n_vocab/16, n_embd/16, 16*bits], suh: F16 [n_vocab], svh: F16 [n_embd].
+std::vector<uint8_t> decode_exl3_tile_embed_bf16(
+        const llama_safetensors_registry & registry,
+        const std::string & module,
+        size_t target_size) {
+    const std::string tr_name  = module + ".trellis";
+    const std::string suh_name = module + ".suh";
+    const std::string svh_name = module + ".svh";
+    const auto & trellis_t = require_tensor(registry, tr_name);
+    const auto & suh_t     = require_tensor(registry, suh_name);
+    const auto & svh_t     = require_tensor(registry, svh_name);
+    if (trellis_t.dtype != llama_safetensors_dtype::I16 || trellis_t.shape.size() != 3 ||
+        trellis_t.shape[2] % 16 != 0 || trellis_t.shape[2] < 16 || trellis_t.shape[2] > 128 ||
+        (trellis_t.shape[1] * 16) % 128 != 0) {
+        throw std::runtime_error("invalid Inkling2 EXL3 2D tile embedding contract");
+    }
+    const size_t rt_count = static_cast<size_t>(trellis_t.shape[0]);
+    const size_t ct_count = static_cast<size_t>(trellis_t.shape[1]);
+    const int    bits     = static_cast<int>(trellis_t.shape[2] / 16);
+    const size_t n_vocab  = rt_count * 16;
+    const size_t n_embd   = ct_count * 16;
+    const size_t n_hblk   = n_embd / 128;
+    if (target_size != n_vocab * n_embd * sizeof(ggml_bf16_t)) {
+        throw std::runtime_error("Inkling2 EXL3 2D tile embedding output size mismatch");
+    }
+
+    const int cb = registry.find(module + ".mul1") != nullptr ? 2 :
+                   registry.find(module + ".mcg")  != nullptr ? 1 : 0;
+    const float * lut = exl3_codebook_lut(cb);
+
+    const std::vector<uint8_t> tr_bytes = registry.read(trellis_t);
+    const std::vector<float>   suh      = read_as_f32(registry, suh_t);
+    const std::vector<float>   svh      = read_as_f32(registry, svh_t);
+    if (suh.size() != n_vocab || svh.size() != n_embd) {
+        throw std::runtime_error("Inkling2 EXL3 2D tile embedding suh/svh size mismatch");
+    }
+
+    // Precompute 16x16 tile bit window addresses
+    int word_a[16][16], word_b[16][16], shift[16][16];
+    const int n_words = 8 * bits;
+    for (int r = 0; r < 16; ++r) {
+        for (int c = 0; c < 16; ++c) {
+            const int elem = ((c % 8) * 4 + (r % 8) / 2) * 8 + (r % 2) + (r / 8) * 2 + (c / 8) * 4;
+            const int pos  = ((elem + 1) * bits + 256 * bits - 16) % (256 * bits);
+            word_a[r][c]   = pos / 32;
+            word_b[r][c]   = (pos / 32 + 1) % n_words;
+            shift[r][c]    = 48 - (pos % 32);
+        }
+    }
+
+    const uint32_t * tr_u32 = reinterpret_cast<const uint32_t *>(tr_bytes.data());
+    std::vector<uint8_t> out_bytes(target_size);
+    auto * out_bf16 = reinterpret_cast<ggml_bf16_t *>(out_bytes.data());
+    const float inv_sqrt128 = 1.0f / std::sqrt(128.0f);
+
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const size_t n_threads = std::min<size_t>(hw, std::max<size_t>(1, rt_count / 64));
+    std::vector<std::thread> pool;
+    pool.reserve(n_threads);
+
+    auto worker = [&](size_t rt0, size_t rt1) {
+        std::vector<float> strip(16 * n_embd);
+        for (size_t rt = rt0; rt < rt1; ++rt) {
+            for (size_t ct = 0; ct < ct_count; ++ct) {
+                const uint32_t * tile = tr_u32 + (rt * ct_count + ct) * n_words;
+                for (int r = 0; r < 16; ++r) {
+                    float * dst_row = strip.data() + r * n_embd + ct * 16;
+                    for (int c = 0; c < 16; ++c) {
+                        const uint64_t combined = (static_cast<uint64_t>(tile[word_a[r][c]]) << 32) | tile[word_b[r][c]];
+                        const uint16_t st = static_cast<uint16_t>((combined >> shift[r][c]) & 0xFFFFu);
+                        dst_row[c] = lut[st];
+                    }
+                }
+            }
+            for (int r = 0; r < 16; ++r) {
+                const size_t global_row = rt * 16 + r;
+                const float row_scale = suh[global_row] * inv_sqrt128;
+                float * row_buf = strip.data() + r * n_embd;
+                ggml_bf16_t * dst_bf16 = out_bf16 + global_row * n_embd;
+                for (size_t hb = 0; hb < n_hblk; ++hb) {
+                    float * blk = row_buf + hb * 128;
+                    fwht_inplace(blk, 128);
+                    const float * s = svh.data() + hb * 128;
+                    for (int j = 0; j < 128; ++j) {
+                        dst_bf16[hb * 128 + j] = f32_to_bf16(blk[j] * row_scale * s[j]);
+                    }
+                }
+            }
+        }
+    };
+
+    const size_t chunk = (rt_count + n_threads - 1) / n_threads;
+    for (size_t t = 0; t < n_threads; ++t) {
+        const size_t rt0 = t * chunk;
+        const size_t rt1 = std::min(rt_count, rt0 + chunk);
+        if (rt0 < rt1) {
+            pool.emplace_back(worker, rt0, rt1);
+        }
+    }
+    for (auto & th : pool) th.join();
+    return out_bytes;
+}
+
+// Dequantize 128x128 block-FP8 (including ceil-divided trailing partial blocks) to BF16.
+std::vector<uint8_t> decode_fp8_block_bf16(
+        const llama_safetensors_registry & registry,
+        const llama_safetensors_tensor & weight_t,
+        const llama_safetensors_tensor & scale_t,
+        size_t target_size) {
+    if (weight_t.dtype != llama_safetensors_dtype::F8_E4M3 || weight_t.shape.size() != 2 ||
+        scale_t.shape.size() != 2) {
+        throw std::runtime_error("invalid Inkling2 block-FP8 tensor '" + weight_t.name + "'");
+    }
+    const size_t rows = static_cast<size_t>(weight_t.shape[0]);
+    const size_t cols = static_cast<size_t>(weight_t.shape[1]);
+    const size_t br   = (rows + 127) / 128;
+    const size_t bc   = (cols + 127) / 128;
+    if (scale_t.shape[0] != br || scale_t.shape[1] != bc) {
+        throw std::runtime_error("Inkling2 block-FP8 scale shape mismatch for '" + weight_t.name + "'");
+    }
+    if (target_size != rows * cols * sizeof(ggml_bf16_t)) {
+        throw std::runtime_error("Inkling2 block-FP8 BF16 output size mismatch");
+    }
+
+    const std::vector<uint8_t> w_bytes = registry.read(weight_t);
+    const std::vector<float>   scales  = read_as_f32(registry, scale_t);
+    std::vector<uint8_t> out_bytes(target_size);
+    auto * out_bf16 = reinterpret_cast<ggml_bf16_t *>(out_bytes.data());
+
+    float fp8_lut[256];
+    for (int i = 0; i < 256; ++i) {
+        fp8_lut[i] = fp8_e4m3_to_f32(static_cast<uint8_t>(i));
+    }
+
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const size_t n_threads = std::min<size_t>(hw, std::max<size_t>(1, rows / 1024));
+    std::vector<std::thread> pool;
+    pool.reserve(n_threads);
+
+    auto worker = [&](size_t r0, size_t r1) {
+        for (size_t r = r0; r < r1; ++r) {
+            const uint8_t * w_row = w_bytes.data() + r * cols;
+            const float   * s_row = scales.data() + (r / 128) * bc;
+            ggml_bf16_t   * d_row = out_bf16 + r * cols;
+            for (size_t c = 0; c < cols; ++c) {
+                d_row[c] = f32_to_bf16(fp8_lut[w_row[c]] * s_row[c / 128]);
+            }
+        }
+    };
+
+    const size_t chunk = (rows + n_threads - 1) / n_threads;
+    for (size_t t = 0; t < n_threads; ++t) {
+        const size_t r0 = t * chunk;
+        const size_t r1 = std::min(rows, r0 + chunk);
+        if (r0 < r1) {
+            pool.emplace_back(worker, r0, r1);
+        }
+    }
+    for (auto & th : pool) th.join();
+    return out_bytes;
+}
+
+llama_safetensors_quant_role split_role(const std::string & name, std::string & base) {
+    static const struct { const char * suffix; llama_safetensors_quant_role role; } roles[] = {
+        { ".expert_map",  llama_safetensors_quant_role::WEIGHT },
+        { ".input_scale", llama_safetensors_quant_role::INPUT_SCALE },
+        { ".scale",       llama_safetensors_quant_role::WEIGHT_SCALE },
+        { ".weight",      llama_safetensors_quant_role::WEIGHT },
+    };
+    for (const auto & r : roles) {
+        if (ends_with(name, r.suffix)) {
+            base = name.substr(0, name.size() - std::strlen(r.suffix));
+            return r.role;
+        }
+    }
+    base = name;
+    return llama_safetensors_quant_role::WEIGHT;
+}
+
+target_spec map_projection(
+        const llama_safetensors_registry & registry,
+        const llama_safetensors_quant_adapters & quant,
+        const std::string & module,
+        llama_safetensors_quant_role role) {
+    // 1. Standard quant_adapters binding (EXL3 trellis/suh/svh, etc.)
+    if (auto binding = quant.bind(module, role)) {
+        target_spec spec;
+        spec.kind   = target_kind::PROJECTION;
+        spec.source = binding->primary;
+        spec.quant  = std::move(binding);
+        return spec;
+    }
+
+    // 2. Block-wise FP8 (F8_E4M3 .weight + F32 .weight_scale_inv) co-existing inside an EXL3 repo
+    const auto * w = registry.find(module + ".weight");
+    const auto * s = registry.find(module + ".weight_scale_inv");
+    if (w != nullptr && s != nullptr && w->dtype == llama_safetensors_dtype::F8_E4M3 && w->shape.size() == 2) {
+        const bool aligned128 = (w->shape[0] % 128 == 0) && (w->shape[1] % 128 == 0) &&
+            s->shape.size() == 2 && s->shape[0] == w->shape[0] / 128 && s->shape[1] == w->shape[1] / 128;
+        if (!aligned128) {
+            if (role != llama_safetensors_quant_role::WEIGHT) {
+                return {};
+            }
+            target_spec spec;
+            spec.kind   = target_kind::FP8_BLOCK_DEQUANT_BF16;
+            spec.source = module + ".weight";
+            spec.aux    = module + ".weight_scale_inv";
+            return spec;
+        }
+        target_spec spec;
+        if (role == llama_safetensors_quant_role::WEIGHT) {
+            spec.kind   = target_kind::FP8_BLOCK_WEIGHT;
+            spec.source = module + ".weight";
+        } else if (role == llama_safetensors_quant_role::WEIGHT_SCALE) {
+            spec.kind   = target_kind::FP8_BLOCK_SCALE;
+            spec.source = module + ".weight_scale_inv";
+        } else {
+            // 128x128 block-FP8 does not use a dynamic activation input_scale marker (src[3] == nullptr).
+            return {};
+        }
+        return spec;
+    }
+
+    // 3. Plain unquantized weight
+    if (role == llama_safetensors_quant_role::WEIGHT && w != nullptr) {
+        target_spec spec;
+        spec.kind   = target_kind::PLAIN;
+        spec.source = module + ".weight";
+        return spec;
+    }
+    return {};
+}
+
+std::string expert_module(const target_spec & spec, uint32_t expert) {
+    return spec.source + "mlp.experts." + std::to_string(expert) + "." + spec.expert_projection;
+}
+
+target_spec map_target(
+        const llama_safetensors_registry & registry,
+        const llama_safetensors_quant_adapters & quant,
+        const std::string & model_prefix,
+        uint32_t n_layer,
+        bool is_loop,
+        uint32_t loop_start,
+        uint32_t loop_end,
+        const std::vector<bool> & is_swa,
+        const std::string & target) {
+    const std::string pfx = model_prefix + ".";
+
+    if (target == "token_embd.weight") {
+        if (registry.find(pfx + "embed.trellis") != nullptr && registry.find(pfx + "embed.signs") != nullptr) {
+            target_spec s;
+            s.kind   = target_kind::EXL3_ROW_EMBED;
+            s.source = pfx + "embed.trellis";
+            s.aux    = pfx + "embed.signs";
+            return s;
+        }
+        if (registry.find(pfx + "embed.trellis") != nullptr && registry.find(pfx + "embed.suh") != nullptr) {
+            target_spec s;
+            s.kind   = target_kind::EXL3_TILE_EMBED;
+            s.source = pfx + "embed";
+            return s;
+        }
+        target_spec s;
+        s.kind   = target_kind::PLAIN;
+        s.source = registry.find(pfx + "embed.weight") ? (pfx + "embed.weight") : (pfx + "embed_tokens.weight");
+        return s;
+    }
+    if (target == "token_embd_norm.weight") {
+        target_spec s; s.kind = target_kind::PLAIN; s.source = pfx + "embed_norm.weight"; s.force_f32 = true; return s;
+    }
+    if (target == "output_norm.weight") {
+        target_spec s; s.kind = target_kind::PLAIN; s.source = pfx + "norm.weight"; s.force_f32 = true; return s;
+    }
+    if (target == "output_res_query.weight") {
+        target_spec s; s.kind = target_kind::PLAIN; s.source = pfx + "attn_res.output_query"; s.force_f32 = true; return s;
+    }
+    if (target == "output.weight" || target == "output.scale" || target == "output.input_scale") {
+        std::string base;
+        const auto role = split_role(target, base);
+        const std::string mod = (registry.find(pfx + "unembed.trellis") || registry.find(pfx + "unembed.weight"))
+            ? (pfx + "unembed") : "lm_head";
+        return map_projection(registry, quant, mod, role);
+    }
+
+    static const std::regex block_re(R"(^blk\.([0-9]+)\.(.+)$)");
+    std::smatch match;
+    if (!std::regex_match(target, match, block_re)) {
+        return {};
+    }
+    const uint64_t parsed = std::stoull(match[1].str());
+    if (parsed >= n_layer) {
+        return {};
+    }
+    const uint32_t layer = static_cast<uint32_t>(parsed);
+    std::string suffix = match[2].str();
+
+    if (layer == 0 && suffix == "token_embd_norm.weight") {
+        target_spec s; s.kind = target_kind::PLAIN; s.source = pfx + "embed_norm.weight"; s.force_f32 = true; return s;
+    }
+
+    int group = -1;
+    static const std::regex grouped_re(R"(^(ffn_(?:gate|up|down)_exps)\.g([0-9]+)\.(weight|scale|input_scale|expert_map)$)");
+    std::smatch group_match;
+    if (std::regex_match(suffix, group_match, grouped_re)) {
+        group  = std::stoi(group_match[2].str());
+        suffix = group_match[1].str() + "." + group_match[3].str();
+    }
+
+    std::string base;
+    const llama_safetensors_quant_role role = split_role(suffix, base);
+    const std::string lp = pfx + "layers." + std::to_string(layer) + ".";
+
+    // Quantized / plain linear projections
+    static const struct { const char * base; const char * module; } projections[] = {
+        { "attn_q",      "attn.wq_du"     },
+        { "attn_k",      "attn.wk_dv"     },
+        { "attn_v",      "attn.wv_dv"     },
+        { "attn_output", "attn.wo_ud"     },
+        { "attn_gate",   "attn.gate_attn" },
+        { "attn_rel",    "attn.wr_du"     },
+    };
+    for (const auto & proj : projections) {
+        if (base == proj.base) {
+            return map_projection(registry, quant, lp + proj.module, role);
+        }
+    }
+
+    // Split EXL3 routed experts (mlp.experts.{e}.{gate_proj,up_proj,down_proj})
+    if (base == "ffn_gate_exps" || base == "ffn_up_exps" || base == "ffn_down_exps") {
+        const std::string proj = base == "ffn_gate_exps" ? "gate_proj" :
+                                 base == "ffn_up_exps"   ? "up_proj"   : "down_proj";
+        if (registry.find(lp + "mlp.experts.0." + proj + ".trellis") == nullptr) {
+            return {};
+        }
+        target_spec s;
+        s.kind              = ends_with(suffix, ".expert_map") ? target_kind::EXPERT_MAP : target_kind::EXPERTS;
+        s.group             = group;
+        s.source            = lp;
+        s.role              = role;
+        s.expert_projection = proj;
+        return s;
+    }
+
+    // Special Inkling 2 tensor transforms
+    if (suffix == "attn_rel_bias.weight") {
+        target_spec s; s.kind = target_kind::REL_BIAS_TRANSPOSE; s.source = lp + "attn.rel_logits_proj.proj"; return s;
+    }
+    if (suffix == "attn_k_conv.weight") {
+        target_spec s;
+        if (is_swa[layer]) {
+            s.kind = target_kind::CONV_SQUEEZE; s.source = lp + "attn.k_sconv.weight";
+        } else {
+            s.kind = target_kind::CONV_STATIC;  s.source = lp + "attn.k_sconv.static_w";
+        }
+        return s;
+    }
+    if (suffix == "attn_v_conv.weight") {
+        target_spec s;
+        if (is_swa[layer]) {
+            s.kind = target_kind::CONV_SQUEEZE; s.source = lp + "attn.v_sconv.weight";
+        } else {
+            s.kind = target_kind::CONV_STATIC;  s.source = lp + "attn.v_sconv.static_w";
+        }
+        return s;
+    }
+    if (suffix == "attn_post_conv.weight") {
+        target_spec s; s.kind = target_kind::CONV_SQUEEZE; s.source = lp + "attn_sconv.weight"; return s;
+    }
+    if (suffix == "ffn_post_conv.weight") {
+        target_spec s; s.kind = target_kind::CONV_SQUEEZE; s.source = lp + "mlp_sconv.weight"; return s;
+    }
+    if (suffix == "attn_res_query.weight" && layer > 0) {
+        // attn_queries.{i} feeds block i + 1
+        target_spec s;
+        s.kind      = target_kind::PLAIN;
+        s.source    = pfx + "attn_res.attn_queries." + std::to_string(layer - 1);
+        s.force_f32 = true;
+        return s;
+    }
+    if (suffix == "ffn_res_query.weight") {
+        target_spec s;
+        s.kind      = target_kind::PLAIN;
+        s.source    = pfx + "attn_res.mlp_queries." + std::to_string(layer);
+        s.force_f32 = true;
+        return s;
+    }
+
+    // Loop tensors for looped core layers
+    if (is_loop && layer >= loop_start && layer < loop_end) {
+        if (suffix == "loop_msg_query.weight") {
+            target_spec s;
+            s.kind      = target_kind::LOOP_MSG_QUERY;
+            s.source    = pfx + "middle_cycle_cross_pass_queries";
+            s.aux       = pfx + "middle_cycle_cross_pass_kv_queries";
+            s.layer_idx = layer - loop_start;
+            return s;
+        }
+        static const struct { const char * suffix; const char * src; } loop_ctrls[] = {
+            { "loop_q_ctrl_down.weight",     "controllers.attn.down_weight"   },
+            { "loop_q_ctrl_gain.weight",     "controllers.attn.gain_weight"   },
+            { "loop_q_ctrl_forget.weight",   "controllers.attn.forget_weight" },
+            { "loop_k_ctrl_down.weight",     "controllers.k.down_weight"      },
+            { "loop_k_ctrl_gain.weight",     "controllers.k.gain_weight"      },
+            { "loop_k_ctrl_forget.weight",   "controllers.k.forget_weight"    },
+            { "loop_v_ctrl_down.weight",     "controllers.v.down_weight"      },
+            { "loop_v_ctrl_gain.weight",     "controllers.v.gain_weight"      },
+            { "loop_v_ctrl_forget.weight",   "controllers.v.forget_weight"    },
+            { "loop_ffn_ctrl_down.weight",   "controllers.mlp.down_weight"    },
+            { "loop_ffn_ctrl_gain.weight",   "controllers.mlp.gain_weight"    },
+            { "loop_ffn_ctrl_forget.weight", "controllers.mlp.forget_weight"  },
+        };
+        for (const auto & ctrl : loop_ctrls) {
+            if (suffix == ctrl.suffix) {
+                target_spec s;
+                s.kind      = target_kind::PLAIN;
+                s.source    = lp + ctrl.src;
+                s.force_f32 = true;
+                return s;
+            }
+        }
+    }
+
+    // Plain per-layer tensors
+    static const struct { const char * suffix; const char * src; bool force_f32; } plains[] = {
+        { "attn_norm.weight",        "attn_norm.weight",             true  },
+        { "attn_q_inp_norm.weight",  "q_input_norm.weight",          true  },
+        { "attn_k_inp_norm.weight",  "k_input_norm.weight",          true  },
+        { "attn_v_inp_norm.weight",  "v_input_norm.weight",          true  },
+        { "ffn_norm.weight",         "mlp_norm.weight",              true  },
+        { "attn_sink_proj.weight",   "attn.attn_sink_proj.weight",   false },
+        { "attn_q_clip.weight",      "attn.q_l2_clip.scale",         true  },
+        { "attn_rel_clip.weight",    "attn.rel_l2_clip.scale",       true  },
+        { "attn_k_conv_proj.weight", "attn.k_sconv.weight_proj",     false },
+        { "attn_v_conv_proj.weight", "attn.v_sconv.weight_proj",     false },
+        { "ffn_gate_inp.weight",     "mlp.gate.weight",              false },
+        { "exp_probs_b.bias",        "mlp.gate.bias",                true  },
+    };
+    for (const auto & plain : plains) {
+        if (suffix == plain.suffix) {
+            target_spec s;
+            s.kind      = target_kind::PLAIN;
+            s.source    = lp + plain.src;
+            s.force_f32 = plain.force_f32;
+            return s;
+        }
+    }
+
+    return {};
+}
+
+} // namespace
+
+llama_safetensors_inkling2_importer::llama_safetensors_inkling2_importer(
+        const std::filesystem::path & model_dir,
+        llama_safetensors_json config,
+        llama_safetensors_io_mode io_mode) :
+    model_dir_(model_dir), config_(std::move(config)), generation_(llama_safetensors_json::object()) {
+    if (!probe(config_)) {
+        throw std::runtime_error("native Inkling2 importer received the wrong architecture");
+    }
+    const auto & text = text_config(config_);
+    const std::string mtype = config_.value("model_type", std::string());
+    is_loop_ = (mtype == "inkling2_loop" || mtype == "inkling2_loop_text" || text.contains("loop_config"));
+    n_layer_ = text.at("num_hidden_layers").get<uint32_t>();
+    n_expert_ = text.at("n_routed_experts").get<uint32_t>();
+    if (n_layer_ == 0 || n_expert_ == 0) {
+        throw std::runtime_error("native Inkling2 importer: invalid n_layer or n_expert");
+    }
+
+    is_swa_.assign(n_layer_, false);
+    if (text.contains("local_layer_ids")) {
+        for (uint32_t id : text.at("local_layer_ids").get<std::vector<uint32_t>>()) {
+            if (id < n_layer_) {
+                is_swa_[id] = true;
+            }
+        }
+    } else if (text.contains("layer_types")) {
+        const auto types = text.at("layer_types").get<std::vector<std::string>>();
+        if (types.size() != n_layer_) {
+            throw std::runtime_error("Inkling2 layer_types length mismatch");
+        }
+        for (uint32_t i = 0; i < n_layer_; ++i) {
+            is_swa_[i] = (types[i] == "sliding_attention" || types[i] == "local_attention");
+        }
+    }
+
+    if (is_loop_) {
+        const auto & loop = text.at("loop_config");
+        loop_start_ = loop.at("core_start").get<uint32_t>();
+        loop_end_   = loop.at("core_end").get<uint32_t>();
+    }
+
+    const auto generation_path = model_dir_ / "generation_config.json";
+    if (std::filesystem::is_regular_file(generation_path)) {
+        generation_ = llama_safetensors_read_json(generation_path);
+    }
+    tokenizer_ = llama_safetensors_read_tokenizer_json(model_dir_ / "tokenizer.json");
+    const auto tokenizer_config_path = model_dir_ / "tokenizer_config.json";
+    if (std::filesystem::is_regular_file(tokenizer_config_path)) {
+        const auto tokenizer_config = llama_safetensors_read_json(tokenizer_config_path);
+        if (tokenizer_config.contains("chat_template") && tokenizer_config.at("chat_template").is_string()) {
+            chat_template_ = tokenizer_config.at("chat_template").get<std::string>();
+        }
+    }
+    if (!chat_template_) {
+        chat_template_ = llama_safetensors_read_optional_text(model_dir_ / "chat_template.jinja");
+    }
+
+    registry_ = llama_safetensors_registry::load(model_dir_, io_mode);
+    quant_    = std::make_unique<llama_safetensors_quant_adapters>(config_, registry_);
+
+    if (registry_.find("model.llm.embed_norm.weight") != nullptr) {
+        model_prefix_ = "model.llm";
+    } else if (registry_.find("model.language_model.embed_norm.weight") != nullptr) {
+        model_prefix_ = "model.language_model";
+    } else {
+        model_prefix_ = "model";
+    }
+}
+
+bool llama_safetensors_inkling2_importer::probe(const llama_safetensors_json & config) {
+    const std::string model_type = config.value("model_type", std::string());
+    return model_type == "inkling2" || model_type == "inkling2_loop" ||
+           model_type == "inkling2_text" || model_type == "inkling2_loop_text";
+}
+
+gguf_context * llama_safetensors_inkling2_importer::build_metadata() const {
+    const auto & text = text_config(config_);
+    llama_safetensors_metadata_sink sink;
+    const std::string arch = is_loop_ ? "inkling2_loop" : "inkling2";
+
+    sink.set_string("general.architecture", arch);
+    sink.set_string("general.type", "model");
+    sink.set_string("general.name", model_dir_.filename().empty() ? "Inkling2 Safetensors" : model_dir_.filename().string());
+    sink.set_u32("general.file_type", quant_->file_type());
+    sink.set_u32("general.quantization_version", 2);
+    llama_safetensors_emit_sampling_defaults(sink, generation_);
+
+    const uint32_t ctx_len = text.contains("max_position_embeddings") ?
+        text.at("max_position_embeddings").get<uint32_t>() : text.at("model_max_length").get<uint32_t>();
+    const uint32_t n_ff = text.contains("moe_intermediate_size") ?
+        text.at("moe_intermediate_size").get<uint32_t>() : text.at("intermediate_size").get<uint32_t>();
+    const uint32_t n_conv = text.contains("conv_kernel_size") ?
+        text.at("conv_kernel_size").get<uint32_t>() : text.at("sconv_kernel_size").get<uint32_t>();
+
+    sink.set_u32(arch + ".block_count", n_layer_);
+    sink.set_u32(arch + ".context_length", ctx_len);
+    sink.set_u32(arch + ".embedding_length", text.at("hidden_size").get<uint32_t>());
+    sink.set_u32(arch + ".feed_forward_length", n_ff);
+    sink.set_u32(arch + ".expert_feed_forward_length", n_ff);
+    sink.set_u32(arch + ".expert_count", n_expert_);
+    sink.set_u32(arch + ".expert_used_count", text.at("num_experts_per_tok").get<uint32_t>());
+    sink.set_u32(arch + ".vocab_size", text.at("vocab_size").get<uint32_t>());
+    sink.set_u32(arch + ".vocab_size_unpadded", text.at("unpadded_vocab_size").get<uint32_t>());
+
+    const uint32_t n_head_full    = text.at("num_attention_heads").get<uint32_t>();
+    const uint32_t n_head_swa     = text.value("swa_num_attention_heads", n_head_full);
+    const uint32_t n_head_kv_full = text.at("num_key_value_heads").get<uint32_t>();
+    const uint32_t n_head_kv_swa  = text.value("swa_num_key_value_heads", n_head_kv_full);
+    std::vector<uint32_t> head_count(n_layer_);
+    std::vector<uint32_t> head_count_kv(n_layer_);
+    std::vector<bool>     swa_pattern(n_layer_);
+    for (uint32_t i = 0; i < n_layer_; ++i) {
+        head_count[i]    = is_swa_[i] ? n_head_swa    : n_head_full;
+        head_count_kv[i] = is_swa_[i] ? n_head_kv_swa : n_head_kv_full;
+        swa_pattern[i]   = is_swa_[i];
+    }
+    sink.set_u32_array(arch + ".attention.head_count", head_count.data(), head_count.size());
+    sink.set_u32_array(arch + ".attention.head_count_kv", head_count_kv.data(), head_count_kv.size());
+    const uint32_t head_dim     = text.at("head_dim").get<uint32_t>();
+    const uint32_t swa_head_dim = text.value("swa_head_dim", head_dim);
+    sink.set_u32(arch + ".attention.key_length", head_dim);
+    sink.set_u32(arch + ".attention.value_length", head_dim);
+    sink.set_u32(arch + ".attention.key_length_swa", swa_head_dim);
+    sink.set_u32(arch + ".attention.value_length_swa", swa_head_dim);
+    sink.set_f32(arch + ".attention.layer_norm_rms_epsilon", text.at("rms_norm_eps").get<float>());
+
+    sink.set_u32(arch + ".rope.dimension_count", 0);
+    sink.set_u32(arch + ".attention.sliding_window", text.at("sliding_window_size").get<uint32_t>());
+    {
+        // std::vector<bool> has no .data(); copy into a contiguous bool array for GGUF_TYPE_BOOL.
+        std::unique_ptr<bool[]> pat(new bool[n_layer_]);
+        for (uint32_t i = 0; i < n_layer_; ++i) pat[i] = swa_pattern[i];
+        sink.set_bool_array(arch + ".attention.sliding_window_pattern", pat.get(), n_layer_);
+    }
+
+    sink.set_u32(arch + ".shortconv.l_cache", n_conv);
+    sink.set_f32(arch + ".expert_weights_scale", text.at("route_scale").get<float>());
+    sink.set_f32(arch + ".activation.situ_beta", text.at("mlp_gate_softcap").get<float>());
+    sink.set_f32(arch + ".activation.situ_linear_beta", text.at("mlp_up_softcap").get<float>());
+    sink.set_u32(arch + ".attn_res.block_size", text.at("n_layers_per_attn_res_block").get<uint32_t>());
+    if (text.contains("final_logit_softcapping")) {
+        sink.set_f32(arch + ".final_logit_softcapping", text.at("final_logit_softcapping").get<float>());
+    }
+    sink.set_u32(arch + ".attention.relative_length", text.at("d_rel").get<uint32_t>());
+    sink.set_u32(arch + ".attention.relative_extent", text.at("rel_extent").get<uint32_t>());
+    sink.set_f32(arch + ".attention.qk_clip", text.at("qk_l2_clip_threshold").get<float>());
+    sink.set_f32(arch + ".attention.relative_clip", text.at("rel_l2_clip_threshold").get<float>());
+    sink.set_u32(arch + ".attention.log_scale_floor", text.at("log_scaling_n_floor").get<uint32_t>());
+    sink.set_f32(arch + ".attention.log_scale_alpha", text.at("log_scaling_alpha").get<float>());
+
+    if (is_loop_) {
+        const auto & loop = text.at("loop_config");
+        sink.set_u32(arch + ".loop.start", loop.at("core_start").get<uint32_t>());
+        sink.set_u32(arch + ".loop.end", loop.at("core_end").get<uint32_t>());
+        sink.set_u32(arch + ".loop.count", loop.at("num_passes").get<uint32_t>());
+        sink.set_u32(arch + ".loop.gate_rank", loop.at("gate_rank").get<uint32_t>());
+        sink.set_bool(arch + ".loop.varying", loop.at("is_varloop").get<bool>());
+    }
+
+    const auto & eos_source = generation_.contains("eos_token_id") ? generation_.at("eos_token_id") :
+                              config_.contains("eos_token_id")     ? config_.at("eos_token_id") :
+                                                                     text.at("eos_token_id");
+    const uint32_t eos = llama_safetensors_first_token_id(eos_source, "Inkling2 eos_token_id");
+    const uint32_t n_vocab_unpadded = text.at("unpadded_vocab_size").get<uint32_t>();
+
+    llama_safetensors_emit_bpe_tokenizer(sink, tokenizer_, {
+        "inkling2", n_vocab_unpadded, eos, eos,
+        std::string("<|endoftext|>"), true, {}, false,
+    }, chat_template_);
+    sink.set_u32("tokenizer.ggml.eot_token_id", eos);
+    sink.set_bool("tokenizer.ggml.add_bos_token", false);
+    sink.set_bool("tokenizer.ggml.add_eos_token", false);
+    return sink.release();
+}
+
+const std::vector<std::vector<uint32_t>> & llama_safetensors_inkling2_importer::partitions(
+        const std::string & prefix, const std::string & projection) const {
+    const std::string key = prefix + projection;
+    std::lock_guard<std::mutex> lock(partitions_mutex_);
+    auto found = partitions_.find(key);
+    if (found != partitions_.end()) {
+        return found->second;
+    }
+    target_spec spec;
+    spec.source = prefix;
+    spec.expert_projection = projection;
+    std::map<ggml_type, std::vector<uint32_t>> by_type;
+    std::vector<int64_t> shape;
+    for (uint32_t i = 0; i < n_expert_; ++i) {
+        const auto binding = quant_->bind(expert_module(spec, i), llama_safetensors_quant_role::WEIGHT);
+        if (!binding || !ggml_type_is_exl3(binding->target_type)) {
+            throw std::runtime_error("expected EXL3 expert: " + expert_module(spec, i));
+        }
+        if (i == 0) shape = binding->target_shape;
+        if (shape != binding->target_shape) {
+            throw std::runtime_error("Inkling2 expert shapes differ: " + key);
+        }
+        by_type[binding->target_type].push_back(i);
+    }
+    std::vector<std::vector<uint32_t>> result;
+    for (auto & item : by_type) {
+        result.push_back(std::move(item.second));
+    }
+    return partitions_.emplace(key, std::move(result)).first->second;
+}
+
+const std::vector<uint32_t> & llama_safetensors_inkling2_importer::expert_ids(
+        const std::string & prefix, const std::string & projection, int group) const {
+    const auto & groups = partitions(prefix, projection);
+    if (group >= 0) return groups.at(group);
+    if (groups.size() != 1) {
+        throw std::runtime_error("mixed Inkling2 expert bank requires precision groups: " + prefix + projection);
+    }
+    return groups.front();
+}
+
+std::vector<int64_t> llama_safetensors_inkling2_importer::expert_group_sizes(const std::string & target) const {
+    const auto spec = map_target(registry_, *quant_, model_prefix_, n_layer_, is_loop_, loop_start_, loop_end_, is_swa_, target);
+    if (spec.kind != target_kind::EXPERTS) return {};
+    const auto & groups = partitions(spec.source, spec.expert_projection);
+    if (groups.size() == 1) return {};
+    std::vector<int64_t> sizes;
+    for (const auto & g : groups) sizes.push_back(g.size());
+    return sizes;
+}
+
+bool llama_safetensors_inkling2_importer::describe(
+        const std::string & target,
+        ggml_type & type,
+        std::array<int64_t, GGML_MAX_DIMS> & ne) const {
+    const target_spec spec = map_target(registry_, *quant_, model_prefix_, n_layer_, is_loop_, loop_start_, loop_end_, is_swa_, target);
+    std::vector<int64_t> shape;
+    switch (spec.kind) {
+        case target_kind::NONE:
+            return false;
+        case target_kind::PROJECTION:
+            return llama_safetensors_describe_tensor(registry_, { spec.source, spec.quant }, type, ne);
+        case target_kind::EXPERTS: {
+            const auto & ids = expert_ids(spec.source, spec.expert_projection, spec.group);
+            const auto binding = quant_->bind(expert_module(spec, ids.front()), spec.role);
+            if (!binding) return false;
+            type  = binding->target_type;
+            shape = binding->target_shape;
+            if (shape.size() == 1 && shape[0] == 1) {
+                shape = { static_cast<int64_t>(ids.size()) };
+            } else {
+                shape.push_back(static_cast<int64_t>(ids.size()));
+            }
+            break;
+        }
+        case target_kind::EXPERT_MAP:
+            (void) expert_ids(spec.source, spec.expert_projection, spec.group);
+            type  = GGML_TYPE_I32;
+            shape = { 1, static_cast<int64_t>(n_expert_) };
+            break;
+        case target_kind::EXL3_ROW_EMBED: {
+            const auto & tr = require_tensor(registry_, spec.source);
+            const auto & sg = require_tensor(registry_, spec.aux);
+            if (tr.shape.size() != 2 || sg.shape.size() != 2) return false;
+            type  = GGML_TYPE_BF16;
+            shape = { static_cast<int64_t>(sg.shape[0] * sg.shape[1]), static_cast<int64_t>(tr.shape[0]) };
+            break;
+        }
+        case target_kind::EXL3_TILE_EMBED: {
+            const std::string tr_name = spec.source + ".trellis";
+            const auto & tr = require_tensor(registry_, tr_name);
+            if (tr.shape.size() != 3) return false;
+            type  = GGML_TYPE_BF16;
+            shape = { static_cast<int64_t>(tr.shape[1] * 16), static_cast<int64_t>(tr.shape[0] * 16) };
+            break;
+        }
+        case target_kind::FP8_BLOCK_WEIGHT: {
+            const auto & w = require_tensor(registry_, spec.source);
+            type  = GGML_TYPE_F8_E4M3;
+            shape = reverse_shape(w);
+            break;
+        }
+        case target_kind::FP8_BLOCK_SCALE: {
+            const auto & s = require_tensor(registry_, spec.source);
+            if (s.shape.size() != 2) return false;
+            // Transposed to ggml {n_out/128, n_in/128} matching llama-safetensors-quant FP8_BLOCK_SCALE
+            type  = GGML_TYPE_F32;
+            shape = { static_cast<int64_t>(s.shape[0]), static_cast<int64_t>(s.shape[1]) };
+            break;
+        }
+        case target_kind::FP8_BLOCK_DEQUANT_BF16: {
+            const auto & w = require_tensor(registry_, spec.source);
+            type  = GGML_TYPE_BF16;
+            shape = reverse_shape(w);
+            break;
+        }
+        case target_kind::CONV_SQUEEZE: {
+            const auto & src = require_tensor(registry_, spec.source); // [C, 1, K] or [C, K]
+            if (src.shape.size() == 3 && src.shape[1] == 1) {
+                shape = { static_cast<int64_t>(src.shape[2]), static_cast<int64_t>(src.shape[0]) };
+            } else if (src.shape.size() == 2) {
+                shape = { static_cast<int64_t>(src.shape[1]), static_cast<int64_t>(src.shape[0]) };
+            } else {
+                return false;
+            }
+            type = GGML_TYPE_F32;
+            break;
+        }
+        case target_kind::CONV_STATIC: {
+            const auto & src = require_tensor(registry_, spec.source); // [K, C] -> ggml {K, C}
+            if (src.shape.size() != 2) return false;
+            type  = GGML_TYPE_F32;
+            shape = { static_cast<int64_t>(src.shape[0]), static_cast<int64_t>(src.shape[1]) };
+            break;
+        }
+        case target_kind::REL_BIAS_TRANSPOSE: {
+            const auto & src = require_tensor(registry_, spec.source); // [d_rel, extent] -> ggml {d_rel, extent}
+            if (src.shape.size() != 2) return false;
+            type  = GGML_TYPE_F32;
+            shape = { static_cast<int64_t>(src.shape[0]), static_cast<int64_t>(src.shape[1]) };
+            break;
+        }
+        case target_kind::LOOP_MSG_QUERY: {
+            const auto & q = require_tensor(registry_, spec.source); // [2*core_len, n_embd]
+            if (q.shape.size() != 2) return false;
+            type  = GGML_TYPE_F32;
+            shape = { static_cast<int64_t>(q.shape[1]), 4 };
+            break;
+        }
+        case target_kind::PLAIN: {
+            const auto * src = registry_.find(spec.source);
+            if (src == nullptr) return false;
+            type  = plain_type(*src, spec.force_f32);
+            shape = reverse_shape(*src);
+            break;
+        }
+    }
+    if (shape.empty() || shape.size() > GGML_MAX_DIMS) return false;
+    ne.fill(1);
+    std::copy(shape.begin(), shape.end(), ne.begin());
+    return true;
+}
+
+size_t llama_safetensors_inkling2_importer::tensor_capacity_hint() const {
+    return std::max<size_t>(1024, registry_.tensors().size() / 8);
+}
+
+void llama_safetensors_inkling2_importer::bind(const std::string & target) const {
+    const target_spec spec = map_target(registry_, *quant_, model_prefix_, n_layer_, is_loop_, loop_start_, loop_end_, is_swa_, target);
+    if (spec.kind == target_kind::EXPERTS) {
+        for (uint32_t expert : expert_ids(spec.source, spec.expert_projection, spec.group)) {
+            const auto binding = quant_->bind(expert_module(spec, expert), spec.role);
+            if (!binding) {
+                throw std::runtime_error("missing Inkling2 routed expert binding '" + expert_module(spec, expert) + "'");
+            }
+            quant_->consume(*binding);
+        }
+    } else if (spec.quant) {
+        quant_->consume(*spec.quant);
+    }
+}
+
+bool llama_safetensors_inkling2_importer::load(
+        const std::string & target, ggml_tensor * destination, bool check_tensor) const {
+    const target_spec spec = map_target(registry_, *quant_, model_prefix_, n_layer_, is_loop_, loop_start_, loop_end_, is_swa_, target);
+    if (spec.kind == target_kind::PLAIN || spec.kind == target_kind::PROJECTION || spec.kind == target_kind::FP8_BLOCK_WEIGHT) {
+        return llama_safetensors_load_tensor_direct(registry_, { spec.source, spec.quant }, destination, check_tensor);
+    }
+    if (spec.kind == target_kind::EXPERTS) {
+        size_t offset = 0;
+        stream(target, [&](const void * data, size_t size) {
+            if (size > ggml_nbytes(destination) - offset) {
+                throw std::runtime_error("Inkling2 expert upload exceeds destination");
+            }
+            ggml_backend_tensor_set(destination, data, offset, size);
+            offset += size;
+        });
+        if (offset != ggml_nbytes(destination)) {
+            throw std::runtime_error("incomplete Inkling2 expert upload");
+        }
+        return true;
+    }
+    return false;
+}
+
+bool llama_safetensors_inkling2_importer::can_stream(const std::string & target) const {
+    const auto spec = map_target(registry_, *quant_, model_prefix_, n_layer_, is_loop_, loop_start_, loop_end_, is_swa_, target);
+    if (spec.quant) return quant_->can_stream(*spec.quant);
+    if (spec.kind != target_kind::EXPERTS) return false;
+    for (auto id : expert_ids(spec.source, spec.expert_projection, spec.group)) {
+        const auto binding = quant_->bind(expert_module(spec, id), spec.role);
+        if (!binding || !quant_->can_stream(*binding)) return false;
+    }
+    return true;
+}
+
+void llama_safetensors_inkling2_importer::stream(
+        const std::string & target, const std::function<void(const void *, size_t)> & write) const {
+    const auto spec = map_target(registry_, *quant_, model_prefix_, n_layer_, is_loop_, loop_start_, loop_end_, is_swa_, target);
+    if (spec.quant) {
+        quant_->stream(*spec.quant, write);
+    } else if (spec.kind == target_kind::EXPERTS) {
+        for (auto id : expert_ids(spec.source, spec.expert_projection, spec.group)) {
+            const auto binding = quant_->bind(expert_module(spec, id), spec.role);
+            if (!binding) throw std::runtime_error("missing Inkling2 expert: " + expert_module(spec, id));
+            if (quant_->can_stream(*binding)) {
+                quant_->stream(*binding, write);
+            } else {
+                const auto bytes = quant_->finalize(*binding, quant_->read(*binding));
+                write(bytes.data(), bytes.size());
+            }
+        }
+    } else {
+        throw std::runtime_error("unsupported Inkling2 streaming tensor: " + target);
+    }
+}
+
+std::vector<uint8_t> llama_safetensors_inkling2_importer::materialize(
+        const std::string & target, ggml_type target_type, size_t target_size) const {
+    try {
+        const target_spec spec = map_target(registry_, *quant_, model_prefix_, n_layer_, is_loop_, loop_start_, loop_end_, is_swa_, target);
+        std::vector<uint8_t> result;
+        switch (spec.kind) {
+            case target_kind::NONE:
+                throw std::runtime_error("unmapped Inkling2 target");
+            case target_kind::PROJECTION:
+            case target_kind::PLAIN:
+            case target_kind::FP8_BLOCK_WEIGHT:
+                return llama_safetensors_materialize_tensor(registry_, *quant_, { spec.source, spec.quant },
+                                                            target_type, target_size);
+            case target_kind::EXPERTS:
+                result.reserve(target_size);
+                stream(target, [&](const void * data, size_t size) {
+                    const auto * bytes = static_cast<const uint8_t *>(data);
+                    result.insert(result.end(), bytes, bytes + size);
+                });
+                break;
+            case target_kind::EXPERT_MAP: {
+                std::vector<int32_t> map(n_expert_, -1);
+                const auto & ids = expert_ids(spec.source, spec.expert_projection, spec.group);
+                for (size_t i = 0; i < ids.size(); ++i) map[ids[i]] = static_cast<int32_t>(i);
+                result.resize(map.size() * sizeof(int32_t));
+                std::memcpy(result.data(), map.data(), result.size());
+                break;
+            }
+            case target_kind::EXL3_ROW_EMBED: {
+                const auto & tr = require_tensor(registry_, spec.source);
+                const auto & sg = require_tensor(registry_, spec.aux);
+                result = decode_exl3_row_embed_bf16(registry_, tr, sg, target_size);
+                break;
+            }
+            case target_kind::EXL3_TILE_EMBED: {
+                result = decode_exl3_tile_embed_bf16(registry_, spec.source, target_size);
+                break;
+            }
+            case target_kind::FP8_BLOCK_SCALE: {
+                // Source is [br, bc] row-major F32/BF16 -> ggml {br, bc} requires transposing to [bc, br] row-major
+                const auto & s = require_tensor(registry_, spec.source);
+                const size_t br = static_cast<size_t>(s.shape[0]);
+                const size_t bc = static_cast<size_t>(s.shape[1]);
+                const std::vector<float> src = read_as_f32(registry_, s);
+                std::vector<float> dst(br * bc);
+                for (size_t r = 0; r < br; ++r) {
+                    for (size_t c = 0; c < bc; ++c) {
+                        dst[c * br + r] = src[r * bc + c];
+                    }
+                }
+                result.resize(dst.size() * sizeof(float));
+                std::memcpy(result.data(), dst.data(), result.size());
+                break;
+            }
+            case target_kind::FP8_BLOCK_DEQUANT_BF16: {
+                const auto & w = require_tensor(registry_, spec.source);
+                const auto & s = require_tensor(registry_, spec.aux);
+                result = decode_fp8_block_bf16(registry_, w, s, target_size);
+                break;
+            }
+            case target_kind::CONV_SQUEEZE: {
+                // [C, 1, K] row-major has identical element order to [C, K] = ggml {K, C}
+                const auto & src_t = require_tensor(registry_, spec.source);
+                const std::vector<float> vals = read_as_f32(registry_, src_t);
+                result.resize(vals.size() * sizeof(float));
+                std::memcpy(result.data(), vals.data(), result.size());
+                break;
+            }
+            case target_kind::CONV_STATIC: {
+                // [K, C] flipped on dim 0 + transposed -> [C, K] = ggml {K, C}
+                const auto & src_t = require_tensor(registry_, spec.source);
+                const size_t K = static_cast<size_t>(src_t.shape[0]);
+                const size_t C = static_cast<size_t>(src_t.shape[1]);
+                const std::vector<float> src = read_as_f32(registry_, src_t);
+                std::vector<float> dst(C * K);
+                for (size_t c = 0; c < C; ++c) {
+                    for (size_t k = 0; k < K; ++k) {
+                        dst[c * K + k] = src[(K - 1 - k) * C + c];
+                    }
+                }
+                result.resize(dst.size() * sizeof(float));
+                std::memcpy(result.data(), dst.data(), result.size());
+                break;
+            }
+            case target_kind::REL_BIAS_TRANSPOSE: {
+                // [d_rel, extent] transposed -> [extent, d_rel] = ggml {d_rel, extent}
+                const auto & src_t = require_tensor(registry_, spec.source);
+                const size_t R = static_cast<size_t>(src_t.shape[0]);
+                const size_t E = static_cast<size_t>(src_t.shape[1]);
+                const std::vector<float> src = read_as_f32(registry_, src_t);
+                std::vector<float> dst(E * R);
+                for (size_t e = 0; e < E; ++e) {
+                    for (size_t r = 0; r < R; ++r) {
+                        dst[e * R + r] = src[r * E + e];
+                    }
+                }
+                result.resize(dst.size() * sizeof(float));
+                std::memcpy(result.data(), dst.data(), result.size());
+                break;
+            }
+            case target_kind::LOOP_MSG_QUERY: {
+                // stack [q[2k], kv[2k], kv[2k+1], q[2k+1]] -> [4, n_embd] = ggml {n_embd, 4}
+                const auto & q_t  = require_tensor(registry_, spec.source);
+                const auto & kv_t = require_tensor(registry_, spec.aux);
+                const size_t n_embd = static_cast<size_t>(q_t.shape[1]);
+                const std::vector<float> q  = read_as_f32(registry_, q_t);
+                const std::vector<float> kv = read_as_f32(registry_, kv_t);
+                const size_t k = spec.layer_idx;
+                std::vector<float> dst(4 * n_embd);
+                std::memcpy(dst.data() + 0 * n_embd, q.data()  + (2 * k)     * n_embd, n_embd * sizeof(float));
+                std::memcpy(dst.data() + 1 * n_embd, kv.data() + (2 * k)     * n_embd, n_embd * sizeof(float));
+                std::memcpy(dst.data() + 2 * n_embd, kv.data() + (2 * k + 1) * n_embd, n_embd * sizeof(float));
+                std::memcpy(dst.data() + 3 * n_embd, q.data()  + (2 * k + 1) * n_embd, n_embd * sizeof(float));
+                result.resize(dst.size() * sizeof(float));
+                std::memcpy(result.data(), dst.data(), result.size());
+                break;
+            }
+        }
+        if (result.size() != target_size) {
+            throw std::runtime_error("produced " + std::to_string(result.size()) + " bytes, expected " + std::to_string(target_size));
+        }
+        return result;
+    } catch (const std::exception & error) {
+        throw std::runtime_error("failed to materialize Inkling2 tensor '" + target + "': " + error.what());
+    }
+}
+
+void llama_safetensors_inkling2_importer::validate_complete() const {
+    quant_->validate_complete();
+}

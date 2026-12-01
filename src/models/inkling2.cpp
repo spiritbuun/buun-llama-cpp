@@ -97,9 +97,13 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
 
     // output (EXL3 checkpoints may pad output vocab to a 128-row tile multiple; build_output slices to n_vocab_unpadded)
     int64_t n_vocab_out = n_vocab_padded;
-    if (const ggml_tensor * out_meta = ml->get_tensor_meta(tn(LLM_TENSOR_OUTPUT, "weight").str().c_str())) {
-        if (out_meta->ne[1] == ((n_vocab_padded + 127) / 128) * 128) {
-            n_vocab_out = out_meta->ne[1];
+    {
+        ggml_type out_type = GGML_TYPE_COUNT;
+        std::array<int64_t, GGML_MAX_DIMS> out_ne{};
+        if (ml->get_tensor_info(tn(LLM_TENSOR_OUTPUT, "weight").str().c_str(), out_type, out_ne)) {
+            if (out_ne[1] == ((n_vocab_padded + 127) / 128) * 128) {
+                n_vocab_out = out_ne[1];
+            }
         }
     }
     output           = create_tensor(tn(LLM_TENSOR_OUTPUT,           "weight"), {n_embd, n_vocab_out}, 0);
