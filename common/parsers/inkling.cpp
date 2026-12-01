@@ -80,7 +80,20 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
 
-    inkling_split_media(data.prompt);
+    if (!inputs.media_nonces.empty()) {
+        // Typed media parts were rendered as `<|content_text|><nonce><|end_message|>`;
+        // strip `<|content_text|>` and restore the exact caller media marker for each nonce.
+        const std::string TEXT_TAG = "<|content_text|>";
+        for (const auto & kv : inputs.media_nonces) {
+            const std::string needle = TEXT_TAG + kv.first;
+            const size_t pos = data.prompt.find(needle);
+            if (pos != std::string::npos) {
+                data.prompt.replace(pos, needle.size(), kv.second);
+            }
+        }
+    } else if (!inputs.has_typed_content) {
+        inkling_split_media(data.prompt);
+    }
 
     const std::string HEADER    = "<|message_model|>";
     const std::string THINK     = "<|content_thinking|>";
@@ -142,35 +155,37 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
             return blocks;
         }
 
-        // the call takes the name in the JSON
+        // the call takes the name in the JSON, paired with each declared tool's argument schema
         auto tool_json = p.literal(TOOL_JSON);
-        auto tool_body = [&](const common_peg_parser & json_name) {
-            return p.tool_open(p.literal("{")) << p.json_member("name", p.literal("\"") + p.tool_name(json_name) + p.literal("\"")) << p.literal(",")
-                                               << p.json_member("args", p.tool_args(p.json_object())) << p.tool_close(p.literal("}")) + end;
-        };
+        auto tool_choice      = p.choice();
+        auto tool_body_choice = p.choice();
+        size_t tool_index = 0;
+        foreach_function(inputs.tools, [&](const json & tool) {
+            const auto & function = tool.at("function");
+            std::string  name     = function.at("name");
+            std::string  quoted   = json(name).dump();
+            const auto   params   = common_chat_tool_parameters(function);
+            const std::string idx = std::to_string(tool_index++);
+
+            // The research model does not generate a tool name before the tool call token
+            auto json_name = p.literal(quoted.substr(1, quoted.size() - 2));
+            auto args      = p.tool_args(p.schema(p.json_object(), "tool-" + idx + "-schema", params));
+            auto body      = p.tool_open(p.literal("{"))
+                          << p.json_member("name", p.literal("\"") + p.tool_name(json_name) + p.literal("\"")) << p.literal(",")
+                          << p.json_member("args", args) << p.tool_close(p.literal("}")) + end;
+
+            tool_body_choice |= p.rule("tool-body-" + idx, p.tool(body));
+            tool_choice      |= p.rule("tool-" + idx, p.tool(p.optional(p.literal(name)) + tool_json + body));
+        });
 
         if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
-            auto tool_choice = p.choice();
-            size_t tool_index = 0;
-            foreach_function(inputs.tools, [&](const json & tool) {
-                const auto & function = tool.at("function");
-                std::string  name     = function.at("name");
-                std::string  quoted   = json(name).dump();
-
-                // The research model does not generate a tool name before the tool call token
-                auto json_name = p.literal(quoted.substr(1, quoted.size() - 2));
-                tool_choice |= p.rule("tool-" + std::to_string(tool_index++), p.tool(p.optional(p.literal(name)) + tool_json + tool_body(json_name)));
-            });
-
             auto calls = inputs.parallel_tool_calls ? tool_choice + p.zero_or_more(header + tool_choice) : tool_choice;
             return blocks + header + calls;
         }
 
         auto name  = p.until(TOOL_JSON);
-        auto body  = tool_body(p.string_content('"'));
-        auto next  = p.rule("tool-call", header + p.tool(name + tool_json + body));
-        auto more  = inputs.parallel_tool_calls ? p.zero_or_more(next) : p.eps();
-        auto calls = header + name + p.trigger_rule("tool-calls", tool_json + p.tool(body) + more);
+        auto more  = inputs.parallel_tool_calls ? p.zero_or_more(header + tool_choice) : p.eps();
+        auto calls = header + name + p.trigger_rule("tool-calls", tool_json + tool_body_choice + more);
 
         return blocks + p.optional(calls);
     });

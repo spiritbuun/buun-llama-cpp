@@ -2387,6 +2387,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (!layer.wkv_a_mqa_s && layer.wkv_a_mqa) {
                 layer.wkv_a_mqa_s = load_weight_scale(tn(LLM_TENSOR_ATTN_KV_A_MQA, "scale", i), layer.wkv_a_mqa);
             }
+            if (!layer.attn_rel_s && layer.attn_rel) {
+                layer.attn_rel_s = load_weight_scale(tn(LLM_TENSOR_ATTN_REL, "scale", i), layer.attn_rel);
+            }
 
             // dense FFN weight scales (per-tensor, shape {1})
             if (!layer.ffn_gate_s && layer.ffn_gate) {
@@ -2515,6 +2518,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (!layer.wkv_a_mqa_in_s && layer.wkv_a_mqa) {
                 layer.wkv_a_mqa_in_s = create_input_scale(tn(LLM_TENSOR_ATTN_KV_A_MQA, "input_scale", i), layer.wkv_a_mqa);
             }
+            if (!layer.attn_rel_in_s && layer.attn_rel) {
+                layer.attn_rel_in_s = create_input_scale(tn(LLM_TENSOR_ATTN_REL, "input_scale", i), layer.attn_rel);
+            }
             if (!layer.ffn_gate_in_s && layer.ffn_gate) {
                 layer.ffn_gate_in_s = create_input_scale(tn(LLM_TENSOR_FFN_GATE, "input_scale", i), layer.ffn_gate);
             }
@@ -2532,6 +2538,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             if (!layer.ffn_up_exps_in_s && layer.ffn_up_exps) {
                 layer.ffn_up_exps_in_s = create_expert_side(tn(LLM_TENSOR_FFN_UP_EXPS, "input_scale", i), n_expert);
+            }
+            if (!layer.ffn_up_exps_in_s && layer.ffn_gate_up_exps) {
+                layer.ffn_up_exps_in_s = create_expert_side(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "input_scale", i), n_expert);
             }
             if (!layer.ffn_gate_shexp_in_s && layer.ffn_gate_shexp) {
                 layer.ffn_gate_shexp_in_s = create_input_scale(tn(LLM_TENSOR_FFN_GATE_SHEXP, "input_scale", i), layer.ffn_gate_shexp);

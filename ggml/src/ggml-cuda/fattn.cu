@@ -2990,16 +2990,32 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
         case BEST_FATTN_KERNEL_VEC: {
             // Turbo scratch remains separately boundary-reserved. Standard omitted pairs
             // use launch_fattn's graph-backed conversion, which must be sized here too.
-            // Mixed standard+Turbo indexed bias prefill materializes the Turbo side to F16
-            // on scratch and re-dispatches to TILE, which converts the standard side in-graph.
+            // When Turbo materializes one or both sides via ggml_vbr_kv_dequant_sides
+            // (Turbo + Q8_0) and re-dispatches to TILE/MMA (multi-query prefill, indexed
+            // bias, per-head mask, or unsupported post-materialization VEC pair), any
+            // remaining non-F16/BF16 KV side is converted in-graph behind dst.
             const bool standard = !ggml_is_turbo_kv_type(K->type) && !ggml_is_turbo_kv_type(V->type);
             const bool fallback = standard &&
                 !ggml_cuda_get_fattn_vec_case(dst->src[0]->ne[0], K->type, V->type);
-            const bool turbo_mixed_bias = ggml_flash_attn_ext_has_bias(dst) && !standard;
-            need_f16_K = K->type == GGML_TYPE_F32 || fallback ||
-                (turbo_mixed_bias && !ggml_is_turbo_kv_type(K->type) && K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_BF16);
-            need_f16_V = V->type == GGML_TYPE_F32 || fallback ||
-                (turbo_mixed_bias && !ggml_is_turbo_kv_type(V->type) && V->type != GGML_TYPE_F16 && V->type != GGML_TYPE_BF16);
+            bool turbo_needs_graph_k = false;
+            bool turbo_needs_graph_v = false;
+            if (!standard) {
+                bool mat_k = false;
+                bool mat_v = false;
+                ggml_vbr_kv_dequant_sides(K->type, V->type, &mat_k, &mat_v);
+                const ggml_type eff_k = mat_k ? GGML_TYPE_F16 : K->type;
+                const ggml_type eff_v = mat_v ? GGML_TYPE_F16 : V->type;
+                const ggml_tensor * mask = dst->src[3];
+                const bool per_head_mask = mask != nullptr && mask->ne[2] != 1;
+                const bool turbo_reselect = dst->src[0]->ne[1] > 1 ||
+                    ggml_flash_attn_ext_has_bias(dst) ||
+                    per_head_mask ||
+                    !ggml_cuda_get_fattn_vec_case(dst->src[0]->ne[0], eff_k, eff_v);
+                turbo_needs_graph_k = turbo_reselect && eff_k != GGML_TYPE_F16 && eff_k != GGML_TYPE_BF16;
+                turbo_needs_graph_v = turbo_reselect && eff_v != GGML_TYPE_F16 && eff_v != GGML_TYPE_BF16;
+            }
+            need_f16_K = K->type == GGML_TYPE_F32 || fallback || turbo_needs_graph_k;
+            need_f16_V = V->type == GGML_TYPE_F32 || fallback || turbo_needs_graph_v;
         } break;
         case BEST_FATTN_KERNEL_NONE:
             break;

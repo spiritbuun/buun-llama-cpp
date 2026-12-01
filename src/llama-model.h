@@ -661,6 +661,8 @@ struct llama_layer {
 
     // inkling2
     struct ggml_tensor * attn_rel         = nullptr;
+    struct ggml_tensor * attn_rel_s       = nullptr;
+    struct ggml_tensor * attn_rel_in_s    = nullptr;
     struct ggml_tensor * attn_rel_bias    = nullptr;
     struct ggml_tensor * attn_q_clip      = nullptr;
     struct ggml_tensor * attn_rel_clip    = nullptr;

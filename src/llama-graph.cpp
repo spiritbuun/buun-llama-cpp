@@ -2126,7 +2126,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         prec_policy->apply(res);
     }
 
-    if (w->type == GGML_TYPE_NVFP4) {
+    if (w->type == GGML_TYPE_NVFP4 && prec == GGML_PREC_DEFAULT) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
     }
 
