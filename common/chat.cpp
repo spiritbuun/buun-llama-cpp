@@ -1298,6 +1298,12 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
         return common_chat_params_init_qwen3_coder(tmpl, params);
     }
 
+    // Inkling 1 and 2
+    if (is_inkling_template(src)) {
+        LOG_DBG("Using specialized template: Inkling\n");
+        return common_chat_params_init_inkling(tmpl, params);
+    }
+
     return std::nullopt;
 }
 
