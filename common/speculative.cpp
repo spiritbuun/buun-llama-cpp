@@ -1248,6 +1248,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         int32_t cycle_drafted = -1;
         int32_t cycle_accepted = 0;
         int32_t cycle_depth = 0; // depth requested this cycle, before confidence truncation
+        int32_t n_cycles = 0;
     };
     std::vector<adaptive_seq_state> adpt;
     // Timing only: request acceptance and decisions remain in adpt and reset.
@@ -1836,8 +1837,37 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         const int before = st.dflash2.depth(maximum, params.n_min, timing);
         const bool was_searching = st.dflash2.searching();
         if (st.cycle_start_us > 0 && st.cycle_tokens > 0) {
-            st.dflash2.observe(ggml_time_us() - st.cycle_start_us,
-                    st.cycle_drafted, st.cycle_accepted, st.cycle_tokens);
+            const int64_t elapsed_us = ggml_time_us() - st.cycle_start_us;
+            st.dflash2.observe(elapsed_us, st.cycle_drafted, st.cycle_accepted, st.cycle_tokens);
+            // EXP: LLAMA_DECODE_TRACE logs each request's first cycles, sweep cycles and rankings
+            static const bool trace = getenv("LLAMA_DECODE_TRACE") != nullptr;
+            ++st.n_cycles;
+            if (trace && (st.n_cycles <= 16 || was_searching)) {
+                LOG_INF("dflash2-cycle seq %d #%d pos %d depth %d drafted %d acc %d tok %d us %" PRId64 "\n",
+                        (int) seq_id, st.n_cycles, (int) position, st.cycle_depth, st.cycle_drafted,
+                        st.cycle_accepted, st.cycle_tokens, elapsed_us);
+            }
+            const int now = st.dflash2.depth(maximum, params.n_min, timing);
+            if (trace && !st.dflash2.searching() && (was_searching || now != before)) {
+                std::string line;
+                char buf[96];
+                for (int j = 0; j < st.dflash2.n_ranked; ++j) {
+                    const auto & r = st.dflash2.ranking[j];
+                    const int n_hw = timing ? timing->count(r.depth) : 0;
+                    snprintf(buf, sizeof(buf), " d%d:%.0fus/%.2ftok(hw%d)", r.depth, r.us, r.emitted, n_hw);
+                    line += buf;
+                }
+                for (size_t d = 0; d < st.dflash2.spending.size(); ++d) {
+                    const auto & s = st.dflash2.spending[d];
+                    if (s.cycles) {
+                        snprintf(buf, sizeof(buf), " spent%zu:%.0fus/%.2ftok(%d)", d, s.us / s.cycles,
+                                double(s.tokens) / s.cycles, s.cycles);
+                        line += buf;
+                    }
+                }
+                LOG_INF("dflash2-rank seq %d pos %d %d->%d%s\n", (int) seq_id, (int) position,
+                        before, now, line.c_str());
+            }
         }
         const int selected = st.dflash2.depth(maximum, params.n_min, timing);
         if (selected != before || was_searching != st.dflash2.searching()) {

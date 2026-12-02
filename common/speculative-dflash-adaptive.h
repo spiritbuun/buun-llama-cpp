@@ -65,6 +65,14 @@ public:
 
     bool searching() const { return sweep; }
 
+    // Tracing: the last ranking (cycle cost, expected tokens per cycle per
+    // candidate) and every timed cycle per depth, steady or not.
+    struct ranked { int depth = 0; double us = 0, emitted = 0; };
+    struct spent  { double us = 0; int cycles = 0, tokens = 0; };
+    std::array<ranked, 6> ranking{};
+    int n_ranked = 0;
+    std::vector<spent> spending;
+
     // Called once per completed cycle, excluding clipped drafts or proposals
     // supplied by another implementation. Emitted includes the target token and
     // any CopySpec extension; accepted counts only our own proposal prefix.
@@ -76,6 +84,10 @@ public:
         if (drafted != cap || emitted <= 0 || elapsed_us <= 0) {
             return;
         }
+        if (cap >= (int) spending.size()) { spending.resize(cap + 1); }
+        spending[cap].us += elapsed_us;
+        spending[cap].cycles++;
+        spending[cap].tokens += emitted;
         if (hardware && steady) { hardware->record(cap, elapsed_us); }
         accepts += accepted;
         saturated += cap > 0 && accepted == cap;
@@ -221,8 +233,11 @@ private:
         const int common_prefix = floor <= 2 ? 2 : floor <= 7 ? 7 : ceiling;
         double best_cost = std::numeric_limits<double>::infinity();
         double best_acceptance = 0.0;
+        ranking = {};
+        n_ranked = n_candidates;
         auto consider = [&](int j) {
             const auto & sample = costs[j];
+            ranking[j].depth = candidates[j];
             if (sample.cycles == 0) { return; }
             double accepted = 0.0;
             double survival = 1.0;
@@ -238,6 +253,8 @@ private:
             }
             const double emitted = 1.0 + accepted + double(sample.extra) / sample.cycles;
             const double cost = measured_us(candidates[j]) / emitted;
+            ranking[j].us = measured_us(candidates[j]);
+            ranking[j].emitted = emitted;
             if (cost < best_cost * 0.97) {
                 best_cost = cost;
                 selected = candidates[j];
