@@ -1312,6 +1312,25 @@ static json render_message_to_json_inkling(
         bool                                               supports_typed_content,
         std::vector<std::pair<std::string, std::string>> & media_nonces,
         bool &                                             has_typed_content) {
+    bool any_media_part = false;
+    for (const auto & msg : messages) {
+        if (!msg.content_parts.empty()) {
+            has_typed_content = true;
+            for (const auto & part : msg.content_parts) {
+                if (part.type == "media_marker") {
+                    any_media_part = true;
+                }
+            }
+        }
+    }
+    if (!any_media_part) {
+        json res = json::array();
+        for (const auto & msg : messages) {
+            res.push_back(msg.to_json_oaicompat(!supports_typed_content));
+        }
+        return res;
+    }
+
     // Choose a nonce prefix absent from every message text so typed media parts can
     // be rendered cleanly through the Jinja template without colliding with user text.
     auto text_contains = [&](const std::string & needle) {
@@ -1478,6 +1497,9 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         auto params_copy               = params;
         params_copy.reasoning_format   = COMMON_REASONING_FORMAT_NONE;
         data.prompt                    = common_chat_template_direct_apply_impl(tmpl, params_copy);
+        if (is_inkling_template(src)) {
+            inkling_finalize_media_prompt(data.prompt, params);
+        }
         data.generation_prompt         = common_chat_template_generation_prompt_impl(tmpl, params);
         data.format                    = COMMON_CHAT_FORMAT_PEG_NATIVE;
         auto parser                    = build_chat_peg_parser([&data](common_chat_peg_builder &p) {

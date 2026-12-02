@@ -93,6 +93,14 @@ static void inkling_split_media(
     prompt = std::move(out);
 }
 
+void inkling_finalize_media_prompt(std::string & prompt, const autoparser::generation_params & inputs) {
+    if (!inputs.media_nonces.empty()) {
+        inkling_split_media(prompt, inputs.media_nonces);
+    } else if (!inputs.has_typed_content) {
+        inkling_split_media(prompt, { { "<__media__>", "<__media__>" } });
+    }
+}
+
 // Inkling 1 and 2 - the assistant turn is a list of blocks, all closed by <|end_message|>:
 //   <|message_model|><|content_thinking|>...<|end_message|>
 //   <|message_model|><|content_text|>...<|end_message|>
@@ -106,11 +114,7 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
 
-    if (!inputs.media_nonces.empty()) {
-        inkling_split_media(data.prompt, inputs.media_nonces);
-    } else if (!inputs.has_typed_content) {
-        inkling_split_media(data.prompt, { { "<__media__>", "<__media__>" } });
-    }
+    inkling_finalize_media_prompt(data.prompt, inputs);
 
     const std::string HEADER    = "<|message_model|>";
     const std::string THINK     = "<|content_thinking|>";

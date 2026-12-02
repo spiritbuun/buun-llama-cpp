@@ -1,5 +1,6 @@
 #include "llama-safetensors-inkling2.h"
 
+#include "llama-hparams.h"
 #include "llama-safetensors-metadata.h"
 #include "llama-safetensors-names.h"
 #include "llama-safetensors-tensor.h"
@@ -9,7 +10,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <mutex>
 #include <regex>
 #include <stdexcept>
 #include <thread>
@@ -77,8 +80,98 @@ std::vector<int64_t> reverse_shape(const llama_safetensors_tensor & tensor) {
     return result;
 }
 
+bool is_float_dtype(llama_safetensors_dtype dtype) {
+    return dtype == llama_safetensors_dtype::F32 ||
+           dtype == llama_safetensors_dtype::BF16 ||
+           dtype == llama_safetensors_dtype::F16;
+}
+
+size_t checked_mul_size(size_t a, size_t b, const char * ctx) {
+    if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+        throw std::runtime_error(std::string("Inkling2 integer overflow in ") + ctx);
+    }
+    return a * b;
+}
+
+uint32_t require_u32_in_range(const llama_safetensors_json & obj, const char * key, uint32_t lo, uint32_t hi) {
+    if (!obj.contains(key) || !obj.at(key).is_number_integer()) {
+        throw std::runtime_error(std::string("Inkling2 config key '") + key + "' must be an integer");
+    }
+    const int64_t val = obj.at(key).get<int64_t>();
+    if (val < static_cast<int64_t>(lo) || val > static_cast<int64_t>(hi)) {
+        throw std::runtime_error(std::string("Inkling2 config key '") + key + "' out of range: " + std::to_string(val));
+    }
+    return static_cast<uint32_t>(val);
+}
+
+inline uint16_t load_le16(const uint8_t * p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+inline uint32_t load_le32(const uint8_t * p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+template <typename Fn>
+void run_parallel(size_t n_items, size_t min_per_thread, Fn && fn) {
+    if (n_items == 0) {
+        return;
+    }
+    const size_t hw = std::max<size_t>(1, std::min<size_t>(16, std::thread::hardware_concurrency()));
+    const size_t n_threads = std::min(hw, std::max<size_t>(1, n_items / std::max<size_t>(1, min_per_thread)));
+    if (n_threads <= 1) {
+        fn(0, 0, n_items);
+        return;
+    }
+
+    std::vector<std::thread> pool;
+    pool.reserve(n_threads);
+    std::exception_ptr first_exc;
+    std::mutex exc_mu;
+
+    struct join_guard {
+        std::vector<std::thread> & threads;
+        ~join_guard() {
+            for (auto & th : threads) {
+                if (th.joinable()) th.join();
+            }
+        }
+    } guard{ pool };
+
+    const size_t chunk = (n_items + n_threads - 1) / n_threads;
+    for (size_t t = 0; t < n_threads; ++t) {
+        const size_t r0 = t * chunk;
+        const size_t r1 = std::min(n_items, r0 + chunk);
+        if (r0 >= r1) {
+            break;
+        }
+        pool.emplace_back([&, t, r0, r1]() {
+            try {
+                fn(t, r0, r1);
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(exc_mu);
+                if (!first_exc) {
+                    first_exc = std::current_exception();
+                }
+            }
+        });
+    }
+    for (auto & th : pool) {
+        if (th.joinable()) th.join();
+    }
+    if (first_exc) {
+        std::rethrow_exception(first_exc);
+    }
+}
+
 ggml_type plain_type(const llama_safetensors_tensor & tensor, bool force_f32) {
     if (force_f32) {
+        if (!is_float_dtype(tensor.dtype)) {
+            throw std::runtime_error("unsupported non-float Inkling2 dtype for forced-F32 tensor '" + tensor.name + "'");
+        }
         return GGML_TYPE_F32;
     }
     switch (tensor.dtype) {
@@ -119,7 +212,7 @@ inline float fp8_e4m3_to_f32(uint8_t v) {
     const uint32_t exp  = (v >> 3) & 0xFu;
     const uint32_t man  = v & 0x7u;
     if (exp == 0xFu && man == 0x7u) {
-        return 0.0f; // NaN
+        return std::numeric_limits<float>::quiet_NaN();
     }
     float val;
     if (exp == 0) {
@@ -190,7 +283,7 @@ std::vector<uint8_t> decode_exl3_row_embed_bf16(
     }
     const size_t n_vocab = static_cast<size_t>(trellis_t.shape[0]);
     const size_t n_blk   = static_cast<size_t>(signs_t.shape[0]);
-    const size_t n_embd  = n_blk * 256;
+    const size_t n_embd  = checked_mul_size(n_blk, 256, "row-trellis n_embd");
     if (n_blk == 0 || trellis_t.shape[1] % n_blk != 0) {
         throw std::runtime_error("Inkling2 EXL3 row-trellis width is not divisible by block count");
     }
@@ -202,38 +295,36 @@ std::vector<uint8_t> decode_exl3_row_embed_bf16(
     if (K < 2 || K > 8) {
         throw std::runtime_error("unsupported Inkling2 EXL3 row-trellis bit width");
     }
-    if (target_size != n_vocab * n_embd * sizeof(ggml_bf16_t)) {
+    const size_t expected_bytes = checked_mul_size(checked_mul_size(n_vocab, n_embd, "row-trellis elems"), sizeof(ggml_bf16_t), "row-trellis bytes");
+    if (target_size != expected_bytes) {
         throw std::runtime_error("Inkling2 EXL3 row-trellis output size mismatch");
     }
 
     const std::vector<uint8_t> tr_bytes = registry.read(trellis_t);
     const std::vector<float>   signs    = read_as_f32(registry, signs_t);
-    const uint16_t * tr_u16 = reinterpret_cast<const uint16_t *>(tr_bytes.data());
+    const uint8_t * tr_raw = tr_bytes.data();
     const float * lut = exl3_codebook_lut(2); // mul1
 
     std::vector<uint8_t> out_bytes(target_size);
     auto * out_bf16 = reinterpret_cast<ggml_bf16_t *>(out_bytes.data());
+    const size_t row_words = n_blk * words_per_blk;
 
-    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-    const size_t n_threads = std::min<size_t>(hw, std::max<size_t>(1, n_vocab / 1024));
-    std::vector<std::thread> pool;
-    pool.reserve(n_threads);
-
-    auto worker = [&](size_t r0, size_t r1) {
+    run_parallel(n_vocab, 1024, [&](size_t /*tid*/, size_t r0, size_t r1) {
         float buf[256];
         for (size_t row = r0; row < r1; ++row) {
-            const uint16_t * row_tr = tr_u16 + row * (n_blk * words_per_blk);
+            const uint8_t * row_tr = tr_raw + row * row_words * 2;
             ggml_bf16_t * row_out = out_bf16 + row * n_embd;
             for (size_t b = 0; b < n_blk; ++b) {
-                const uint16_t * blk = row_tr + b * words_per_blk;
-                const float scale = fp16_bits_to_f32(blk[0]);
-                const uint16_t * bits = blk + 1;
+                const uint8_t * blk = row_tr + b * words_per_blk * 2;
+                const float scale = fp16_bits_to_f32(load_le16(blk));
+                const uint8_t * bits = blk + 2;
                 for (int i = 0; i < 256; ++i) {
                     uint32_t state = 0;
                     for (int m = 0; m < 16; ++m) {
                         const int pos = (i - m / K) & 255;
                         const int bit_idx = pos * K + (m % K);
-                        state |= static_cast<uint32_t>((bits[bit_idx >> 4] >> (bit_idx & 15)) & 1u) << m;
+                        const uint16_t word = load_le16(bits + static_cast<size_t>(bit_idx >> 4) * 2);
+                        state |= static_cast<uint32_t>((word >> (bit_idx & 15)) & 1u) << m;
                     }
                     buf[i] = lut[state] * scale;
                 }
@@ -244,17 +335,7 @@ std::vector<uint8_t> decode_exl3_row_embed_bf16(
                 }
             }
         }
-    };
-
-    const size_t chunk = (n_vocab + n_threads - 1) / n_threads;
-    for (size_t t = 0; t < n_threads; ++t) {
-        const size_t r0 = t * chunk;
-        const size_t r1 = std::min(n_vocab, r0 + chunk);
-        if (r0 < r1) {
-            pool.emplace_back(worker, r0, r1);
-        }
-    }
-    for (auto & th : pool) th.join();
+    });
     return out_bytes;
 }
 
@@ -278,10 +359,11 @@ std::vector<uint8_t> decode_exl3_tile_embed_bf16(
     const size_t rt_count = static_cast<size_t>(trellis_t.shape[0]);
     const size_t ct_count = static_cast<size_t>(trellis_t.shape[1]);
     const int    bits     = static_cast<int>(trellis_t.shape[2] / 16);
-    const size_t n_vocab  = rt_count * 16;
-    const size_t n_embd   = ct_count * 16;
+    const size_t n_vocab  = checked_mul_size(rt_count, 16, "tile-embed n_vocab");
+    const size_t n_embd   = checked_mul_size(ct_count, 16, "tile-embed n_embd");
     const size_t n_hblk   = n_embd / 128;
-    if (target_size != n_vocab * n_embd * sizeof(ggml_bf16_t)) {
+    const size_t expected_bytes = checked_mul_size(checked_mul_size(n_vocab, n_embd, "tile-embed elems"), sizeof(ggml_bf16_t), "tile-embed bytes");
+    if (target_size != expected_bytes) {
         throw std::runtime_error("Inkling2 EXL3 2D tile embedding output size mismatch");
     }
 
@@ -296,7 +378,6 @@ std::vector<uint8_t> decode_exl3_tile_embed_bf16(
         throw std::runtime_error("Inkling2 EXL3 2D tile embedding suh/svh size mismatch");
     }
 
-    // Precompute 16x16 tile bit window addresses
     int word_a[16][16], word_b[16][16], shift[16][16];
     const int n_words = 8 * bits;
     for (int r = 0; r < 16; ++r) {
@@ -309,25 +390,27 @@ std::vector<uint8_t> decode_exl3_tile_embed_bf16(
         }
     }
 
-    const uint32_t * tr_u32 = reinterpret_cast<const uint32_t *>(tr_bytes.data());
+    const uint8_t * tr_raw = tr_bytes.data();
     std::vector<uint8_t> out_bytes(target_size);
     auto * out_bf16 = reinterpret_cast<ggml_bf16_t *>(out_bytes.data());
     const float inv_sqrt128 = 1.0f / std::sqrt(128.0f);
+    const size_t tile_bytes = static_cast<size_t>(n_words) * 4;
 
-    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-    const size_t n_threads = std::min<size_t>(hw, std::max<size_t>(1, rt_count / 64));
-    std::vector<std::thread> pool;
-    pool.reserve(n_threads);
+    // Pre-allocate one 16-row scratch strip per worker thread on the loader thread.
+    const size_t max_workers = std::max<size_t>(1, std::min<size_t>(16, std::thread::hardware_concurrency()));
+    std::vector<std::vector<float>> strips(max_workers, std::vector<float>(16 * n_embd));
 
-    auto worker = [&](size_t rt0, size_t rt1) {
-        std::vector<float> strip(16 * n_embd);
+    run_parallel(rt_count, 64, [&](size_t tid, size_t rt0, size_t rt1) {
+        std::vector<float> & strip = strips[tid];
         for (size_t rt = rt0; rt < rt1; ++rt) {
             for (size_t ct = 0; ct < ct_count; ++ct) {
-                const uint32_t * tile = tr_u32 + (rt * ct_count + ct) * n_words;
+                const uint8_t * tile = tr_raw + (rt * ct_count + ct) * tile_bytes;
                 for (int r = 0; r < 16; ++r) {
                     float * dst_row = strip.data() + r * n_embd + ct * 16;
                     for (int c = 0; c < 16; ++c) {
-                        const uint64_t combined = (static_cast<uint64_t>(tile[word_a[r][c]]) << 32) | tile[word_b[r][c]];
+                        const uint32_t wa = load_le32(tile + static_cast<size_t>(word_a[r][c]) * 4);
+                        const uint32_t wb = load_le32(tile + static_cast<size_t>(word_b[r][c]) * 4);
+                        const uint64_t combined = (static_cast<uint64_t>(wa) << 32) | wb;
                         const uint16_t st = static_cast<uint16_t>((combined >> shift[r][c]) & 0xFFFFu);
                         dst_row[c] = lut[st];
                     }
@@ -348,17 +431,7 @@ std::vector<uint8_t> decode_exl3_tile_embed_bf16(
                 }
             }
         }
-    };
-
-    const size_t chunk = (rt_count + n_threads - 1) / n_threads;
-    for (size_t t = 0; t < n_threads; ++t) {
-        const size_t rt0 = t * chunk;
-        const size_t rt1 = std::min(rt_count, rt0 + chunk);
-        if (rt0 < rt1) {
-            pool.emplace_back(worker, rt0, rt1);
-        }
-    }
-    for (auto & th : pool) th.join();
+    });
     return out_bytes;
 }
 
@@ -379,7 +452,8 @@ std::vector<uint8_t> decode_fp8_block_bf16(
     if (scale_t.shape[0] != br || scale_t.shape[1] != bc) {
         throw std::runtime_error("Inkling2 block-FP8 scale shape mismatch for '" + weight_t.name + "'");
     }
-    if (target_size != rows * cols * sizeof(ggml_bf16_t)) {
+    const size_t expected_bytes = checked_mul_size(checked_mul_size(rows, cols, "fp8-block elems"), sizeof(ggml_bf16_t), "fp8-block bytes");
+    if (target_size != expected_bytes) {
         throw std::runtime_error("Inkling2 block-FP8 BF16 output size mismatch");
     }
 
@@ -393,12 +467,7 @@ std::vector<uint8_t> decode_fp8_block_bf16(
         fp8_lut[i] = fp8_e4m3_to_f32(static_cast<uint8_t>(i));
     }
 
-    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-    const size_t n_threads = std::min<size_t>(hw, std::max<size_t>(1, rows / 1024));
-    std::vector<std::thread> pool;
-    pool.reserve(n_threads);
-
-    auto worker = [&](size_t r0, size_t r1) {
+    run_parallel(rows, 1024, [&](size_t /*tid*/, size_t r0, size_t r1) {
         for (size_t r = r0; r < r1; ++r) {
             const uint8_t * w_row = w_bytes.data() + r * cols;
             const float   * s_row = scales.data() + (r / 128) * bc;
@@ -407,17 +476,7 @@ std::vector<uint8_t> decode_fp8_block_bf16(
                 d_row[c] = f32_to_bf16(fp8_lut[w_row[c]] * s_row[c / 128]);
             }
         }
-    };
-
-    const size_t chunk = (rows + n_threads - 1) / n_threads;
-    for (size_t t = 0; t < n_threads; ++t) {
-        const size_t r0 = t * chunk;
-        const size_t r1 = std::min(rows, r0 + chunk);
-        if (r0 < r1) {
-            pool.emplace_back(worker, r0, r1);
-        }
-    }
-    for (auto & th : pool) th.join();
+    });
     return out_bytes;
 }
 
@@ -722,34 +781,72 @@ llama_safetensors_inkling2_importer::llama_safetensors_inkling2_importer(
     }
     const auto & text = text_config(config_);
     const std::string mtype = config_.value("model_type", std::string());
-    is_loop_ = (mtype == "inkling2_loop" || mtype == "inkling2_loop_text" || text.contains("loop_config"));
-    n_layer_ = text.at("num_hidden_layers").get<uint32_t>();
-    n_expert_ = text.at("n_routed_experts").get<uint32_t>();
-    if (n_layer_ == 0 || n_expert_ == 0) {
-        throw std::runtime_error("native Inkling2 importer: invalid n_layer or n_expert");
+    is_loop_     = (mtype == "inkling2_loop" || mtype == "inkling2_loop_text" || text.contains("loop_config"));
+    n_layer_     = require_u32_in_range(text, "num_hidden_layers", 1, LLAMA_MAX_LAYERS);
+    n_expert_    = require_u32_in_range(text, "n_routed_experts",  1, LLAMA_MAX_EXPERTS);
+    hidden_size_ = require_u32_in_range(text, "hidden_size",       1, 1u << 24);
+
+    // Reject unsupported model config options (mirroring conversion/inkling2.py).
+    if (text.value("n_shared_experts", 0) != 0) {
+        throw std::runtime_error("native Inkling2 importer: shared experts are not supported");
+    }
+    if (text.value("q_bias", false) || text.value("o_bias", false)) {
+        throw std::runtime_error("native Inkling2 importer: attention Q/O biases are not supported");
+    }
+    if (text.contains("scoring_func") && text.at("scoring_func").get<std::string>() != "sigmoid") {
+        throw std::runtime_error("native Inkling2 importer: only sigmoid MoE scoring_func is supported");
+    }
+    if (text.contains("use_value_norm_no_gamma") && !text.at("use_value_norm_no_gamma").get<bool>()) {
+        throw std::runtime_error("native Inkling2 importer: use_value_norm_no_gamma must be true");
+    }
+    if (text.contains("attn_res_normalize_values") && !text.at("attn_res_normalize_values").get<bool>()) {
+        throw std::runtime_error("native Inkling2 importer: attn_res_normalize_values must be true");
     }
 
+    // Mirror conversion/inkling2.py: prefer layer_types first, else local_layer_ids.
     is_swa_.assign(n_layer_, false);
-    if (text.contains("local_layer_ids")) {
-        for (uint32_t id : text.at("local_layer_ids").get<std::vector<uint32_t>>()) {
-            if (id < n_layer_) {
-                is_swa_[id] = true;
-            }
-        }
-    } else if (text.contains("layer_types")) {
+    if (text.contains("layer_types") && !text.at("layer_types").is_null()) {
         const auto types = text.at("layer_types").get<std::vector<std::string>>();
         if (types.size() != n_layer_) {
             throw std::runtime_error("Inkling2 layer_types length mismatch");
         }
         for (uint32_t i = 0; i < n_layer_; ++i) {
-            is_swa_[i] = (types[i] == "sliding_attention" || types[i] == "local_attention");
+            const auto & lt = types[i];
+            if (lt == "hybrid" || lt == "hybrid_sliding" || lt == "sliding_attention" || lt == "local_attention") {
+                is_swa_[i] = true;
+            } else if (lt == "full_attention" || lt == "global_attention") {
+                is_swa_[i] = false;
+            } else {
+                throw std::runtime_error("unsupported Inkling2 layer_type '" + lt + "'");
+            }
         }
+    } else if (text.contains("local_layer_ids") && !text.at("local_layer_ids").is_null()) {
+        for (const auto & item : text.at("local_layer_ids")) {
+            if (!item.is_number_integer()) {
+                throw std::runtime_error("Inkling2 local_layer_ids entries must be integers");
+            }
+            const int64_t id = item.get<int64_t>();
+            if (id < 0 || id >= static_cast<int64_t>(n_layer_)) {
+                throw std::runtime_error("Inkling2 local_layer_ids entry out of range: " + std::to_string(id));
+            }
+            is_swa_[static_cast<size_t>(id)] = true;
+        }
+    } else {
+        throw std::runtime_error("Inkling2 config missing both layer_types and local_layer_ids");
     }
 
     if (is_loop_) {
         const auto & loop = text.at("loop_config");
-        loop_start_ = loop.at("core_start").get<uint32_t>();
-        loop_end_   = loop.at("core_end").get<uint32_t>();
+        const uint32_t block_size = require_u32_in_range(text, "n_layers_per_attn_res_block", 1, n_layer_);
+        loop_start_ = require_u32_in_range(loop, "core_start", 1, n_layer_ - 1);
+        loop_end_   = require_u32_in_range(loop, "core_end",   loop_start_ + 1, n_layer_);
+        const bool is_varloop = loop.at("is_varloop").get<bool>();
+        const uint32_t num_passes = require_u32_in_range(loop, "num_passes", is_varloop ? 1u : 2u, 64u);
+        (void) require_u32_in_range(loop, "gate_rank", 1, 1u << 20);
+        const size_t n_slot = static_cast<size_t>(n_layer_) + static_cast<size_t>(num_passes - 1) * (loop_end_ - loop_start_);
+        if (loop_start_ % block_size != 0 || loop_end_ % block_size != 0 || n_slot > LLAMA_MAX_LAYERS) {
+            throw std::runtime_error("Inkling2 invalid loop_config bounds or logical layer count");
+        }
     }
 
     const auto generation_path = model_dir_ / "generation_config.json";
@@ -969,17 +1066,28 @@ bool llama_safetensors_inkling2_importer::describe(
         case target_kind::EXL3_ROW_EMBED: {
             const auto & tr = require_tensor(registry_, spec.source);
             const auto & sg = require_tensor(registry_, spec.aux);
-            if (tr.shape.size() != 2 || sg.shape.size() != 2) return false;
+            if (tr.shape.size() != 2 || sg.shape.size() != 2 || sg.shape[1] != 256) return false;
+            const size_t n_embd = checked_mul_size(static_cast<size_t>(sg.shape[0]), static_cast<size_t>(sg.shape[1]), "row-embed describe");
+            if (n_embd > static_cast<size_t>(std::numeric_limits<int64_t>::max()) ||
+                tr.shape[0] > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                return false;
+            }
             type  = GGML_TYPE_BF16;
-            shape = { static_cast<int64_t>(sg.shape[0] * sg.shape[1]), static_cast<int64_t>(tr.shape[0]) };
+            shape = { static_cast<int64_t>(n_embd), static_cast<int64_t>(tr.shape[0]) };
             break;
         }
         case target_kind::EXL3_TILE_EMBED: {
             const std::string tr_name = spec.source + ".trellis";
             const auto & tr = require_tensor(registry_, tr_name);
             if (tr.shape.size() != 3) return false;
+            const size_t n_embd  = checked_mul_size(static_cast<size_t>(tr.shape[1]), 16, "tile-embed describe n_embd");
+            const size_t n_vocab = checked_mul_size(static_cast<size_t>(tr.shape[0]), 16, "tile-embed describe n_vocab");
+            if (n_embd > static_cast<size_t>(std::numeric_limits<int64_t>::max()) ||
+                n_vocab > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+                return false;
+            }
             type  = GGML_TYPE_BF16;
-            shape = { static_cast<int64_t>(tr.shape[1] * 16), static_cast<int64_t>(tr.shape[0] * 16) };
+            shape = { static_cast<int64_t>(n_embd), static_cast<int64_t>(n_vocab) };
             break;
         }
         case target_kind::FP8_BLOCK_WEIGHT: {
@@ -1029,10 +1137,17 @@ bool llama_safetensors_inkling2_importer::describe(
             break;
         }
         case target_kind::LOOP_MSG_QUERY: {
-            const auto & q = require_tensor(registry_, spec.source); // [2*core_len, n_embd]
-            if (q.shape.size() != 2) return false;
+            const auto & q  = require_tensor(registry_, spec.source);
+            const auto & kv = require_tensor(registry_, spec.aux);
+            const uint64_t expected_rows = static_cast<uint64_t>(loop_end_ - loop_start_) * 2;
+            if (!is_float_dtype(q.dtype) || !is_float_dtype(kv.dtype) ||
+                q.shape.size() != 2 || kv.shape.size() != 2 ||
+                q.shape[0] != expected_rows || kv.shape[0] != expected_rows ||
+                q.shape[1] != hidden_size_ || kv.shape[1] != hidden_size_) {
+                throw std::runtime_error("Inkling2 cross-pass query bank shape/dtype mismatch");
+            }
             type  = GGML_TYPE_F32;
-            shape = { static_cast<int64_t>(q.shape[1]), 4 };
+            shape = { static_cast<int64_t>(hidden_size_), 4 };
             break;
         }
         case target_kind::PLAIN: {
@@ -1074,7 +1189,7 @@ bool llama_safetensors_inkling2_importer::load(
     if (spec.kind == target_kind::PLAIN || spec.kind == target_kind::PROJECTION || spec.kind == target_kind::FP8_BLOCK_WEIGHT) {
         return llama_safetensors_load_tensor_direct(registry_, { spec.source, spec.quant }, destination, check_tensor);
     }
-    if (spec.kind == target_kind::EXPERTS) {
+    if (spec.kind == target_kind::EXPERTS && !check_tensor) {
         size_t offset = 0;
         stream(target, [&](const void * data, size_t size) {
             if (size > ggml_nbytes(destination) - offset) {
@@ -1227,16 +1342,25 @@ std::vector<uint8_t> llama_safetensors_inkling2_importer::materialize(
                 // stack [q[2k], kv[2k], kv[2k+1], q[2k+1]] -> [4, n_embd] = ggml {n_embd, 4}
                 const auto & q_t  = require_tensor(registry_, spec.source);
                 const auto & kv_t = require_tensor(registry_, spec.aux);
-                const size_t n_embd = static_cast<size_t>(q_t.shape[1]);
+                const uint64_t expected_rows = static_cast<uint64_t>(loop_end_ - loop_start_) * 2;
+                if (!is_float_dtype(q_t.dtype) || !is_float_dtype(kv_t.dtype) ||
+                    q_t.shape.size() != 2 || kv_t.shape.size() != 2 ||
+                    q_t.shape[0] != expected_rows || kv_t.shape[0] != expected_rows ||
+                    q_t.shape[1] != hidden_size_ || kv_t.shape[1] != hidden_size_ ||
+                    spec.layer_idx >= (loop_end_ - loop_start_)) {
+                    throw std::runtime_error("Inkling2 cross-pass query bank contract violation");
+                }
+                const size_t n_embd = hidden_size_;
                 const std::vector<float> q  = read_as_f32(registry_, q_t);
                 const std::vector<float> kv = read_as_f32(registry_, kv_t);
                 const size_t k = spec.layer_idx;
-                std::vector<float> dst(4 * n_embd);
+                const size_t dst_elems = checked_mul_size(4, n_embd, "loop_msg_query elems");
+                std::vector<float> dst(dst_elems);
                 std::memcpy(dst.data() + 0 * n_embd, q.data()  + (2 * k)     * n_embd, n_embd * sizeof(float));
                 std::memcpy(dst.data() + 1 * n_embd, kv.data() + (2 * k)     * n_embd, n_embd * sizeof(float));
                 std::memcpy(dst.data() + 2 * n_embd, kv.data() + (2 * k + 1) * n_embd, n_embd * sizeof(float));
                 std::memcpy(dst.data() + 3 * n_embd, q.data()  + (2 * k + 1) * n_embd, n_embd * sizeof(float));
-                result.resize(dst.size() * sizeof(float));
+                result.resize(checked_mul_size(dst_elems, sizeof(float), "loop_msg_query bytes"));
                 std::memcpy(result.data(), dst.data(), result.size());
                 break;
             }

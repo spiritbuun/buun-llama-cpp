@@ -3005,14 +3005,12 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
                 ggml_vbr_kv_dequant_sides(K->type, V->type, &mat_k, &mat_v);
                 const ggml_type eff_k = mat_k ? GGML_TYPE_F16 : K->type;
                 const ggml_type eff_v = mat_v ? GGML_TYPE_F16 : V->type;
-                const ggml_tensor * mask = dst->src[3];
-                const bool per_head_mask = mask != nullptr && mask->ne[2] != 1;
-                const bool turbo_reselect = dst->src[0]->ne[1] > 1 ||
-                    ggml_flash_attn_ext_has_bias(dst) ||
-                    per_head_mask ||
-                    !ggml_cuda_get_fattn_vec_case(dst->src[0]->ne[0], eff_k, eff_v);
-                turbo_needs_graph_k = turbo_reselect && eff_k != GGML_TYPE_F16 && eff_k != GGML_TYPE_BF16;
-                turbo_needs_graph_v = turbo_reselect && eff_v != GGML_TYPE_F16 && eff_v != GGML_TYPE_BF16;
+                // Turbo and Q8_0 are materialized into ctx.fattn_scratch (eff_* == F16) and
+                // need no graph reservation. Any remaining quantized partner (Q4/Q5/IQ4_NL)
+                // can be routed to TILE/MMA on prefill, bias, per-head mask, or unpadded
+                // decode KV lengths, so reserve its F16 conversion workspace behind dst.
+                turbo_needs_graph_k = eff_k != GGML_TYPE_F16 && eff_k != GGML_TYPE_BF16;
+                turbo_needs_graph_v = eff_v != GGML_TYPE_F16 && eff_v != GGML_TYPE_BF16;
             }
             need_f16_K = K->type == GGML_TYPE_F32 || fallback || turbo_needs_graph_k;
             need_f16_V = V->type == GGML_TYPE_F32 || fallback || turbo_needs_graph_v;

@@ -1082,11 +1082,18 @@ void llama_safetensors_quant_adapters::validate() {
             } else {
                 throw std::runtime_error("quantization contract does not match source tensor '" + tensor.name + "'");
             }
-        } else if (ends_with(tensor.name, ".trellis") &&
-                (tensor.name.find(".ngram_embedding.shard_") != std::string::npos ||
-                 (tensor.shape.size() == 2 &&
-                  registry_.find(tensor.name.substr(0, tensor.name.size() - std::string_view(".trellis").size()) + ".signs") != nullptr))) {
-            continue;   // exllamav3 row trellis (n-gram or token embedding), not a 3D quantized projection
+        } else if (ends_with(tensor.name, ".trellis") && tensor.name.find(".ngram_embedding.shard_") != std::string::npos) {
+            continue;   // exllamav3 n-gram row trellis: an embedding table, not a quantized projection
+        } else if (ends_with(tensor.name, ".trellis") && tensor.shape.size() == 2) {
+            const std::string embed_mod = tensor.name.substr(0, tensor.name.size() - std::string_view(".trellis").size());
+            const auto * signs = registry_.find(embed_mod + ".signs");
+            const bool is_embed_name = ends_with(embed_mod, ".embed") || ends_with(embed_mod, ".embed_tokens") || embed_mod == "embed";
+            if (is_embed_name && signs != nullptr &&
+                    signs->dtype == llama_safetensors_dtype::F16 &&
+                    signs->shape.size() == 2 && signs->shape[1] == 256) {
+                continue;   // exllamav3 256-block token-embedding row trellis, handled by the arch importer
+            }
+            throw std::runtime_error("quantization contract does not match source tensor '" + tensor.name + "'");
         } else if (ends_with(tensor.name, ".trellis")) {
             module = tensor.name.substr(0, tensor.name.size() - std::string_view(".trellis").size());
             const llama_safetensors_quant_group * group = match(module);
