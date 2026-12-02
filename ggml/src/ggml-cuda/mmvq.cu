@@ -3633,27 +3633,36 @@ static __global__ void __launch_bounds__(256, 2) mmvq_moe_down_reduce_short_conv
 
     if (warp < a.n_expert_used) {
         const int expert = down_ids[warp];
-        const int y_row  = ne11 == 1 ? 0 : warp;
-        const block_q8_1 * y_e = y_q8_ptr + (int64_t) y_row * stride_col_y;
-        const char * w_e = (const char *) vx_ptr + (int64_t) expert * stride_channel_x_bytes;
-        const int kqs = vdr * (lane % (qi / vdr));
-
-        float tmp[ROWS_PER_CTA] = { 0.0f };
-        for (int kbx = lane / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
-            const int kby = kbx * (qk / QK8_1);
+        if (expert < 0) {
+            if (lane == 0) {
 #pragma unroll
-            for (int r = 0; r < ROWS_PER_CTA; ++r) {
-                if (row0 + r < nrows_x) {
-                    const char * w_r = w_e + (int64_t) (row0 + r) * stride_row_x_bytes;
-                    tmp[r] += vec_dot_q_cuda(w_r, &y_e[kby], kbx, kqs);
+                for (int r = 0; r < ROWS_PER_CTA; ++r) {
+                    s_exp[warp][r] = 0.0f;
                 }
             }
-        }
+        } else {
+            const int y_row  = ne11 == 1 ? 0 : warp;
+            const block_q8_1 * y_e = y_q8_ptr + (int64_t) y_row * stride_col_y;
+            const char * w_e = (const char *) vx_ptr + (int64_t) expert * stride_channel_x_bytes;
+            const int kqs = vdr * (lane % (qi / vdr));
+
+            float tmp[ROWS_PER_CTA] = { 0.0f };
+            for (int kbx = lane / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+                const int kby = kbx * (qk / QK8_1);
 #pragma unroll
-        for (int r = 0; r < ROWS_PER_CTA; ++r) {
-            const float s = warp_reduce_sum<warp_size>(tmp[r]);
-            if (lane == 0) {
-                s_exp[warp][r] = s;
+                for (int r = 0; r < ROWS_PER_CTA; ++r) {
+                    if (row0 + r < nrows_x) {
+                        const char * w_r = w_e + (int64_t) (row0 + r) * stride_row_x_bytes;
+                        tmp[r] += vec_dot_q_cuda(w_r, &y_e[kby], kbx, kqs);
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < ROWS_PER_CTA; ++r) {
+                const float s = warp_reduce_sum<warp_size>(tmp[r]);
+                if (lane == 0) {
+                    s_exp[warp][r] = s;
+                }
             }
         }
     }
@@ -3769,6 +3778,7 @@ bool ggml_cuda_mmvq_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
     const int64_t qk0     = ggml_blck_size(down_w->type);
     if (ncols_x < QK8_1 || ncols_x % qk0 != 0 || ncols_x % QK8_1 != 0 ||
             down_x->ne[0] != ncols_x || !ggml_is_contiguous(down_x) ||
+            down_ids->nb[0] != sizeof(int32_t) ||
             down_w->nb[0] != ts0 || down_w->nb[1] % ts0 != 0 || down_w->nb[2] % ts0 != 0) {
         return false;
     }
@@ -4597,11 +4607,31 @@ void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, ggml_tensor 
         }
     }
     if (qm.n_vecs == 1) {
-        quantize_row_q8_1_cuda(qm.x[0], nullptr, qm.vy[0], GGML_TYPE_Q8_0,
+        quantize_row_q8_1_cuda(qm.x[0], nullptr, qm.vy[0], all_same_type ? w_type : GGML_TYPE_Q8_0,
             ne10, qm.s01[0], 0, 0, ne10_padded, ne11, 1, 1, stream);
     } else if (qm.n_vecs > 1) {
         quantize_row_q8_1_multi_cuda(qm, ne10, ne10_padded, ne11, stream);
     }
+
+    // Invalidate any live q8_cache entry whose source buffer will be overwritten by this launch's outputs.
+    auto invalidate_overlaps = [&](const ggml_tensor * out_t) {
+        if (!out_t) { return; }
+        const char * p = static_cast<const char *>(out_t->data);
+        const size_t n = ggml_nbytes(out_t);
+        for (auto & e : ctx.q8_cache.entries) {
+            if (e.epoch == ctx.graph_epoch && e.src1 != nullptr && e.data != nullptr) {
+                const char * ep = static_cast<const char *>(e.data);
+                const size_t en = ggml_nbytes(e.src1);
+                if (p < ep + en && ep < p + n) {
+                    e.epoch = 0;
+                }
+            }
+        }
+    };
+    for (int k = 0; k < n_mats; ++k) {
+        invalidate_overlaps(mms[k]);
+    }
+    invalidate_overlaps(sigmoid);
 
     mmvq_multi_args args = {};
     int rows = 0;
