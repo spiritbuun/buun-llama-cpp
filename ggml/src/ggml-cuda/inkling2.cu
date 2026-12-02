@@ -161,6 +161,273 @@ void ggml_cuda_op_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_sh
     }
 }
 
+template <typename kv_t>
+static __device__ __forceinline__ kv_t inkling2_f32_to_kv(float v) {
+    if constexpr (std::is_same_v<kv_t, half>) {
+        return __float2half(v);
+    } else if constexpr (std::is_same_v<kv_t, nv_bfloat16>) {
+        return __float2bfloat16(v);
+    } else {
+        return v;
+    }
+}
+
+// Fused K/V short_conv + per-head l2_clip (K) or rms_norm (V) + direct KV-cache SET_ROWS write.
+// One block of 128 threads per (KV head, sequence); keeps the K-tap conv window in registers.
+template <bool has_dyn, bool is_v, typename kv_t, typename idx_t>
+static __global__ void short_conv_kv_f32_d128(const ggml_cuda_short_conv_kv_args a) {
+    ggml_cuda_pdl_lc();
+    constexpr int M  = GGML_CUDA_SHORT_CONV_MAX_K;
+    constexpr int D  = 128;
+    constexpr int NW = D / WARP_SIZE;
+
+    const int d    = threadIdx.x;
+    const int lane = d % WARP_SIZE;
+    const int warp = d / WARP_SIZE;
+    const int h    = blockIdx.x;
+    const int s    = blockIdx.y;
+    const int c    = h * D + d;
+    const int K    = a.sc.K;
+
+    __shared__ float s_ss[NW];
+
+    ggml_cuda_pdl_sync();
+
+    float w[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        w[m] = m >= M - K ? a.sc.w[c * K + m - (M - K)] : 0.0f;
+    }
+
+    const float * pc = a.sc.past + c * a.sc.past_s1 + s * a.sc.past_s2;
+    const float * xc = a.sc.cur + (int64_t) s * a.sc.Ts * a.sc.C + c;
+    const idx_t * idx_p = reinterpret_cast<const idx_t *>(a.idxs);
+    kv_t        * kv_p  = reinterpret_cast<kv_t *>(a.kv_dst);
+
+    float x[M];
+#pragma unroll
+    for (int m = 0; m < M - 1; ++m) {
+        const int j = m - (M - K);
+        x[m] = j < 0 ? 0.0f : pc[j];
+    }
+
+    for (int ts = 0; ts < a.sc.Ts; ++ts) {
+        const int64_t t = (int64_t) s * a.sc.Ts + ts;
+        x[M - 1] = xc[(int64_t) ts * a.sc.C];
+
+        float y = 0.0f;
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            y += x[m] * w[m];
+        }
+
+        if constexpr (has_dyn) {
+            const float * dp = a.sc.dyn + t * a.sc.dyn_s1 + (c / (a.sc.C / a.sc.n_heads)) * K;
+#pragma unroll
+            for (int lag = 0; lag < M; ++lag) {
+                if (lag < K) {
+                    y = __fadd_rn(y, __fmul_rn(x[M - 1 - lag], dp[lag]));
+                }
+            }
+        }
+
+        const float o = a.sc.scale * __fadd_rn(x[M - 1], y) + a.sc.bias;
+
+#pragma unroll
+        for (int m = 0; m < M - 1; ++m) {
+            x[m] = x[m + 1];
+        }
+        if (ts >= a.sc.Ts - a.sc.kw) {
+            float * st = a.sc.state + (a.sc.Ts - 1 - ts) * a.sc.state_slot_s + c * a.sc.state_ch_s + s * a.sc.state_seq_s;
+#pragma unroll
+            for (int m = 0; m < M - 1; ++m) {
+                if (m >= M - K) {
+                    st[m - (M - K)] = x[m];
+                }
+            }
+        }
+
+        float ss = warp_reduce_sum(o * o);
+        if (lane == 0) {
+            s_ss[warp] = ss;
+        }
+        __syncthreads();
+        float total_ss = 0.0f;
+#pragma unroll
+        for (int wi = 0; wi < NW; ++wi) {
+            total_ss += s_ss[wi];
+        }
+        if (a.sc.Ts > 1) {
+            __syncthreads();
+        }
+
+        float out;
+        if constexpr (is_v) {
+            out = o * rsqrtf(total_ss * (1.0f / 128.0f) + a.norm_eps);
+        } else {
+            const float l2 = rsqrtf(fmaxf(total_ss, a.norm_eps * a.norm_eps));
+            out = a.clip_scale * (l2 * o) + a.clip_bias;
+        }
+
+        const int64_t dst_row = (int64_t) idx_p[t * a.idx_s0];
+        if (dst_row >= 0) {
+            kv_p[dst_row * a.kv_s1 + c] = inkling2_f32_to_kv<kv_t>(out);
+        }
+    }
+}
+
+template <bool has_dyn, bool is_v, typename kv_t>
+static void launch_short_conv_kv_idx(const ggml_cuda_short_conv_kv_args & a, const ggml_cuda_kernel_launch_params & params) {
+    if (a.idx_is_i64) {
+        ggml_cuda_kernel_launch(short_conv_kv_f32_d128<has_dyn, is_v, kv_t, int64_t>, params, a);
+    } else {
+        ggml_cuda_kernel_launch(short_conv_kv_f32_d128<has_dyn, is_v, kv_t, int32_t>, params, a);
+    }
+}
+
+template <bool has_dyn, bool is_v>
+static void launch_short_conv_kv_type(const ggml_cuda_short_conv_kv_args & a, const ggml_cuda_kernel_launch_params & params) {
+    switch (a.kv_type) {
+        case GGML_TYPE_F16:  launch_short_conv_kv_idx<has_dyn, is_v, half>(a, params); break;
+        case GGML_TYPE_BF16: launch_short_conv_kv_idx<has_dyn, is_v, nv_bfloat16>(a, params); break;
+        case GGML_TYPE_F32:  launch_short_conv_kv_idx<has_dyn, is_v, float>(a, params); break;
+        default: GGML_ABORT("unsupported kv_type in ggml_cuda_op_short_conv_kv");
+    }
+}
+
+void ggml_cuda_op_short_conv_kv(ggml_backend_cuda_context & ctx, const ggml_cuda_short_conv_kv_args & a) {
+    GGML_ASSERT(a.sc.K >= 2 && a.sc.K <= GGML_CUDA_SHORT_CONV_MAX_K);
+    GGML_ASSERT(a.head_dim == 128 && a.sc.C == a.head_dim * a.n_kv_heads);
+
+    const dim3 grid((unsigned) a.n_kv_heads, (unsigned) a.sc.S, 1);
+    const ggml_cuda_kernel_launch_params params(grid, dim3(128, 1, 1), 0, ctx.stream());
+    if (a.sc.dyn) {
+        if (a.is_v) {
+            launch_short_conv_kv_type<true, true>(a, params);
+        } else {
+            launch_short_conv_kv_type<true, false>(a, params);
+        }
+    } else {
+        if (a.is_v) {
+            launch_short_conv_kv_type<false, true>(a, params);
+        } else {
+            launch_short_conv_kv_type<false, false>(a, params);
+        }
+    }
+}
+
+// Fused MoE weighted expert reduction + static short_conv + optional residual add.
+// Preserves exact __fmul_rn/__fadd_rn boundaries of moe_weighted_reduction_f32 and short_conv_f32.
+template <bool has_scale_table, bool has_scale_flat, bool has_res>
+static __global__ void moe_reduce_short_conv_f32(const ggml_cuda_moe_reduce_short_conv_args a) {
+    ggml_cuda_pdl_lc();
+    constexpr int M = GGML_CUDA_SHORT_CONV_MAX_K;
+
+    const int K  = a.sc.K;
+    const int c  = blockIdx.x * blockDim.x + threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+    if (c >= a.sc.C) {
+        return;
+    }
+
+    float w[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        w[m] = m >= M - K ? a.sc.w[c * K + m - (M - K)] : 0.0f;
+    }
+
+    const float * pc = a.sc.past + c * a.sc.past_s1;
+    float x[M];
+#pragma unroll
+    for (int m = 0; m < M - 1; ++m) {
+        const int j = m - (M - K);
+        x[m] = j < 0 ? 0.0f : pc[j];
+    }
+
+    const int n_used = a.n_expert_used;
+    const int64_t C  = a.sc.C;
+
+    for (int ts = 0; ts < a.sc.Ts; ++ts) {
+        const uint64_t first_row = (uint64_t) ts * n_used;
+        float sc0 = 1.0f;
+        if constexpr (has_scale_table) {
+            sc0 = a.scale_table[a.ids[ts * a.ids_s1]];
+        } else if constexpr (has_scale_flat) {
+            sc0 = a.expert_scale[first_row];
+        }
+        float cur_val = __fmul_rn(__fmul_rn(a.experts[first_row * C + c], sc0), a.weights[first_row]);
+        for (int e = 1; e < n_used; ++e) {
+            const uint64_t row = first_row + e;
+            float sce = 1.0f;
+            if constexpr (has_scale_table) {
+                sce = a.scale_table[a.ids[ts * a.ids_s1 + e]];
+            } else if constexpr (has_scale_flat) {
+                sce = a.expert_scale[row];
+            }
+            cur_val = __fadd_rn(cur_val, __fmul_rn(__fmul_rn(a.experts[row * C + c], sce), a.weights[row]));
+        }
+
+        x[M - 1] = cur_val;
+
+        float y = 0.0f;
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            y += x[m] * w[m];
+        }
+
+        float o = a.sc.scale * __fadd_rn(x[M - 1], y) + a.sc.bias;
+        if constexpr (has_res) {
+            o = __fadd_rn(a.sc.res[(int64_t) ts * C + c], o);
+        }
+        a.sc.dst[(int64_t) ts * C + c] = o;
+
+#pragma unroll
+        for (int m = 0; m < M - 1; ++m) {
+            x[m] = x[m + 1];
+        }
+
+        if (ts >= a.sc.Ts - a.sc.kw) {
+            float * st = a.sc.state + (a.sc.Ts - 1 - ts) * a.sc.state_slot_s + c * a.sc.state_ch_s;
+#pragma unroll
+            for (int m = 0; m < M - 1; ++m) {
+                if (m >= M - K) {
+                    st[m - (M - K)] = x[m];
+                }
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_moe_reduce_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_reduce_short_conv_args & a) {
+    GGML_ASSERT(a.sc.K >= 2 && a.sc.K <= GGML_CUDA_SHORT_CONV_MAX_K);
+    GGML_ASSERT(a.sc.S == 1 && a.sc.dyn == nullptr && a.n_expert_used >= 2);
+
+    const int block_size = 128;
+    const dim3 grid((a.sc.C + block_size - 1) / block_size, 1, 1);
+    const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
+    const bool has_res = a.sc.res != nullptr;
+    if (a.scale_table != nullptr) {
+        if (has_res) {
+            ggml_cuda_kernel_launch(moe_reduce_short_conv_f32<true, false, true>, params, a);
+        } else {
+            ggml_cuda_kernel_launch(moe_reduce_short_conv_f32<true, false, false>, params, a);
+        }
+    } else if (a.expert_scale != nullptr) {
+        if (has_res) {
+            ggml_cuda_kernel_launch(moe_reduce_short_conv_f32<false, true, true>, params, a);
+        } else {
+            ggml_cuda_kernel_launch(moe_reduce_short_conv_f32<false, true, false>, params, a);
+        }
+    } else {
+        if (has_res) {
+            ggml_cuda_kernel_launch(moe_reduce_short_conv_f32<false, false, true>, params, a);
+        } else {
+            ggml_cuda_kernel_launch(moe_reduce_short_conv_f32<false, false, false>, params, a);
+        }
+    }
+}
+
 // Fast vectorized depth_mix for 16-byte aligned float4 rows with contiguous [n, Q, T] output.
 // Specializes on MAX_B so small stacks (B <= 4 in Inkling-2-Mini) avoid 16-way unrolled reductions
 // and cache the 1..2 float4 elements per thread in registers when n4 <= 2*block_size (zero Pass-2 reads!).

@@ -412,12 +412,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             }
         }
 
-        ggml_tensor * Kcur = convolve(Kraw, layer.attn_k_conv, Kdyn, state, history, recr, 0);
-        ggml_tensor * Vcur = convolve(Vraw, layer.attn_v_conv, Vdyn, state, history, recr, n_embd_k_gqa);
-
-        Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
-        Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip);
-        Vcur = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
+        Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
         Rcur = clip(ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_tokens), layer.attn_rel_clip, hparams.f_relative_clip);
 
         if (!is_swa) {
@@ -426,16 +421,38 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         }
 
         cb(Qcur, "Qcur", il);
-        cb(Kcur, "Kcur", il);
-        cb(Vcur, "Vcur", il);
         cb(Rcur, "Rcur", il);
 
+        ggml_build_forward_expand(gf, Qcur);
         ggml_build_forward_expand(gf, Rcur); // expand before pad so PAD -> MUL_MAT -> RESHAPE -> SUB stays consecutive
 
         ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
 
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
         bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        ggml_build_forward_expand(gf, bias);
+
+        auto * attn = inp->get_attn();
+        const bool direct_kv = !cparams.training &&
+            !(is_swa ? attn->self_k_rot_swa : attn->self_k_rot) &&
+            !(is_swa ? attn->self_v_rot_swa : attn->self_v_rot);
+        const auto * mctx_cur = is_swa ? attn->mctx->get_swa() : attn->mctx->get_base();
+
+        ggml_tensor * Kcur = convolve(Kraw, layer.attn_k_conv, Kdyn, state, history, recr, 0);
+        Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr, hparams.f_qk_clip);
+        cb(Kcur, "Kcur", il);
+        if (direct_kv) {
+            const auto & k_idxs = is_swa ? attn->get_k_idxs_swa() : attn->get_k_idxs();
+            ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, k_idxs, il));
+        }
+
+        ggml_tensor * Vcur = convolve(Vraw, layer.attn_v_conv, Vdyn, state, history, recr, n_embd_k_gqa);
+        Vcur = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
+        cb(Vcur, "Vcur", il);
+        if (direct_kv) {
+            const auto & v_idxs = is_swa ? attn->get_v_idxs_swa() : attn->get_v_idxs();
+            ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, v_idxs, il));
+        }
 
         // one zero tensor per head count for the whole graph
         ggml_tensor *& zero = zero_sinks[n_head];
@@ -446,7 +463,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         cur = build_attn(inp,
                 nullptr, nullptr,
-                Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
+                Qcur, direct_kv ? nullptr : Kcur, direct_kv ? nullptr : Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
 
         cur = ggml_mul(ctx0, cur, Gate_s);
         cur = convolve(build_lora_mm(layer.wo, cur, layer.wo_s, layer.wo_in_s), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);

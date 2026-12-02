@@ -3298,12 +3298,12 @@ static __global__ void mul_mat_vec_q_multi(
     constexpr int kqs_per_block = qi / vdr;
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
+    ggml_cuda_pdl_lc();
     const int lane = threadIdx.x;
     const int row  = blockIdx.x * blockDim.y + threadIdx.y;
 
     ggml_cuda_pdl_sync();
     if (row >= args.row_end[n_mats - 1]) {
-        ggml_cuda_pdl_lc();
         return;
     }
 
@@ -3344,7 +3344,6 @@ static __global__ void mul_mat_vec_q_multi(
         }
     }
 
-    ggml_cuda_pdl_lc();
 #pragma unroll
     for (int t = 0; t < ncols_dst; ++t) {
         const float s = warp_reduce_sum<warp_size>(sum[t]);

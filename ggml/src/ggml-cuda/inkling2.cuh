@@ -45,6 +45,39 @@ struct ggml_cuda_short_conv_args {
 
 void ggml_cuda_op_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_short_conv_args & args);
 
+// Fused K/V short_conv + per-head l2_clip (K) or rms_norm (V) + direct KV-cache SET_ROWS write (F16/BF16/F32).
+struct ggml_cuda_short_conv_kv_args {
+    ggml_cuda_short_conv_args sc;
+    void        * kv_dst;      // KV cache base pointer
+    int64_t       kv_s1;       // KV cache row stride in elements
+    const void  * idxs;        // row index tensor [Ts*S] (I64 or I32)
+    int64_t       idx_s0;      // stride between consecutive indices in elements
+    bool          idx_is_i64;
+    ggml_type     kv_type;     // GGML_TYPE_F16, GGML_TYPE_BF16, or GGML_TYPE_F32
+    int           head_dim;    // 128
+    int           n_kv_heads;  // C / head_dim
+    bool          is_v;        // false: K (l2_clip), true: V (rms_norm)
+    float         norm_eps;
+    float         clip_scale;
+    float         clip_bias;
+};
+
+void ggml_cuda_op_short_conv_kv(ggml_backend_cuda_context & ctx, const ggml_cuda_short_conv_kv_args & args);
+
+// Fused MoE weighted expert reduction + static short_conv + optional residual add.
+struct ggml_cuda_moe_reduce_short_conv_args {
+    ggml_cuda_short_conv_args sc;  // sc.cur and sc.dyn unused (static conv, S == 1)
+    const float   * experts;       // [C, n_expert_used, Ts], contiguous
+    const float   * weights;       // [1, n_expert_used, Ts], contiguous
+    const float   * expert_scale;  // [1, n_expert_used, Ts] flat scale or nullptr
+    const float   * scale_table;   // [n_expert] table indexed by ids, or nullptr
+    const int32_t * ids;           // [n_expert_used, Ts] (only if scale_table != nullptr)
+    int64_t         ids_s1;        // stride between tokens in ids (elements)
+    int             n_expert_used;
+};
+
+void ggml_cuda_op_moe_reduce_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_reduce_short_conv_args & args);
+
 // depth mix: states = [stack; rms_norm(cur)], p = softmax(scale*(states . query)), dst = p . states,
 // written as [Q, n, T] when !dst_ne_major or [n, Q, T] when dst_ne_major.
 // norm_cur false: cur is already normalized.

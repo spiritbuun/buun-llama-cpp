@@ -302,14 +302,14 @@ __global__ void topk_moe_cuda(const float *         logits,
 
 // Router matmul + top-k at decode: one warp per expert computes the f16/bf16/f32 router logits of
 // every token, then the last block to finish runs the selection, one warp per token.
-template <typename T, int n_experts, bool has_bias, int ncols>
-__launch_bounds__(ROUTER_TOPK_MOE_WARPS * WARP_SIZE, 1)
+template <typename T, int n_experts, bool has_bias, int ncols, int nwarps>
+__launch_bounds__(nwarps * WARP_SIZE, 1)
 static __global__ void router_topk_moe_cuda(const T * w, const float * x,
         float * logits, float * weights, int32_t * ids, const float * bias, unsigned int * ticket_counter,
         const int k, const int64_t s_w, const int64_t s_x, const int n_expert_used, const float clamp_val,
         const float scale_val, const topk_moe_config config) {
     const int lane = threadIdx.x;
-    const int row  = blockIdx.x*ROUTER_TOPK_MOE_WARPS + threadIdx.y;
+    const int row  = blockIdx.x*nwarps + threadIdx.y;
 
     ggml_cuda_pdl_sync();
     if (row < n_experts) {
@@ -333,6 +333,8 @@ static __global__ void router_topk_moe_cuda(const T * w, const float * x,
     if (ggml_cuda_block_ticket(ticket_counter) != gridDim.x - 1) {
         return;
     }
+
+    ggml_cuda_pdl_lc();
 
     const int t = threadIdx.y;
     float wt[topk_moe_experts_per_thread(n_experts)];
@@ -526,8 +528,9 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
     const ggml_tensor * x   = mm->src[1];
     const int64_t       s_w = w->nb[1] / sizeof(T);
     const int64_t       s_x = x->nb[1] / sizeof(float);
-    const dim3 grid((n_experts + ROUTER_TOPK_MOE_WARPS - 1) / ROUTER_TOPK_MOE_WARPS, 1, 1);
-    const dim3 block(WARP_SIZE, ROUTER_TOPK_MOE_WARPS, 1);
+    const int           nwarps = x->ne[1] == 1 ? 1 : ROUTER_TOPK_MOE_WARPS;
+    const dim3 grid((n_experts + nwarps - 1) / nwarps, 1, 1);
+    const dim3 block(WARP_SIZE, nwarps, 1);
     unsigned int * ticket_counter = ggml_cuda_ticket_counter(ctx, GGML_CUDA_TICKET_ROUTER_TOPK_MOE);
     const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
     const auto launch = [&](auto kernel) {
@@ -538,10 +541,10 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
     const auto launch_ncols = [&](auto has_bias_tag) {
         constexpr bool has_bias = decltype(has_bias_tag)::value;
         switch (x->ne[1]) {
-            case 1: launch(router_topk_moe_cuda<T, n_experts, has_bias, 1>); break;
-            case 2: launch(router_topk_moe_cuda<T, n_experts, has_bias, 2>); break;
-            case 3: launch(router_topk_moe_cuda<T, n_experts, has_bias, 3>); break;
-            case 4: launch(router_topk_moe_cuda<T, n_experts, has_bias, 4>); break;
+            case 1: launch(router_topk_moe_cuda<T, n_experts, has_bias, 1, 1>); break;
+            case 2: launch(router_topk_moe_cuda<T, n_experts, has_bias, 2, ROUTER_TOPK_MOE_WARPS>); break;
+            case 3: launch(router_topk_moe_cuda<T, n_experts, has_bias, 3, ROUTER_TOPK_MOE_WARPS>); break;
+            case 4: launch(router_topk_moe_cuda<T, n_experts, has_bias, 4, ROUTER_TOPK_MOE_WARPS>); break;
             default: GGML_ABORT("unsupported token count");
         }
     };
