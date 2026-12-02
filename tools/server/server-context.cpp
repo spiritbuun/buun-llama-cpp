@@ -1507,7 +1507,9 @@ static size_t server_model_file_bytes(const std::string & path) {
 // A MoE drafter's experts take VRAM from the target's expert cache. When the target streams host experts and the
 // drafter's experts would fill a large share of the target devices' free memory, they stay on the host too (as
 // --cpu-moe-draft), so the target's cache holds more of the experts every token needs. Explicit drafter overrides,
-// drafters on other devices and targets that fit in VRAM keep their placement.
+// drafters on other devices and targets that fit in VRAM keep their placement. So does a single-device target: a
+// host-expert drafter stages or computes every expert each call touches (~10x a resident call), which costs more
+// than the slots return when no other device waits on the drafter's.
 static void server_default_host_draft_experts(common_params & params) {
     constexpr size_t min_free_share = 8; // drafter experts above 1/8 of the free memory go to the host
     auto & draft = params.speculative.draft;
@@ -1518,6 +1520,9 @@ static void server_default_host_draft_experts(common_params & params) {
         return;
     }
     const std::vector<ggml_backend_dev_t> devices = server_configured_devices(params);
+    if (devices.size() < 2) {
+        return;
+    }
     const auto on_target = [&devices](ggml_backend_dev_t device) {
         return std::find(devices.begin(), devices.end(), device) != devices.end();
     };
