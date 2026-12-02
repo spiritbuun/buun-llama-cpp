@@ -361,11 +361,28 @@ static bool test_deferred_concurrent_siblings(ggml_backend_t cuda, ggml_backend_
     return ok;
 }
 
+#ifdef USE_CUDA_GRAPH
+static bool cuda_graphs_runtime_enabled(int device) {
+    if (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr) {
+        return false;
+    }
+    cudaDeviceProp prop = {};
+    TEST_CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+    const int cc = prop.major * 100 + prop.minor * 10;
+    if (cc < GGML_CUDA_CC_VOLTA && getenv("GGML_CUDA_FORCE_GRAPHS") == nullptr) {
+        return false;
+    }
+    return true;
+}
+#endif
+
 // ----------------------------------------------------------------------------
-// 2b. R3 Finding 3: Captured replay must track the exact deferred wait position
-//     and event. Capture with late input B deferred, replay with B deferred
-//     (preserving late-wait replay without recapture), then switch to early
-//     input A deferred on the same captured graph with changing values.
+// 2b. R3 Finding 3 + R4 Finding 2: Captured replay must track the exact
+//     deferred wait position and event, and respect runtime graph eligibility.
+//     Exercises:
+//       - warmup (B, ready1) -> capture (B, ready1) -> true replay (B, ready1)
+//       - same-position / different-event recapture (B, ready2)
+//       - B-to-A recapture (A, ready1) -> true replay (A, ready1)
 // ----------------------------------------------------------------------------
 static bool test_deferred_replay_b_to_a(ggml_backend_t cuda, ggml_backend_t cpu) {
     printf("[test_deferred_replay_b_to_a]\n");
@@ -400,33 +417,35 @@ static bool test_deferred_replay_b_to_a(ggml_backend_t cuda, ggml_backend_t cpu)
     set_tensor_f32(x0, h_x0);
 
     cudaStream_t side = nullptr;
-    cudaEvent_t ready = nullptr;
+    cudaEvent_t ready1 = nullptr, ready2 = nullptr;
     unsigned long long * d_sink = nullptr;
     float * h_pinned = nullptr;
     TEST_CUDA_CHECK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
-    TEST_CUDA_CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+    TEST_CUDA_CHECK(cudaEventCreateWithFlags(&ready1, cudaEventDisableTiming));
+    TEST_CUDA_CHECK(cudaEventCreateWithFlags(&ready2, cudaEventDisableTiming));
     TEST_CUDA_CHECK(cudaMalloc(&d_sink, sizeof(unsigned long long)));
     TEST_CUDA_CHECK(cudaMallocHost(&h_pinned, N * sizeof(float)));
 
     auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(cuda->context);
 #ifdef USE_CUDA_GRAPH
     cuda_ctx->cuda_graphs.clear();
-    cudaGraphExec_t captured_b_exec = nullptr;
+    const bool expect_graphs = cuda_graphs_runtime_enabled(cuda_ctx->device);
 #endif
 
-    // iter 0: warmup (B deferred)
-    // iter 1: capture (B deferred) -> deferred_input_at == pos_b
-    // iter 2: replay (B deferred, new values) -> same cudaGraphExec_t, no recapture
-    // iter 3: switch to A deferred (new values, A poisoned) -> recaptures at pos_a
-    // iter 4: replay (A deferred, new values) -> deferred_input_at == pos_a
+    // iter 0: warmup (B, ready1)
+    // iter 1: capture (B, ready1)                    -> capture_count == 1, pos_b, ready1
+    // iter 2: true replay (B, ready1, new values)    -> capture_count == 1 (no recapture!)
+    // iter 3: same-pos / diff-event (B, ready2)      -> capture_count == 2, pos_b, ready2
+    // iter 4: B-to-A switch (A, ready1, A poisoned)  -> capture_count == 3, pos_a, ready1
+    // iter 5: true replay (A, ready1, new values)    -> capture_count == 3 (no recapture!)
     bool ok = true;
-    for (int iter = 0; iter < 5 && ok; ++iter) {
-        const bool defer_a = (iter >= 3);
+    for (int iter = 0; iter < 6 && ok; ++iter) {
+        const bool defer_a = (iter >= 4);
+        cudaEvent_t ev = (iter == 3) ? ready2 : ready1;
         std::vector<float> h_a(N), h_b(N);
         fill_f32(h_a, 260 + iter * 10, 1.0f);
         fill_f32(h_b, 265 + iter * 10, 1.0f);
 
-        // Compute exact reference on CPU
         std::vector<float> ref_a(N), ref_b(N);
         for (int64_t j = 0; j < N; ++j) {
             ref_a[j] = h_x0[j] * 1.25f + h_a[j];
@@ -440,9 +459,9 @@ static bool test_deferred_replay_b_to_a(ggml_backend_t cuda, ggml_backend_t cpu)
             memcpy(h_pinned, h_a.data(), N * sizeof(float));
             busy_wait_cycles_kernel<<<1, 1, 0, side>>>(30000000ULL, d_sink);
             TEST_CUDA_CHECK(cudaMemcpyAsync(in_a->data, h_pinned, N * sizeof(float), cudaMemcpyHostToDevice, side));
-            TEST_CUDA_CHECK(cudaEventRecord(ready, side));
+            TEST_CUDA_CHECK(cudaEventRecord(ev, side));
             cuda_ctx->deferred_input = in_a;
-            cuda_ctx->deferred_input_event = ready;
+            cuda_ctx->deferred_input_event = ev;
         } else {
             set_tensor_f32(in_a, h_a);
             set_tensor_f32(in_b, h_poison);
@@ -450,9 +469,9 @@ static bool test_deferred_replay_b_to_a(ggml_backend_t cuda, ggml_backend_t cpu)
             memcpy(h_pinned, h_b.data(), N * sizeof(float));
             busy_wait_cycles_kernel<<<1, 1, 0, side>>>(30000000ULL, d_sink);
             TEST_CUDA_CHECK(cudaMemcpyAsync(in_b->data, h_pinned, N * sizeof(float), cudaMemcpyHostToDevice, side));
-            TEST_CUDA_CHECK(cudaEventRecord(ready, side));
+            TEST_CUDA_CHECK(cudaEventRecord(ev, side));
             cuda_ctx->deferred_input = in_b;
-            cuda_ctx->deferred_input_event = ready;
+            cuda_ctx->deferred_input_event = ev;
         }
 
         GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
@@ -460,24 +479,38 @@ static bool test_deferred_replay_b_to_a(ggml_backend_t cuda, ggml_backend_t cpu)
         TEST_CUDA_CHECK(cudaStreamSynchronize(side));
 
 #ifdef USE_CUDA_GRAPH
-        if (iter == 1) {
-            GGML_ASSERT(cuda_ctx->cuda_graphs.size() == 1);
-            ggml_cuda_graph * g = cuda_ctx->cuda_graphs.begin()->second.get();
-            GGML_ASSERT(g != nullptr && g->instance != nullptr);
-            GGML_ASSERT(g->deferred_input_at == pos_b);
-            GGML_ASSERT(g->deferred_input_event == ready);
-            captured_b_exec = g->instance;
-        } else if (iter == 2) {
-            GGML_ASSERT(cuda_ctx->cuda_graphs.size() == 1);
-            ggml_cuda_graph * g = cuda_ctx->cuda_graphs.begin()->second.get();
-            GGML_ASSERT(g != nullptr && g->instance == captured_b_exec);
-            GGML_ASSERT(g->deferred_input_at == pos_b);
-        } else if (iter >= 3) {
-            GGML_ASSERT(cuda_ctx->cuda_graphs.size() == 1);
-            ggml_cuda_graph * g = cuda_ctx->cuda_graphs.begin()->second.get();
-            GGML_ASSERT(g != nullptr && g->instance != nullptr);
-            GGML_ASSERT(g->deferred_input_at == pos_a);
-            GGML_ASSERT(g->deferred_input_event == ready);
+        if (expect_graphs) {
+            if (iter == 1) {
+                GGML_ASSERT(cuda_ctx->cuda_graphs.size() == 1);
+                ggml_cuda_graph * g = cuda_ctx->cuda_graphs.begin()->second.get();
+                GGML_ASSERT(g != nullptr && g->instance != nullptr);
+                GGML_ASSERT(g->capture_count == 1);
+                GGML_ASSERT(g->deferred_input_at == pos_b && g->deferred_input_event == ready1);
+            } else if (iter == 2) {
+                ggml_cuda_graph * g = cuda_ctx->cuda_graphs.begin()->second.get();
+                GGML_ASSERT(g != nullptr && g->instance != nullptr);
+                GGML_ASSERT(g->capture_count == 1);
+                GGML_ASSERT(g->deferred_input_at == pos_b && g->deferred_input_event == ready1);
+            } else if (iter == 3) {
+                ggml_cuda_graph * g = cuda_ctx->cuda_graphs.begin()->second.get();
+                GGML_ASSERT(g != nullptr && g->instance != nullptr);
+                GGML_ASSERT(g->capture_count == 2);
+                GGML_ASSERT(g->deferred_input_at == pos_b && g->deferred_input_event == ready2);
+            } else if (iter == 4) {
+                ggml_cuda_graph * g = cuda_ctx->cuda_graphs.begin()->second.get();
+                GGML_ASSERT(g != nullptr && g->instance != nullptr);
+                GGML_ASSERT(g->capture_count == 3);
+                GGML_ASSERT(g->deferred_input_at == pos_a && g->deferred_input_event == ready1);
+            } else if (iter == 5) {
+                ggml_cuda_graph * g = cuda_ctx->cuda_graphs.begin()->second.get();
+                GGML_ASSERT(g != nullptr && g->instance != nullptr);
+                GGML_ASSERT(g->capture_count == 3);
+                GGML_ASSERT(g->deferred_input_at == pos_a && g->deferred_input_event == ready1);
+            }
+        } else {
+            for (const auto & kv : cuda_ctx->cuda_graphs) {
+                GGML_ASSERT(kv.second->instance == nullptr && kv.second->capture_count == 0);
+            }
         }
 #endif
 
@@ -493,7 +526,8 @@ static bool test_deferred_replay_b_to_a(ggml_backend_t cuda, ggml_backend_t cpu)
 #endif
     TEST_CUDA_CHECK(cudaFreeHost(h_pinned));
     TEST_CUDA_CHECK(cudaFree(d_sink));
-    TEST_CUDA_CHECK(cudaEventDestroy(ready));
+    TEST_CUDA_CHECK(cudaEventDestroy(ready1));
+    TEST_CUDA_CHECK(cudaEventDestroy(ready2));
     TEST_CUDA_CHECK(cudaStreamDestroy(side));
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
@@ -502,8 +536,208 @@ static bool test_deferred_replay_b_to_a(ggml_backend_t cuda, ggml_backend_t cpu)
 }
 
 // ----------------------------------------------------------------------------
+// 2b2. R4 Finding 1: Failed recapture (ggml_cuda_pool_alloc_failure) must
+//      invalidate the entire cache entry (including prior executable and any
+//      head segments) and restore temporary GGML_TENSOR_FLAG_OUTPUT barriers.
+//      Retrying ordinarily with distinct output buffers must write the new
+//      outputs while leaving the previous output buffers completely untouched.
+// ----------------------------------------------------------------------------
+struct failing_cuda_pool : public ggml_cuda_pool {
+    std::unique_ptr<ggml_cuda_pool> inner;
+    bool fail_allocs = false;
+    int  failed_count = 0;
+
+    explicit failing_cuda_pool(std::unique_ptr<ggml_cuda_pool> p) : inner(std::move(p)) {}
+
+    void * alloc(size_t size, size_t * actual_size) override {
+        if (fail_allocs) {
+            ++failed_count;
+            if (actual_size) {
+                *actual_size = 0;
+            }
+            return nullptr;
+        }
+        return inner->alloc(size, actual_size);
+    }
+    void free(void * ptr, size_t size) override {
+        inner->free(ptr, size);
+    }
+};
+
+static bool test_failed_recapture_retry(ggml_backend_t cuda, ggml_backend_t cpu, bool large_for_segments) {
+    const char * tag = large_for_segments ? "failed_recapture_retry_seg" : "failed_recapture_retry";
+    printf("[%s]\n", tag);
+    // N_tok=160 > ggml_cuda_graph_max_tokens (128) with gf->pipelined=true exercises the
+    // immediate pipelined-prefill recapture path (changed addresses recapture on the spot).
+    const int64_t K_in = 256, R = 64, N_tok = 160;
+    const int n_pad_ops = large_for_segments ? 1020 : 4;
+
+    std::vector<float> h_w(K_in * R), h_x1(K_in * N_tok), h_x2(K_in * N_tok), h_def1(K_in * N_tok), h_def2(K_in * N_tok);
+    fill_f32(h_w,    310, 0.3f);
+    fill_f32(h_x1,   311, 0.5f);
+    fill_f32(h_x2,   312, 0.7f);
+    fill_f32(h_def1, 313, 0.5f);
+    fill_f32(h_def2, 314, 0.9f);
+    std::vector<float> h_sentinel(R * N_tok, 77.0f);
+
+    // Build a graph: s0 = scale(x, 1.1) -> cur = add(s0, def_in) -> [n_pad_ops x scale(1.0)] -> out = mul_mat(q4k_w, cur)
+    // Q4_K mul_mat allocates q8_1 from cuda_ctx->pool() right at the end (after segment 0 when n_pad_ops=1020).
+    auto build_graph_ctx = [&](ggml_backend_t be, ggml_context *& ctx, ggml_cgraph *& gf, ggml_backend_buffer_t & buf,
+                               ggml_tensor *& w, ggml_tensor *& x, ggml_tensor *& def_in,
+                               ggml_tensor *& s0, ggml_tensor *& out) {
+        ggml_init_params ip = { 64 * 1024 * 1024, nullptr, true };
+        ctx = ggml_init(ip);
+        w      = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, K_in, R);
+        x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_in, N_tok);
+        def_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_in, N_tok);
+        s0     = ggml_scale(ctx, x, 1.1f);
+        ggml_tensor * cur = ggml_add(ctx, s0, def_in);
+        for (int p = 0; p < n_pad_ops; ++p) {
+            cur = ggml_scale(ctx, cur, 1.0f);
+        }
+        out = ggml_mul_mat(ctx, w, cur);
+        gf  = ggml_new_graph_custom(ctx, n_pad_ops + 64, false);
+        gf->pipelined = true;
+        ggml_build_forward_expand(gf, out);
+        buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    };
+
+    // CPU references for run 1 (x1, def1) and run 2 (x2, def2)
+    std::vector<float> ref1, ref2;
+    {
+        ggml_context * rctx = nullptr; ggml_cgraph * rgf = nullptr; ggml_backend_buffer_t rbuf = nullptr;
+        ggml_tensor * rw = nullptr, * rx = nullptr, * rd = nullptr, * rs0 = nullptr, * rout = nullptr;
+        build_graph_ctx(cpu, rctx, rgf, rbuf, rw, rx, rd, rs0, rout);
+        set_tensor_f32(rw, h_w);
+        set_tensor_f32(rx, h_x1); set_tensor_f32(rd, h_def1);
+        GGML_ASSERT(ggml_backend_graph_compute(cpu, rgf) == GGML_STATUS_SUCCESS);
+        ref1 = get_tensor_f32(rout);
+        set_tensor_f32(rx, h_x2); set_tensor_f32(rd, h_def2);
+        GGML_ASSERT(ggml_backend_graph_compute(cpu, rgf) == GGML_STATUS_SUCCESS);
+        ref2 = get_tensor_f32(rout);
+        ggml_backend_buffer_free(rbuf);
+        ggml_free(rctx);
+    }
+
+    ggml_context * ctx = nullptr;
+    ggml_cgraph  * gf  = nullptr;
+    ggml_backend_buffer_t buf1 = nullptr;
+    ggml_tensor * w = nullptr, * x = nullptr, * def_in = nullptr, * s0 = nullptr, * out = nullptr;
+    build_graph_ctx(cuda, ctx, gf, buf1, w, x, def_in, s0, out);
+
+    // Allocate distinct second device buffers for x, def_in, out so gf keeps the EXACT SAME
+    // graph_key (same gf->nodes[0]) while changing tensor data pointers to force replacement!
+    void * d_x1 = x->data, * d_def1 = def_in->data, * d_out1 = out->data;
+    void * d_x2 = nullptr, * d_def2 = nullptr, * d_out2 = nullptr;
+    TEST_CUDA_CHECK(cudaMalloc(&d_x2,   ggml_nbytes(x)));
+    TEST_CUDA_CHECK(cudaMalloc(&d_def2, ggml_nbytes(def_in)));
+    TEST_CUDA_CHECK(cudaMalloc(&d_out2, ggml_nbytes(out)));
+
+    set_tensor_f32(w, h_w);
+    set_tensor_f32(x, h_x1);
+    set_tensor_f32(def_in, h_def1);
+
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(cuda->context);
+#ifdef USE_CUDA_GRAPH
+    cuda_ctx->cuda_graphs.clear();
+    const bool expect_graphs = cuda_graphs_runtime_enabled(cuda_ctx->device);
+#endif
+
+    // Ensure the real pool is created, then wrap it with our deterministic failing_cuda_pool.
+    (void) cuda_ctx->pool();
+    auto wrapper = std::make_unique<failing_cuda_pool>(std::move(cuda_ctx->pools[cuda_ctx->device][0]));
+    failing_cuda_pool * fp = wrapper.get();
+    cuda_ctx->pools[cuda_ctx->device][0] = std::move(wrapper);
+
+    cudaStream_t side = nullptr;
+    cudaEvent_t ready = nullptr;
+    TEST_CUDA_CHECK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+    TEST_CUDA_CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+
+    // Step 1: Seed a valid deferred pipelined-prefill capture on gf using buf1 (d_out1).
+    TEST_CUDA_CHECK(cudaEventRecord(ready, side));
+    cuda_ctx->deferred_input = def_in;
+    cuda_ctx->deferred_input_event = ready;
+    GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cuda);
+    const std::vector<float> saved_out1 = get_tensor_f32(out);
+    bool ok = check_close("failed_recap.seed_out1", saved_out1, ref1, 1e-1f);
+#ifdef USE_CUDA_GRAPH
+    if (expect_graphs) {
+        GGML_ASSERT(cuda_ctx->cuda_graphs.size() == 1);
+        ggml_cuda_graph * g = cuda_ctx->cuda_graphs.begin()->second.get();
+        GGML_ASSERT(g != nullptr && g->instance != nullptr && g->capture_count == 1);
+        if (large_for_segments && getenv("GGML_CUDA_GRAPH_SEGMENTS") && atoi(getenv("GGML_CUDA_GRAPH_SEGMENTS")) > 1) {
+            GGML_ASSERT(!g->head.empty());
+        }
+    }
+#endif
+
+    // Step 2: Switch gf's tensor data pointers to distinct buffers (d_x2, d_def2, d_out2)
+    // keeping the EXACT SAME graph_key, and force pool allocation failure during replacement!
+    x->data      = d_x2;
+    def_in->data = d_def2;
+    out->data    = d_out2;
+    set_tensor_f32(x, h_x2);
+    set_tensor_f32(def_in, h_def2);
+    set_tensor_f32(out, h_sentinel);
+
+    GGML_ASSERT((s0->flags & GGML_TENSOR_FLAG_OUTPUT) == 0);
+    fp->fail_allocs = true;
+    TEST_CUDA_CHECK(cudaEventRecord(ready, side));
+    cuda_ctx->deferred_input = def_in;
+    cuda_ctx->deferred_input_event = ready;
+    const ggml_status fail_st = ggml_backend_graph_compute(cuda, gf);
+    fp->fail_allocs = false;
+    GGML_ASSERT(fail_st == GGML_STATUS_ALLOC_FAILED);
+    GGML_ASSERT(fp->failed_count > 0);
+    // Temporary barrier flag MUST be restored even on exception!
+    GGML_ASSERT((s0->flags & GGML_TENSOR_FLAG_OUTPUT) == 0);
+    // Deferred input pointer MUST be cleared!
+    GGML_ASSERT(cuda_ctx->deferred_input == nullptr);
+#ifdef USE_CUDA_GRAPH
+    if (expect_graphs) {
+        // Failed recapture MUST have invalidated the entire cache entry!
+        GGML_ASSERT(cuda_ctx->cuda_graphs.empty());
+    }
+#endif
+
+    // Step 3: Retry ordinarily (non-deferred) on gf with d_out2 — MUST NOT replay d_out1's stale executable!
+    // Must write exact ref2 into d_out2 while leaving d_out1 byte-for-byte unchanged!
+    GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cuda);
+
+    const std::vector<float> after_out2 = get_tensor_f32(out);
+    std::vector<float> after_out1(R * N_tok);
+    TEST_CUDA_CHECK(cudaMemcpy(after_out1.data(), d_out1, ggml_nbytes(out), cudaMemcpyDeviceToHost));
+    char l1[64], l2[64];
+    snprintf(l1, sizeof(l1), "%s.out2_written", tag);
+    snprintf(l2, sizeof(l2), "%s.out1_unchanged", tag);
+    ok &= check_close(l1, after_out2, ref2, 1e-1f);
+    ok &= check_close(l2, after_out1, saved_out1, 0.0f, 0.0f);
+
+    // Restore original pointers and pool before cleanup
+    x->data      = d_x1;
+    def_in->data = d_def1;
+    out->data    = d_out1;
+    cuda_ctx->pools[cuda_ctx->device][0] = std::move(fp->inner);
+#ifdef USE_CUDA_GRAPH
+    cuda_ctx->cuda_graphs.clear();
+#endif
+    TEST_CUDA_CHECK(cudaFree(d_out2));
+    TEST_CUDA_CHECK(cudaFree(d_def2));
+    TEST_CUDA_CHECK(cudaFree(d_x2));
+    TEST_CUDA_CHECK(cudaEventDestroy(ready));
+    TEST_CUDA_CHECK(cudaStreamDestroy(side));
+    ggml_backend_buffer_free(buf1);
+    ggml_free(ctx);
+    return ok;
+}
+
+// ----------------------------------------------------------------------------
 // 2c. R3 Finding 1: K=2 prefill SSM_CONV on partial 8-token tiles (T=33, T=39)
-//     and full-tile control (T=40) with exact-size input buffers.
+//     and full-tile control (T=40) with sx in its OWN exact-size CUDA buffer
+//     so any tail over-read crosses the allocation boundary under memcheck.
 // ----------------------------------------------------------------------------
 static bool test_ssm_conv_k2_prefill(ggml_backend_t cuda, ggml_backend_t cpu) {
     printf("[test_ssm_conv_k2_prefill]\n");
@@ -514,7 +748,7 @@ static bool test_ssm_conv_k2_prefill(ggml_backend_t cuda, ggml_backend_t cpu) {
         fill_f32(h_sx, 280 + (uint32_t) T, 0.5f);
         fill_f32(h_c,  290 + (uint32_t) T, 0.5f);
 
-        auto run = [&](ggml_backend_t be, std::vector<float> & out_v) {
+        auto run = [&](ggml_backend_t be, bool exact_cuda_sx, std::vector<float> & out_v) {
             ggml_init_params ip = { 16 * 1024 * 1024, nullptr, true };
             ggml_context * ctx = ggml_init(ip);
             ggml_tensor * sx  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K - 1 + T, C, 1);
@@ -523,18 +757,30 @@ static bool test_ssm_conv_k2_prefill(ggml_backend_t cuda, ggml_backend_t cpu) {
             ggml_cgraph * gf = ggml_new_graph(ctx);
             ggml_build_forward_expand(gf, out);
             ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            void * exact_sx_dev = nullptr;
+            void * orig_sx_data = sx->data;
+            if (exact_cuda_sx) {
+                // Allocate sx at the exact logical byte size via cudaMalloc so any
+                // over-read beyond sx immediately faults under compute-sanitizer memcheck.
+                TEST_CUDA_CHECK(cudaMalloc(&exact_sx_dev, ggml_nbytes(sx)));
+                sx->data = exact_sx_dev;
+            }
             set_tensor_f32(sx, h_sx);
             set_tensor_f32(c, h_c);
             GGML_ASSERT(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
             ggml_backend_synchronize(be);
             out_v = get_tensor_f32(out);
+            if (exact_cuda_sx) {
+                sx->data = orig_sx_data;
+                TEST_CUDA_CHECK(cudaFree(exact_sx_dev));
+            }
             ggml_backend_buffer_free(buf);
             ggml_free(ctx);
         };
 
         std::vector<float> ref_v, gpu_v;
-        run(cpu,  ref_v);
-        run(cuda, gpu_v);
+        run(cpu,  false, ref_v);
+        run(cuda, true,  gpu_v);
         char lbl[64];
         snprintf(lbl, sizeof(lbl), "ssm_conv_k2_T%lld", (long long) T);
         ok &= check_close(lbl, gpu_v, ref_v, 1e-4f);
@@ -1228,6 +1474,8 @@ int main(int argc, char ** argv) {
     if (want("deferred_view_wo_sc_ctrl"))     ok &= test_deferred_view_wo_sc(cuda, cpu, false);
     if (want("deferred_concurrent_siblings")) ok &= test_deferred_concurrent_siblings(cuda, cpu);
     if (want("deferred_replay_b_to_a"))       ok &= test_deferred_replay_b_to_a(cuda, cpu);
+    if (want("failed_recapture_retry"))       ok &= test_failed_recapture_retry(cuda, cpu, false);
+    if (want("failed_recapture_retry_seg"))   ok &= test_failed_recapture_retry(cuda, cpu, true);
     if (want("ssm_conv_k2_prefill"))          ok &= test_ssm_conv_k2_prefill(cuda, cpu);
     if (want("short_conv_cc_as_filter"))      ok &= test_short_conv_cc_as_filter(cuda, cpu, true);
     if (want("short_conv_cc_as_filter_ctrl")) ok &= test_short_conv_cc_as_filter(cuda, cpu, false);

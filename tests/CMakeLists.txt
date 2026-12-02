@@ -965,6 +965,14 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
                 CUDA_RUNTIME_LIBRARY Shared)
             llama_test(test-inkling2-wave2 LABEL "main;backend")
             set_tests_properties(test-inkling2-wave2 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+            llama_test(test-inkling2-wave2 NAME test-inkling2-wave2-disable-graphs
+                LABEL "main;backend" ARGS --case deferred_replay_b_to_a)
+            set_tests_properties(test-inkling2-wave2-disable-graphs PROPERTIES
+                SKIP_RETURN_CODE 77 TIMEOUT 120 ENVIRONMENT "GGML_CUDA_DISABLE_GRAPHS=1")
+            llama_test(test-inkling2-wave2 NAME test-inkling2-wave2-seg-recapture
+                LABEL "main;backend" ARGS --case failed_recapture_retry_seg)
+            set_tests_properties(test-inkling2-wave2-seg-recapture PROPERTIES
+                SKIP_RETURN_CODE 77 TIMEOUT 120 ENVIRONMENT "GGML_CUDA_GRAPH_SEGMENTS=2")
             llama_test(test-inkling2-wave2 NAME test-inkling2-wave2-ragged
                 LABEL "main;backend" ARGS --case kv_hooks)
             set_tests_properties(test-inkling2-wave2-ragged PROPERTIES

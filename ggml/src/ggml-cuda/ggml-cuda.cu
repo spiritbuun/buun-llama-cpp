@@ -12722,14 +12722,23 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             // first consumer of a side-stream upload; its other producers are marked as outputs
             // for this evaluation so no fusion pulls the consumer in ahead of the wait
             int deferred_at = ggml_cuda_find_deferred_at(cgraph, cuda_ctx->deferred_input);
-            ggml_tensor * deferred_barriers[GGML_MAX_SRC] = {};
+            struct deferred_barriers_guard {
+                ggml_tensor * barriers[GGML_MAX_SRC] = {};
+                ~deferred_barriers_guard() {
+                    for (ggml_tensor * barrier : barriers) {
+                        if (barrier) {
+                            barrier->flags &= ~GGML_TENSOR_FLAG_OUTPUT;
+                        }
+                    }
+                }
+            } deferred_barriers;
             if (deferred_at >= 0) {
                 const ggml_tensor * input = cuda_ctx->deferred_input;
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     ggml_tensor * src = cgraph->nodes[deferred_at]->src[j];
                     if (src && src != input && !(src->flags & GGML_TENSOR_FLAG_OUTPUT)) {
                         src->flags |= GGML_TENSOR_FLAG_OUTPUT;
-                        deferred_barriers[j] = src;
+                        deferred_barriers.barriers[j] = src;
                     }
                 }
             }
@@ -12873,11 +12882,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
                }
-            }
-            for (ggml_tensor * barrier : deferred_barriers) {
-                if (barrier) {
-                    barrier->flags &= ~GGML_TENSOR_FLAG_OUTPUT;
-                }
             }
         }
 
@@ -13070,10 +13074,6 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
              graph->deferred_input_event != req_deferred_event)) {
         cuda_graph_update_required = true;
     }
-    if (use_cuda_graph && cuda_graph_update_required) {
-        graph->deferred_input_at    = req_deferred_at;
-        graph->deferred_input_event = req_deferred_event;
-    }
 #endif // USE_CUDA_GRAPH
 
     if (use_cuda_graph && cuda_graph_update_required) {
@@ -13089,12 +13089,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     try {
         ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
         cuda_ctx->deferred_input = nullptr;
+#ifdef USE_CUDA_GRAPH
+        if (use_cuda_graph && cuda_graph_update_required) {
+            graph->deferred_input_at    = req_deferred_at;
+            graph->deferred_input_event = req_deferred_event;
+            graph->capture_count++;
+        }
+#endif
     } catch (const ggml_cuda_pool_alloc_failure &) {
         cuda_ctx->deferred_input = nullptr;
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) {
-            graph->deferred_input_at    = -1;
-            graph->deferred_input_event = nullptr;
             // A capture owns one global CUDA-pool lock count until EndCapture. The
             // normal evaluator releases it; the exceptional path must do the same.
             cudaGraph_t captured_graph = nullptr;
@@ -13107,10 +13112,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 (void) cudaGetLastError();
             }
 
-            std::lock_guard<std::mutex> lock(ggml_cuda_lock);
-            if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
-                ggml_cuda_lock_cv.notify_all();
+            {
+                std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+                if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
+                    ggml_cuda_lock_cv.notify_all();
+                }
             }
+
+            // Invalidate the entire cache entry (prior executable, updated node_props,
+            // and any head segments already recorded under segmented capture) so a later
+            // retry cannot replay stale addresses or external waits.
+            cuda_ctx->cuda_graphs.erase(graph_key);
         }
 #endif
         GGML_LOG_ERROR("%s: CUDA pool allocation failed (out of VRAM), failing graph compute\n", __func__);

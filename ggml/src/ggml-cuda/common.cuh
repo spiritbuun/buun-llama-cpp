@@ -1458,6 +1458,8 @@ struct ggml_cuda_graph {
     // identity of the deferred-input wait baked into the captured graph (see ggml_backend_cuda_context::deferred_input)
     int         deferred_input_at    = -1;
     cudaEvent_t deferred_input_event = nullptr;
+    // number of completed captures for this cache entry (distinguishes replay from in-place update)
+    uint64_t    capture_count        = 0;
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
