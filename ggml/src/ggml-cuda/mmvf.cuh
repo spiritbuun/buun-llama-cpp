@@ -45,8 +45,39 @@ static __device__ __forceinline__ void mmvf_f16_row_dot(const half * w, const fl
 template <int n_tokens>
 static __device__ __forceinline__ void mmvf_bf16_row_dot(const nv_bfloat16 * w, const float * x, const int64_t stride_x,
         const int ncols, const int lane, float (&sum)[n_tokens]) {
-#pragma unroll 4
-    for (int c = lane * 8; c < ncols; c += WARP_SIZE * 8) {
+    constexpr int STEP = WARP_SIZE * 8;
+    float sum1[n_tokens] = { 0.0f };
+    int c = lane * 8;
+    for (; c + STEP < ncols; c += 2 * STEP) {
+        const int4 raw0 = *reinterpret_cast<const int4 *>(w + c);
+        const int4 raw1 = *reinterpret_cast<const int4 *>(w + c + STEP);
+        const nv_bfloat162 * h0 = reinterpret_cast<const nv_bfloat162 *>(&raw0);
+        const nv_bfloat162 * h1 = reinterpret_cast<const nv_bfloat162 *>(&raw1);
+        float2 wf0[4], wf1[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            wf0[k] = __bfloat1622float2(h0[k]);
+            wf1[k] = __bfloat1622float2(h1[k]);
+#else
+            wf0[k] = make_float2(__bfloat162float(h0[k].x), __bfloat162float(h0[k].y));
+            wf1[k] = make_float2(__bfloat162float(h1[k].x), __bfloat162float(h1[k].y));
+#endif
+        }
+#pragma unroll
+        for (int t = 0; t < n_tokens; ++t) {
+            const float * xt = x + t * stride_x;
+            const float4 x0 = *reinterpret_cast<const float4 *>(xt + c);
+            const float4 x1 = *reinterpret_cast<const float4 *>(xt + c + 4);
+            const float4 y0 = *reinterpret_cast<const float4 *>(xt + c + STEP);
+            const float4 y1 = *reinterpret_cast<const float4 *>(xt + c + STEP + 4);
+            sum[t]  += wf0[0].x * x0.x + wf0[0].y * x0.y + wf0[1].x * x0.z + wf0[1].y * x0.w +
+                       wf0[2].x * x1.x + wf0[2].y * x1.y + wf0[3].x * x1.z + wf0[3].y * x1.w;
+            sum1[t] += wf1[0].x * y0.x + wf1[0].y * y0.y + wf1[1].x * y0.z + wf1[1].y * y0.w +
+                       wf1[2].x * y1.x + wf1[2].y * y1.y + wf1[3].x * y1.z + wf1[3].y * y1.w;
+        }
+    }
+    if (c < ncols) {
         const int4 raw = *reinterpret_cast<const int4 *>(w + c);
         const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&raw);
         float2 wf[4];
@@ -65,6 +96,10 @@ static __device__ __forceinline__ void mmvf_bf16_row_dot(const nv_bfloat16 * w, 
             sum[t] += wf[0].x * x0.x + wf[0].y * x0.y + wf[1].x * x0.z + wf[1].y * x0.w +
                       wf[2].x * x1.x + wf[2].y * x1.y + wf[3].x * x1.z + wf[3].y * x1.w;
         }
+    }
+#pragma unroll
+    for (int t = 0; t < n_tokens; ++t) {
+        sum[t] += sum1[t];
     }
 }
 

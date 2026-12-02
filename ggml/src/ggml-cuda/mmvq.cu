@@ -2614,13 +2614,27 @@ static void mul_mat_vec_q_switch_ncols_dst(
             static constexpr int c_ncols_dst = 1;
             const bool has_existing_fusion = mmvq_has_existing_fusion(fusion);
 
-            if constexpr (type == GGML_TYPE_IQ3_XXS) {
+            if constexpr (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K) {
                 // Blackwell has enough grid-level parallelism when several indexed experts are active.
                 // A single warp avoids redundant per-block setup and cross-warp reduction in this case.
-                if (has_ids && nchannels_dst >= 8 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_BLACKWELL) {
+                if (has_ids && nchannels_dst >= 8 && !fusion.shared_up && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_BLACKWELL) {
                     const dim3 block_nums(nrows_x, nchannels_dst, nsamples_dst);
                     const dim3 block_dims(warp_size, 1, 1);
                     mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, 1>(
+                        false,
+                        vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y,
+                        stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y,
+                        stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y,
+                        stride_sample_dst, block_nums, block_dims, 0, ids_stride, stream);
+                    break;
+                }
+            }
+            if constexpr (type == GGML_TYPE_Q6_K) {
+                // Q6_K has qi/vdr = 64, so nwarps = 2 is the minimum (1 block per iter, zero tail on odd block counts).
+                if (has_ids && nchannels_dst >= 8 && !fusion.shared_up && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_BLACKWELL) {
+                    const dim3 block_nums(nrows_x, nchannels_dst, nsamples_dst);
+                    const dim3 block_dims(warp_size, 2, 1);
+                    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, 2>(
                         false,
                         vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y,
                         stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y,
@@ -2654,6 +2668,18 @@ static void mul_mat_vec_q_switch_ncols_dst(
             const bool halve_iters = !use_small_k && should_halve_iters();
 
             if constexpr (type == GGML_TYPE_Q8_0) {
+                if (has_ids && nchannels_dst >= 8 && !fusion.shared_up && !fusion.post_silu &&
+                        GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_BLACKWELL) {
+                    const dim3 block_nums(nrows_x, nchannels_dst, nsamples_dst);
+                    const dim3 block_dims(warp_size, 1, 1);
+                    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, 1>(
+                        false,
+                        vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y,
+                        stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y,
+                        stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y,
+                        stride_sample_dst, block_nums, block_dims, 0, ids_stride, stream);
+                    break;
+                }
                 const ggml_cuda_q8_0_mmv_fusion_kind fusion_kind = fusion.post_silu
                     ? ggml_cuda_q8_0_mmv_fusion_kind::post_only
                     : has_existing_fusion ? ggml_cuda_q8_0_mmv_fusion_kind::existing
@@ -3017,6 +3043,129 @@ char * ggml_cuda_q8_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tens
     return qe->ptr;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+// Direct F32 x NVFP4 Blackwell-native MoE GEMV (hardware cvt.rn.f16x2.e2m1x2 + fp8 e4m3 scale):
+// eliminates quantize_q8_1, shared-memory reduction, and idle warps on K=1152/2304 Inkling-2 experts.
+template <int SUBWARP, bool has_situ>
+static __global__ void nvfp4_moe_gemv_f32(
+        const void * vx_ptr, const void * vgate_ptr, const float * x_ptr,
+        const int32_t * ids_ptr, const float * x_scale_ptr, const float * gate_scale_ptr,
+        float * dst_ptr,
+        const int ncols_x, const int nrows_x, const int nchannels_y,
+        const int stride_row_x, const int stride_channel_x,
+        const int stride_channel_y, const int stride_channel_dst,
+        const float s0, const float b0, const float s1, const float b1,
+        const float s2, const float b2, const float s3, const float b3) {
+#if defined(BLACKWELL_MMA_AVAILABLE)
+    ggml_cuda_pdl_lc();
+
+    constexpr int ROWS_PER_BLOCK = 128 / SUBWARP;
+    const int tid  = threadIdx.x;
+    const int row  = blockIdx.x * ROWS_PER_BLOCK + tid / SUBWARP;
+    const int lane = tid % SUBWARP;
+    const int ch   = blockIdx.y;
+
+    ggml_cuda_pdl_sync();
+
+    if (row >= nrows_x) {
+        return;
+    }
+    const int32_t expert = ids_ptr[ch];
+    if (expert < 0) {
+        return;
+    }
+
+    const int ch_y = (nchannels_y == 1) ? 0 : (ch % nchannels_y);
+    const float * x = x_ptr + (int64_t) ch_y * stride_channel_y;
+
+    const int64_t row_blk_off = (int64_t) expert * stride_channel_x + (int64_t) row * stride_row_x;
+    const block_nvfp4 * w_up   = (const block_nvfp4 *) vx_ptr + row_blk_off;
+    const block_nvfp4 * w_gate = has_situ ? ((const block_nvfp4 *) vgate_ptr + row_blk_off) : nullptr;
+
+    const int n_sub = ncols_x / QK_NVFP4_SUB;
+    float acc_up   = 0.0f;
+    float acc_gate = 0.0f;
+
+    auto dot_sub16 = [](const block_nvfp4 & blk, int sub,
+                        const float4 & x0, const float4 & x1, const float4 & x2, const float4 & x3) -> float {
+        const uint8_t d_raw = blk.d[sub];
+        const uint32_t dbits = (uint32_t) d_raw * (d_raw != 0x7F && d_raw != 0xFF);
+        const float d = static_cast<float>(*reinterpret_cast<const __nv_fp8_e4m3 *>(&dbits));
+
+        const uint32_t * qp = reinterpret_cast<const uint32_t *>(blk.qs + sub * 8);
+        const uint32_t q0 = qp[0];
+        const uint32_t q1 = qp[1];
+
+        const float2 f0 = __half22float2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)(q0      ), __NV_E2M1)));
+        const float2 f1 = __half22float2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)(q0 >>  8), __NV_E2M1)));
+        const float2 f2 = __half22float2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)(q0 >> 16), __NV_E2M1)));
+        const float2 f3 = __half22float2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)(q0 >> 24), __NV_E2M1)));
+        const float2 f4 = __half22float2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)(q1      ), __NV_E2M1)));
+        const float2 f5 = __half22float2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)(q1 >>  8), __NV_E2M1)));
+        const float2 f6 = __half22float2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)(q1 >> 16), __NV_E2M1)));
+        const float2 f7 = __half22float2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)(q1 >> 24), __NV_E2M1)));
+
+        float s0_a = f0.x * x0.x + f0.y * x2.x;
+        float s1_a = f1.x * x0.y + f1.y * x2.y;
+        s0_a = fmaf(f2.x, x0.z, s0_a); s1_a = fmaf(f2.y, x2.z, s1_a);
+        s0_a = fmaf(f3.x, x0.w, s0_a); s1_a = fmaf(f3.y, x2.w, s1_a);
+        s0_a = fmaf(f4.x, x1.x, s0_a); s1_a = fmaf(f4.y, x3.x, s1_a);
+        s0_a = fmaf(f5.x, x1.y, s0_a); s1_a = fmaf(f5.y, x3.y, s1_a);
+        s0_a = fmaf(f6.x, x1.z, s0_a); s1_a = fmaf(f6.y, x3.z, s1_a);
+        s0_a = fmaf(f7.x, x1.w, s0_a); s1_a = fmaf(f7.y, x3.w, s1_a);
+        return d * (s0_a + s1_a);
+    };
+
+#pragma unroll 3
+    for (int isb = lane; isb < n_sub; isb += SUBWARP) {
+        const int kb  = isb >> 2;
+        const int sub = isb & 3;
+        const float4 * xp = reinterpret_cast<const float4 *>(x + isb * 16);
+        const float4 x0 = xp[0];
+        const float4 x1 = xp[1];
+        const float4 x2 = xp[2];
+        const float4 x3 = xp[3];
+
+        acc_up += dot_sub16(w_up[kb], sub, x0, x1, x2, x3);
+        if constexpr (has_situ) {
+            acc_gate += dot_sub16(w_gate[kb], sub, x0, x1, x2, x3);
+        }
+    }
+
+#pragma unroll
+    for (int off = SUBWARP / 2; off >= 1; off >>= 1) {
+        acc_up += __shfl_xor_sync(0xffffffffu, acc_up, off, SUBWARP);
+        if constexpr (has_situ) {
+            acc_gate += __shfl_xor_sync(0xffffffffu, acc_gate, off, SUBWARP);
+        }
+    }
+
+    if (lane == 0) {
+        float res = acc_up;
+        if (x_scale_ptr) {
+            res *= x_scale_ptr[expert];
+        }
+        if constexpr (has_situ) {
+            float g = acc_gate;
+            if (gate_scale_ptr) {
+                g *= gate_scale_ptr[expert];
+            }
+            const float act = s1 * tanhf(s0 * g + b0) + b1;
+            const float sig = 1.0f / (1.0f + expf(-g));
+            const float lin = s3 * tanhf(s2 * res + b2) + b3;
+            res = __fmul_rn(__fmul_rn(act, sig), lin);
+        }
+        dst_ptr[(int64_t) ch * stride_channel_dst + row] = res;
+    }
+#else
+    GGML_UNUSED_VARS(vx_ptr, vgate_ptr, x_ptr, ids_ptr, x_scale_ptr, gate_scale_ptr, dst_ptr,
+        ncols_x, nrows_x, nchannels_y, stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst,
+        s0, b0, s1, b1, s2, b2, s3, b3);
+    NO_DEVICE_CODE;
+#endif
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+
 static void ggml_cuda_mul_mat_vec_q_impl(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion, float post_scale, bool post_silu,
@@ -3190,6 +3339,57 @@ static void ggml_cuda_mul_mat_vec_q_impl(
             CUDA_CHECK(cudaMemsetAsync((char *) src0->data + size_data, 0, size_alloc - size_data, stream));
         }
     }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+    // Fast direct F32 x NVFP4 Blackwell MoE path (ncols_dst == 1): skips quantize_q8_1 and eliminates idle warps.
+    if (src0->type == GGML_TYPE_NVFP4 && ids != nullptr && ne2 == 1 && ne03 == 1 && ne13 == 1 &&
+            !fusion_local.x_table && !fusion_local.share.skip &&
+            !src1_mul && !conv_prefix && !fp8_marker && !fwht_input &&
+            (!fusion || (!fusion->x_bias && !fusion->gate_bias && !fusion->residual && !fusion->shared_up &&
+                         (!fusion->gate || situ_s != nullptr))) &&
+            ne00 % QK_NVFP4 == 0 && ((uintptr_t) src1_d & 15) == 0 && (src1->nb[1] & 15) == 0 &&
+            ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_BLACKWELL &&
+            ggml_cuda_highest_compiled_arch(ggml_cuda_info().devices[ctx.device].cc) >= GGML_CUDA_CC_BLACKWELL) {
+        const int64_t s01_blk = src0->nb[1] / ts_src0;
+        const int64_t s02_blk = src0->nb[2] / ts_src0;
+        const int64_t s11_f32 = src1->nb[1] / ts_src1;
+        const int64_t s1_dst  = dst->nb[1] / ts_dst;
+        const int n_sub = (int) (ne00 / QK_NVFP4_SUB);
+        const float * xs = (const float *) fusion_local.x_scale;
+        const float * gs = (const float *) fusion_local.gate_scale;
+        auto launch_nvfp4 = [&](auto subwarp_tag, auto situ_tag) {
+            constexpr int SW = decltype(subwarp_tag)::value;
+            constexpr bool HS = decltype(situ_tag)::value;
+            constexpr int RPB = 128 / SW;
+            const dim3 grid((unsigned) ((nrows_x + RPB - 1) / RPB), (unsigned) ne1, 1);
+            const ggml_cuda_kernel_launch_params params(grid, dim3(128, 1, 1), 0, stream);
+            ggml_cuda_kernel_launch(nvfp4_moe_gemv_f32<SW, HS>, params,
+                vx_data, fusion_local.gate, src1_d, ids_d, xs, gs, dst_d,
+                (int) ne00, (int) nrows_x, (int) ne11,
+                (int) s01_blk, (int) s02_blk, (int) s11_f32, (int) s1_dst,
+                fusion_local.situ_s[0], fusion_local.situ_b[0], fusion_local.situ_s[1], fusion_local.situ_b[1],
+                fusion_local.situ_s[2], fusion_local.situ_b[2], fusion_local.situ_s[3], fusion_local.situ_b[3]);
+        };
+        if (fusion_local.use_situ) {
+            if (n_sub % 16 == 0 && ne00 >= 2048) {
+                launch_nvfp4(std::integral_constant<int, 16>{}, std::true_type{});
+            } else if (n_sub % 8 == 0) {
+                launch_nvfp4(std::integral_constant<int, 8>{}, std::true_type{});
+            } else {
+                launch_nvfp4(std::integral_constant<int, 4>{}, std::true_type{});
+            }
+        } else {
+            if (n_sub % 16 == 0 && ne00 >= 2048) {
+                launch_nvfp4(std::integral_constant<int, 16>{}, std::false_type{});
+            } else if (n_sub % 8 == 0) {
+                launch_nvfp4(std::integral_constant<int, 8>{}, std::false_type{});
+            } else {
+                launch_nvfp4(std::integral_constant<int, 4>{}, std::false_type{});
+            }
+        }
+        return;
+    }
+#endif
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);

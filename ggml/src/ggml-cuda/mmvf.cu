@@ -103,9 +103,59 @@ static __global__ void mul_mat_vec_f_vec4_mul(
         return;
     }
     const T * w = w_base + int64_t(row) * stride_row;
-    float sum[n_tokens] = { 0.0f };
-#pragma unroll 4
-    for (int c = lane * 8; c < ncols; c += WARP_SIZE * 8) {
+    float sum[n_tokens]  = { 0.0f };
+    float sum1[n_tokens] = { 0.0f };
+    constexpr int STEP = WARP_SIZE * 8;
+    int c = lane * 8;
+    for (; c + STEP < ncols; c += 2 * STEP) {
+        const int4 raw0 = *reinterpret_cast<const int4 *>(w + c);
+        const int4 raw1 = *reinterpret_cast<const int4 *>(w + c + STEP);
+        float2 wf0[4], wf1[4];
+        if constexpr (std::is_same_v<T, half>) {
+            const half2 * h0 = reinterpret_cast<const half2 *>(&raw0);
+            const half2 * h1 = reinterpret_cast<const half2 *>(&raw1);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                wf0[k] = __half22float2(h0[k]);
+                wf1[k] = __half22float2(h1[k]);
+            }
+        } else {
+            const nv_bfloat162 * h0 = reinterpret_cast<const nv_bfloat162 *>(&raw0);
+            const nv_bfloat162 * h1 = reinterpret_cast<const nv_bfloat162 *>(&raw1);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                wf0[k] = __bfloat1622float2(h0[k]);
+                wf1[k] = __bfloat1622float2(h1[k]);
+#else
+                wf0[k] = make_float2(__bfloat162float(h0[k].x), __bfloat162float(h0[k].y));
+                wf1[k] = make_float2(__bfloat162float(h1[k].x), __bfloat162float(h1[k].y));
+#endif
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < n_tokens; ++t) {
+            const float * xt = x + t * stride_x;
+            const float * gt = x_mul + t * stride_mul;
+            const float4 x0 = *reinterpret_cast<const float4 *>(xt + c);
+            const float4 x1 = *reinterpret_cast<const float4 *>(xt + c + 4);
+            const float4 g0 = *reinterpret_cast<const float4 *>(gt + c);
+            const float4 g1 = *reinterpret_cast<const float4 *>(gt + c + 4);
+            const float4 y0 = *reinterpret_cast<const float4 *>(xt + c + STEP);
+            const float4 y1 = *reinterpret_cast<const float4 *>(xt + c + STEP + 4);
+            const float4 m0 = *reinterpret_cast<const float4 *>(gt + c + STEP);
+            const float4 m1 = *reinterpret_cast<const float4 *>(gt + c + STEP + 4);
+            sum[t]  += wf0[0].x * (x0.x * g0.x) + wf0[0].y * (x0.y * g0.y) +
+                       wf0[1].x * (x0.z * g0.z) + wf0[1].y * (x0.w * g0.w) +
+                       wf0[2].x * (x1.x * g1.x) + wf0[2].y * (x1.y * g1.y) +
+                       wf0[3].x * (x1.z * g1.z) + wf0[3].y * (x1.w * g1.w);
+            sum1[t] += wf1[0].x * (y0.x * m0.x) + wf1[0].y * (y0.y * m0.y) +
+                       wf1[1].x * (y0.z * m0.z) + wf1[1].y * (y0.w * m0.w) +
+                       wf1[2].x * (y1.x * m1.x) + wf1[2].y * (y1.y * m1.y) +
+                       wf1[3].x * (y1.z * m1.z) + wf1[3].y * (y1.w * m1.w);
+        }
+    }
+    if (c < ncols) {
         const int4 raw = *reinterpret_cast<const int4 *>(w + c);
         float2 wf[4];
         if constexpr (std::is_same_v<T, half>) {
@@ -139,7 +189,7 @@ static __global__ void mul_mat_vec_f_vec4_mul(
     }
 #pragma unroll
     for (int t = 0; t < n_tokens; ++t) {
-        const float s = warp_reduce_sum(sum[t]);
+        const float s = warp_reduce_sum(sum[t] + sum1[t]);
         if (lane == 0) {
             dst[int64_t(t) * stride_dst + row] = s;
         }
@@ -180,7 +230,7 @@ bool ggml_cuda_mul_mat_vec_f_mul_in(ggml_backend_cuda_context & ctx,
     if (src0->type == GGML_TYPE_F16 && prec != GGML_PREC_F32 && fast_fp16_available(cc)) {
         return false;
     }
-    constexpr int warps = 2;
+    constexpr int warps = 4;
     const dim3 grid((nrows + warps - 1) / warps);
     const dim3 block(warps * WARP_SIZE);
     const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
@@ -1257,7 +1307,7 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
                 ncols % 8 == 0 && nrows >= 512 &&
                 (uintptr_t) x % 16 == 0 && stride_row % 8 == 0 &&
                 (uintptr_t) y % 16 == 0 && stride_col_y % 4 == 0) {
-            constexpr int warps = 2;
+            constexpr int warps = 4;
             const dim3 grid((nrows + warps - 1) / warps);
             const dim3 block(warps * WARP_SIZE);
             const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
