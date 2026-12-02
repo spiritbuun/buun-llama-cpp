@@ -3617,7 +3617,7 @@ static __global__ void __launch_bounds__(256, 2) mmvq_moe_down_reduce_short_conv
     constexpr int qi              = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr             = get_vdr_mmvq(type);
     constexpr int warp_size       = 32;
-    constexpr int blocks_per_iter = vdr * warp_size / qi;
+    constexpr int kqs_per_block   = qi / vdr;
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
     ggml_cuda_pdl_lc();
@@ -3644,16 +3644,35 @@ static __global__ void __launch_bounds__(256, 2) mmvq_moe_down_reduce_short_conv
             const int y_row  = ne11 == 1 ? 0 : warp;
             const block_q8_1 * y_e = y_q8_ptr + (int64_t) y_row * stride_col_y;
             const char * w_e = (const char *) vx_ptr + (int64_t) expert * stride_channel_x_bytes;
-            const int kqs = vdr * (lane % (qi / vdr));
 
             float tmp[ROWS_PER_CTA] = { 0.0f };
-            for (int kbx = lane / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
-                const int kby = kbx * (qk / QK8_1);
+            if constexpr (warp_size >= kqs_per_block) {
+                constexpr int blocks_per_iter = warp_size / kqs_per_block;
+                const int kqs = vdr * (lane % kqs_per_block);
+                for (int kbx = lane / kqs_per_block; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+                    const int kby = kbx * (qk / QK8_1);
 #pragma unroll
-                for (int r = 0; r < ROWS_PER_CTA; ++r) {
-                    if (row0 + r < nrows_x) {
-                        const char * w_r = w_e + (int64_t) (row0 + r) * stride_row_x_bytes;
-                        tmp[r] += vec_dot_q_cuda(w_r, &y_e[kby], kbx, kqs);
+                    for (int r = 0; r < ROWS_PER_CTA; ++r) {
+                        if (row0 + r < nrows_x) {
+                            const char * w_r = w_e + (int64_t) (row0 + r) * stride_row_x_bytes;
+                            tmp[r] += vec_dot_q_cuda(w_r, &y_e[kby], kbx, kqs);
+                        }
+                    }
+                }
+            } else {
+                constexpr int sub_iters = kqs_per_block / warp_size;
+                for (int kbx = 0; kbx < blocks_per_row_x; ++kbx) {
+                    const int kby = kbx * (qk / QK8_1);
+#pragma unroll
+                    for (int s = 0; s < sub_iters; ++s) {
+                        const int kqs = vdr * (s * warp_size + lane);
+#pragma unroll
+                        for (int r = 0; r < ROWS_PER_CTA; ++r) {
+                            if (row0 + r < nrows_x) {
+                                const char * w_r = w_e + (int64_t) (row0 + r) * stride_row_x_bytes;
+                                tmp[r] += vec_dot_q_cuda(w_r, &y_e[kby], kbx, kqs);
+                            }
+                        }
                     }
                 }
             }

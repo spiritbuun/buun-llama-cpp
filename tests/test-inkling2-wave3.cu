@@ -266,7 +266,7 @@ static bool test_mmvq_multi_mixed_and_alias(ggml_backend_t cuda, ggml_backend_t 
     fill_f32(h_x1, 3101, 0.6f);
     fill_f32(h_x2, 3102, 0.6f);
 
-    auto run = [&](ggml_backend_t be) {
+    auto run = [&](ggml_backend_t be, bool block_fusion) {
         ggml_context * wctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
         ggml_context * gctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
         ggml_tensor * w[5];
@@ -282,20 +282,29 @@ static bool test_mmvq_multi_mixed_and_alias(ggml_backend_t cuda, ggml_backend_t 
         ggml_tensor * t0 = ggml_scale(gctx, x0_in, 1.0f);
         ggml_tensor * t1 = ggml_scale(gctx, x1_in, 1.0f);
         ggml_tensor * t2 = ggml_scale(gctx, x2_in, 1.0f);
+        if (block_fusion) {
+            ggml_set_output(t0); ggml_set_output(t1); ggml_set_output(t2);
+        }
 
         ggml_tensor * y0 = ggml_mul_mat(gctx, w[0], t1); // t1 dies here -> gallocr may alias t1 with y3/y4!
         ggml_tensor * y1 = ggml_mul_mat(gctx, w[1], t2); // t2 dies here
         ggml_tensor * y2 = ggml_mul_mat(gctx, w[2], t0);
         ggml_tensor * y3 = ggml_mul_mat(gctx, w[3], t0);
-        ggml_tensor * y4 = ggml_sigmoid(gctx, ggml_mul_mat(gctx, w[4], t0));
+        ggml_tensor * m4 = ggml_mul_mat(gctx, w[4], t0);
+        if (block_fusion) ggml_set_output(m4);
+        ggml_tensor * y4 = ggml_sigmoid(gctx, m4);
         ggml_set_output(y0); ggml_set_output(y1); ggml_set_output(y2);
         ggml_set_output(y3); ggml_set_output(y4);
 
         ggml_cgraph * gf = ggml_new_graph(gctx);
         ggml_build_forward_expand(gf, y0);
+        if (block_fusion) { ggml_tensor * b = ggml_scale(gctx, y0, 1.0f); ggml_set_output(b); ggml_build_forward_expand(gf, b); }
         ggml_build_forward_expand(gf, y1);
+        if (block_fusion) { ggml_tensor * b = ggml_scale(gctx, y1, 1.0f); ggml_set_output(b); ggml_build_forward_expand(gf, b); }
         ggml_build_forward_expand(gf, y2);
+        if (block_fusion) { ggml_tensor * b = ggml_scale(gctx, y2, 1.0f); ggml_set_output(b); ggml_build_forward_expand(gf, b); }
         ggml_build_forward_expand(gf, y3);
+        if (block_fusion) { ggml_tensor * b = ggml_scale(gctx, y3, 1.0f); ggml_set_output(b); ggml_build_forward_expand(gf, b); }
         ggml_build_forward_expand(gf, y4);
 
         ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, be);
@@ -322,7 +331,11 @@ static bool test_mmvq_multi_mixed_and_alias(ggml_backend_t cuda, ggml_backend_t 
         return flat;
     };
 
-    return check_close("mmvq_multi_mixed_alias", run(cuda), run(cpu), 6e-2f, 3e-2f);
+    auto gpu_fused   = run(cuda, false);
+    auto gpu_unfused = run(cuda, true);
+    auto cpu_ref     = run(cpu,  false);
+    return check_close("mmvq_multi_mixed_alias.vs_cpu", gpu_fused, cpu_ref, 6e-2f, 3e-2f) &&
+           check_close("mmvq_multi_mixed_alias.vs_unfused", gpu_fused, gpu_unfused, 1e-4f, 1e-4f);
 }
 
 // ----------------------------------------------------------------------------
@@ -341,9 +354,9 @@ static bool test_mmvq_moe_down_sc(ggml_backend_t cuda, ggml_backend_t cpu) {
     fill_f32(h_cw,    4005, 0.3f);
     fill_f32(h_res,   4006, 0.5f);
 
-    for (ggml_type wtype : { GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K }) {
+    for (ggml_type wtype : { GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
         for (bool past_inplace : { false, true }) {
-            auto run = [&](ggml_backend_t be, std::vector<float> & out_v, std::vector<float> & st_v) {
+            auto run = [&](ggml_backend_t be, bool block_fusion, std::vector<float> & out_v, std::vector<float> & st_v) {
                 ggml_context * ctx = ggml_init({ 32 * 1024 * 1024, nullptr, true });
                 ggml_tensor * wd    = ggml_new_tensor_3d(ctx, wtype, K, N, n_exp);
                 ggml_tensor * x     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, n_used, 1);
@@ -355,6 +368,7 @@ static bool test_mmvq_moe_down_sc(ggml_backend_t cuda, ggml_backend_t cpu) {
                 ggml_tensor * res   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, 1);
 
                 ggml_tensor * dn = ggml_mul_mat_id(ctx, wd, x, ids);
+                if (block_fusion) ggml_set_output(dn);
                 ggml_tensor * weighted = ggml_mul(ctx, dn, probs);
                 ggml_tensor * acc = ggml_view_2d(ctx, weighted, N, 1, weighted->nb[2], 0);
                 for (int e = 1; e < n_used; ++e) {
@@ -391,14 +405,17 @@ static bool test_mmvq_moe_down_sc(ggml_backend_t cuda, ggml_backend_t cpu) {
                 ggml_backend_buffer_free(buf);
                 ggml_free(ctx);
             };
-            std::vector<float> ro, rs, go, gs;
-            run(cpu, ro, rs);
-            run(cuda, go, gs);
-            char l1[64], l2[64];
+            std::vector<float> ro, rs, go, gs, uo, us;
+            run(cpu,  false, ro, rs);
+            run(cuda, false, go, gs);
+            run(cuda, true,  uo, us);
+            char l1[64], l2[64], l3[64];
             snprintf(l1, sizeof(l1), "mmvq_down_sc_%s_ip%d.out", ggml_type_name(wtype), int(past_inplace));
             snprintf(l2, sizeof(l2), "mmvq_down_sc_%s_ip%d.st",  ggml_type_name(wtype), int(past_inplace));
+            snprintf(l3, sizeof(l3), "mmvq_down_sc_%s_ip%d.vs_unfused", ggml_type_name(wtype), int(past_inplace));
             ok &= check_close(l1, go, ro, 6e-2f, 3e-2f);
             ok &= check_close(l2, gs, rs, 6e-2f, 3e-2f);
+            ok &= check_close(l3, go, uo, 1e-4f, 1e-4f);
         }
     }
     return ok;
