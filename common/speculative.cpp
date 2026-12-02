@@ -1549,12 +1549,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     LOG_WRN("%s: drafter inject warmup decode failed (non-fatal)\n", __func__);
                 }
 
-                // draft graph: one noise block (mask tokens are valid vocab ids)
-                if (mask_token_id >= 0) {
+                // draft graph: one noise block (mask tokens are valid vocab ids).
+                // --draft-max 0 never drafts, so there is no draft shape to warm
+                const int32_t n_wtok = is_dflash2
+                    ? block_size
+                    : this->params.n_max + (is_dspark && sample_from_anchor ? 0 : 1);
+                if (mask_token_id >= 0 && n_wtok > 0) {
                     common_batch_clear(batch);
-                    const int32_t n_wtok = is_dflash2
-                        ? block_size
-                        : this->params.n_max + (is_dspark && sample_from_anchor ? 0 : 1);
                     for (int32_t i = 0; i < n_wtok; ++i) {
                         common_batch_add(batch, mask_token_id, i + 1, { 0 }, true);
                     }
