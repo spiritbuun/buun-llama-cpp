@@ -1088,7 +1088,6 @@ void llama_safetensors_quant_adapters::validate() {
             const std::string embed_mod = tensor.name.substr(0, tensor.name.size() - std::string_view(".trellis").size());
             const auto * signs = registry_.find(embed_mod + ".signs");
             const bool is_canonical_embed =
-                embed_mod == "embed" ||
                 embed_mod == "model.embed" ||
                 embed_mod == "model.llm.embed" ||
                 embed_mod == "model.language_model.embed";

@@ -373,11 +373,11 @@ void test_quant_row_trellis_exemption_bounds() {
         extra.push_back({ "model.llm.layers.0.attn.wo_ud.svh",     "F16", { 128 },      std::vector<uint8_t>(128 * 2, 0) });
     };
 
-    // Non-embed 2D .trellis with matching .signs must be rejected.
+    // Non-embed 2D .trellis with otherwise-valid 2-bit stride (33) and matching .signs must be rejected.
     {
         temporary_directory tmp;
         std::vector<tensor_entry> extra = {
-            { "model.llm.layers.0.attn.wq_du.trellis", "I16", { 4, 17 }, std::vector<uint8_t>(4 * 17 * 2, 0) },
+            { "model.llm.layers.0.attn.wq_du.trellis", "I16", { 4, 33 }, std::vector<uint8_t>(4 * 33 * 2, 0) },
             { "model.llm.layers.0.attn.wq_du.signs",   "F16", { 1, 256 }, std::vector<uint8_t>(256 * 2, 0) },
         };
         add_valid_exl3(extra);
@@ -389,11 +389,11 @@ void test_quant_row_trellis_exemption_bounds() {
         }, "arbitrary non-embed 2D .trellis");
     }
 
-    // Canonical embed 2D .trellis with wrong dtype (F16 instead of I16) must be rejected.
+    // Canonical embed 2D .trellis with otherwise-valid 2-bit stride (33) but wrong dtype (F16 instead of I16) must be rejected.
     {
         temporary_directory tmp;
         std::vector<tensor_entry> extra = {
-            { "model.llm.embed.trellis", "F16", { 4, 17 }, std::vector<uint8_t>(4 * 17 * 2, 0) },
+            { "model.llm.embed.trellis", "F16", { 4, 33 }, std::vector<uint8_t>(4 * 33 * 2, 0) },
             { "model.llm.embed.signs",   "F16", { 1, 256 }, std::vector<uint8_t>(256 * 2, 0) },
         };
         add_valid_exl3(extra);

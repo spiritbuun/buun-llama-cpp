@@ -5,36 +5,87 @@ bool is_inkling_template(const std::string & src) {
            src.find("<|content_image|>") != std::string::npos;
 }
 
+// O(1) recognizer for `<prefix><kind><digits>__` at `p`, bounded by `limit`.
+static bool inkling_parse_placeholder(
+        const std::string & s,
+        size_t              p,
+        size_t              limit,
+        const std::string & prefix,
+        char                kind,
+        size_t              table_size,
+        size_t &            out_idx,
+        size_t &            out_len) {
+    const size_t min_len = prefix.size() + 4; // prefix + kind + >=1 digit + "__"
+    if (p + min_len > limit || s[p + prefix.size()] != kind) {
+        return false;
+    }
+    size_t q = p + prefix.size() + 1;
+    if (q >= limit || s[q] < '0' || s[q] > '9') {
+        return false;
+    }
+    size_t idx = 0;
+    while (q < limit && s[q] >= '0' && s[q] <= '9') {
+        const size_t digit = static_cast<size_t>(s[q] - '0');
+        if (idx > (table_size - 1) / 10) {
+            return false;
+        }
+        idx = idx * 10 + digit;
+        if (idx >= table_size) {
+            return false;
+        }
+        ++q;
+    }
+    if (q + 2 > limit || s[q] != '_' || s[q + 1] != '_') {
+        return false;
+    }
+    out_idx = idx;
+    out_len = (q + 2) - p;
+    return true;
+}
+
+// Find the next valid `<prefix><kind><idx>__` in `[start, limit)` in linear time.
+static size_t inkling_find_next_placeholder(
+        const std::string & s,
+        size_t              start,
+        size_t              limit,
+        const std::string & prefix,
+        char                kind,
+        size_t              table_size,
+        size_t &            out_idx,
+        size_t &            out_len) {
+    if (prefix.empty() || table_size == 0 || start >= limit) {
+        return std::string::npos;
+    }
+    size_t cur = start;
+    while (cur < limit) {
+        const size_t p = s.find(prefix, cur);
+        if (p == std::string::npos || p >= limit) {
+            return std::string::npos;
+        }
+        if (inkling_parse_placeholder(s, p, limit, prefix, kind, table_size, out_idx, out_len)) {
+            return p;
+        }
+        cur = p + 1;
+    }
+    return std::string::npos;
+}
+
 // the template makes one message block per content part, but a media marker comes inside the text of a message
 // <header><|content_text|>{media}text<|end_message|> --> <header>{media}<|end_message|><header><|content_text|>text<|end_message|>
 static void inkling_split_media(
-        std::string & prompt,
-        const std::vector<std::pair<std::string, std::string>> & replacements) {
+        std::string &                    prompt,
+        const std::string &              prefix,
+        const std::vector<std::string> & media_nonces) {
     const std::string TEXT = "<|content_text|>";
     const std::string END  = "<|end_message|>";
 
-    if (replacements.empty()) {
+    if (prefix.empty() || media_nonces.empty()) {
         return;
     }
 
-    auto find_next = [&](const std::string & s, size_t start, size_t limit, size_t & match_idx) -> size_t {
-        size_t best = std::string::npos;
-        for (size_t i = 0; i < replacements.size(); ++i) {
-            const auto & needle = replacements[i].first;
-            if (needle.empty()) {
-                continue;
-            }
-            const size_t p = s.find(needle, start);
-            if (p != std::string::npos && p + needle.size() <= limit && p < best) {
-                best      = p;
-                match_idx = i;
-            }
-        }
-        return best;
-    };
-
-    size_t dummy = 0;
-    if (find_next(prompt, 0, prompt.size(), dummy) == std::string::npos) {
+    size_t dummy_idx = 0;
+    size_t dummy_len = 0;
+    if (inkling_find_next_placeholder(prompt, 0, prompt.size(), prefix, 'M', media_nonces.size(), dummy_idx, dummy_len) == std::string::npos) {
         return;
     }
 
@@ -54,7 +105,8 @@ static void inkling_split_media(
         }
 
         size_t first_idx = 0;
-        const size_t media_beg = find_next(prompt, body_pos, end_pos, first_idx);
+        size_t first_len = 0;
+        const size_t media_beg = inkling_find_next_placeholder(prompt, body_pos, end_pos, prefix, 'M', media_nonces.size(), first_idx, first_len);
         const bool   has_media = media_beg != std::string::npos;
 
         const size_t header_pos = has_media ? prompt.rfind("<|message_", text_pos) : std::string::npos;
@@ -66,21 +118,20 @@ static void inkling_split_media(
 
         out.append(prompt, pos, header_pos - pos);
         const std::string header = prompt.substr(header_pos, text_pos - header_pos);
-        const std::string body   = prompt.substr(body_pos, end_pos - body_pos);
 
-        size_t cur = 0;
-        while (cur < body.size()) {
+        size_t cur = body_pos;
+        while (cur < end_pos) {
             size_t idx = 0;
-            const size_t beg      = find_next(body, cur, body.size(), idx);
+            size_t plen = 0;
+            const size_t beg      = inkling_find_next_placeholder(prompt, cur, end_pos, prefix, 'M', media_nonces.size(), idx, plen);
             const bool   is_media = beg == cur;
-            const size_t len      = is_media ? replacements[idx].first.size()
-                                             : (beg == std::string::npos ? body.size() - cur : beg - cur);
+            const size_t len      = is_media ? plen : (beg == std::string::npos ? end_pos - cur : beg - cur);
             out += header;
             if (is_media) {
-                out += replacements[idx].second;
+                out += media_nonces[idx];
             } else {
                 out += TEXT;
-                out.append(body, cur, len);
+                out.append(prompt, cur, len);
             }
             out += END;
             cur += len;
@@ -94,35 +145,26 @@ static void inkling_split_media(
 }
 
 static void inkling_restore_text_nonces(
-        std::string & prompt,
-        const std::vector<std::pair<std::string, std::string>> & text_nonces) {
-    if (text_nonces.empty()) {
+        std::string &                    prompt,
+        const std::string &              prefix,
+        const std::vector<std::string> & text_nonces) {
+    if (prefix.empty() || text_nonces.empty()) {
         return;
     }
-    // Single left-to-right non-recursive pass so restored user prose is never rescanned.
+    // Single O(N) left-to-right non-recursive pass so restored user prose is never rescanned.
     std::string out;
     out.reserve(prompt.size() + 64);
     size_t pos = 0;
     while (pos < prompt.size()) {
-        size_t best_pos = std::string::npos;
-        size_t best_idx = 0;
-        for (size_t i = 0; i < text_nonces.size(); ++i) {
-            const auto & needle = text_nonces[i].first;
-            if (needle.empty()) {
-                continue;
-            }
-            const size_t p = prompt.find(needle, pos);
-            if (p != std::string::npos && p < best_pos) {
-                best_pos = p;
-                best_idx = i;
-            }
-        }
-        if (best_pos == std::string::npos) {
+        size_t idx = 0;
+        size_t plen = 0;
+        const size_t found = inkling_find_next_placeholder(prompt, pos, prompt.size(), prefix, 'T', text_nonces.size(), idx, plen);
+        if (found == std::string::npos) {
             break;
         }
-        out.append(prompt, pos, best_pos - pos);
-        out.append(text_nonces[best_idx].second);
-        pos = best_pos + text_nonces[best_idx].first.size();
+        out.append(prompt, pos, found - pos);
+        out.append(text_nonces[idx]);
+        pos = found + plen;
     }
     out.append(prompt, pos, std::string::npos);
     prompt = std::move(out);
@@ -130,10 +172,10 @@ static void inkling_restore_text_nonces(
 
 void inkling_finalize_media_prompt(std::string & prompt, const autoparser::generation_params & inputs) {
     if (!inputs.media_nonces.empty()) {
-        inkling_split_media(prompt, inputs.media_nonces);
+        inkling_split_media(prompt, inputs.inkling_nonce_prefix, inputs.media_nonces);
     }
     if (!inputs.inkling_text_nonces.empty()) {
-        inkling_restore_text_nonces(prompt, inputs.inkling_text_nonces);
+        inkling_restore_text_nonces(prompt, inputs.inkling_nonce_prefix, inputs.inkling_text_nonces);
     }
 }
 

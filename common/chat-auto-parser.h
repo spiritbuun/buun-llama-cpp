@@ -71,8 +71,9 @@ struct generation_params {
     bool                                  is_inference  = true;
     bool                                  add_inference = false;
     bool                                  mark_input    = true;  // whether to mark input strings in the jinja context
-    std::vector<std::pair<std::string, std::string>> media_nonces;        // (placeholder, actual media marker) for typed media parts
-    std::vector<std::pair<std::string, std::string>> inkling_text_nonces; // (placeholder, verbatim user text) shielded during Inkling media split
+    std::string              inkling_nonce_prefix; // per-call prefix absent from messages, tools, and template
+    std::vector<std::string> media_nonces;         // actual media marker indexed by M<idx>
+    std::vector<std::string> inkling_text_nonces;  // verbatim user text indexed by T<idx>
 
     bool has_continuation() const {
         return continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !continue_msg.empty();

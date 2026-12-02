@@ -1308,10 +1308,13 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
 }
 
 static json render_message_to_json_inkling(
-        const std::vector<common_chat_msg> &               messages,
-        bool                                               supports_typed_content,
-        std::vector<std::pair<std::string, std::string>> & media_nonces,
-        std::vector<std::pair<std::string, std::string>> & text_nonces) {
+        const std::vector<common_chat_msg> & messages,
+        bool                                 supports_typed_content,
+        const std::string &                  template_src,
+        const json &                         tools_json,
+        std::string &                        nonce_prefix,
+        std::vector<std::string> &           media_nonces,
+        std::vector<std::string> &           text_nonces) {
     bool any_media_part = false;
     for (const auto & msg : messages) {
         for (const auto & part : msg.content_parts) {
@@ -1332,10 +1335,15 @@ static json render_message_to_json_inkling(
         return res;
     }
 
-    // Choose a placeholder prefix absent from every message field so both user text
-    // and typed media parts can be framed through Jinja without any user-quoted
-    // protocol delimiter (<|content_text|>, <|message_*|>, <|end_message|>) interfering.
-    auto text_contains = [&](const std::string & needle) {
+    // Choose a placeholder prefix absent from every message field, tool declaration,
+    // and template source so both user text and typed media parts can be framed cleanly
+    // in O(N) time without colliding with tool schemas or user-quoted protocol delimiters.
+    const std::string tools_dump = tools_json.is_null() ? std::string() : tools_json.dump();
+    auto input_contains = [&](const std::string & needle) {
+        if (template_src.find(needle) != std::string::npos ||
+            tools_dump.find(needle) != std::string::npos) {
+            return true;
+        }
         for (const auto & msg : messages) {
             if (msg.content.find(needle) != std::string::npos ||
                 msg.reasoning_content.find(needle) != std::string::npos ||
@@ -1357,16 +1365,17 @@ static json render_message_to_json_inkling(
         return false;
     };
     std::string prefix = "__INKLING_PART_";
-    while (text_contains(prefix)) {
+    while (input_contains(prefix)) {
         prefix += "X";
     }
+    nonce_prefix = prefix;
 
     auto shield_text = [&](const std::string & raw) -> std::string {
         if (raw.empty()) {
             return {};
         }
         std::string placeholder = prefix + "T" + std::to_string(text_nonces.size()) + "__";
-        text_nonces.emplace_back(placeholder, raw);
+        text_nonces.push_back(raw);
         return placeholder;
     };
 
@@ -1386,7 +1395,7 @@ static json render_message_to_json_inkling(
                     });
                 } else if (part.type == "media_marker") {
                     std::string nonce = prefix + "M" + std::to_string(media_nonces.size()) + "__";
-                    media_nonces.emplace_back(nonce, part.text);
+                    media_nonces.push_back(part.text);
                     parts.push_back({
                         {"type", supports_typed_content ? "text" : "media_marker"},
                         {"text", nonce},
@@ -1423,7 +1432,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     params.messages              = src.find("｜DSML｜ calls>") != std::string::npos ?
                                        render_message_to_json_deepseek_v4_1(*messages_to_render, tmpl.original_caps()) :
                                    is_inkling_template(src) ?
-                                       render_message_to_json_inkling(*messages_to_render, tmpl.original_caps().supports_typed_content, params.media_nonces, params.inkling_text_nonces) :
+                                       render_message_to_json_inkling(*messages_to_render, tmpl.original_caps().supports_typed_content, src, params.tools, params.inkling_nonce_prefix, params.media_nonces, params.inkling_text_nonces) :
                                        render_message_to_json(*messages_to_render, tmpl.original_caps());
     params.tool_choice           = inputs.tool_choice;
     params.reasoning_format      = inputs.reasoning_format;

@@ -300,18 +300,22 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
     // note: we replace the marker here instead of letting mtmd_tokenize() to do that
     //       because we want to demonstrate how to use mtmd_tokenize_from_parts()
 
-    // split the formatted chat on the media marker to get text segments
+    // split the formatted chat on the media marker only when media bitmaps are actually attached
     const std::string marker = mtmd_default_marker();
-    std::vector<std::string> segments;
-    size_t start = 0;
-    size_t pos;
-    while ((pos = formatted_chat.find(marker, start)) != std::string::npos) {
-        segments.push_back(formatted_chat.substr(start, pos - start));
-        start = pos + marker.size();
-    }
-    segments.push_back(formatted_chat.substr(start));
-
     auto bitmaps_c_ptr = ctx.bitmaps.c_ptr();
+    std::vector<std::string> segments;
+    if (bitmaps_c_ptr.empty()) {
+        segments.push_back(formatted_chat);
+    } else {
+        size_t start = 0;
+        size_t pos;
+        while ((pos = formatted_chat.find(marker, start)) != std::string::npos) {
+            segments.push_back(formatted_chat.substr(start, pos - start));
+            start = pos + marker.size();
+        }
+        segments.push_back(formatted_chat.substr(start));
+    }
+
     if (segments.size() - 1 != bitmaps_c_ptr.size()) {
         LOG_ERR("Number of media markers (%zu) does not match number of loaded media (%zu)\n",
                 segments.size() - 1, bitmaps_c_ptr.size());
