@@ -3354,8 +3354,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
                          (!fusion->gate || situ_s != nullptr))) &&
             (!src1_overlaps_dst || ggml_is_contiguous(src1)) &&
             ne00 % QK_NVFP4 == 0 && ((uintptr_t) src1_d & 15) == 0 && (src1->nb[1] & 15) == 0 &&
-            ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_BLACKWELL &&
-            ggml_cuda_highest_compiled_arch(ggml_cuda_info().devices[ctx.device].cc) >= GGML_CUDA_CC_BLACKWELL) {
+            blackwell_mma_available(ggml_cuda_info().devices[ctx.device].cc)) {
         ggml_cuda_pool_alloc<float> src1_stage(ctx.pool());
         const float * src1_f32 = src1_d;
         if (src1_overlaps_dst) {

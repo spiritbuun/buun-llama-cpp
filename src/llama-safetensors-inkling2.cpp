@@ -653,15 +653,29 @@ std::vector<uint8_t> convert_packed_experts_mxfp8_q8_0(
                     if (!std::isfinite(amax)) {
                         throw std::runtime_error("Inkling2 MXFP8 non-finite dequantized weight");
                     }
-                    const float d  = amax / 127.0f;
-                    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+                    const float d = amax / 127.0f;
                     const ggml_fp16_t d16 = ggml_fp32_to_fp16(d);
+                    const float d_rep = ggml_fp16_to_fp32(d16);
+                    if (!std::isfinite(d_rep)) {
+                        throw std::runtime_error("Inkling2 MXFP8 block scale overflows Q8_0 FP16 range");
+                    }
                     uint8_t * dst_blk = dp + blk_i * 34;
-                    std::memcpy(dst_blk, &d16, sizeof(d16));
                     auto * qs = reinterpret_cast<int8_t *>(dst_blk + 2);
-                    for (int j = 0; j < 32; ++j) {
-                        const int q = static_cast<int>(std::lround(vals[j] * id));
-                        qs[j] = static_cast<int8_t>(std::max(-127, std::min(127, q)));
+                    if (d_rep == 0.0f) {
+                        const ggml_fp16_t zero16 = ggml_fp32_to_fp16(0.0f);
+                        std::memcpy(dst_blk, &zero16, sizeof(zero16));
+                        std::memset(qs, 0, 32);
+                    } else {
+                        const float id = 1.0f / d_rep;
+                        std::memcpy(dst_blk, &d16, sizeof(d16));
+                        for (int j = 0; j < 32; ++j) {
+                            const float scaled = vals[j] * id;
+                            if (!std::isfinite(scaled)) {
+                                throw std::runtime_error("Inkling2 MXFP8 non-finite scaled value");
+                            }
+                            const int q = static_cast<int>(std::lround(scaled));
+                            qs[j] = static_cast<int8_t>(std::max(-127, std::min(127, q)));
+                        }
                     }
                 }
             }
@@ -1169,13 +1183,63 @@ llama_safetensors_inkling2_importer::llama_safetensors_inkling2_importer(
 
     // Official Thinking Machines HF checkpoints declare {"quant_method": "modelopt", "quant_algo": "NVFP4"}
     // for their 3D packed experts (w13_weight/w2_weight), while dense .weight tensors stay BF16.
-    // This importer handles 3D packed NVFP4/MXFP8 experts directly, so strip that modelopt tag before
-    // handing off to the generic 2D quant adapter.
+    // Validate hf_quant_config.json (when present) against the recognized NVFP4/MXFP8 expert layouts before
+    // stripping the modelopt tag for the generic 2D quant adapter.
     llama_safetensors_json quant_config = config_;
+    const std::filesystem::path hf_quant_path = model_dir_ / "hf_quant_config.json";
+    if (std::filesystem::is_regular_file(hf_quant_path)) {
+        const auto hf_quant = llama_safetensors_read_json(hf_quant_path);
+        if (hf_quant.contains("model") && hf_quant.at("model").is_object() &&
+                hf_quant.at("model").contains("parameter_groups") &&
+                hf_quant.at("model").at("parameter_groups").is_array()) {
+            for (const auto & grp : hf_quant.at("model").at("parameter_groups")) {
+                if (!grp.is_object() || !grp.contains("tensors") || !grp.at("tensors").is_array()) {
+                    continue;
+                }
+                const std::string wt_xform = grp.contains("weight_transform") && grp.at("weight_transform").is_string()
+                    ? grp.at("weight_transform").get<std::string>() : std::string();
+                const std::string sc_fmt = grp.contains("weight_scale_format") && grp.at("weight_scale_format").is_string()
+                    ? grp.at("weight_scale_format").get<std::string>() : std::string();
+                for (const auto & tn_val : grp.at("tensors")) {
+                    if (!tn_val.is_string()) continue;
+                    const std::string tn = tn_val.get<std::string>();
+                    if (!ends_with(tn, ".w13_weight") && !ends_with(tn, ".w2_weight")) continue;
+                    const auto * wt = registry_.find(tn);
+                    if (wt == nullptr || is_float_dtype(wt->dtype)) continue;
+                    if (wt_xform != "nvfp4_nearest" && wt_xform != "mxfp8_nearest") {
+                        throw std::runtime_error("Inkling2: unsupported hf_quant_config.json weight_transform '" + wt_xform + "' for '" + tn + "'");
+                    }
+                    if (wt_xform == "nvfp4_nearest") {
+                        if (sc_fmt != "amax_denominator") {
+                            throw std::runtime_error("Inkling2: expected NVFP4 weight_scale_format 'amax_denominator' for '" + tn + "'");
+                        }
+                        if (wt->dtype != llama_safetensors_dtype::U8 ||
+                                registry_.find(tn + "_scale") == nullptr ||
+                                registry_.find(tn + "_amax") == nullptr ||
+                                registry_.find(tn + "_outer_scale_denominator") == nullptr) {
+                            throw std::runtime_error("Inkling2: NVFP4 packed expert '" + tn + "' missing required companions or wrong dtype");
+                        }
+                    } else {
+                        if (wt->dtype != llama_safetensors_dtype::F8_E4M3 ||
+                                registry_.find(tn + "_scale") == nullptr ||
+                                registry_.find(tn + "_amax") != nullptr ||
+                                registry_.find(tn + "_outer_scale_denominator") != nullptr) {
+                            throw std::runtime_error("Inkling2: MXFP8 packed expert '" + tn + "' has invalid companions or dtype");
+                        }
+                    }
+                }
+            }
+        }
+    }
     if (registry_.find(model_prefix_ + ".layers.0.mlp.experts.w13_weight") != nullptr &&
             quant_config.contains("quantization_config") && quant_config.at("quantization_config").is_object()) {
-        const std::string qm = quant_config.at("quantization_config").value("quant_method", std::string());
+        const auto & qc = quant_config.at("quantization_config");
+        const std::string qm   = qc.value("quant_method", std::string());
+        const std::string algo = qc.value("quant_algo", std::string());
         if (qm == "modelopt") {
+            if (algo != "NVFP4" && algo != "MXFP8") {
+                throw std::runtime_error("Inkling2: unsupported modelopt quant_algo '" + algo + "'");
+            }
             quant_config.erase("quantization_config");
         }
     }
@@ -1459,14 +1523,33 @@ bool llama_safetensors_inkling2_importer::describe(
             break;
         }
         case target_kind::PACKED_EXPERTS_NVFP4: {
-            const auto & w = require_tensor(registry_, spec.source);
-            if (w.shape.size() != 3) return false;
+            const std::string amx_name = spec.source + "_amax";
+            const std::string den_name = spec.source + "_outer_scale_denominator";
+            const auto & w   = require_tensor(registry_, spec.source);
+            const auto & sc  = require_tensor(registry_, spec.aux);
+            const auto & amx = require_tensor(registry_, amx_name);
+            const auto & den = require_tensor(registry_, den_name);
+            if (w.shape.size() != 3 || w.dtype != llama_safetensors_dtype::U8) {
+                throw std::runtime_error("invalid Inkling2 packed NVFP4 weight '" + w.name + "'");
+            }
+            const size_t E = static_cast<size_t>(w.shape[0]);
+            const size_t R = static_cast<size_t>(w.shape[1]);
             const size_t cols = checked_mul_size(static_cast<size_t>(w.shape[2]), 2, "nvfp4 describe cols");
-            if (cols % 64 != 0 ||
+            if (E == 0 || R == 0 || cols == 0 || (cols % 64) != 0 || (spec.w13 && (R % 2) != 0) ||
                 cols > static_cast<size_t>(std::numeric_limits<int64_t>::max()) ||
                 w.shape[1] > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
                 w.shape[0] > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-                return false;
+                throw std::runtime_error("unsupported Inkling2 packed NVFP4 dimensions for '" + w.name + "'");
+            }
+            if (sc.dtype != llama_safetensors_dtype::F8_E4M3 || sc.shape.size() != 3 ||
+                sc.shape[0] != E || sc.shape[1] != R || sc.shape[2] != cols / 16) {
+                throw std::runtime_error("invalid Inkling2 packed NVFP4 block scale '" + sc.name + "'");
+            }
+            if (amx.dtype != llama_safetensors_dtype::F32 || amx.shape.size() != 1 || amx.shape[0] != E) {
+                throw std::runtime_error("invalid Inkling2 packed NVFP4 amax companion '" + amx.name + "'");
+            }
+            if (den.dtype != llama_safetensors_dtype::F32 || den.shape.size() != 1 || den.shape[0] != 1) {
+                throw std::runtime_error("invalid Inkling2 packed NVFP4 outer_scale_denominator '" + den.name + "'");
             }
             type  = GGML_TYPE_NVFP4;
             shape = { static_cast<int64_t>(cols), static_cast<int64_t>(w.shape[1]), static_cast<int64_t>(w.shape[0]) };
@@ -1474,8 +1557,13 @@ bool llama_safetensors_inkling2_importer::describe(
         }
         case target_kind::PACKED_EXPERTS_NVFP4_SCALE: {
             const auto & amx = require_tensor(registry_, spec.source);
-            if (amx.shape.size() != 1 || amx.shape[0] > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-                return false;
+            const auto & den = require_tensor(registry_, spec.aux);
+            if (amx.dtype != llama_safetensors_dtype::F32 || amx.shape.size() != 1 ||
+                amx.shape[0] == 0 || amx.shape[0] > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                throw std::runtime_error("invalid Inkling2 packed NVFP4 amax tensor '" + amx.name + "'");
+            }
+            if (den.dtype != llama_safetensors_dtype::F32 || den.shape.size() != 1 || den.shape[0] != 1) {
+                throw std::runtime_error("invalid Inkling2 packed NVFP4 outer_scale_denominator '" + den.name + "'");
             }
             type  = GGML_TYPE_F32;
             shape = { static_cast<int64_t>(amx.shape[0]) };

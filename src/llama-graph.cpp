@@ -612,29 +612,34 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+static bool can_reuse_rs(
+        const llm_graph_input_rs * inp_rs,
+        const llama_memory_recurrent_context * mctx_r,
+        const llama_ubatch & ubatch) {
+    bool res = true;
+
+    res &= inp_rs->s_copy->ne[0] == mctx_r->get_n_rs();
+    res &= inp_rs->s_copy_main->ne[0] == ubatch.n_seqs;
+    res &= inp_rs->head == mctx_r->get_head();
+    res &= inp_rs->rs_z == mctx_r->get_rs_z();
+    res &= inp_rs->tensor_binding_epoch == mctx_r->get_tensor_binding_epoch();
+
+    // If this graph baked a direct state view (build_rs_in fast-path), it is only valid to reuse
+    // while the new ubatch is still a contiguous-identity gather; otherwise the frozen view would
+    // read the wrong (remapped) state rows. head/rs_z above don't catch a pure src0 reorder.
+    if (inp_rs->view_path) {
+        res &= mctx_r->states_are_contiguous_identity(ubatch.n_seqs);
+    }
+
+    return res;
+}
+
 bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_memory_recurrent_context *>(params.mctx);
 
     this->mctx = mctx;
 
-    bool res = true;
-
-    res &= s_copy->ne[0] == mctx->get_n_rs();
-
-    res &= s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= head == mctx->get_head();
-    res &= rs_z == mctx->get_rs_z();
-    res &= tensor_binding_epoch == mctx->get_tensor_binding_epoch();
-
-    // If this graph baked a direct state view (build_rs_in fast-path), it is only valid to reuse
-    // while the new ubatch is still a contiguous-identity gather; otherwise the frozen view would
-    // read the wrong (remapped) state rows. head/rs_z above don't catch a pure src0 reorder.
-    if (view_path) {
-        res &= mctx->states_are_contiguous_identity(params.ubatch.n_seqs);
-    }
-
-    return res;
+    return can_reuse_rs(this, mctx, params.ubatch);
 }
 
 void llm_graph_input_cross_embd::set_input(const llama_ubatch * ubatch) {
@@ -1433,14 +1438,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= can_reuse_kq_mask(inp_attn->self_kq_mask, mctx->get_attn(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->tensor_binding_epoch ==
-        mctx->get_recr()->get_tensor_binding_epoch();
+    res &= can_reuse_rs(inp_rs.get(), mctx->get_recr(), params.ubatch);
 
     return res;
 }
@@ -1477,14 +1475,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= can_reuse_kq_mask(inp_attn->self_kq_mask, mctx->get_attn(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->tensor_binding_epoch ==
-        mctx->get_recr()->get_tensor_binding_epoch();
+    res &= can_reuse_rs(inp_rs.get(), mctx->get_recr(), params.ubatch);
 
     return res;
 }
@@ -1568,14 +1559,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= can_reuse_kq_mask(inp_attn->self_kq_mask_swa, attn_ctx->get_swa(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->tensor_binding_epoch ==
-        mctx->get_recr()->get_tensor_binding_epoch();
+    res &= can_reuse_rs(inp_rs.get(), mctx->get_recr(), params.ubatch);
 
     return res;
 }
@@ -1671,14 +1655,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
     res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->tensor_binding_epoch ==
-        mctx->get_recr()->get_tensor_binding_epoch();
+    res &= can_reuse_rs(inp_rs.get(), mctx->get_recr(), params.ubatch);
 
     return res;
 }

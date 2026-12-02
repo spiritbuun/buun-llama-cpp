@@ -1004,7 +1004,7 @@ static __global__ void rel_bias_f32_d16(
         const int h = h0 + lane;
         s_s[lane] = (h < n_head) ? sinks[(int64_t) t * n_head + h] : 0.0f;
     }
-    __syncwarp();
+    __syncthreads();
 
     if (d < n_ext) {
         const float4 * wd = reinterpret_cast<const float4 *>(w + (int64_t) d * 16);

@@ -295,11 +295,16 @@ static __global__ void mul_mat_vec_multi(
 }
 
 bool ggml_cuda_mul_mat_vec_f16_multi_supported(const ggml_tensor * mm, const ggml_tensor * src1) {
+    if (!mm || !src1 || mm->op != GGML_OP_MUL_MAT || mm->src[1] != src1 || !mm->src[0]) {
+        return false;
+    }
     const ggml_tensor * src0 = mm->src[0];
+    if (src0->buffer && ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return false;
+    }
     const bool type_ok = (src0->type == GGML_TYPE_F16 && src0->nb[0] == sizeof(half)) ||
                          (src0->type == GGML_TYPE_BF16 && src0->nb[0] == sizeof(nv_bfloat16));
-    return mm->op == GGML_OP_MUL_MAT && mm->src[1] == src1 &&
-        type_ok && src1->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
+    return type_ok && src1->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
         src0->ne[0] == src1->ne[0] && src0->ne[0] % 8 == 0 &&
         src0->nb[1] % 16 == 0 && (uintptr_t) src0->data % 16 == 0 &&
         src0->ne[2] == 1 && src0->ne[3] == 1 &&
