@@ -920,7 +920,7 @@ bool ggml_cuda_mul_mat_exl3_glu(ggml_backend_cuda_context & ctx, const ggml_tens
     const half * svh = static_cast<const half *>(dst->src[2]->data);
     float * y = static_cast<float *>(sum ? sum->data : dst->data);
     const exl3_int8::glu_args args { static_cast<const float *>(up->data), ggml_get_op_params_f32(glu, 3),
-        sum ? static_cast<const float *>(residual->data) : nullptr, false };
+        sum ? static_cast<const float *>(residual->data) : nullptr, false, {} };
     switch (bits) {
 #define EXL3_GLU_CASE(K) case K: exl3_gemv_int8_launch<K, 2, 1, false, false, true>(ctx, B, x, suh, svh, y, k, n, 1, {}, ctx.stream(), args); return true;
         EXL3_GLU_CASE(2) EXL3_GLU_CASE(3) EXL3_GLU_CASE(4) EXL3_GLU_CASE(5) EXL3_GLU_CASE(6)
@@ -1106,6 +1106,185 @@ void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     }
     EXL3_DISPATCH(exl3_moe_run, bits, cb, ctx, static_cast<const float *>(x->data), static_cast<const half *>(suh_data),
         static_cast<const uint8_t *>(w->data), static_cast<const half *>(svh_data), static_cast<float *>(dst->data), k, n, pairs, ga, stream);
+}
+
+bool ggml_cuda_exl3_moe_gate_up_situ(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * gate_mm, const ggml_tensor * up_mm,
+        const float situ_s[4], const float situ_b[4], ggml_tensor * dst) {
+    if (!gate_mm || !up_mm || !dst || exl3_int8_mode() == 0 || exl3_int8_resid(4, false)) {
+        return false;
+    }
+    if (!exl3_mul_mat_id_fast_shape(gate_mm) || !exl3_mul_mat_id_fast_shape(up_mm) ||
+            ggml_mmid_window_n_local(gate_mm) != 0 || ggml_mmid_window_n_local(up_mm) != 0) {
+        return false;
+    }
+    const ggml_tensor * wg = gate_mm->src[0], * wu = up_mm->src[0];
+    const ggml_tensor * x  = gate_mm->src[1], * ids = gate_mm->src[2];
+    const ggml_tensor * svh_g = gate_mm->src[3], * suh_g = gate_mm->src[4];
+    const ggml_tensor * svh_u = up_mm->src[3],   * suh_u = up_mm->src[4];
+    if (wg->type != ggml_exl3_type(4, 2) || wu->type != ggml_exl3_type(4, 2) ||
+            up_mm->src[1] != x || up_mm->src[2] != ids ||
+            wg->ne[0] != wu->ne[0] || wg->ne[1] != wu->ne[1] || wg->ne[2] != wu->ne[2] ||
+            ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+            x->ne[2] != 1 || x->ne[3] != 1 ||
+            !ggml_is_contiguous(dst) || dst->type != GGML_TYPE_F32 ||
+            dst->ne[0] != wg->ne[1] || dst->ne[1] != ids->ne[0] || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+            ((uintptr_t) x->data & 15) != 0 || ((uintptr_t) dst->data & 15) != 0) {
+        return false;
+    }
+    ggml_moe_cache_route_table route;
+    if (ggml_moe_cache_route_find(wg->data, route) || ggml_moe_cache_route_find(wu->data, route)) {
+        return false;
+    }
+
+    const int k = int(wg->ne[0]);
+    const int n = int(wg->ne[1]);
+    const int pairs = int(ids->ne[0]);
+    const int colblocks = (n + exl3_int8::COLS - 1) / exl3_int8::COLS;
+    if (size_t(pairs) * size_t(colblocks) > EXL3_INT8_COUNTERS) {
+        return false;
+    }
+
+    int ksplit = 0, nrows = 0;
+    size_t smem = 0;
+    exl3_int8_geometry(4, 1, 1, k, colblocks, pairs,
+        exl3_int8_smem_cap(ctx.device), ksplit, nrows, smem, ggml_cuda_info().devices[ctx.device].nsm);
+    const size_t cap = std::min(exl3_int8_smem_cap(ctx.device),
+        size_t(ggml_cuda_info().devices[ctx.device].smpbo) - 2 * exl3_int8::COLS * sizeof(float) - 4096);
+    if (smem > cap) {
+        return false;
+    }
+    static bool attr_set[GGML_CUDA_MAX_DEVICES] = {};
+    if (!attr_set[ctx.device]) {
+        ggml_cuda_set_max_dynamic_smem(exl3_int8::exl3_moe_gate_up_situ_k4_kernel, int(cap));
+        attr_set[ctx.device] = true;
+    }
+
+    const size_t one_part = size_t(ksplit) * size_t(pairs) * size_t(n);
+    ggml_cuda_pool_alloc<float> partials(ctx.pool(), 2 * one_part);
+    int * counters = exl3_int8_counters(ctx);
+
+    exl3_int8::moe_situ_k4_args a {};
+    a.B_gate           = static_cast<const uint8_t *>(wg->data);
+    a.B_up             = static_cast<const uint8_t *>(wu->data);
+    a.suh_gate         = static_cast<const half *>(suh_g->data);
+    a.svh_gate         = static_cast<const half *>(svh_g->data);
+    a.suh_up           = static_cast<const half *>(suh_u->data);
+    a.svh_up           = static_cast<const half *>(svh_u->data);
+    a.x                = static_cast<const float *>(x->data);
+    a.y                = static_cast<float *>(dst->data);
+    a.partials_g       = partials.get();
+    a.partials_u       = partials.get() + one_part;
+    a.counters         = counters;
+    a.ga.ids           = static_cast<const int32_t *>(ids->data);
+    a.ga.ids_nb1       = int(ids->nb[1] / sizeof(int32_t));
+    a.ga.n_expert_used = pairs;
+    a.ga.ne11          = int(x->ne[1]);
+    a.ga.x_nb1         = x->nb[1] / sizeof(float);
+    a.ga.x_nb2         = x->nb[2] / sizeof(float);
+    a.ga.expert_stride = wg->nb[2];
+    a.expert_stride_up = wu->nb[2];
+    a.k                = k;
+    a.n                = n;
+    a.nrows_max        = nrows;
+    for (int j = 0; j < 4; ++j) {
+        a.situ_s[j] = situ_s[j];
+        a.situ_b[j] = situ_b[j];
+    }
+
+    const ggml_cuda_kernel_launch_params lp(dim3(colblocks, ksplit, pairs), dim3(exl3_int8::THREADS), smem, ctx.stream());
+    ggml_cuda_kernel_launch(exl3_int8::exl3_moe_gate_up_situ_k4_kernel, lp, a);
+    return true;
+}
+
+bool ggml_cuda_exl3_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * down_mm, const ggml_cuda_moe_reduce_short_conv_args & args) {
+    if (!down_mm || exl3_int8_mode() == 0 || exl3_int8_resid(4, false) ||
+            !exl3_mul_mat_id_fast_shape(down_mm) || ggml_mmid_window_n_local(down_mm) != 0) {
+        return false;
+    }
+    const ggml_tensor * w = down_mm->src[0], * x = down_mm->src[1], * ids = down_mm->src[2];
+    const ggml_tensor * svh = down_mm->src[3], * suh = down_mm->src[4];
+    if (w->type != ggml_exl3_type(4, 2) ||
+            args.sc.S != 1 || args.sc.Ts != 1 || args.sc.kw != 1 || args.sc.dyn != nullptr ||
+            args.sc.K < 2 || args.sc.K > GGML_CUDA_SHORT_CONV_MAX_K ||
+            args.n_expert_used < 2 || args.n_expert_used > 8 ||
+            ids->ne[0] != args.n_expert_used || ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+            x->ne[2] != 1 || x->ne[3] != 1 || w->ne[1] != args.sc.C ||
+            ((uintptr_t) x->data & 15) != 0) {
+        return false;
+    }
+    ggml_moe_cache_route_table route;
+    if (ggml_moe_cache_route_find(w->data, route)) {
+        return false;
+    }
+
+    const int k = int(w->ne[0]);
+    const int n = int(w->ne[1]);
+    const int pairs = args.n_expert_used;
+    const int colblocks = (n + exl3_int8::COLS - 1) / exl3_int8::COLS;
+    if (size_t(pairs + 1) * size_t(colblocks) > EXL3_INT8_COUNTERS) {
+        return false;
+    }
+
+    int ksplit = 0, nrows = 0;
+    size_t smem = 0;
+    exl3_int8_geometry(4, 1, 1, k, colblocks, pairs,
+        exl3_int8_smem_cap(ctx.device), ksplit, nrows, smem, ggml_cuda_info().devices[ctx.device].nsm);
+    const size_t cap = std::min(exl3_int8_smem_cap(ctx.device),
+        size_t(ggml_cuda_info().devices[ctx.device].smpbo) - exl3_int8::COLS * sizeof(float) - 4096);
+    if (smem > cap) {
+        return false;
+    }
+
+    const size_t part_elems = size_t(ksplit) * size_t(pairs) * size_t(n);
+    const size_t exp_elems  = size_t(pairs) * size_t(n);
+    ggml_cuda_pool_alloc<float> scratch(ctx.pool(), part_elems + exp_elems);
+    float * partials   = scratch.get();
+    float * expert_out = scratch.get() + part_elems;
+    int   * k_counters = exl3_int8_counters(ctx);
+    int   * e_counters = k_counters + size_t(pairs) * size_t(colblocks);
+
+    exl3_int8::grouped_args ga {};
+    ga.ids           = static_cast<const int32_t *>(ids->data);
+    ga.ids_nb1       = int(ids->nb[1] / sizeof(int32_t));
+    ga.n_expert_used = pairs;
+    ga.ne11          = int(x->ne[1]);
+    ga.x_nb1         = x->nb[1] / sizeof(float);
+    ga.x_nb2         = x->nb[2] / sizeof(float);
+    ga.expert_stride = w->nb[2];
+
+    const ggml_cuda_kernel_launch_params lp(dim3(colblocks, ksplit, pairs), dim3(exl3_int8::THREADS), smem, ctx.stream());
+    const bool has_st = args.scale_table != nullptr;
+    const bool has_sf = !has_st && args.expert_scale != nullptr;
+    const bool has_r  = args.sc.res != nullptr;
+
+    auto launch = [&](auto st_tag, auto sf_tag, auto r_tag) {
+        constexpr bool ST = decltype(st_tag)::value;
+        constexpr bool SF = decltype(sf_tag)::value;
+        constexpr bool R  = decltype(r_tag)::value;
+        const auto kernel = exl3_int8::exl3_moe_down_reduce_short_conv_k4_kernel<ST, SF, R>;
+        static bool attr_set[GGML_CUDA_MAX_DEVICES] = {};
+        if (!attr_set[ctx.device]) {
+            ggml_cuda_set_max_dynamic_smem(kernel, int(cap));
+            attr_set[ctx.device] = true;
+        }
+        ggml_cuda_kernel_launch(kernel, lp,
+            static_cast<const uint8_t *>(w->data), static_cast<const float *>(x->data),
+            static_cast<const half *>(suh->data), static_cast<const half *>(svh->data),
+            partials, expert_out, k_counters, e_counters, k, n, nrows, ga, args);
+    };
+    if (has_st) {
+        if (has_r) { launch(std::true_type{}, std::false_type{}, std::true_type{}); }
+        else       { launch(std::true_type{}, std::false_type{}, std::false_type{}); }
+    } else if (has_sf) {
+        if (has_r) { launch(std::false_type{}, std::true_type{}, std::true_type{}); }
+        else       { launch(std::false_type{}, std::true_type{}, std::false_type{}); }
+    } else {
+        if (has_r) { launch(std::false_type{}, std::false_type{}, std::true_type{}); }
+        else       { launch(std::false_type{}, std::false_type{}, std::false_type{}); }
+    }
+    return true;
 }
 
 template <int BG, int BD, int BS>

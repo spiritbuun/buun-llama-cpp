@@ -59,6 +59,15 @@ bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const *
 bool ggml_cuda_exl3_mul_mat_id_fast(const ggml_tensor * dst);
 void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// Non-persistent fused EXL3 4-bit MoE gate + up + Inkling-2 SITU for T == 1 decode.
+bool ggml_cuda_exl3_moe_gate_up_situ(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * gate_mm, const ggml_tensor * up_mm,
+    const float situ_s[4], const float situ_b[4], ggml_tensor * dst);
+
+// Non-persistent 2-stage fused EXL3 4-bit down_exps + weighted expert combine + static short_conv (+ residual).
+bool ggml_cuda_exl3_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * down_mm, const ggml_cuda_moe_reduce_short_conv_args & args);
+
 // Whole decode-sized mul1 MoE layer in one launch: up/gate MUL_MAT_ID -> swiglu (clamped when limit > 0)
 // -> down MUL_MAT_ID -> router-weighted expert sum into dst [k, n_tokens]. sh_up/sh_gate/sh_down (all or
 // none): a dense shared expert MUL_MAT FFN on the same rows with the same swiglu, added to dst. dst_aliases_src:

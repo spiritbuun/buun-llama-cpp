@@ -8551,6 +8551,8 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
         }
         const bool is_nvfp4 = dn->src[0]->type == GGML_TYPE_NVFP4;
         const bool is_mmvf  = dn->src[0]->type == GGML_TYPE_BF16 || dn->src[0]->type == GGML_TYPE_F16;
+        const bool is_exl3  = dn->src[0]->type == ggml_exl3_type(4, 2) &&
+            dn->src[3] != nullptr && dn->src[4] != nullptr && ggml_cuda_exl3_mul_mat_id_fast(dn);
         if (is_nvfp4) {
             if (!blackwell_mma_available(cc) ||
                     dn->src[0]->ne[0] < QK_NVFP4 || dn->src[0]->ne[0] > 2048 ||
@@ -8561,7 +8563,7 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
             if (dn->src[0]->ne[0] < 8 || dn->src[0]->ne[0] % 8 != 0) {
                 return 0;
             }
-        } else {
+        } else if (!is_exl3) {
             return 0;
         }
         down_node = dn;
@@ -8849,9 +8851,11 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
     const ggml_tensor * down_w_src    = down_node ? down_node->src[0] : nullptr;
     const ggml_tensor * down_x_src    = down_node ? down_node->src[1] : nullptr;
     const ggml_tensor * down_ids_src  = down_node ? down_node->src[2] : nullptr;
+    const ggml_tensor * down_svh_src  = down_node ? down_node->src[3] : nullptr;
+    const ggml_tensor * down_suh_src  = down_node ? down_node->src[4] : nullptr;
     const ggml_tensor * experts_src   = down_node ? nullptr : match.experts;
     const int total_n = k - i;
-    for (const ggml_tensor * ext : { experts_src, down_w_src, down_x_src, down_ids_src, match.weights, exp_scale_src, scale_table, scale_ids, past, w, resid }) {
+    for (const ggml_tensor * ext : { experts_src, down_w_src, down_x_src, down_ids_src, down_svh_src, down_suh_src, match.weights, exp_scale_src, scale_table, scale_ids, past, w, resid }) {
         if (ext && ggml_cuda_tensor_produced_in_range(cgraph, i, total_n, ext)) {
             return 0;
         }
@@ -8862,7 +8866,7 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
     // Role-specific overlap checks: only the past role may alias cell (when past_in_place),
     // and only the resid role may alias dst (when resid->data == dst->data).
     const ggml_tensor * non_past_reads[] = {
-        experts_src, down_w_src, down_x_src, down_ids_src,
+        experts_src, down_w_src, down_x_src, down_ids_src, down_svh_src, down_suh_src,
         match.weights, exp_scale_src, scale_table, scale_ids, w, resid
     };
     for (const ggml_tensor * src_t : non_past_reads) {
@@ -8874,7 +8878,7 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
         return 0;
     }
     const ggml_tensor * non_resid_reads[] = {
-        experts_src, down_w_src, down_x_src, down_ids_src,
+        experts_src, down_w_src, down_x_src, down_ids_src, down_svh_src, down_suh_src,
         match.weights, exp_scale_src, scale_table, scale_ids, past, w
     };
     for (const ggml_tensor * src_t : non_resid_reads) {
@@ -8922,6 +8926,10 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
             if (!ggml_cuda_nvfp4_moe_down_reduce_short_conv(*cuda_ctx, down_w_src, down_x_src, down_ids_src, args)) {
                 return 0;
             }
+        } else if (ggml_cuda_is_exl3(down_w_src->type)) {
+            if (!ggml_cuda_exl3_moe_down_reduce_short_conv(*cuda_ctx, down_node, args)) {
+                return 0;
+            }
         } else {
             if (!ggml_cuda_mmvf_moe_down_reduce_short_conv(*cuda_ctx, down_w_src, down_x_src, down_ids_src, args)) {
                 return 0;
@@ -8934,11 +8942,78 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
     return k - i - 1;
 }
 
-// Fused merged gate_up MUL_MAT_ID [+ optional NVFP4 expert scale] + Inkling-2 SITU activation.
+// Fused merged gate_up MUL_MAT_ID [+ optional NVFP4 expert scale] + Inkling-2 SITU activation,
+// or split EXL3 4-bit (gate_exps + up_exps) MUL_MAT_ID pair + Inkling-2 SITU activation.
 static int ggml_cuda_try_fuse_gate_up_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, int fuse_end) {
     const ggml_tensor * mm = cgraph->nodes[i];
     if (mm->op != GGML_OP_MUL_MAT_ID || !mm->src[0] || !mm->src[1] || !mm->src[2]) {
         return 0;
+    }
+    // Split EXL3 4-bit MoE gate + up + SITU (11 nodes: MUL_MAT_ID, MUL_MAT_ID, SCALE, TANH, SCALE, SIGMOID, MUL, SCALE, TANH, SCALE, MUL).
+    if (mm->src[0]->type == ggml_exl3_type(4, 2) && i + 11 <= fuse_end &&
+            cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT_ID &&
+            cgraph->nodes[i + 1]->src[0] && cgraph->nodes[i + 1]->src[0]->type == ggml_exl3_type(4, 2) &&
+            ggml_cuda_exl3_mul_mat_id_fast(mm) && ggml_cuda_exl3_mul_mat_id_fast(cgraph->nodes[i + 1])) {
+        const ggml_tensor * mm0 = cgraph->nodes[i];
+        const ggml_tensor * mm1 = cgraph->nodes[i + 1];
+        ggml_tensor ** nd = cgraph->nodes + i + 2;
+        static constexpr ggml_op split_ops[11] = {
+            GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID,
+            GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL,
+            GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL,
+        };
+        bool ops_ok = true;
+        for (int j = 0; j < 9; ++j) {
+            if (nd[j]->op != split_ops[j + 2] || nd[j]->type != GGML_TYPE_F32) {
+                ops_ok = false;
+                break;
+            }
+        }
+        if (ops_ok) {
+            const auto is_mul_of = [](const ggml_tensor * t, const ggml_tensor * a, const ggml_tensor * b) {
+                return (t->src[0] == a && t->src[1] == b) || (t->src[0] == b && t->src[1] == a);
+            };
+            const ggml_tensor * gate_mm = nd[0]->src[0];
+            const ggml_tensor * up_mm   = nd[5]->src[0];
+            if (((gate_mm == mm0 && up_mm == mm1) || (gate_mm == mm1 && up_mm == mm0)) &&
+                    ggml_get_unary_op(nd[1]) == GGML_UNARY_OP_TANH &&
+                    ggml_get_unary_op(nd[3]) == GGML_UNARY_OP_SIGMOID &&
+                    ggml_get_unary_op(nd[6]) == GGML_UNARY_OP_TANH &&
+                    nd[1]->src[0] == nd[0] && nd[2]->src[0] == nd[1] &&
+                    nd[3]->src[0] == gate_mm && is_mul_of(nd[4], nd[2], nd[3]) &&
+                    nd[6]->src[0] == nd[5] && nd[7]->src[0] == nd[6] &&
+                    is_mul_of(nd[8], nd[4], nd[7]) && ggml_is_contiguous(nd[8])) {
+                const int out_idx = i + 10;
+                ggml_tensor * dst = nd[8];
+                if (ggml_can_fuse_subgraph(cgraph, i, 11, split_ops, &out_idx, 1)) {
+                    const ggml_tensor * exts[] = {
+                        gate_mm->src[0], gate_mm->src[1], gate_mm->src[2], gate_mm->src[3], gate_mm->src[4],
+                        up_mm->src[0], up_mm->src[3], up_mm->src[4],
+                    };
+                    bool safe = true;
+                    for (const ggml_tensor * ext : exts) {
+                        if (ext && (ggml_cuda_tensor_produced_in_range(cgraph, i, 11, ext) ||
+                                ggml_cuda_tensors_overlap(dst, ext))) {
+                            safe = false;
+                            break;
+                        }
+                    }
+                    if (safe) {
+                        const float situ_s[4] = {
+                            ggml_get_op_params_f32(nd[0], 0), ggml_get_op_params_f32(nd[2], 0),
+                            ggml_get_op_params_f32(nd[5], 0), ggml_get_op_params_f32(nd[7], 0),
+                        };
+                        const float situ_b[4] = {
+                            ggml_get_op_params_f32(nd[0], 1), ggml_get_op_params_f32(nd[2], 1),
+                            ggml_get_op_params_f32(nd[5], 1), ggml_get_op_params_f32(nd[7], 1),
+                        };
+                        if (ggml_cuda_exl3_moe_gate_up_situ(*cuda_ctx, gate_mm, up_mm, situ_s, situ_b, dst)) {
+                            return 10;
+                        }
+                    }
+                }
+            }
+        }
     }
     const ggml_tensor * src0 = mm->src[0];
     const ggml_tensor * src1 = mm->src[1];
@@ -10234,6 +10309,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         // full cgraph's use counts for external-reader validation.
         if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
                 node->src[0] != nullptr && ggml_cuda_is_exl3(node->src[0]->type)) {
+            if (node->op == GGML_OP_MUL_MAT_ID) {
+                return ggml_cuda_try_fuse_moe_reduce_short_conv(cuda_ctx, cgraph, i, fuse_end);
+            }
             return ggml_cuda_try_fuse_exl3_bundle(cuda_ctx, cgraph, i, fuse_end);
         }
         if (node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_REPEAT || node->op == GGML_OP_MUL) {
@@ -10343,6 +10421,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     // EXL3 projections retain independent input signs even when sharing a launch.
     if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
             node->src[0] != nullptr && ggml_cuda_is_exl3(node->src[0]->type)) {
+        if (node->op == GGML_OP_MUL_MAT_ID) {
+            return ggml_cuda_try_fuse_moe_reduce_short_conv(cuda_ctx, cgraph, i, fuse_end);
+        }
         return ggml_cuda_try_fuse_exl3_bundle(cuda_ctx, cgraph, i, fuse_end);
     }
 #if !defined(GGML_USE_HIP)
