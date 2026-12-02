@@ -7528,13 +7528,128 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
         return 0;
     }
 
+    const float eps = has_norm ? ggml_get_op_params_f32(node, 0) : 0.0f;
+
+    // Optional trailing [RESHAPE] -> RMS_NORM -> MUL(weight) when Q == 1 and dst_ne_major.
+    if (dst_ne_major && Q == 1 && i + n + 2 <= cgraph->n_nodes) {
+        const bool has_post_rs = cgraph->nodes[i + n]->op == GGML_OP_RESHAPE;
+        const int  rn_idx      = i + n + (has_post_rs ? 1 : 0);
+        const int  mul_idx     = rn_idx + 1;
+        if (mul_idx < cgraph->n_nodes &&
+                cgraph->nodes[rn_idx]->op == GGML_OP_RMS_NORM &&
+                cgraph->nodes[mul_idx]->op == GGML_OP_MUL) {
+            const ggml_tensor * post_rs = has_post_rs ? cgraph->nodes[i + n] : nullptr;
+            const ggml_tensor * post_rn = cgraph->nodes[rn_idx];
+            ggml_tensor *       post_m  = cgraph->nodes[mul_idx];
+            const ggml_tensor * rn_in   = has_post_rs ? post_rs : (const ggml_tensor *) mm2;
+            const bool rs_ok = !has_post_rs || (post_rs->src[0] == mm2 && post_rs->ne[0] == ne &&
+                    post_rs->ne[1] == T && post_rs->ne[2] == 1 && post_rs->ne[3] == 1);
+            const ggml_tensor * post_w = nullptr;
+            if (post_m->src[0] == post_rn) {
+                post_w = post_m->src[1];
+            } else if (post_m->src[1] == post_rn) {
+                post_w = post_m->src[0];
+            }
+            if (rs_ok && post_rn->src[0] == rn_in && post_rn->type == GGML_TYPE_F32 &&
+                    post_w != nullptr && post_w->type == GGML_TYPE_F32 && ggml_is_contiguous(post_w) &&
+                    post_w->ne[0] == ne && post_w->ne[1] == 1 && post_w->ne[2] == 1 && post_w->ne[3] == 1 &&
+                    post_m->type == GGML_TYPE_F32 && ggml_is_contiguous(post_m) &&
+                    post_m->ne[0] == ne && ggml_nelements(post_m) == ne * T) {
+                ggml_op ops_ext[11];
+                for (int k = 0; k < n; ++k) {
+                    ops_ext[k] = ops[k];
+                }
+                int n_ext = n;
+                if (has_post_rs) {
+                    ops_ext[n_ext++] = GGML_OP_RESHAPE;
+                }
+                ops_ext[n_ext++] = GGML_OP_RMS_NORM;
+                ops_ext[n_ext++] = GGML_OP_MUL;
+                const int out_ext = i + n_ext - 1;
+                if (ggml_can_fuse_subgraph(cgraph, i, n_ext, ops_ext, &out_ext, 1) &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_ext, &out_ext, 1)) {
+                    const float post_eps = ggml_get_op_params_f32(post_rn, 0);
+                    ggml_cuda_op_depth_mix(*cuda_ctx, stack, cur, has_norm, eps, query,
+                            ggml_get_op_params_f32(sm, 0), post_m, dst_ne_major, post_w, post_eps);
+                    return n_ext - 1;
+                }
+            }
+        }
+    }
+
     const int out = i + n - 1;
     if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out, 1)) {
         return 0;
     }
 
-    const float eps = has_norm ? ggml_get_op_params_f32(node, 0) : 0.0f;
     ggml_cuda_op_depth_mix(*cuda_ctx, stack, cur, has_norm, eps, query, ggml_get_op_params_f32(sm, 0), mm2, dst_ne_major);
+    return n - 1;
+}
+
+// relative-position bias: PAD(w, 0, 1, 0, 0) -> MUL_MAT(pad, r) -> [RESHAPE(sinks)] -> SUB
+static int ggml_cuda_try_fuse_rel_bias(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 3 > cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * pad = cgraph->nodes[i];
+    const ggml_tensor * mm  = cgraph->nodes[i + 1];
+    if (pad->op != GGML_OP_PAD || mm->op != GGML_OP_MUL_MAT || mm->src[0] != pad) {
+        return 0;
+    }
+
+    const bool has_rs = i + 3 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_RESHAPE;
+    const int  n      = has_rs ? 4 : 3;
+    if (i + n > cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * rs  = has_rs ? cgraph->nodes[i + 2] : nullptr;
+    ggml_tensor *       sub = cgraph->nodes[i + n - 1];
+    if (sub->op != GGML_OP_SUB || sub->src[0] != mm || (has_rs && sub->src[1] != rs)) {
+        return 0;
+    }
+
+    const int32_t * p = (const int32_t *) pad->op_params;
+    if (p[0] != 0 || p[1] != 0 || p[2] != 0 || p[3] != 1 ||
+            p[4] != 0 || p[5] != 0 || p[6] != 0 || p[7] != 0 || p[8] != 0) {
+        return 0;
+    }
+
+    const ggml_tensor * w     = pad->src[0];
+    const ggml_tensor * r     = mm->src[1];
+    const ggml_tensor * sinks = sub->src[1];
+    if (w->type != GGML_TYPE_F32 || pad->type != GGML_TYPE_F32 || r->type != GGML_TYPE_F32 ||
+            mm->type != GGML_TYPE_F32 || sinks->type != GGML_TYPE_F32 || sub->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (!ggml_is_contiguous(w) || !ggml_is_contiguous(r) || !ggml_is_contiguous(sinks) || !ggml_is_contiguous(sub)) {
+        return 0;
+    }
+    const int64_t d_rel  = w->ne[0];
+    const int64_t n_ext  = w->ne[1];
+    const int64_t n_head = r->ne[1];
+    const int64_t T      = r->ne[2];
+    if (w->ne[2] != 1 || w->ne[3] != 1 || r->ne[0] != d_rel || r->ne[3] != 1 ||
+            sinks->ne[0] != 1 || sinks->ne[1] != n_head || sinks->ne[2] != T || sinks->ne[3] != 1 ||
+            sub->ne[0] != n_ext + 1 || sub->ne[1] != n_head || sub->ne[2] != T || sub->ne[3] != 1 ||
+            T > 65535 || n_head > 65535 || n_ext > 65535 * 32) {
+        return 0;
+    }
+
+    ggml_op ops[4];
+    ops[0] = GGML_OP_PAD;
+    ops[1] = GGML_OP_MUL_MAT;
+    if (has_rs) {
+        ops[2] = GGML_OP_RESHAPE;
+        ops[3] = GGML_OP_SUB;
+    } else {
+        ops[2] = GGML_OP_SUB;
+    }
+    const int out = i + n - 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out, 1)) {
+        return 0;
+    }
+
+    ggml_cuda_op_rel_bias(*cuda_ctx, w, r, sinks, sub);
     return n - 1;
 }
 
@@ -7909,6 +8024,8 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
             return ggml_cuda_try_fuse_l2_clip(cuda_ctx, cgraph, i);
         case GGML_OP_SCALE:
             return ggml_cuda_try_fuse_situ(cuda_ctx, cgraph, i);
+        case GGML_OP_PAD:
+            return ggml_cuda_try_fuse_rel_bias(cuda_ctx, cgraph, i);
         default:
             return 0;
     }
