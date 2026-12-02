@@ -772,10 +772,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
 
         // output
+        // DSv4 included: a draft model sharing this head gets its own contiguous copy (llama_model_share_tensors)
         if (std::regex_match(tensor_name, pattern_output_weight)) {
-            if (is_dsv4) {
-                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
-            }
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
         }
         if (tensor->ne[0] > 1 && std::regex_match(tensor_name, pattern_output_scale)) {
