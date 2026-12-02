@@ -8270,11 +8270,17 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
                     add_node(vw_idx);
                     add_node(sr_idx);
                     const int outs_kv[] = { cpy_idx, sr_idx };
+                    const bool past_in_place = Ts == 1 && kw == 1 &&
+                        past->data == cell->data &&
+                        (int64_t) (past->nb[1] / sizeof(float)) == ch_s;
                     bool ok_kv = ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops, outs_kv, 2) &&
                         !ggml_cuda_tensors_overlap(cell, sr);
                     if (ok_kv) {
                         for (const ggml_tensor * dst_t : { cell, sr }) {
                             for (const ggml_tensor * src_t : { past, cur, w, dyn, kv_idxs }) {
+                                if (src_t == past && dst_t == cell && past_in_place) {
+                                    continue;
+                                }
                                 if (src_t && ggml_cuda_tensors_overlap(dst_t, src_t)) {
                                     ok_kv = false;
                                 }
@@ -8362,8 +8368,15 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
         ggml_cuda_tensors_overlap(cell, dst) || (resid && ggml_cuda_tensors_overlap(resid, cell))) {
         return 0;
     }
+    const bool past_in_place = Ts == 1 && kw == 1 &&
+        past->data == cell->data &&
+        (int64_t) (past->nb[1] / sizeof(float)) == ch_s &&
+        (S == 1 || (int64_t) (past->nb[2] / sizeof(float)) == seq_s);
     for (const ggml_tensor * t : { cell, (const ggml_tensor *) dst }) {
         for (const ggml_tensor * src : { past, w, dyn }) {
+            if (src == past && t == cell && past_in_place) {
+                continue;
+            }
             if (src && ggml_cuda_tensors_overlap(t, src)) {
                 return 0;
             }
@@ -8635,8 +8648,14 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
         return 0;
     }
     const ggml_tensor * exp_scale_src = scale_table ? nullptr : match.expert_scale;
+    const bool past_in_place = Ts == 1 && kw == 1 &&
+        past->data == cell->data &&
+        (int64_t) (past->nb[1] / sizeof(float)) == ch_s;
     for (const ggml_tensor * dst_t : { cell, (const ggml_tensor *) dst }) {
         for (const ggml_tensor * src_t : { match.experts, match.weights, exp_scale_src, scale_table, scale_ids, past, w }) {
+            if (src_t == past && dst_t == cell && past_in_place) {
+                continue;
+            }
             if (src_t && ggml_cuda_tensors_overlap(dst_t, src_t)) {
                 return 0;
             }

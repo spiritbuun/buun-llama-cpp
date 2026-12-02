@@ -230,7 +230,7 @@ bool ggml_cuda_mul_mat_vec_f_mul_in(ggml_backend_cuda_context & ctx,
     if (src0->type == GGML_TYPE_F16 && prec != GGML_PREC_F32 && fast_fp16_available(cc)) {
         return false;
     }
-    constexpr int warps = 4;
+    const int warps = nrows <= 4096 ? 1 : 4;
     const dim3 grid((nrows + warps - 1) / warps);
     const dim3 block(warps * WARP_SIZE);
     const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
@@ -311,8 +311,9 @@ bool ggml_cuda_mul_mat_vec_f16_multi_supported(const ggml_tensor * mm, const ggm
 template <typename T, int n_mats>
 static void mul_mat_vec_multi_launch(const mmvf_multi_args<T> & args, const float * x, int64_t stride_x,
         int ncols, int n_tokens, cudaStream_t stream) {
-    constexpr int warps = 2;
-    const dim3 grid((args.row_end[n_mats - 1] + warps - 1) / warps);
+    const int total_rows = args.row_end[n_mats - 1];
+    const int warps = total_rows <= 4096 ? 1 : 2;
+    const dim3 grid((total_rows + warps - 1) / warps);
     const dim3 block(warps * WARP_SIZE);
     const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
     switch (n_tokens) {
@@ -1307,7 +1308,7 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
                 ncols % 8 == 0 && nrows >= 512 &&
                 (uintptr_t) x % 16 == 0 && stride_row % 8 == 0 &&
                 (uintptr_t) y % 16 == 0 && stride_col_y % 4 == 0) {
-            constexpr int warps = 4;
+            const int warps = nrows <= 4096 ? 1 : 4;
             const dim3 grid((nrows + warps - 1) / warps);
             const dim3 block(warps * WARP_SIZE);
             const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
