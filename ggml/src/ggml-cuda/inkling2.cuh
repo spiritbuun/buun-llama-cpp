@@ -78,6 +78,11 @@ struct ggml_cuda_moe_reduce_short_conv_args {
 
 void ggml_cuda_op_moe_reduce_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_reduce_short_conv_args & args);
 
+// Fused Blackwell NVFP4 down_exps MUL_MAT_ID + 8-expert weighted reduction + static short_conv + residual add (Ts == 1).
+bool ggml_cuda_nvfp4_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * down_w, const ggml_tensor * down_x, const ggml_tensor * down_ids,
+        const ggml_cuda_moe_reduce_short_conv_args & args);
+
 // depth mix: states = [stack; rms_norm(cur)], p = softmax(scale*(states . query)), dst = p . states,
 // written as [Q, n, T] when !dst_ne_major or [n, Q, T] when dst_ne_major.
 // norm_cur false: cur is already normalized.

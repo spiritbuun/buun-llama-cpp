@@ -8516,18 +8516,39 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
 
 // Fused [REPEAT->GET_ROWS(nvfp4 expert scale)] -> moe_weighted_reduction -> static short_conv -> [ADD(res)]
 static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
-    int moe_start = i;
+    const ggml_tensor * down_node = nullptr;
+    int red_i = i;
+    if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID) {
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        const ggml_tensor * dn = cgraph->nodes[i];
+        if (!blackwell_mma_available(cc) || !dn->src[0] || !dn->src[1] || !dn->src[2] ||
+                dn->src[0]->type != GGML_TYPE_NVFP4 || dn->src[1]->type != GGML_TYPE_F32 ||
+                dn->src[2]->type != GGML_TYPE_I32 || dn->type != GGML_TYPE_F32 ||
+                dn->ne[2] != 1 || dn->ne[3] != 1 || dn->ne[1] < 2 || dn->ne[1] > 8 ||
+                dn->src[0]->ne[0] < QK_NVFP4 || dn->src[0]->ne[0] > 2048 ||
+                dn->src[0]->ne[0] % QK_NVFP4 != 0) {
+            return 0;
+        }
+        down_node = dn;
+        red_i = ggml_cuda_next_non_view(cgraph, i + 1);
+        if (red_i >= cgraph->n_nodes) {
+            return 0;
+        }
+    }
+
+    int moe_start = red_i;
     const ggml_tensor * scale_table = nullptr;
     const ggml_tensor * scale_ids   = nullptr;
     const ggml_tensor * scale_get   = nullptr;
+    const ggml_tensor * scale_rsh   = nullptr;
 
-    if (cgraph->nodes[i]->op == GGML_OP_REPEAT) {
-        if (i + 3 >= cgraph->n_nodes) {
+    if (cgraph->nodes[red_i]->op == GGML_OP_REPEAT) {
+        if (red_i + 3 >= cgraph->n_nodes) {
             return 0;
         }
-        const ggml_tensor * rep = cgraph->nodes[i];
+        const ggml_tensor * rep = cgraph->nodes[red_i];
         const ggml_tensor * rsh = rep->src[0];
-        const ggml_tensor * gr  = cgraph->nodes[i + 1];
+        const ggml_tensor * gr  = cgraph->nodes[red_i + 1];
         if (!rsh || rsh->op != GGML_OP_RESHAPE || gr->op != GGML_OP_GET_ROWS ||
                 gr->src[0] != rep || !rsh->src[0] || !gr->src[1]) {
             return 0;
@@ -8545,16 +8566,20 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
         scale_table = tbl;
         scale_ids   = ids;
         scale_get   = gr;
-        moe_start   = ggml_cuda_next_non_view(cgraph, i + 2);
+        scale_rsh   = rsh;
+        moe_start   = ggml_cuda_next_non_view(cgraph, red_i + 2);
         if (moe_start >= cgraph->n_nodes) {
             return 0;
         }
-    } else if (cgraph->nodes[i]->op != GGML_OP_MUL) {
+    } else if (cgraph->nodes[red_i]->op != GGML_OP_MUL) {
         return 0;
     }
 
     ggml_cuda_moe_weighted_reduction_match match;
     if (!ggml_cuda_match_moe_weighted_reduction(cgraph, moe_start, match)) {
+        return 0;
+    }
+    if (down_node && match.experts != down_node) {
         return 0;
     }
     if (scale_get && match.expert_scale != scale_get) {
@@ -8610,12 +8635,29 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
         return true;
     };
 
+    if (down_node) {
+        if (!add_node(i)) {
+            return 0;
+        }
+        // Any metadata views skipped between down_node and red_i must be external (scale_rsh, past, or view of external).
+        for (int j = i + 1; j < red_i; ++j) {
+            const ggml_tensor * vn = cgraph->nodes[j];
+            if (vn == scale_rsh) {
+                if (!add_node(j)) {
+                    return 0;
+                }
+            } else if (vn != past) {
+                return 0;
+            }
+        }
+    }
+
     if (scale_get) {
-        if (!add_node(i) || !add_node(i + 1)) { // REPEAT, GET_ROWS
+        if (!add_node(red_i) || !add_node(red_i + 1)) { // REPEAT, GET_ROWS
             return 0;
         }
         // Any views skipped between GET_ROWS and moe_start must be external past view (no-op).
-        for (int j = i + 2; j < moe_start; ++j) {
+        for (int j = red_i + 2; j < moe_start; ++j) {
             if (cgraph->nodes[j] != past) {
                 return 0;
             }
@@ -8751,6 +8793,10 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
         }
     }
 
+    if (down_node && (Ts != 1 || kw != 1)) {
+        return 0;
+    }
+
     const int outs[] = { st_idx, k - 1 };
     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops, outs, 2)) {
         return 0;
@@ -8762,11 +8808,15 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
         return 0;
     }
     const ggml_tensor * exp_scale_src = scale_table ? nullptr : match.expert_scale;
+    const ggml_tensor * down_w_src    = down_node ? down_node->src[0] : nullptr;
+    const ggml_tensor * down_x_src    = down_node ? down_node->src[1] : nullptr;
+    const ggml_tensor * down_ids_src  = down_node ? down_node->src[2] : nullptr;
+    const ggml_tensor * experts_src   = down_node ? nullptr : match.experts;
     const bool past_in_place = Ts == 1 && kw == 1 &&
         past->data == cell->data &&
         (int64_t) (past->nb[1] / sizeof(float)) == ch_s;
     for (const ggml_tensor * dst_t : { cell, (const ggml_tensor *) dst }) {
-        for (const ggml_tensor * src_t : { match.experts, match.weights, exp_scale_src, scale_table, scale_ids, past, w }) {
+        for (const ggml_tensor * src_t : { experts_src, down_w_src, down_x_src, down_ids_src, match.weights, exp_scale_src, scale_table, scale_ids, past, w }) {
             if (src_t == past && dst_t == cell && past_in_place) {
                 continue;
             }
@@ -8806,6 +8856,13 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
     args.ids             = scale_ids ? (const int32_t *) scale_ids->data : nullptr;
     args.ids_s1          = scale_ids ? (scale_ids->nb[1] / sizeof(int32_t)) : 0;
     args.n_expert_used   = (int) match.experts->ne[1];
+
+    if (down_node) {
+        if (!ggml_cuda_nvfp4_moe_down_reduce_short_conv(*cuda_ctx, down_w_src, down_x_src, down_ids_src, args)) {
+            return 0;
+        }
+        return k - i - 1;
+    }
 
     ggml_cuda_op_moe_reduce_short_conv(*cuda_ctx, args);
     return k - i - 1;
@@ -9800,7 +9857,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
-    if (node->op == GGML_OP_REPEAT || node->op == GGML_OP_MUL) {
+    if (node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_REPEAT || node->op == GGML_OP_MUL) {
         if (const int n = ggml_cuda_try_fuse_moe_reduce_short_conv(cuda_ctx, cgraph, i)) {
             return n;
         }
