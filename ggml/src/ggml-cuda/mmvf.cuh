@@ -5,9 +5,24 @@
 void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
     const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 
-// Fused F16/BF16 GEMV on elementwise product (src1 * src1_mul) for small decode batches (1..4 tokens).
+struct ggml_cuda_mmvf_short_conv_epilogue {
+    const float * past;
+    int64_t       past_s1;
+    const float * w;
+    const float * res;
+    float       * dst;
+    float       * state;
+    int64_t       state_ch_s;
+    int           K;
+    float         scale;
+    float         bias;
+};
+
+// Fused F16/BF16 GEMV on elementwise product (src1 * src1_mul) for small decode batches (1..4 tokens),
+// with optional fused static short_conv (+ residual add) epilogue for n_tokens == 1.
 bool ggml_cuda_mul_mat_vec_f_mul_in(ggml_backend_cuda_context & ctx,
-    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src1_mul, ggml_tensor * dst);
+    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src1_mul, ggml_tensor * dst,
+    const ggml_cuda_mmvf_short_conv_epilogue * sc = nullptr);
 
 void ggml_cuda_op_mul_mat_vec_f(
     ggml_backend_cuda_context & ctx,
