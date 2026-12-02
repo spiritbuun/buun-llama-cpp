@@ -64,6 +64,23 @@ static __device__ __forceinline__ void mmvf_bf16_row_dot(const nv_bfloat16 * w, 
     }
 }
 
+template <int n_tokens>
+static __device__ __forceinline__ void mmvf_f32_row_dot(const float * w, const float * x, const int64_t stride_x,
+        const int ncols, const int lane, float (&sum)[n_tokens]) {
+#pragma unroll 4
+    for (int c = lane * 8; c < ncols; c += WARP_SIZE * 8) {
+        const float4 w0 = *reinterpret_cast<const float4 *>(w + c);
+        const float4 w1 = *reinterpret_cast<const float4 *>(w + c + 4);
+#pragma unroll
+        for (int t = 0; t < n_tokens; ++t) {
+            const float4 x0 = *reinterpret_cast<const float4 *>(x + t * stride_x + c);
+            const float4 x1 = *reinterpret_cast<const float4 *>(x + t * stride_x + c + 4);
+            sum[t] += w0.x * x0.x + w0.y * x0.y + w0.z * x0.z + w0.w * x0.w +
+                      w1.x * x1.x + w1.y * x1.y + w1.z * x1.z + w1.w * x1.w;
+        }
+    }
+}
+
 // mm is a MUL_MAT whose f16 weights can be batched with others that read src1.
 bool ggml_cuda_mul_mat_vec_f16_multi_supported(const ggml_tensor * mm, const ggml_tensor * src1);
 

@@ -389,9 +389,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * Vdyn   = is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]);
 
         if (inputs[1] == inputs[0] && inputs[2] == inputs[0]) {
+            // Keep Vraw first so mixed-type K-quants (which upgrade attn_v to Q6_K/Q5_K)
+            // still leave {Qcur, Kraw, Rcur, sinks, Gate+sigmoid} as one contiguous same-type run.
+            ggml_build_forward_expand(gf, Vraw);
             ggml_build_forward_expand(gf, Qcur);
             ggml_build_forward_expand(gf, Kraw);
-            ggml_build_forward_expand(gf, Vraw);
             ggml_build_forward_expand(gf, Rcur);
             ggml_build_forward_expand(gf, sinks);
             ggml_build_forward_expand(gf, Gate_s);

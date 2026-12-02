@@ -300,11 +300,11 @@ __global__ void topk_moe_cuda(const float *         logits,
 // One warp per token runs the selection in the last block, so a block has at least that many warps.
 #define ROUTER_TOPK_MOE_WARPS MMVF_F16_MULTI_MAX_TOKENS
 
-// Router matmul + top-k at decode: one warp per expert computes the f16 router logits of
+// Router matmul + top-k at decode: one warp per expert computes the f16/bf16/f32 router logits of
 // every token, then the last block to finish runs the selection, one warp per token.
-template <int n_experts, bool has_bias, int ncols>
+template <typename T, int n_experts, bool has_bias, int ncols>
 __launch_bounds__(ROUTER_TOPK_MOE_WARPS * WARP_SIZE, 1)
-static __global__ void router_topk_moe_cuda(const half * __restrict__ w, const float * __restrict__ x,
+static __global__ void router_topk_moe_cuda(const T * w, const float * x,
         float * logits, float * weights, int32_t * ids, const float * bias, unsigned int * ticket_counter,
         const int k, const int64_t s_w, const int64_t s_x, const int n_expert_used, const float clamp_val,
         const float scale_val, const topk_moe_config config) {
@@ -314,7 +314,13 @@ static __global__ void router_topk_moe_cuda(const half * __restrict__ w, const f
     ggml_cuda_pdl_sync();
     if (row < n_experts) {
         float acc[ncols] = { 0.0f };
-        mmvf_f16_row_dot<ncols>(w + row*s_w, x, s_x, k, lane, acc);
+        if constexpr (std::is_same_v<T, half>) {
+            mmvf_f16_row_dot<ncols>(w + row*s_w, x, s_x, k, lane, acc);
+        } else if constexpr (std::is_same_v<T, nv_bfloat16>) {
+            mmvf_bf16_row_dot<ncols>(w + row*s_w, x, s_x, k, lane, acc);
+        } else {
+            mmvf_f32_row_dot<ncols>(w + row*s_w, x, s_x, k, lane, acc);
+        }
 #pragma unroll
         for (int t = 0; t < ncols; ++t) {
             acc[t] = warp_reduce_sum(acc[t]);
@@ -491,36 +497,51 @@ static topk_moe_config topk_moe_make_config(const ggml_cuda_topk_moe_args & args
 }
 
 bool ggml_cuda_router_topk_moe_supported(const ggml_tensor * mm) {
-    const int64_t n_expert = mm->src[0]->ne[1];
-    return ggml_cuda_mul_mat_vec_f16_multi_supported(mm, mm->src[1]) && ggml_is_contiguous(mm) &&
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    if (!src0 || !src1) {
+        return false;
+    }
+    const bool type_ok = (src0->type == GGML_TYPE_F16  && src0->nb[0] == sizeof(half)) ||
+                         (src0->type == GGML_TYPE_BF16 && src0->nb[0] == sizeof(nv_bfloat16)) ||
+                         (src0->type == GGML_TYPE_F32  && src0->nb[0] == sizeof(float));
+    const int64_t n_expert = src0->ne[1];
+    return mm->op == GGML_OP_MUL_MAT && type_ok && src1->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(mm) &&
+        src0->ne[0] == src1->ne[0] && src0->ne[0] % 8 == 0 &&
+        src0->nb[1] % 16 == 0 && (uintptr_t) src0->data % 16 == 0 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 &&
+        src1->ne[1] >= 1 && src1->ne[1] <= MMVF_F16_MULTI_MAX_TOKENS && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && (uintptr_t) src1->data % 16 == 0 &&
+        mm->nb[0] == sizeof(float) &&
         (n_expert == 128 || n_expert == 256 || n_expert == 288 || n_expert == 512);
 }
 
-template <int n_experts>
+template <typename T, int n_experts>
 static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, float * weights,
         int32_t * ids, const float * bias, int n_expert_used, float clamp_val, float scale_val,
         const topk_moe_config & config) {
     static_assert(MMVF_F16_MULTI_MAX_TOKENS == 4, "update the token count switch");
     const ggml_tensor * w   = mm->src[0];
     const ggml_tensor * x   = mm->src[1];
-    const int64_t       s_w = w->nb[1] / sizeof(half);
+    const int64_t       s_w = w->nb[1] / sizeof(T);
     const int64_t       s_x = x->nb[1] / sizeof(float);
     const dim3 grid((n_experts + ROUTER_TOPK_MOE_WARPS - 1) / ROUTER_TOPK_MOE_WARPS, 1, 1);
     const dim3 block(WARP_SIZE, ROUTER_TOPK_MOE_WARPS, 1);
     unsigned int * ticket_counter = ggml_cuda_ticket_counter(ctx, GGML_CUDA_TICKET_ROUTER_TOPK_MOE);
     const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
     const auto launch = [&](auto kernel) {
-        ggml_cuda_kernel_launch(kernel, params, (const half *) w->data, (const float *) x->data, (float *) mm->data,
+        ggml_cuda_kernel_launch(kernel, params, (const T *) w->data, (const float *) x->data, (float *) mm->data,
             weights, ids, bias, ticket_counter, (int) w->ne[0], s_w, s_x, n_expert_used, clamp_val, scale_val,
             config);
     };
     const auto launch_ncols = [&](auto has_bias_tag) {
         constexpr bool has_bias = decltype(has_bias_tag)::value;
         switch (x->ne[1]) {
-            case 1: launch(router_topk_moe_cuda<n_experts, has_bias, 1>); break;
-            case 2: launch(router_topk_moe_cuda<n_experts, has_bias, 2>); break;
-            case 3: launch(router_topk_moe_cuda<n_experts, has_bias, 3>); break;
-            case 4: launch(router_topk_moe_cuda<n_experts, has_bias, 4>); break;
+            case 1: launch(router_topk_moe_cuda<T, n_experts, has_bias, 1>); break;
+            case 2: launch(router_topk_moe_cuda<T, n_experts, has_bias, 2>); break;
+            case 3: launch(router_topk_moe_cuda<T, n_experts, has_bias, 3>); break;
+            case 4: launch(router_topk_moe_cuda<T, n_experts, has_bias, 4>); break;
             default: GGML_ABORT("unsupported token count");
         }
     };
@@ -528,6 +549,19 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
         launch_ncols(std::true_type{});
     } else {
         launch_ncols(std::false_type{});
+    }
+}
+
+template <typename T>
+static void dispatch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, float * weights,
+        int32_t * ids, const float * bias, int n_expert_used, float clamp_val, float scale_val,
+        const topk_moe_config & config) {
+    switch (mm->ne[0]) {
+        case 128: launch_router_topk_moe_cuda<T, 128>(ctx, mm, weights, ids, bias, n_expert_used, clamp_val, scale_val, config); break;
+        case 256: launch_router_topk_moe_cuda<T, 256>(ctx, mm, weights, ids, bias, n_expert_used, clamp_val, scale_val, config); break;
+        case 288: launch_router_topk_moe_cuda<T, 288>(ctx, mm, weights, ids, bias, n_expert_used, clamp_val, scale_val, config); break;
+        case 512: launch_router_topk_moe_cuda<T, 512>(ctx, mm, weights, ids, bias, n_expert_used, clamp_val, scale_val, config); break;
+        default: GGML_ABORT("unsupported expert count");
     }
 }
 
@@ -551,12 +585,11 @@ void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
     const float * bias_d        = bias ? (const float *) bias->data : nullptr;
     const int     n_expert_used = weights->ne[1];
 
-    switch (mm->ne[0]) {
-        case 128: launch_router_topk_moe_cuda<128>(ctx, mm, weights_d, ids_d, bias_d, n_expert_used, clamp_val, scale_val, config); break;
-        case 256: launch_router_topk_moe_cuda<256>(ctx, mm, weights_d, ids_d, bias_d, n_expert_used, clamp_val, scale_val, config); break;
-        case 288: launch_router_topk_moe_cuda<288>(ctx, mm, weights_d, ids_d, bias_d, n_expert_used, clamp_val, scale_val, config); break;
-        case 512: launch_router_topk_moe_cuda<512>(ctx, mm, weights_d, ids_d, bias_d, n_expert_used, clamp_val, scale_val, config); break;
-        default: GGML_ABORT("unsupported expert count");
+    switch (mm->src[0]->type) {
+        case GGML_TYPE_F16:  dispatch_router_topk_moe_cuda<half>       (ctx, mm, weights_d, ids_d, bias_d, n_expert_used, clamp_val, scale_val, config); break;
+        case GGML_TYPE_BF16: dispatch_router_topk_moe_cuda<nv_bfloat16>(ctx, mm, weights_d, ids_d, bias_d, n_expert_used, clamp_val, scale_val, config); break;
+        case GGML_TYPE_F32:  dispatch_router_topk_moe_cuda<float>      (ctx, mm, weights_d, ids_d, bias_d, n_expert_used, clamp_val, scale_val, config); break;
+        default: GGML_ABORT("unsupported router weight type");
     }
 }
 

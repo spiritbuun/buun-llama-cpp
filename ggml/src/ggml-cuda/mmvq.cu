@@ -2002,7 +2002,7 @@ static __global__ void mul_mat_vec_q(
                         if (use_bias || !use_scale || use_gate || (!fusion.round_scale && residual != nullptr)) {
                             result += x_biases[j];
                         }
-                    } else {
+                    } else if (use_bias) {
                         result += x_biases[j];
                     }
                     if (residual != nullptr) {
@@ -3275,6 +3275,224 @@ void ggml_cuda_mul_mat_vec_q_conv(ggml_backend_cuda_context & ctx,
     fusion.x_scale = mm->src[2];
     ggml_cuda_mul_mat_vec_q_impl(ctx, mm->src[0], mm->src[1], nullptr, dst, &fusion,
         1.0f, false, mm->src[3], prefix, conv_weight, state);
+}
+
+struct mmvq_multi_args {
+    const void * w[MMVQ_MULTI_MAX];
+    float      * dst[MMVQ_MULTI_MAX];
+    float      * sigmoid_dst;
+    int64_t      stride_row_x[MMVQ_MULTI_MAX]; // weight blocks per row
+    int64_t      stride_dst[MMVQ_MULTI_MAX];   // floats per token
+    int          row_end[MMVQ_MULTI_MAX];      // cumulative row count
+};
+
+// One warp per output row over concatenated same-type quantized matrices sharing quantized src1.
+template <ggml_type type, int n_mats, int ncols_dst>
+static __global__ void mul_mat_vec_q_multi(
+        const mmvq_multi_args args, const void * vy,
+        const int ncols_x, const int stride_col_y) {
+    constexpr int qk        = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi        = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr       = get_vdr_mmvq(type);
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int kqs_per_block = qi / vdr;
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+    const int lane = threadIdx.x;
+    const int row  = blockIdx.x * blockDim.y + threadIdx.y;
+
+    ggml_cuda_pdl_sync();
+    if (row >= args.row_end[n_mats - 1]) {
+        ggml_cuda_pdl_lc();
+        return;
+    }
+
+    int m = 0;
+#pragma unroll
+    for (int k = 0; k < n_mats - 1; ++k) {
+        m += row >= args.row_end[k];
+    }
+    const int local = row - (m == 0 ? 0 : args.row_end[m - 1]);
+    const int64_t kbx_offset = int64_t(local) * args.stride_row_x[m];
+    const void * vx = args.w[m];
+    const block_q8_1 * y = static_cast<const block_q8_1 *>(vy);
+    const int blocks_per_row_x = ncols_x / qk;
+
+    float sum[ncols_dst] = { 0.0f };
+    if constexpr (warp_size >= kqs_per_block) {
+        constexpr int blocks_per_iter = warp_size / kqs_per_block;
+        const int kqs = vdr * (lane % kqs_per_block);
+        for (int kbx = lane / kqs_per_block; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            const int kby = kbx * (qk / QK8_1);
+#pragma unroll
+            for (int t = 0; t < ncols_dst; ++t) {
+                sum[t] += vec_dot_q_cuda(vx, &y[t * stride_col_y + kby], kbx_offset + kbx, kqs);
+            }
+        }
+    } else {
+        constexpr int sub_iters = kqs_per_block / warp_size;
+        for (int kbx = 0; kbx < blocks_per_row_x; ++kbx) {
+            const int kby = kbx * (qk / QK8_1);
+#pragma unroll
+            for (int s = 0; s < sub_iters; ++s) {
+                const int kqs = vdr * (s * warp_size + lane);
+#pragma unroll
+                for (int t = 0; t < ncols_dst; ++t) {
+                    sum[t] += vec_dot_q_cuda(vx, &y[t * stride_col_y + kby], kbx_offset + kbx, kqs);
+                }
+            }
+        }
+    }
+
+    ggml_cuda_pdl_lc();
+#pragma unroll
+    for (int t = 0; t < ncols_dst; ++t) {
+        const float s = warp_reduce_sum<warp_size>(sum[t]);
+        if (lane == 0) {
+            const int64_t index = int64_t(t) * args.stride_dst[m] + local;
+            args.dst[m][index] = s;
+            if (m == n_mats - 1 && args.sigmoid_dst) {
+                args.sigmoid_dst[index] = ggml_cuda_op_sigmoid_single(s);
+            }
+        }
+    }
+}
+
+bool ggml_cuda_mul_mat_vec_q_multi_supported(const ggml_tensor * mm, const ggml_tensor * src1) {
+    if (mm->op != GGML_OP_MUL_MAT || mm->src[1] != src1 || mm->src[2] != nullptr || mm->src[3] != nullptr) {
+        return false;
+    }
+    const ggml_tensor * src0 = mm->src[0];
+    if (!src0 || !src1) {
+        return false;
+    }
+    bool type_ok = false;
+    switch (src0->type) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+            type_ok = true;
+            break;
+        default:
+            break;
+    }
+    if (!type_ok) {
+        return false;
+    }
+    if (src0->buffer && ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return false;
+    }
+    const size_t ts0 = ggml_type_size(src0->type);
+    const int device = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return src0->nb[0] == ts0 && src0->nb[1] % ts0 == 0 &&
+        src1->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
+        src0->ne[0] == src1->ne[0] && src0->ne[0] % ggml_blck_size(src0->type) == 0 &&
+        src0->ne[0] % QK8_1 == 0 &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 &&
+        src1->ne[1] >= 1 && src1->ne[1] <= MMVQ_MULTI_MAX_TOKENS && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        src1->nb[0] == sizeof(float) && mm->nb[0] == sizeof(float) &&
+        ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]);
+}
+
+template <ggml_type type, int n_mats>
+static void mul_mat_vec_q_multi_launch_tokens(
+        const mmvq_multi_args & args, const void * vy, int ncols_x, int stride_col_y,
+        int n_tokens, int warp_size, cudaStream_t stream) {
+    constexpr int warps = 2;
+    const dim3 grid((args.row_end[n_mats - 1] + warps - 1) / warps);
+    const dim3 block(warp_size, warps);
+    const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
+    switch (n_tokens) {
+        case 1: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 1>, params, args, vy, ncols_x, stride_col_y); break;
+        case 2: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 2>, params, args, vy, ncols_x, stride_col_y); break;
+        case 3: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 3>, params, args, vy, ncols_x, stride_col_y); break;
+        case 4: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 4>, params, args, vy, ncols_x, stride_col_y); break;
+        default: GGML_ABORT("fatal error");
+    }
+}
+
+template <ggml_type type>
+static void mul_mat_vec_q_multi_launch_mats(
+        const mmvq_multi_args & args, const void * vy, int n_mats, int ncols_x, int stride_col_y,
+        int n_tokens, int warp_size, cudaStream_t stream) {
+    switch (n_mats) {
+        case 2: mul_mat_vec_q_multi_launch_tokens<type, 2>(args, vy, ncols_x, stride_col_y, n_tokens, warp_size, stream); break;
+        case 3: mul_mat_vec_q_multi_launch_tokens<type, 3>(args, vy, ncols_x, stride_col_y, n_tokens, warp_size, stream); break;
+        case 4: mul_mat_vec_q_multi_launch_tokens<type, 4>(args, vy, ncols_x, stride_col_y, n_tokens, warp_size, stream); break;
+        case 5: mul_mat_vec_q_multi_launch_tokens<type, 5>(args, vy, ncols_x, stride_col_y, n_tokens, warp_size, stream); break;
+        case 6: mul_mat_vec_q_multi_launch_tokens<type, 6>(args, vy, ncols_x, stride_col_y, n_tokens, warp_size, stream); break;
+        default: GGML_ABORT("fatal error");
+    }
+}
+
+void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
+        const ggml_tensor * sigmoid) {
+    GGML_ASSERT(n_mats >= 2 && n_mats <= MMVQ_MULTI_MAX);
+    const ggml_tensor * src1 = mms[0]->src[1];
+    const ggml_type w_type = mms[0]->src[0]->type;
+    const size_t ts0 = ggml_type_size(w_type);
+    const size_t ts1 = ggml_type_size(src1->type);
+    cudaStream_t stream = ctx.stream();
+
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne11 = src1->ne[1];
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const size_t q8_bytes = size_t(ne11 * ne10_padded) * sizeof(block_q8_1) / QK8_1;
+
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), q8_bytes);
+    const bool q8_cacheable = ggml_cuda_q8_cacheable(ctx, q8_bytes);
+    ggml_backend_cuda_context::q8_cache_entry * qe =
+        q8_cacheable ? ggml_cuda_q8_cache_find(ctx, src1, w_type, q8_bytes, ne10_padded) : nullptr;
+    char * src1_q8_1_d = nullptr;
+    bool q8_hit = false;
+    if (qe != nullptr) {
+        qe->last_use = ++ctx.q8_cache.tick;
+        src1_q8_1_d = qe->ptr;
+        q8_hit = true;
+    } else if (q8_cacheable) {
+        src1_q8_1_d = ggml_cuda_q8_cache_claim(ctx, src1, w_type, q8_bytes, ne10_padded);
+    }
+    char * const act_q8 = src1_q8_1_d != nullptr ? src1_q8_1_d : src1_q8_1.get();
+    if (!q8_hit) {
+        const int64_t s11 = src1->nb[1] / ts1;
+        const int64_t s12 = src1->nb[2] / ts1;
+        const int64_t s13 = src1->nb[3] / ts1;
+        quantize_row_q8_1_cuda(static_cast<const float *>(src1->data), nullptr, act_q8, w_type,
+            ne10, s11, s12, s13, ne10_padded, ne11, 1, 1, stream);
+    }
+
+    mmvq_multi_args args = {};
+    int rows = 0;
+    for (int k = 0; k < n_mats; ++k) {
+        const ggml_tensor * src0 = mms[k]->src[0];
+        rows += (int) src0->ne[1];
+        args.w[k]            = src0->data;
+        args.dst[k]          = static_cast<float *>(mms[k]->data);
+        args.stride_row_x[k] = src0->nb[1] / ts0;
+        args.stride_dst[k]   = mms[k]->nb[1] / sizeof(float);
+        args.row_end[k]      = rows;
+    }
+    if (sigmoid) {
+        args.sigmoid_dst = static_cast<float *>(sigmoid->data);
+    }
+
+    const int stride_col_y = int(ne10_padded / QK8_1);
+    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+    switch (w_type) {
+        case GGML_TYPE_Q4_0: mul_mat_vec_q_multi_launch_mats<GGML_TYPE_Q4_0>(args, act_q8, n_mats, (int) ne10, stride_col_y, (int) ne11, warp_size, stream); break;
+        case GGML_TYPE_Q5_0: mul_mat_vec_q_multi_launch_mats<GGML_TYPE_Q5_0>(args, act_q8, n_mats, (int) ne10, stride_col_y, (int) ne11, warp_size, stream); break;
+        case GGML_TYPE_Q8_0: mul_mat_vec_q_multi_launch_mats<GGML_TYPE_Q8_0>(args, act_q8, n_mats, (int) ne10, stride_col_y, (int) ne11, warp_size, stream); break;
+        case GGML_TYPE_Q3_K: mul_mat_vec_q_multi_launch_mats<GGML_TYPE_Q3_K>(args, act_q8, n_mats, (int) ne10, stride_col_y, (int) ne11, warp_size, stream); break;
+        case GGML_TYPE_Q4_K: mul_mat_vec_q_multi_launch_mats<GGML_TYPE_Q4_K>(args, act_q8, n_mats, (int) ne10, stride_col_y, (int) ne11, warp_size, stream); break;
+        case GGML_TYPE_Q5_K: mul_mat_vec_q_multi_launch_mats<GGML_TYPE_Q5_K>(args, act_q8, n_mats, (int) ne10, stride_col_y, (int) ne11, warp_size, stream); break;
+        case GGML_TYPE_Q6_K: mul_mat_vec_q_multi_launch_mats<GGML_TYPE_Q6_K>(args, act_q8, n_mats, (int) ne10, stride_col_y, (int) ne11, warp_size, stream); break;
+        default: GGML_ABORT("unsupported mmvq multi type");
+    }
 }
 
 void ggml_cuda_op_mul_mat_vec_q(

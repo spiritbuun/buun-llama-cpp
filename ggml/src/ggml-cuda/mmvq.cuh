@@ -1,9 +1,14 @@
 #include "common.cuh"
 
 #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
+#define MMVQ_MULTI_MAX        6 // Max. same-type quantized matrices sharing src1 in one fused launch.
+#define MMVQ_MULTI_MAX_TOKENS 4
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 bool ggml_cuda_q8_0_mmv_post_silu_supported(int cc, int64_t ncols_x);
+bool ggml_cuda_mul_mat_vec_q_multi_supported(const ggml_tensor * mm, const ggml_tensor * src1);
+void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
+        const ggml_tensor * sigmoid = nullptr);
 
 // Shared-quantize cache (q8_cache in common.cuh): ggml_cuda_q8_cacheable says whether a q8_1
 // activation of q8_bytes may be cached on the current stream; ggml_cuda_q8_cache_claim keys the
