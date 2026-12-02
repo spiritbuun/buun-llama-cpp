@@ -399,10 +399,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         const bool kdyn_same = Kdyn && layer.attn_k_conv_proj && layer.attn_k_conv_proj->type == primary_type;
         const bool vdyn_same = Vdyn && layer.attn_v_conv_proj && layer.attn_v_conv_proj->type == primary_type;
 
-        // Emit Vraw first when upgraded (e.g. Q6_K/Q5_K in Q4_K_M/Q3_K_M) so it stays adjacent to the
-        // primary group without splitting it.
+        // Emit non-primary Vraw/Kraw first together so upgraded K/V (e.g. Q6_K/Q5_K in Q4_K_M/Q3_K_M or
+        // lower-bit K/V on EXL3) stay adjacent to each other and to the primary group without splitting it.
         if (!v_same) {
             ggml_build_forward_expand(gf, Vraw);
+        }
+        if (!k_same) {
+            ggml_build_forward_expand(gf, Kraw);
         }
         if (v_same)    { ggml_build_forward_expand(gf, Vraw); }
         if (k_same)    { ggml_build_forward_expand(gf, Kraw); }
@@ -414,7 +417,6 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         if (g_same)    { ggml_build_forward_expand(gf, Gate_s); }
 
         // Secondary-type projections grouped contiguously after the primary run (e.g. F16 sinks/Kdyn/Vdyn on EXL3).
-        if (!k_same)           { ggml_build_forward_expand(gf, Kraw); }
         if (!r_same)           { ggml_build_forward_expand(gf, Rcur); }
         if (!g_same)           { ggml_build_forward_expand(gf, Gate_s); }
         if (!s_same)           { ggml_build_forward_expand(gf, sinks); }

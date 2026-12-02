@@ -10153,12 +10153,11 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
         }
     }
 
-    // consecutive small-batch same-type quantized MUL_MATs (e.g. QKV/gate/rel/sink, including per-matrix src1)
+    // consecutive small-batch quantized MUL_MATs (e.g. QKV/gate/rel/sink, including per-matrix src1 and mixed quant types)
     {
         ggml_tensor * mms[MMVQ_MULTI_MAX];
         int n_mats = 0;
         const ggml_tensor * ref_src1 = node->src[1];
-        const ggml_type w_type = node->src[0] ? node->src[0]->type : GGML_TYPE_COUNT;
         while (n_mats < MMVQ_MULTI_MAX && i + n_mats < fuse_end) {
             ggml_tensor * mm = cgraph->nodes[i + n_mats];
             if ((mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
@@ -10167,7 +10166,7 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
                     (mm->src[0] != nullptr && ggml_cuda_marlin_owner_is_repacked(mm->src[0])) ||
 #endif
                     !ggml_cuda_mul_mat_vec_q_multi_supported(mm, ref_src1) ||
-                    mm->src[0]->type != w_type || ggml_cuda_tensors_overlap(mm, mm->src[1]) ||
+                    ggml_cuda_tensors_overlap(mm, mm->src[1]) ||
                     ggml_cuda_tensors_overlap(mm, mm->src[0])) {
                 break;
             }
