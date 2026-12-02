@@ -901,8 +901,14 @@ static __global__ void depth_mix_f32_cluster_vec4(
         }
         s_tot[tid] = v;
     }
-    // Wait until all peer CTAs finish reading our s_cta via DSMEM before any CTA can exit.
-    cluster.sync();
+    if constexpr (HAS_POST_NORM) {
+        // s_cta is never modified again and every CTA executes the post-norm cluster.sync() below,
+        // so only a local __syncthreads() is needed to make s_tot visible within this CTA.
+        __syncthreads();
+    } else {
+        // Wait until all peer CTAs finish reading our s_cta via DSMEM before any CTA can exit.
+        cluster.sync();
+    }
 
 #pragma unroll
     for (int r = 0; r < MAX_B + 2; ++r) {
@@ -1566,6 +1572,151 @@ static __global__ void loop_ctrl_up_f32_vec4(
     }
 }
 
+// Split-K=3 zero-loop loop_ctrl_down for T == 1 (3*rank = 192 CTAs on 188 SMs, 1 float4/thread when n4 <= 576).
+template <int block_size, bool prefetch_w>
+static __global__ void loop_ctrl_down_split3_f32_vec4(
+        const float * cur, const float * msg, const float * w,
+        float4 * part, const int n4, const int chunk4,
+        const int64_t w_s1_4, const int rank) {
+    ggml_cuda_pdl_lc();
+    constexpr int NW = block_size / WARP_SIZE;
+    const int r    = blockIdx.x;
+    const int s    = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
+
+    const int i4 = s * chunk4 + tid;
+    const bool active = (tid < chunk4) && (i4 < n4);
+
+    const float4 * xc = reinterpret_cast<const float4 *>(cur);
+    const float4 * xm = reinterpret_cast<const float4 *>(msg);
+    const float4 * wc = reinterpret_cast<const float4 *>(w) + (int64_t) r * w_s1_4;
+    const float4 * wm = wc + n4;
+
+    float sx = 0.0f, sy = 0.0f, dx = 0.0f, dy = 0.0f;
+    if constexpr (prefetch_w) {
+        float4 a0 = {}, b0 = {};
+        if (active) {
+            a0 = wc[i4];
+            b0 = wm[i4];
+        }
+        ggml_cuda_pdl_sync();
+        if (active) {
+            const float4 c = xc[i4];
+            const float4 m = xm[i4];
+            sx = c.x * c.x + c.y * c.y + c.z * c.z + c.w * c.w;
+            sy = m.x * m.x + m.y * m.y + m.z * m.z + m.w * m.w;
+            dx = a0.x * c.x + a0.y * c.y + a0.z * c.z + a0.w * c.w;
+            dy = b0.x * m.x + b0.y * m.y + b0.z * m.z + b0.w * m.w;
+        }
+    } else {
+        ggml_cuda_pdl_sync();
+        if (active) {
+            const float4 c = xc[i4];
+            const float4 m = xm[i4];
+            const float4 a = wc[i4];
+            const float4 b = wm[i4];
+            sx = c.x * c.x + c.y * c.y + c.z * c.z + c.w * c.w;
+            sy = m.x * m.x + m.y * m.y + m.z * m.z + m.w * m.w;
+            dx = a.x * c.x + a.y * c.y + a.z * c.z + a.w * c.w;
+            dy = b.x * m.x + b.y * m.y + b.z * m.z + b.w * m.w;
+        }
+    }
+
+    __shared__ float4 s_w[NW];
+    sx = warp_reduce_sum(sx);
+    sy = warp_reduce_sum(sy);
+    dx = warp_reduce_sum(dx);
+    dy = warp_reduce_sum(dy);
+    if (lane == 0) {
+        s_w[warp] = make_float4(sx, sy, dx, dy);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float4 tot = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int w_i = 0; w_i < NW; ++w_i) {
+            tot.x += s_w[w_i].x;
+            tot.y += s_w[w_i].y;
+            tot.z += s_w[w_i].z;
+            tot.w += s_w[w_i].w;
+        }
+        part[s * rank + r] = tot;
+    }
+}
+
+// Companion loop_ctrl_up for Split-K=3 (T == 1, rank == 64): reduces 3 partials into s_gate[64] inline
+// while overlapping wg/wf pre-pdl_sync loads behind loop_ctrl_down_split3.
+template <bool prefetch_w>
+static __global__ void loop_ctrl_up_split3_f32_vec4(
+        const float * cur, const float * msg, const float4 * part,
+        const float * wg, const float * wf, float * dst,
+        const int n, const float eps,
+        const int64_t wg_s1_4, const int64_t wf_s1_4) {
+    ggml_cuda_pdl_lc();
+    constexpr int SUBWARP = 16;
+
+    const int tid    = threadIdx.x;
+    const int n_rows = blockDim.x / SUBWARP;
+    const int row_id = tid / SUBWARP;
+    const int lane   = tid % SUBWARP;
+    const int i      = blockIdx.x * n_rows + row_id;
+    const bool row_active = i < n;
+
+    __shared__ float s_gate[64];
+
+    const float4 * wgi = reinterpret_cast<const float4 *>(wg) + (int64_t) i * wg_s1_4;
+    const float4 * wfi = reinterpret_cast<const float4 *>(wf) + (int64_t) i * wf_s1_4;
+
+    float4 vg0 = {}, vf0 = {};
+    if constexpr (prefetch_w) {
+        if (row_active) {
+            vg0 = wgi[lane];
+            vf0 = wfi[lane];
+        }
+    }
+
+    ggml_cuda_pdl_sync();
+
+    if (tid < 64) {
+        const float4 p0 = part[tid];
+        const float4 p1 = part[64 + tid];
+        const float4 p2 = part[128 + tid];
+        const float ssx = p0.x + p1.x + p2.x;
+        const float ssy = p0.y + p1.y + p2.y;
+        const float ddx = p0.z + p1.z + p2.z;
+        const float ddy = p0.w + p1.w + p2.w;
+        s_gate[tid] = rsqrtf(ssx / n + eps) * ddx + rsqrtf(ssy / n + eps) * ddy;
+    }
+    __syncthreads();
+
+    if (!row_active) {
+        return;
+    }
+    if constexpr (!prefetch_w) {
+        vg0 = wgi[lane];
+        vf0 = wfi[lane];
+    }
+
+    const float4 x = reinterpret_cast<const float4 *>(s_gate)[lane];
+    float g = vg0.x * x.x + vg0.y * x.y + vg0.z * x.z + vg0.w * x.w;
+    float f = vf0.x * x.x + vf0.y * x.y + vf0.z * x.z + vf0.w * x.w;
+
+#pragma unroll
+    for (int off = SUBWARP / 2; off >= 1; off >>= 1) {
+        g += __shfl_xor_sync(0xffffffff, g, off, SUBWARP);
+        f += __shfl_xor_sync(0xffffffff, f, off, SUBWARP);
+    }
+
+    if (lane == 0) {
+        const float c = cur[i];
+        const float m = msg[i];
+        const float a = __fsub_rn(c, __fmul_rn(tanhf(f), c));
+        dst[i] = __fadd_rn(a, __fmul_rn(tanhf(g), m));
+    }
+}
+
 struct loop_ctrl_batch3_args {
     const float * cur[3];
     const float * msg[3];
@@ -1727,6 +1878,158 @@ static __global__ void loop_ctrl_up_batch3_f32_vec4(const loop_ctrl_batch3_args 
         const float m = p_msg[t * s_msg + i];
         const float v = __fsub_rn(c, __fmul_rn(tanhf(f), c));
         p_dst[t * s_dst + i] = __fadd_rn(v, __fmul_rn(tanhf(g), m));
+    }
+}
+
+// Split-K=3 zero-loop loop_ctrl_down_batch3 for T == 1 (576 CTAs = 3.06 CTAs/SM, 1 float4/thread when n4 <= 576).
+template <int block_size, bool prefetch_w>
+static __global__ void loop_ctrl_down_batch3_split3_f32_vec4(const loop_ctrl_batch3_args a, const int chunk4) {
+    ggml_cuda_pdl_lc();
+    constexpr int NW = block_size / WARP_SIZE;
+    const int r    = blockIdx.x;
+    const int j    = blockIdx.y;
+    const int s    = blockIdx.z;
+    const int tid  = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
+
+    const int i4 = s * chunk4 + tid;
+    const bool active = (tid < chunk4) && (i4 < a.n4);
+
+    const float * p_cur = j == 0 ? a.cur[0] : (j == 1 ? a.cur[1] : a.cur[2]);
+    const float * p_msg = j == 0 ? a.msg[0] : (j == 1 ? a.msg[1] : a.msg[2]);
+    const float * p_wd  = j == 0 ? a.wd[0]  : (j == 1 ? a.wd[1]  : a.wd[2]);
+    const int64_t s_wd  = j == 0 ? a.wd_s1[0] : (j == 1 ? a.wd_s1[1] : a.wd_s1[2]);
+
+    const float4 * xc = reinterpret_cast<const float4 *>(p_cur);
+    const float4 * xm = reinterpret_cast<const float4 *>(p_msg);
+    const float4 * wc = reinterpret_cast<const float4 *>(p_wd) + (int64_t) r * (s_wd / 4);
+    const float4 * wm = wc + a.n4;
+
+    float sx = 0.0f, sy = 0.0f, dx = 0.0f, dy = 0.0f;
+    if constexpr (prefetch_w) {
+        float4 u0 = {}, v0 = {};
+        if (active) {
+            u0 = wc[i4];
+            v0 = wm[i4];
+        }
+        ggml_cuda_pdl_sync();
+        if (active) {
+            const float4 c = xc[i4];
+            const float4 m = xm[i4];
+            sx = c.x * c.x + c.y * c.y + c.z * c.z + c.w * c.w;
+            sy = m.x * m.x + m.y * m.y + m.z * m.z + m.w * m.w;
+            dx = u0.x * c.x + u0.y * c.y + u0.z * c.z + u0.w * c.w;
+            dy = v0.x * m.x + v0.y * m.y + v0.z * m.z + v0.w * m.w;
+        }
+    } else {
+        ggml_cuda_pdl_sync();
+        if (active) {
+            const float4 c = xc[i4];
+            const float4 m = xm[i4];
+            const float4 u = wc[i4];
+            const float4 v = wm[i4];
+            sx = c.x * c.x + c.y * c.y + c.z * c.z + c.w * c.w;
+            sy = m.x * m.x + m.y * m.y + m.z * m.z + m.w * m.w;
+            dx = u.x * c.x + u.y * c.y + u.z * c.z + u.w * c.w;
+            dy = v.x * m.x + v.y * m.y + v.z * m.z + v.w * m.w;
+        }
+    }
+
+    __shared__ float4 s_w[NW];
+    sx = warp_reduce_sum(sx);
+    sy = warp_reduce_sum(sy);
+    dx = warp_reduce_sum(dx);
+    dy = warp_reduce_sum(dy);
+    if (lane == 0) {
+        s_w[warp] = make_float4(sx, sy, dx, dy);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float4 tot = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (int w_i = 0; w_i < NW; ++w_i) {
+            tot.x += s_w[w_i].x;
+            tot.y += s_w[w_i].y;
+            tot.z += s_w[w_i].z;
+            tot.w += s_w[w_i].w;
+        }
+        reinterpret_cast<float4 *>(a.gate_tmp)[(j * 3 + s) * a.rank + r] = tot;
+    }
+}
+
+template <bool prefetch_w>
+static __global__ void loop_ctrl_up_batch3_split3_f32_vec4(const loop_ctrl_batch3_args a) {
+    ggml_cuda_pdl_lc();
+    constexpr int SUBWARP = 16;
+
+    const int tid    = threadIdx.x;
+    const int j      = blockIdx.y;
+    const int n_rows = blockDim.x / SUBWARP;
+    const int row_id = tid / SUBWARP;
+    const int lane   = tid % SUBWARP;
+    const int i      = blockIdx.x * n_rows + row_id;
+    const bool row_active = i < a.n;
+
+    __shared__ float s_gate[64];
+
+    const float * p_wg   = j == 0 ? a.wg[0]       : (j == 1 ? a.wg[1]       : a.wg[2]);
+    const float * p_wf   = j == 0 ? a.wf[0]       : (j == 1 ? a.wf[1]       : a.wf[2]);
+    const int64_t s_wg   = j == 0 ? a.wg_s1[0]    : (j == 1 ? a.wg_s1[1]    : a.wg_s1[2]);
+    const int64_t s_wf   = j == 0 ? a.wf_s1[0]    : (j == 1 ? a.wf_s1[1]    : a.wf_s1[2]);
+    const float * p_cur  = j == 0 ? a.cur[0]      : (j == 1 ? a.cur[1]      : a.cur[2]);
+    const float * p_msg  = j == 0 ? a.msg[0]      : (j == 1 ? a.msg[1]      : a.msg[2]);
+    float       * p_dst  = j == 0 ? a.ctrl_dst[0] : (j == 1 ? a.ctrl_dst[1] : a.ctrl_dst[2]);
+
+    const float4 * wgi = reinterpret_cast<const float4 *>(p_wg) + (int64_t) i * (s_wg / 4);
+    const float4 * wfi = reinterpret_cast<const float4 *>(p_wf) + (int64_t) i * (s_wf / 4);
+
+    float4 vg0 = {}, vf0 = {};
+    if constexpr (prefetch_w) {
+        if (row_active) {
+            vg0 = wgi[lane];
+            vf0 = wfi[lane];
+        }
+    }
+
+    ggml_cuda_pdl_sync();
+
+    if (tid < 64) {
+        const float4 * part = reinterpret_cast<const float4 *>(a.gate_tmp) + j * 3 * 64;
+        const float4 p0 = part[tid];
+        const float4 p1 = part[64 + tid];
+        const float4 p2 = part[128 + tid];
+        const float ssx = p0.x + p1.x + p2.x;
+        const float ssy = p0.y + p1.y + p2.y;
+        const float ddx = p0.z + p1.z + p2.z;
+        const float ddy = p0.w + p1.w + p2.w;
+        s_gate[tid] = rsqrtf(ssx / a.n + a.eps) * ddx + rsqrtf(ssy / a.n + a.eps) * ddy;
+    }
+    __syncthreads();
+
+    if (!row_active) {
+        return;
+    }
+    if constexpr (!prefetch_w) {
+        vg0 = wgi[lane];
+        vf0 = wfi[lane];
+    }
+
+    const float4 x = reinterpret_cast<const float4 *>(s_gate)[lane];
+    float g = vg0.x * x.x + vg0.y * x.y + vg0.z * x.z + vg0.w * x.w;
+    float f = vf0.x * x.x + vf0.y * x.y + vf0.z * x.z + vf0.w * x.w;
+
+#pragma unroll
+    for (int off = SUBWARP / 2; off >= 1; off >>= 1) {
+        g += __shfl_xor_sync(0xffffffff, g, off, SUBWARP);
+        f += __shfl_xor_sync(0xffffffff, f, off, SUBWARP);
+    }
+
+    if (lane == 0) {
+        const float c = p_cur[i];
+        const float m = p_msg[i];
+        const float v = __fsub_rn(c, __fmul_rn(tanhf(f), c));
+        p_dst[i] = __fadd_rn(v, __fmul_rn(tanhf(g), m));
     }
 }
 
@@ -1933,6 +2236,52 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
 
     const bool down_vec4 = (n % 4 == 0) && (cur_s1 % 4 == 0) && (msg_s1 % 4 == 0) && (wd_s1 % 4 == 0) &&
         (((uintptr_t) cur->data | (uintptr_t) msg->data | (uintptr_t) w_down->data) & 15) == 0;
+    const bool up_vec4 = (rank % 4 == 0) && (gate_s1 % 4 == 0) && (wg_s1 % 4 == 0) && (wf_s1 % 4 == 0) &&
+        (((uintptr_t) gate->data | (uintptr_t) w_gain->data | (uintptr_t) w_forget->data) & 15) == 0;
+
+    if (T == 1 && rank == 64 && down_vec4 && up_vec4 && (n / 4) >= 384 && (n / 4) <= 768) {
+        const int n4 = (int) (n / 4);
+        const int chunk4 = (n4 + 2) / 3;
+        ggml_cuda_pool_alloc<float4> part_alloc(ctx.pool(), (size_t) (3 * rank));
+        const int down_bs = chunk4 <= 192 ? 192 : 256;
+        const ggml_cuda_kernel_launch_params dp(dim3((unsigned) rank, 3, 1), dim3((unsigned) down_bs, 1, 1), 0, stream);
+        if (down_bs == 192) {
+            if (wd_static) {
+                ggml_cuda_kernel_launch(loop_ctrl_down_split3_f32_vec4<192, true>, dp,
+                    (const float *) cur->data, (const float *) msg->data, (const float *) w_down->data,
+                    part_alloc.ptr, n4, chunk4, wd_s1 / 4, (int) rank);
+            } else {
+                ggml_cuda_kernel_launch(loop_ctrl_down_split3_f32_vec4<192, false>, dp,
+                    (const float *) cur->data, (const float *) msg->data, (const float *) w_down->data,
+                    part_alloc.ptr, n4, chunk4, wd_s1 / 4, (int) rank);
+            }
+        } else {
+            if (wd_static) {
+                ggml_cuda_kernel_launch(loop_ctrl_down_split3_f32_vec4<256, true>, dp,
+                    (const float *) cur->data, (const float *) msg->data, (const float *) w_down->data,
+                    part_alloc.ptr, n4, chunk4, wd_s1 / 4, (int) rank);
+            } else {
+                ggml_cuda_kernel_launch(loop_ctrl_down_split3_f32_vec4<256, false>, dp,
+                    (const float *) cur->data, (const float *) msg->data, (const float *) w_down->data,
+                    part_alloc.ptr, n4, chunk4, wd_s1 / 4, (int) rank);
+            }
+        }
+        constexpr int ROWS_PER_BLOCK = 16;
+        const ggml_cuda_kernel_launch_params up(dim3((unsigned) ((n + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), 1, 1), dim3(256, 1, 1), 0, stream);
+        if (wu_static) {
+            ggml_cuda_kernel_launch(loop_ctrl_up_split3_f32_vec4<true>, up,
+                (const float *) cur->data, (const float *) msg->data, part_alloc.ptr,
+                (const float *) w_gain->data, (const float *) w_forget->data, (float *) dst->data,
+                (int) n, eps, wg_s1 / 4, wf_s1 / 4);
+        } else {
+            ggml_cuda_kernel_launch(loop_ctrl_up_split3_f32_vec4<false>, up,
+                (const float *) cur->data, (const float *) msg->data, part_alloc.ptr,
+                (const float *) w_gain->data, (const float *) w_forget->data, (float *) dst->data,
+                (int) n, eps, wg_s1 / 4, wf_s1 / 4);
+        }
+        return;
+    }
+
     if (down_vec4) {
         const int block_size = 256;
         const ggml_cuda_kernel_launch_params params(dim3(rank, T, 1), dim3(block_size, 1, 1), 0, stream);
@@ -1953,8 +2302,6 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
                 cur_s1, msg_s1, wd_s1, gate_s1, eps);
     }
 
-    const bool up_vec4 = (rank % 4 == 0) && (gate_s1 % 4 == 0) && (wg_s1 % 4 == 0) && (wf_s1 % 4 == 0) &&
-        (((uintptr_t) gate->data | (uintptr_t) w_gain->data | (uintptr_t) w_forget->data) & 15) == 0;
     if (up_vec4) {
         const int rank4 = (int) (rank / 4);
         if (rank4 == 16) {
@@ -2029,8 +2376,10 @@ void ggml_cuda_op_loop_ctrl_batch3(ggml_backend_cuda_context & ctx,
     GGML_ASSERT(T <= GGML_CUDA_LOOP_CTRL_MAX_TOKENS);
     cudaStream_t stream = ctx.stream();
 
-    // Allocate guaranteed-disjoint scratch from pool for internal gate (and ctrl output when post-norm is fused).
-    ggml_cuda_pool_alloc<float> gate_alloc(ctx.pool(), (size_t) (3 * T * rank));
+    // Allocate guaranteed-disjoint scratch from pool for internal gate (or Split-K=3 float4 partials for T==1, rank==64)
+    // and ctrl output when post-norm is fused.
+    const bool want_split3 = (T == 1 && rank == 64 && (n % 4 == 0) && (n / 4) >= 384 && (n / 4) <= 768);
+    ggml_cuda_pool_alloc<float> gate_alloc(ctx.pool(), (size_t) (want_split3 ? (3 * 3 * rank * 4) : (3 * T * rank)));
     ggml_cuda_pool_alloc<float> ctrl_alloc(ctx.pool());
     if (has_norm) {
         ctrl_alloc.alloc((size_t) (3 * T * n));
@@ -2090,50 +2439,77 @@ void ggml_cuda_op_loop_ctrl_batch3(ggml_backend_cuda_context & ctx,
                 all_wu_static = false;
             }
         }
-        {
-            const ggml_cuda_kernel_launch_params params(dim3((unsigned) rank, 3, (unsigned) T), dim3(256, 1, 1), 0, stream);
-            if (all_wd_static) {
-                ggml_cuda_kernel_launch(loop_ctrl_down_batch3_f32_vec4<256, true>, params, a);
+        if (want_split3) {
+            const int chunk4 = (a.n4 + 2) / 3;
+            const int down_bs = chunk4 <= 192 ? 192 : 256;
+            const ggml_cuda_kernel_launch_params dp(dim3((unsigned) rank, 3, 3), dim3((unsigned) down_bs, 1, 1), 0, stream);
+            if (down_bs == 192) {
+                if (all_wd_static) {
+                    ggml_cuda_kernel_launch(loop_ctrl_down_batch3_split3_f32_vec4<192, true>, dp, a, chunk4);
+                } else {
+                    ggml_cuda_kernel_launch(loop_ctrl_down_batch3_split3_f32_vec4<192, false>, dp, a, chunk4);
+                }
             } else {
-                ggml_cuda_kernel_launch(loop_ctrl_down_batch3_f32_vec4<256, false>, params, a);
+                if (all_wd_static) {
+                    ggml_cuda_kernel_launch(loop_ctrl_down_batch3_split3_f32_vec4<256, true>, dp, a, chunk4);
+                } else {
+                    ggml_cuda_kernel_launch(loop_ctrl_down_batch3_split3_f32_vec4<256, false>, dp, a, chunk4);
+                }
             }
-        }
-        {
-            if (a.rank4 == 16) {
-                constexpr int SUBWARP = 16;
-                constexpr int THREADS = 256;
-                constexpr int ROWS_PER_BLOCK = THREADS / SUBWARP;
-                const ggml_cuda_kernel_launch_params params(
-                        dim3((unsigned) ((n + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), 3, (unsigned) T),
-                        dim3(THREADS, 1, 1), 0, stream);
-                if (all_wu_static) {
-                    ggml_cuda_kernel_launch(loop_ctrl_up_batch3_f32_vec4<SUBWARP, true>, params, a);
-                } else {
-                    ggml_cuda_kernel_launch(loop_ctrl_up_batch3_f32_vec4<SUBWARP, false>, params, a);
-                }
-            } else if (a.rank4 < 16) {
-                constexpr int SUBWARP = 8;
-                constexpr int THREADS = 64;
-                constexpr int ROWS_PER_BLOCK = THREADS / SUBWARP;
-                const ggml_cuda_kernel_launch_params params(
-                        dim3((unsigned) ((n + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), 3, (unsigned) T),
-                        dim3(THREADS, 1, 1), 0, stream);
-                if (all_wu_static) {
-                    ggml_cuda_kernel_launch(loop_ctrl_up_batch3_f32_vec4<SUBWARP, true>, params, a);
-                } else {
-                    ggml_cuda_kernel_launch(loop_ctrl_up_batch3_f32_vec4<SUBWARP, false>, params, a);
-                }
+            constexpr int ROWS_PER_BLOCK = 16;
+            const ggml_cuda_kernel_launch_params up(
+                    dim3((unsigned) ((n + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), 3, 1), dim3(256, 1, 1), 0, stream);
+            if (all_wu_static) {
+                ggml_cuda_kernel_launch(loop_ctrl_up_batch3_split3_f32_vec4<true>, up, a);
             } else {
-                constexpr int SUBWARP = 16;
-                constexpr int THREADS = 128;
-                constexpr int ROWS_PER_BLOCK = THREADS / SUBWARP;
-                const ggml_cuda_kernel_launch_params params(
-                        dim3((unsigned) ((n + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), 3, (unsigned) T),
-                        dim3(THREADS, 1, 1), 0, stream);
-                if (all_wu_static) {
-                    ggml_cuda_kernel_launch(loop_ctrl_up_batch3_f32_vec4<SUBWARP, true>, params, a);
+                ggml_cuda_kernel_launch(loop_ctrl_up_batch3_split3_f32_vec4<false>, up, a);
+            }
+        } else {
+            {
+                const ggml_cuda_kernel_launch_params params(dim3((unsigned) rank, 3, (unsigned) T), dim3(256, 1, 1), 0, stream);
+                if (all_wd_static) {
+                    ggml_cuda_kernel_launch(loop_ctrl_down_batch3_f32_vec4<256, true>, params, a);
                 } else {
-                    ggml_cuda_kernel_launch(loop_ctrl_up_batch3_f32_vec4<SUBWARP, false>, params, a);
+                    ggml_cuda_kernel_launch(loop_ctrl_down_batch3_f32_vec4<256, false>, params, a);
+                }
+            }
+            {
+                if (a.rank4 == 16) {
+                    constexpr int SUBWARP = 16;
+                    constexpr int THREADS = 256;
+                    constexpr int ROWS_PER_BLOCK = THREADS / SUBWARP;
+                    const ggml_cuda_kernel_launch_params params(
+                            dim3((unsigned) ((n + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), 3, (unsigned) T),
+                            dim3(THREADS, 1, 1), 0, stream);
+                    if (all_wu_static) {
+                        ggml_cuda_kernel_launch(loop_ctrl_up_batch3_f32_vec4<SUBWARP, true>, params, a);
+                    } else {
+                        ggml_cuda_kernel_launch(loop_ctrl_up_batch3_f32_vec4<SUBWARP, false>, params, a);
+                    }
+                } else if (a.rank4 < 16) {
+                    constexpr int SUBWARP = 8;
+                    constexpr int THREADS = 64;
+                    constexpr int ROWS_PER_BLOCK = THREADS / SUBWARP;
+                    const ggml_cuda_kernel_launch_params params(
+                            dim3((unsigned) ((n + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), 3, (unsigned) T),
+                            dim3(THREADS, 1, 1), 0, stream);
+                    if (all_wu_static) {
+                        ggml_cuda_kernel_launch(loop_ctrl_up_batch3_f32_vec4<SUBWARP, true>, params, a);
+                    } else {
+                        ggml_cuda_kernel_launch(loop_ctrl_up_batch3_f32_vec4<SUBWARP, false>, params, a);
+                    }
+                } else {
+                    constexpr int SUBWARP = 16;
+                    constexpr int THREADS = 128;
+                    constexpr int ROWS_PER_BLOCK = THREADS / SUBWARP;
+                    const ggml_cuda_kernel_launch_params params(
+                            dim3((unsigned) ((n + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK), 3, (unsigned) T),
+                            dim3(THREADS, 1, 1), 0, stream);
+                    if (all_wu_static) {
+                        ggml_cuda_kernel_launch(loop_ctrl_up_batch3_f32_vec4<SUBWARP, true>, params, a);
+                    } else {
+                        ggml_cuda_kernel_launch(loop_ctrl_up_batch3_f32_vec4<SUBWARP, false>, params, a);
+                    }
                 }
             }
         }
