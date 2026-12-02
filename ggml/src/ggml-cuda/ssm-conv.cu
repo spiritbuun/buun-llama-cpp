@@ -86,6 +86,7 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, 
 
     const int64_t local_n_t = min(split_n_t, n_t - bidz * split_n_t);
     const int     n_cols    = d_conv - 1 + split_n_t;
+    const int     valid_cols = (int) (local_n_t + (int64_t) d_conv - 1);
 
     extern __shared__ float smem[];
 
@@ -95,7 +96,7 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, 
     int col = tid % load_cols;
 #pragma unroll
     for (int idx = 0; idx < total_elems; idx += split_d_inner) {
-        if (row < (int)split_d_inner && (int64_t) bidy * split_d_inner + row < nr) {
+        if (row < (int)split_d_inner && (int64_t) bidy * split_d_inner + row < nr && col < valid_cols) {
             smem[row * n_cols + col] = x_block[row * stride_x + col];
         }
 

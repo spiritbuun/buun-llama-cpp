@@ -8376,8 +8376,14 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
                     const bool past_in_place = Ts == 1 && kw == 1 &&
                         past->data == cell->data &&
                         (int64_t) (past->nb[1] / sizeof(float)) == ch_s;
+                    const int span_kv = sr_idx - i + 1;
                     bool ok_kv = ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops, outs_kv, 2) &&
                         !ggml_cuda_tensors_overlap(cell, sr);
+                    for (const ggml_tensor * ext : { past, cur, w, dyn, kv_idxs }) {
+                        if (ext && ggml_cuda_tensor_produced_in_range(cgraph, i, span_kv, ext)) {
+                            ok_kv = false;
+                        }
+                    }
                     if (ok_kv) {
                         for (const ggml_tensor * src_t : { cur, w, dyn, kv_idxs }) {
                             if (src_t && ggml_cuda_tensors_overlap(cell, src_t)) {
@@ -8464,6 +8470,11 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     const int outs[] = { cpy_idx, k - 1 };
     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops, outs, 2)) {
         return 0;
+    }
+    for (const ggml_tensor * ext : { past, cur, w, dyn, resid }) {
+        if (ext && ggml_cuda_tensor_produced_in_range(cgraph, i, n, ext)) {
+            return 0;
+        }
     }
 
     // the kernel reads past, cur, w, the taps and the residual and writes the state and dst. a thread reads the residual
@@ -12569,6 +12580,21 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 }
 
 
+static int ggml_cuda_find_deferred_at(const ggml_cgraph * cgraph, const ggml_tensor * input) {
+    if (!input || cgraph->n_nodes <= 0) {
+        return -1;
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * src = cgraph->nodes[i]->src[j];
+            if (src && (src == input || src->view_src == input)) {
+                return i;
+            }
+        }
+    }
+    return 0;
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, uint64_t graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -12581,6 +12607,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     bool                         should_launch_concurrent_events = false;
 
     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
+        if (!should_launch_concurrent_events) {
+            return;
+        }
         if (stream_ctx.concurrent_events.find(node) != stream_ctx.concurrent_events.end()) {
             concurrent_event = &stream_ctx.concurrent_events[node];
 
@@ -12617,12 +12646,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         if (!use_cuda_graph || cuda_graph_update_required) {
             [[maybe_unused]] int prev_i = 0;
 
-            if (stream_ctx.concurrent_events.size() > 0 && !cuda_ctx->deferred_input) {
-                should_launch_concurrent_events = true;
+            bool valid_concurrent_events = false;
+            if (stream_ctx.concurrent_events.size() > 0) {
+                valid_concurrent_events = true;
                 for (const auto & [tensor, event] : stream_ctx.concurrent_events) {
-                    should_launch_concurrent_events = should_launch_concurrent_events && event.is_valid();
+                    valid_concurrent_events = valid_concurrent_events && event.is_valid();
+                }
+                if (!valid_concurrent_events) {
+                    stream_ctx.concurrent_events.clear();
                 }
             }
+            should_launch_concurrent_events = valid_concurrent_events && !cuda_ctx->deferred_input;
 
             if (should_launch_concurrent_events) {
                 // Restore original node order within each concurrent region to enable fusion within streams
@@ -12675,8 +12709,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         cgraph->nodes[start_pos + i] = const_cast<ggml_tensor *>(event.original_order[i]);
                     }
                 }
-            } else {
-                stream_ctx.concurrent_events.clear();
             }
 
             // GET_ROWS state gathers the gated_delta_net launches replace (see ggml_cuda_gdn_state_read_plan)
@@ -12689,20 +12721,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             // first consumer of a side-stream upload; its other producers are marked as outputs
             // for this evaluation so no fusion pulls the consumer in ahead of the wait
-            int deferred_at = -1;
+            int deferred_at = ggml_cuda_find_deferred_at(cgraph, cuda_ctx->deferred_input);
             ggml_tensor * deferred_barriers[GGML_MAX_SRC] = {};
-            if (cuda_ctx->deferred_input) {
+            if (deferred_at >= 0) {
                 const ggml_tensor * input = cuda_ctx->deferred_input;
-                for (int i = 0; i < cgraph->n_nodes && deferred_at < 0; i++) {
-                    for (int j = 0; j < GGML_MAX_SRC; j++) {
-                        const ggml_tensor * src = cgraph->nodes[i]->src[j];
-                        if (src && (src == input || src->view_src == input)) {
-                            deferred_at = i;
-                            break;
-                        }
-                    }
-                }
-                deferred_at = std::max(deferred_at, 0);
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     ggml_tensor * src = cgraph->nodes[deferred_at]->src[j];
                     if (src && src != input && !(src->flags & GGML_TENSOR_FLAG_OUTPUT)) {
@@ -13034,12 +13056,23 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             GGML_LOG_DEBUG("%s: CUDA graph incompatible with this batch; running eagerly\n", __func__);
         }
     }
-    // a graph captured without the deferred-input wait would read the input before its upload
-    if (use_cuda_graph && !cuda_graph_update_required && cuda_ctx->deferred_input && !graph->deferred_input_wait) {
+    // A captured graph can only be replayed when the baked-in deferred wait matches
+    // the exact required wait position and event (preserving late-wait replay for
+    // unchanged dependencies while recapturing on B-to-A, event, or mode switches).
+    const int req_deferred_at = cuda_ctx->deferred_input
+        ? ggml_cuda_find_deferred_at(cgraph, cuda_ctx->deferred_input)
+        : -1;
+    const cudaEvent_t req_deferred_event = (req_deferred_at >= 0)
+        ? cuda_ctx->deferred_input_event
+        : nullptr;
+    if (use_cuda_graph && !cuda_graph_update_required &&
+            (graph->deferred_input_at != req_deferred_at ||
+             graph->deferred_input_event != req_deferred_event)) {
         cuda_graph_update_required = true;
     }
     if (use_cuda_graph && cuda_graph_update_required) {
-        graph->deferred_input_wait = cuda_ctx->deferred_input != nullptr;
+        graph->deferred_input_at    = req_deferred_at;
+        graph->deferred_input_event = req_deferred_event;
     }
 #endif // USE_CUDA_GRAPH
 
@@ -13060,6 +13093,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         cuda_ctx->deferred_input = nullptr;
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) {
+            graph->deferred_input_at    = -1;
+            graph->deferred_input_event = nullptr;
             // A capture owns one global CUDA-pool lock count until EndCapture. The
             // normal evaluator releases it; the exceptional path must do the same.
             cudaGraph_t captured_graph = nullptr;

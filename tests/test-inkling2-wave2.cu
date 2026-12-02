@@ -199,7 +199,9 @@ static bool test_deferred_view_wo_sc(ggml_backend_t cuda, ggml_backend_t cpu, bo
             auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(be->context);
             TEST_CUDA_CHECK(cudaStreamSynchronize(side));
             cuda_ctx->stream_context().reset();
+#ifdef USE_CUDA_GRAPH
             cuda_ctx->cuda_graphs.clear();
+#endif
             TEST_CUDA_CHECK(cudaFreeHost(h_pinned));
             TEST_CUDA_CHECK(cudaFree(d_sink));
             TEST_CUDA_CHECK(cudaEventDestroy(ready));
@@ -295,10 +297,9 @@ static bool test_deferred_concurrent_siblings(ggml_backend_t cuda, ggml_backend_
     memcpy(h_pinned, h_def.data(), N * sizeof(float));
 
     auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(cuda->context);
-    bool ok = true;
-    // Run 4 iterations (iter 0-1 eager/warmup, iter 2 CUDA graph capture, iter 3 CUDA graph replay)
-    for (int iter = 0; iter < 4 && ok; ++iter) {
-        // Explicitly arm a real 2-stream concurrent event on root -> {branch1, branch2} -> out
+    // Arm the 2-stream concurrent plan ONCE before the deferred runs so we also verify
+    // that deferred suppression keeps the valid plan intact for a later ordinary run.
+    {
         ggml_cuda_stream_context & sctx = cuda_ctx->stream_context();
         sctx.reset();
         ggml_cuda_concurrent_event ev(2);
@@ -308,31 +309,49 @@ static bool test_deferred_concurrent_siblings(ggml_backend_t cuda, ggml_backend_
         ev.original_order = { b1a, b1b, b1, b2a, b2b, b2 };
         GGML_ASSERT(ev.is_valid());
         sctx.concurrent_events.emplace(root, std::move(ev));
+    }
 
-        // Poison `def` on device, then schedule a delayed side-stream upload of the real values
-        set_tensor_f32(def, h_poison);
-        ggml_backend_synchronize(cuda);
-        busy_wait_cycles_kernel<<<1, 1, 0, side>>>(30000000ULL, d_sink);
-        TEST_CUDA_CHECK(cudaMemcpyAsync(def->data, h_pinned, N * sizeof(float), cudaMemcpyHostToDevice, side));
-        TEST_CUDA_CHECK(cudaEventRecord(ready, side));
-        cuda_ctx->deferred_input = def;
-        cuda_ctx->deferred_input_event = ready;
+    bool ok = true;
+    // Run 4 deferred iterations (eager warmup, CUDA graph capture, CUDA graph replay),
+    // then 1 ordinary non-deferred iteration verifying the stored concurrent plan survived.
+    for (int iter = 0; iter < 5 && ok; ++iter) {
+        const bool is_deferred = (iter < 4);
+        GGML_ASSERT(cuda_ctx->stream_context().concurrent_events.size() == 1);
+
+        if (is_deferred) {
+            // Poison `def` on device, then schedule a delayed side-stream upload of the real values
+            set_tensor_f32(def, h_poison);
+            ggml_backend_synchronize(cuda);
+            busy_wait_cycles_kernel<<<1, 1, 0, side>>>(30000000ULL, d_sink);
+            TEST_CUDA_CHECK(cudaMemcpyAsync(def->data, h_pinned, N * sizeof(float), cudaMemcpyHostToDevice, side));
+            TEST_CUDA_CHECK(cudaEventRecord(ready, side));
+            cuda_ctx->deferred_input = def;
+            cuda_ctx->deferred_input_event = ready;
+        } else {
+            set_tensor_f32(def, h_def);
+            cuda_ctx->deferred_input = nullptr;
+            cuda_ctx->deferred_input_event = nullptr;
+        }
 
         GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
         ggml_backend_synchronize(cuda);
-        TEST_CUDA_CHECK(cudaStreamSynchronize(side));
+        if (is_deferred) {
+            TEST_CUDA_CHECK(cudaStreamSynchronize(side));
+        }
 
         char lbl[64];
-        snprintf(lbl, sizeof(lbl), "deferred_siblings.iter%d.b1", iter);
+        snprintf(lbl, sizeof(lbl), "deferred_siblings.iter%d%s.b1", iter, is_deferred ? "_def" : "_ord");
         ok &= check_close(lbl, get_tensor_f32(b1), ref_b1, 1e-4f);
-        snprintf(lbl, sizeof(lbl), "deferred_siblings.iter%d.b2", iter);
+        snprintf(lbl, sizeof(lbl), "deferred_siblings.iter%d%s.b2", iter, is_deferred ? "_def" : "_ord");
         ok &= check_close(lbl, get_tensor_f32(b2), ref_b2, 1e-4f);
-        snprintf(lbl, sizeof(lbl), "deferred_siblings.iter%d.out", iter);
+        snprintf(lbl, sizeof(lbl), "deferred_siblings.iter%d%s.out", iter, is_deferred ? "_def" : "_ord");
         ok &= check_close(lbl, get_tensor_f32(out), ref_out, 1e-4f);
     }
 
     cuda_ctx->stream_context().reset();
+#ifdef USE_CUDA_GRAPH
     cuda_ctx->cuda_graphs.clear();
+#endif
     TEST_CUDA_CHECK(cudaFreeHost(h_pinned));
     TEST_CUDA_CHECK(cudaFree(d_sink));
     TEST_CUDA_CHECK(cudaEventDestroy(ready));
@@ -340,6 +359,239 @@ static bool test_deferred_concurrent_siblings(ggml_backend_t cuda, ggml_backend_
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     return ok;
+}
+
+// ----------------------------------------------------------------------------
+// 2b. R3 Finding 3: Captured replay must track the exact deferred wait position
+//     and event. Capture with late input B deferred, replay with B deferred
+//     (preserving late-wait replay without recapture), then switch to early
+//     input A deferred on the same captured graph with changing values.
+// ----------------------------------------------------------------------------
+static bool test_deferred_replay_b_to_a(ggml_backend_t cuda, ggml_backend_t cpu) {
+    printf("[test_deferred_replay_b_to_a]\n");
+    const int64_t N = 1024;
+    std::vector<float> h_x0(N), h_poison(N, -999.0f);
+    fill_f32(h_x0, 250, 0.5f);
+
+    ggml_init_params ip = { 16 * 1024 * 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * x0    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+    ggml_tensor * in_a  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+    ggml_tensor * in_b  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+    ggml_tensor * s0    = ggml_scale(ctx, x0, 1.25f);
+    ggml_tensor * out_a = ggml_add(ctx, s0, in_a);     // early consumer (reads A)
+    ggml_tensor * mid1  = ggml_scale(ctx, out_a, 0.5f);
+    ggml_tensor * mid2  = ggml_scale(ctx, mid1, 1.5f);
+    ggml_tensor * out_b = ggml_mul(ctx, mid2, in_b);   // late consumer (reads B)
+    ggml_set_output(out_a);
+    ggml_set_output(out_b);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out_b);
+
+    int pos_a = -1, pos_b = -1;
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        if (gf->nodes[i] == out_a) { pos_a = i; }
+        if (gf->nodes[i] == out_b) { pos_b = i; }
+    }
+    GGML_ASSERT(pos_a >= 0 && pos_b > pos_a);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+    set_tensor_f32(x0, h_x0);
+
+    cudaStream_t side = nullptr;
+    cudaEvent_t ready = nullptr;
+    unsigned long long * d_sink = nullptr;
+    float * h_pinned = nullptr;
+    TEST_CUDA_CHECK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+    TEST_CUDA_CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+    TEST_CUDA_CHECK(cudaMalloc(&d_sink, sizeof(unsigned long long)));
+    TEST_CUDA_CHECK(cudaMallocHost(&h_pinned, N * sizeof(float)));
+
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(cuda->context);
+#ifdef USE_CUDA_GRAPH
+    cuda_ctx->cuda_graphs.clear();
+    cudaGraphExec_t captured_b_exec = nullptr;
+#endif
+
+    // iter 0: warmup (B deferred)
+    // iter 1: capture (B deferred) -> deferred_input_at == pos_b
+    // iter 2: replay (B deferred, new values) -> same cudaGraphExec_t, no recapture
+    // iter 3: switch to A deferred (new values, A poisoned) -> recaptures at pos_a
+    // iter 4: replay (A deferred, new values) -> deferred_input_at == pos_a
+    bool ok = true;
+    for (int iter = 0; iter < 5 && ok; ++iter) {
+        const bool defer_a = (iter >= 3);
+        std::vector<float> h_a(N), h_b(N);
+        fill_f32(h_a, 260 + iter * 10, 1.0f);
+        fill_f32(h_b, 265 + iter * 10, 1.0f);
+
+        // Compute exact reference on CPU
+        std::vector<float> ref_a(N), ref_b(N);
+        for (int64_t j = 0; j < N; ++j) {
+            ref_a[j] = h_x0[j] * 1.25f + h_a[j];
+            ref_b[j] = (ref_a[j] * 0.5f * 1.5f) * h_b[j];
+        }
+
+        if (defer_a) {
+            set_tensor_f32(in_b, h_b);
+            set_tensor_f32(in_a, h_poison);
+            ggml_backend_synchronize(cuda);
+            memcpy(h_pinned, h_a.data(), N * sizeof(float));
+            busy_wait_cycles_kernel<<<1, 1, 0, side>>>(30000000ULL, d_sink);
+            TEST_CUDA_CHECK(cudaMemcpyAsync(in_a->data, h_pinned, N * sizeof(float), cudaMemcpyHostToDevice, side));
+            TEST_CUDA_CHECK(cudaEventRecord(ready, side));
+            cuda_ctx->deferred_input = in_a;
+            cuda_ctx->deferred_input_event = ready;
+        } else {
+            set_tensor_f32(in_a, h_a);
+            set_tensor_f32(in_b, h_poison);
+            ggml_backend_synchronize(cuda);
+            memcpy(h_pinned, h_b.data(), N * sizeof(float));
+            busy_wait_cycles_kernel<<<1, 1, 0, side>>>(30000000ULL, d_sink);
+            TEST_CUDA_CHECK(cudaMemcpyAsync(in_b->data, h_pinned, N * sizeof(float), cudaMemcpyHostToDevice, side));
+            TEST_CUDA_CHECK(cudaEventRecord(ready, side));
+            cuda_ctx->deferred_input = in_b;
+            cuda_ctx->deferred_input_event = ready;
+        }
+
+        GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(cuda);
+        TEST_CUDA_CHECK(cudaStreamSynchronize(side));
+
+#ifdef USE_CUDA_GRAPH
+        if (iter == 1) {
+            GGML_ASSERT(cuda_ctx->cuda_graphs.size() == 1);
+            ggml_cuda_graph * g = cuda_ctx->cuda_graphs.begin()->second.get();
+            GGML_ASSERT(g != nullptr && g->instance != nullptr);
+            GGML_ASSERT(g->deferred_input_at == pos_b);
+            GGML_ASSERT(g->deferred_input_event == ready);
+            captured_b_exec = g->instance;
+        } else if (iter == 2) {
+            GGML_ASSERT(cuda_ctx->cuda_graphs.size() == 1);
+            ggml_cuda_graph * g = cuda_ctx->cuda_graphs.begin()->second.get();
+            GGML_ASSERT(g != nullptr && g->instance == captured_b_exec);
+            GGML_ASSERT(g->deferred_input_at == pos_b);
+        } else if (iter >= 3) {
+            GGML_ASSERT(cuda_ctx->cuda_graphs.size() == 1);
+            ggml_cuda_graph * g = cuda_ctx->cuda_graphs.begin()->second.get();
+            GGML_ASSERT(g != nullptr && g->instance != nullptr);
+            GGML_ASSERT(g->deferred_input_at == pos_a);
+            GGML_ASSERT(g->deferred_input_event == ready);
+        }
+#endif
+
+        char lbl[64];
+        snprintf(lbl, sizeof(lbl), "deferred_b_to_a.iter%d_%c.out_a", iter, defer_a ? 'A' : 'B');
+        ok &= check_close(lbl, get_tensor_f32(out_a), ref_a, 1e-4f);
+        snprintf(lbl, sizeof(lbl), "deferred_b_to_a.iter%d_%c.out_b", iter, defer_a ? 'A' : 'B');
+        ok &= check_close(lbl, get_tensor_f32(out_b), ref_b, 1e-4f);
+    }
+
+#ifdef USE_CUDA_GRAPH
+    cuda_ctx->cuda_graphs.clear();
+#endif
+    TEST_CUDA_CHECK(cudaFreeHost(h_pinned));
+    TEST_CUDA_CHECK(cudaFree(d_sink));
+    TEST_CUDA_CHECK(cudaEventDestroy(ready));
+    TEST_CUDA_CHECK(cudaStreamDestroy(side));
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    GGML_UNUSED(cpu);
+    return ok;
+}
+
+// ----------------------------------------------------------------------------
+// 2c. R3 Finding 1: K=2 prefill SSM_CONV on partial 8-token tiles (T=33, T=39)
+//     and full-tile control (T=40) with exact-size input buffers.
+// ----------------------------------------------------------------------------
+static bool test_ssm_conv_k2_prefill(ggml_backend_t cuda, ggml_backend_t cpu) {
+    printf("[test_ssm_conv_k2_prefill]\n");
+    const int64_t C = 128, K = 2;
+    bool ok = true;
+    for (int64_t T : { int64_t(33), int64_t(39), int64_t(40) }) {
+        std::vector<float> h_sx((K - 1 + T) * C), h_c(K * C);
+        fill_f32(h_sx, 280 + (uint32_t) T, 0.5f);
+        fill_f32(h_c,  290 + (uint32_t) T, 0.5f);
+
+        auto run = [&](ggml_backend_t be, std::vector<float> & out_v) {
+            ggml_init_params ip = { 16 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * sx  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K - 1 + T, C, 1);
+            ggml_tensor * c   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, C);
+            ggml_tensor * out = ggml_ssm_conv(ctx, sx, c);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            set_tensor_f32(sx, h_sx);
+            set_tensor_f32(c, h_c);
+            GGML_ASSERT(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(be);
+            out_v = get_tensor_f32(out);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        };
+
+        std::vector<float> ref_v, gpu_v;
+        run(cpu,  ref_v);
+        run(cuda, gpu_v);
+        char lbl[64];
+        snprintf(lbl, sizeof(lbl), "ssm_conv_k2_T%lld", (long long) T);
+        ok &= check_close(lbl, gpu_v, ref_v, 1e-4f);
+    }
+    return ok;
+}
+
+// ----------------------------------------------------------------------------
+// 2d. R3 Adjacent: standalone short_conv where cc itself (shape [K, C, 1]) is
+//     passed as conv filter ggml_ssm_conv(ctx, cc, cc). Must refuse standalone
+//     short_conv fusion; paired with identical external-filter positive control.
+// ----------------------------------------------------------------------------
+static bool test_short_conv_cc_as_filter(ggml_backend_t cuda, ggml_backend_t cpu, bool use_cc_as_w) {
+    const char * tag = use_cc_as_w ? "short_conv_cc_as_filter" : "short_conv_cc_as_filter_ctrl";
+    printf("[%s]\n", tag);
+    const int64_t C = 128, K = 4;
+    std::vector<float> h_cur(C), h_past((K - 1) * C), h_cw(K * C), h_z((K - 1) * C, 0.0f);
+    fill_f32(h_cur,  350, 0.5f);
+    fill_f32(h_past, 351, 0.5f);
+    fill_f32(h_cw,   352, 0.4f);
+
+    auto run = [&](ggml_backend_t be, std::vector<float> & out_v, std::vector<float> & st_v) {
+        ggml_init_params ip = { 16 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, 1);
+        ggml_tensor * past  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K - 1, C, 1);
+        ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K - 1) * C, 1);
+        ggml_tensor * ext_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, C);
+        ggml_tensor * cc    = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, C, 1, 1)), 0);
+        ggml_tensor * tail  = ggml_view_3d(ctx, cc, K - 1, C, 1, cc->nb[1], cc->nb[2], sizeof(float));
+        ggml_tensor * cell  = ggml_view_2d(ctx, state, (K - 1) * C, 1, state->nb[1], 0);
+        ggml_tensor * cpy   = ggml_cpy(ctx, tail, cell);
+        ggml_tensor * conv  = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, cc, use_cc_as_w ? cc : ext_w), C, 1);
+        ggml_tensor * out   = ggml_scale(ctx, ggml_add(ctx, cur, conv), 0.5f);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, cpy);
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        set_tensor_f32(cur, h_cur);
+        set_tensor_f32(past, h_past);
+        set_tensor_f32(state, h_z);
+        set_tensor_f32(ext_w, h_cw);
+        GGML_ASSERT(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(be);
+        out_v = get_tensor_f32(out);
+        st_v  = get_tensor_f32(state);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    };
+
+    std::vector<float> ref_out, ref_st, gpu_out, gpu_st;
+    run(cpu,  ref_out, ref_st);
+    run(cuda, gpu_out, gpu_st);
+    char l1[64], l2[64];
+    snprintf(l1, sizeof(l1), "%s.out", tag);
+    snprintf(l2, sizeof(l2), "%s.state", tag);
+    return check_close(l1, gpu_out, ref_out, 1e-4f) && check_close(l2, gpu_st, ref_st, 1e-4f);
 }
 
 // ----------------------------------------------------------------------------
@@ -773,7 +1025,7 @@ static bool test_pre_attn_q_overlap(ggml_backend_t cuda, ggml_backend_t cpu) {
 //    can compare normal vs GGML_CUDA_DISABLE_FUSION=1 bit-for-bit, or inspects
 //    TURBO_CERT_DUMP output directly.
 // ----------------------------------------------------------------------------
-static bool test_kv_hooks(ggml_backend_t cuda, const std::string & dump_prefix) {
+static bool test_kv_hooks(ggml_backend_t cuda, ggml_backend_t cpu, const std::string & dump_prefix) {
     printf("[test_kv_hooks]\n");
     const int64_t D = 128, H_q = 4, H_kv = 2, D_rel = 16, n_ext = 8, K_conv = 4, n_ctx = 8;
     const int64_t C_kv = D * H_kv;
@@ -851,16 +1103,64 @@ static bool test_kv_hooks(ggml_backend_t cuda, const std::string & dump_prefix) 
     std::vector<uint8_t> k_bytes(ggml_nbytes(k_kv)), v_bytes(ggml_nbytes(v_kv));
     ggml_backend_tensor_get(k_kv, k_bytes.data(), 0, k_bytes.size());
     ggml_backend_tensor_get(v_kv, v_bytes.data(), 0, v_bytes.size());
+    std::vector<float> gpu_k = get_tensor_f32(k_kv);
+    std::vector<float> gpu_v = get_tensor_f32(v_kv);
 
+    bool ok = true;
     if (!dump_prefix.empty()) {
         std::ofstream fk(dump_prefix + "_k.bin", std::ios::binary);
         fk.write(reinterpret_cast<const char *>(k_bytes.data()), k_bytes.size());
         std::ofstream fv(dump_prefix + "_v.bin", std::ios::binary);
         fv.write(reinterpret_cast<const char *>(v_bytes.data()), v_bytes.size());
+        if (!fk.good() || !fv.good()) {
+            fprintf(stderr, "FAIL [kv_hooks]: failed writing dump files at prefix '%s'\n", dump_prefix.c_str());
+            ok = false;
+        }
     }
 
-    const char * cert_env = getenv("TURBO_CERT_DUMP");
-    bool ok = true;
+    // Run CPU reference for plain FP16 KV comparison
+    std::vector<uint8_t> ref_k_bytes, ref_v_bytes;
+    std::vector<float> ref_k, ref_v;
+    {
+        ggml_init_params rip = { 64 * 1024 * 1024, nullptr, true };
+        ggml_context * rctx = ggml_init(rip);
+        ggml_tensor * rk_in   = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, C_kv, 1);
+        ggml_tensor * rk_past = ggml_new_tensor_3d(rctx, GGML_TYPE_F32, K_conv - 1, C_kv, 1);
+        ggml_tensor * rk_cw   = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, K_conv, C_kv);
+        ggml_tensor * rk_kv   = ggml_new_tensor_2d(rctx, GGML_TYPE_F16, C_kv, n_ctx);
+        ggml_tensor * rv_in   = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, C_kv, 1);
+        ggml_tensor * rv_past = ggml_new_tensor_3d(rctx, GGML_TYPE_F32, K_conv - 1, C_kv, 1);
+        ggml_tensor * rv_cw   = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, K_conv, C_kv);
+        ggml_tensor * rv_kv   = ggml_new_tensor_2d(rctx, GGML_TYPE_F16, C_kv, n_ctx);
+        ggml_tensor * ridxs   = ggml_new_tensor_1d(rctx, GGML_TYPE_I64, 1);
+        ggml_tensor * rkx     = ggml_concat(rctx, rk_past, ggml_transpose(rctx, ggml_reshape_3d(rctx, rk_in, C_kv, 1, 1)), 0);
+        ggml_tensor * rk_sc   = ggml_scale(rctx, ggml_add(rctx, rk_in, ggml_reshape_2d(rctx, ggml_ssm_conv(rctx, rkx, rk_cw), C_kv, 1)), 0.5f);
+        ggml_tensor * rk_norm = ggml_scale(rctx, ggml_l2_norm(rctx, ggml_reshape_3d(rctx, rk_sc, D, H_kv, 1), 1e-6f), 4.0f);
+        ggml_tensor * rk_set  = ggml_set_rows(rctx, rk_kv, ggml_view_2d(rctx, rk_norm, C_kv, 1, C_kv * sizeof(float), 0), ridxs);
+        ggml_tensor * rvx     = ggml_concat(rctx, rv_past, ggml_transpose(rctx, ggml_reshape_3d(rctx, rv_in, C_kv, 1, 1)), 0);
+        ggml_tensor * rv_sc   = ggml_scale(rctx, ggml_add(rctx, rv_in, ggml_reshape_2d(rctx, ggml_ssm_conv(rctx, rvx, rv_cw), C_kv, 1)), 0.5f);
+        ggml_tensor * rv_norm = ggml_rms_norm(rctx, ggml_reshape_3d(rctx, rv_sc, D, H_kv, 1), 1e-6f);
+        ggml_tensor * rv_set  = ggml_set_rows(rctx, rv_kv, ggml_view_2d(rctx, rv_norm, C_kv, 1, C_kv * sizeof(float), 0), ridxs);
+        ggml_cgraph * rgf = ggml_new_graph(rctx);
+        ggml_build_forward_expand(rgf, rk_set);
+        ggml_build_forward_expand(rgf, rv_set);
+        ggml_backend_buffer_t rbuf = ggml_backend_alloc_ctx_tensors(rctx, cpu);
+        set_tensor_f32(rk_in, h_kin); set_tensor_f32(rk_past, h_kp); set_tensor_f32(rk_cw, h_kcw); set_tensor_f32(rk_kv, h_z_kv);
+        set_tensor_f32(rv_in, h_vin); set_tensor_f32(rv_past, h_vp); set_tensor_f32(rv_cw, h_vcw); set_tensor_f32(rv_kv, h_z_kv);
+        ggml_backend_tensor_set(ridxs, &idx_val, 0, sizeof(idx_val));
+        GGML_ASSERT(ggml_backend_graph_compute(cpu, rgf) == GGML_STATUS_SUCCESS);
+        ref_k_bytes.resize(ggml_nbytes(rk_kv));
+        ref_v_bytes.resize(ggml_nbytes(rv_kv));
+        ggml_backend_tensor_get(rk_kv, ref_k_bytes.data(), 0, ref_k_bytes.size());
+        ggml_backend_tensor_get(rv_kv, ref_v_bytes.data(), 0, ref_v_bytes.size());
+        ref_k = get_tensor_f32(rk_kv);
+        ref_v = get_tensor_f32(rv_kv);
+        ggml_backend_buffer_free(rbuf);
+        ggml_free(rctx);
+    }
+
+    const char * cert_env   = getenv("TURBO_CERT_DUMP");
+    const char * ragged_env = getenv("TURBO_RAGGED_SCHEDULE");
     if (cert_env && cert_env[0]) {
         const std::string kp = std::string(cert_env) + "/k_l000_w256.f32";
         const std::string vp = std::string(cert_env) + "/v_l000_w256.f32";
@@ -873,8 +1173,17 @@ static bool test_kv_hooks(ggml_backend_t cuda, const std::string & dump_prefix) 
             printf("  PASS [kv_hooks.cert_dump]: wrote %s and %s (%zu bytes each)\n",
                    kp.c_str(), vp.c_str(), (size_t) C_kv * sizeof(float));
         }
+    }
+    if (ragged_env && ragged_env[0]) {
+        if (k_bytes == ref_k_bytes || v_bytes == ref_v_bytes) {
+            fprintf(stderr, "FAIL [kv_hooks.ragged]: stored KV matched plain FP16 despite TURBO_RAGGED_SCHEDULE=%s\n", ragged_env);
+            ok = false;
+        } else {
+            printf("  PASS [kv_hooks.ragged]: nontrivial ragged quantization confirmed (differs from plain FP16)\n");
+        }
     } else {
-        printf("  PASS [kv_hooks]: executed named cache_k_l0 / cache_v_l0 (%zu bytes each)\n", k_bytes.size());
+        ok &= check_close("kv_hooks.plain_k", gpu_k, ref_k, 5e-3f);
+        ok &= check_close("kv_hooks.plain_v", gpu_v, ref_v, 5e-3f);
     }
 
     ggml_backend_buffer_free(buf);
@@ -905,14 +1214,23 @@ int main(int argc, char ** argv) {
     ggml_backend_t cpu  = ggml_backend_dev_init(cpu_dev, nullptr);
     GGML_ASSERT(cuda != nullptr && cpu != nullptr);
 
+    int ran = 0;
     auto want = [&](const char * name) {
-        return only_case.empty() || only_case == name;
+        if (only_case.empty() || only_case == name) {
+            ++ran;
+            return true;
+        }
+        return false;
     };
 
     bool ok = true;
     if (want("deferred_view_wo_sc"))          ok &= test_deferred_view_wo_sc(cuda, cpu, true);
     if (want("deferred_view_wo_sc_ctrl"))     ok &= test_deferred_view_wo_sc(cuda, cpu, false);
     if (want("deferred_concurrent_siblings")) ok &= test_deferred_concurrent_siblings(cuda, cpu);
+    if (want("deferred_replay_b_to_a"))       ok &= test_deferred_replay_b_to_a(cuda, cpu);
+    if (want("ssm_conv_k2_prefill"))          ok &= test_ssm_conv_k2_prefill(cuda, cpu);
+    if (want("short_conv_cc_as_filter"))      ok &= test_short_conv_cc_as_filter(cuda, cpu, true);
+    if (want("short_conv_cc_as_filter_ctrl")) ok &= test_short_conv_cc_as_filter(cuda, cpu, false);
     if (want("nvfp4_probs_eq_past"))          ok &= test_nvfp4_probs_eq_past(cuda, cpu, true);
     if (want("nvfp4_past_inplace_ok"))        ok &= test_nvfp4_probs_eq_past(cuda, cpu, false);
     if (want("disabled_mm_and_sigmoid"))      ok &= test_disabled_mm_and_sigmoid(cuda, cpu);
@@ -920,10 +1238,15 @@ int main(int argc, char ** argv) {
     if (want("nvfp4_dn_as_filter_ctrl"))      ok &= test_nvfp4_dn_as_filter(cuda, cpu, false);
     if (want("nvfp4_partial_warp"))           ok &= test_nvfp4_partial_warp(cuda, cpu);
     if (want("pre_attn_q_overlap"))           ok &= test_pre_attn_q_overlap(cuda, cpu);
-    if (want("kv_hooks"))                     ok &= test_kv_hooks(cuda, dump_prefix);
+    if (want("kv_hooks"))                     ok &= test_kv_hooks(cuda, cpu, dump_prefix);
 
     ggml_backend_free(cpu);
     ggml_backend_free(cuda);
+
+    if (ran == 0) {
+        fprintf(stderr, "ERROR: unknown --case '%s'\n", only_case.c_str());
+        return 1;
+    }
 
     printf("%s\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
