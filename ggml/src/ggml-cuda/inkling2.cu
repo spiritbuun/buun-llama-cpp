@@ -1,4 +1,8 @@
 #include "inkling2.cuh"
+#include <atomic>
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12000
+#include <cooperative_groups.h>
+#endif
 
 // the fused kernels keep the operation order of the unfused graph where it is cheap to do so,
 // __fmul_rn/__fadd_rn stop the compiler from contracting a separate MUL and ADD into one FMA
@@ -797,6 +801,210 @@ static __global__ void depth_mix_f32(
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12000
+// Hopper/Blackwell (sm_90+) Thread Block Cluster depth_mix: distributes n4 float4s across CLUSTER_SIZE CTAs
+// (e.g. 8 CTAs x 96 threads = 8x L2 bandwidth, 1 float4/thread, DSMEM reduction via cluster.sync(), zero scratch).
+template <int CLUSTER_SIZE, int BLOCK_SIZE, int MAX_B, bool HAS_POST_NORM>
+static __global__ void depth_mix_f32_cluster_vec4(
+        const float * __restrict__ stack, const float * __restrict__ cur, const float * __restrict__ query,
+        float * __restrict__ dst, const int n4, const int B, const int Q,
+        const int64_t stack_s1_4, const int64_t stack_s2_4, const int64_t cur_s1_4, const int64_t query_s1_4,
+        const bool norm_cur, const float eps, const float scale,
+        const depth_mix_post_ptrs post, const float post_eps) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    ggml_cuda_pdl_lc();
+    namespace cg = cooperative_groups;
+    constexpr int NW = BLOCK_SIZE / WARP_SIZE;
+
+    const cg::cluster_group cluster = cg::this_cluster();
+    const int cta_rank = (int) cluster.block_rank();
+    const int q    = blockIdx.y;
+    const int t    = blockIdx.z;
+    const int tid  = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
+
+    const int per_cta = (n4 + CLUSTER_SIZE - 1) / CLUSTER_SIZE;
+    const int i4      = cta_rank * per_cta + tid;
+    const bool active = (tid < per_cta) && (i4 < n4);
+
+    const float4 * qv = reinterpret_cast<const float4 *>(query) + q * query_s1_4;
+    const float4 * st = reinterpret_cast<const float4 *>(stack) + t * stack_s2_4;
+    const float4 * xc = reinterpret_cast<const float4 *>(cur)   + t * cur_s1_4;
+    float * post_dst_q = q == 0 ? post.dst[0] : (q == 1 ? post.dst[1] : post.dst[2]);
+    const float * post_w_q = q == 0 ? post.w[0] : (q == 1 ? post.w[1] : post.w[2]);
+    float4 * yd = HAS_POST_NORM
+        ? (reinterpret_cast<float4 *>(post_dst_q) + (int64_t) t * n4)
+        : (reinterpret_cast<float4 *>(dst)        + ((int64_t) t * Q + q) * n4);
+
+    float acc[MAX_B + 2];
+#pragma unroll
+    for (int r = 0; r < MAX_B + 2; ++r) {
+        acc[r] = 0.0f;
+    }
+
+    float4 c_xc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 c_st[MAX_B];
+
+    ggml_cuda_pdl_sync();
+
+    if (active) {
+        const float4 qi = qv[i4];
+        const float4 xi = xc[i4];
+        c_xc = xi;
+        acc[MAX_B]     = xi.x * qi.x + xi.y * qi.y + xi.z * qi.z + xi.w * qi.w;
+        acc[MAX_B + 1] = xi.x * xi.x + xi.y * xi.y + xi.z * xi.z + xi.w * xi.w;
+#pragma unroll
+        for (int r = 0; r < MAX_B; ++r) {
+            if (r < B) {
+                const float4 si = st[r * stack_s1_4 + i4];
+                c_st[r] = si;
+                acc[r] = si.x * qi.x + si.y * qi.y + si.z * qi.z + si.w * qi.w;
+            }
+        }
+    }
+
+    __shared__ float s_w[NW][MAX_B + 2];
+    __shared__ float s_cta[MAX_B + 2];
+    __shared__ float s_tot[MAX_B + 2];
+
+#pragma unroll
+    for (int r = 0; r < MAX_B + 2; ++r) {
+        if (r < B || r >= MAX_B) {
+            float v = warp_reduce_sum(acc[r]);
+            if (lane == 0) {
+                s_w[warp][r] = v;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < MAX_B + 2) {
+        float v = 0.0f;
+        if (tid < B || tid >= MAX_B) {
+#pragma unroll
+            for (int w = 0; w < NW; ++w) {
+                v += s_w[w][tid];
+            }
+        }
+        s_cta[tid] = v;
+    }
+    cluster.sync();
+
+    if (tid < MAX_B + 2) {
+        float v = 0.0f;
+        if (tid < B || tid >= MAX_B) {
+#pragma unroll
+            for (int cr = 0; cr < CLUSTER_SIZE; ++cr) {
+                const float * peer = cluster.map_shared_rank(s_cta, cr);
+                v += peer[tid];
+            }
+        }
+        s_tot[tid] = v;
+    }
+    // Wait until all peer CTAs finish reading our s_cta via DSMEM before any CTA can exit.
+    cluster.sync();
+
+#pragma unroll
+    for (int r = 0; r < MAX_B + 2; ++r) {
+        acc[r] = s_tot[r];
+    }
+
+    const int n = n4 * 4;
+    const float sc = norm_cur ? rsqrtf(acc[MAX_B + 1] / n + eps) : 1.0f;
+
+    float mx = scale * (sc * acc[MAX_B]);
+#pragma unroll
+    for (int r = 0; r < MAX_B; ++r) {
+        if (r < B) {
+            acc[r] = scale * acc[r];
+            mx = fmaxf(mx, acc[r]);
+        }
+    }
+
+    float p_cur = expf(scale * (sc * acc[MAX_B]) - mx);
+    float sum = p_cur;
+#pragma unroll
+    for (int r = 0; r < MAX_B; ++r) {
+        if (r < B) {
+            acc[r] = expf(acc[r] - mx);
+            sum += acc[r];
+        }
+    }
+
+    const float inv = 1.0f / sum;
+#pragma unroll
+    for (int r = 0; r < MAX_B; ++r) {
+        acc[r] *= inv;
+    }
+    p_cur *= inv * sc;
+
+    float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float ss_out = 0.0f;
+    if (active) {
+        o = make_float4(p_cur * c_xc.x, p_cur * c_xc.y, p_cur * c_xc.z, p_cur * c_xc.w);
+#pragma unroll
+        for (int r = 0; r < MAX_B; ++r) {
+            if (r < B) {
+                const float wr = acc[r];
+                o.x += wr * c_st[r].x;
+                o.y += wr * c_st[r].y;
+                o.z += wr * c_st[r].z;
+                o.w += wr * c_st[r].w;
+            }
+        }
+        if constexpr (HAS_POST_NORM) {
+            ss_out = o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w;
+        } else {
+            yd[i4] = o;
+        }
+    }
+
+    if constexpr (HAS_POST_NORM) {
+        __shared__ float s_pw[NW];
+        __shared__ float s_p_cta;
+        __shared__ float s_ptot;
+        float v = warp_reduce_sum(ss_out);
+        if (lane == 0) {
+            s_pw[warp] = v;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float s = 0.0f;
+#pragma unroll
+            for (int w = 0; w < NW; ++w) {
+                s += s_pw[w];
+            }
+            s_p_cta = s;
+        }
+        cluster.sync();
+        if (tid == 0) {
+            float tot = 0.0f;
+#pragma unroll
+            for (int cr = 0; cr < CLUSTER_SIZE; ++cr) {
+                tot += *cluster.map_shared_rank(&s_p_cta, cr);
+            }
+            s_ptot = tot;
+        }
+        // Wait until all peer CTAs finish reading our s_p_cta via DSMEM before any CTA exits.
+        cluster.sync();
+        if (active) {
+            const float inv_rms = rsqrtf(s_ptot / n + post_eps);
+            const float4 pw = reinterpret_cast<const float4 *>(post_w_q)[i4];
+            yd[i4] = make_float4(
+                (o.x * inv_rms) * pw.x,
+                (o.y * inv_rms) * pw.y,
+                (o.z * inv_rms) * pw.z,
+                (o.w * inv_rms) * pw.w);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(stack, cur, query, dst, n4, B, Q, stack_s1_4, stack_s2_4, cur_s1_4, query_s1_4,
+        norm_cur, eps, scale, post, post_eps);
+    NO_DEVICE_CODE;
+#endif
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12000
+
 static void ggml_cuda_op_depth_mix_dispatch(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
         bool norm_cur, float eps, const ggml_tensor * query, float scale, float * dst_ptr, bool dst_ne_major,
         const depth_mix_post_ptrs & post, bool has_post, float post_norm_eps, uintptr_t align_mask) {
@@ -816,6 +1024,91 @@ static void ggml_cuda_op_depth_mix_dispatch(ggml_backend_cuda_context & ctx, con
 
     if (vec4_ok) {
         const int n4 = (int) (n / 4);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12000
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (cc >= GGML_CUDA_CC_HOPPER && T == 1 && B <= 8 && n4 >= 256 && n4 <= 768) {
+            auto try_launch_cluster = [&](auto cs_tag, auto bs_tag, auto maxb_tag, auto post_tag) -> bool {
+                constexpr int CS   = decltype(cs_tag)::value;
+                constexpr int BS   = decltype(bs_tag)::value;
+                constexpr int MB   = decltype(maxb_tag)::value;
+                constexpr bool HP  = decltype(post_tag)::value;
+                auto fn = depth_mix_f32_cluster_vec4<CS, BS, MB, HP>;
+                const int dev = ggml_cuda_get_device();
+                static std::atomic<int> cached_ok[GGML_CUDA_MAX_DEVICES] = {}; // 0=unknown, 1=ok, -1=no
+                if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+                    return false;
+                }
+                int ok_state = cached_ok[dev].load(std::memory_order_acquire);
+                if (ok_state == 0) {
+                    cudaFuncAttributes attr = {};
+                    int max_cs = 0;
+                    cudaLaunchConfig_t probe_cfg = {};
+                    probe_cfg.blockDim = dim3((unsigned) BS, 1, 1);
+                    const bool ok =
+                        cudaFuncGetAttributes(&attr, fn) == cudaSuccess && attr.ptxVersion >= 90 &&
+                        cudaOccupancyMaxPotentialClusterSize(&max_cs, fn, &probe_cfg) == cudaSuccess && max_cs >= CS;
+                    ok_state = ok ? 1 : -1;
+                    cached_ok[dev].store(ok_state, std::memory_order_release);
+                }
+                if (ok_state < 0) {
+                    return false;
+                }
+                cudaLaunchAttribute attrs[2];
+                int n_attrs = 0;
+                attrs[n_attrs].id = cudaLaunchAttributeClusterDimension;
+                attrs[n_attrs].val.clusterDim.x = CS;
+                attrs[n_attrs].val.clusterDim.y = 1;
+                attrs[n_attrs].val.clusterDim.z = 1;
+                n_attrs++;
+#if defined(GGML_CUDA_USE_PDL)
+                static const bool env_pdl = []() {
+                    const char * e = getenv("GGML_CUDA_PDL");
+                    return e == nullptr || std::atoi(e) != 0;
+                }();
+                if (env_pdl && ggml_cuda_kernel_can_use_pdl(reinterpret_cast<const void *>(fn))) {
+                    attrs[n_attrs].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                    attrs[n_attrs].val.programmaticStreamSerializationAllowed = 1;
+                    n_attrs++;
+                }
+#endif
+                cudaLaunchConfig_t cfg = {};
+                cfg.gridDim          = dim3((unsigned) CS, (unsigned) Q, (unsigned) T);
+                cfg.blockDim         = dim3((unsigned) BS, 1, 1);
+                cfg.dynamicSmemBytes = 0;
+                cfg.stream           = ctx.stream();
+                cfg.attrs            = attrs;
+                cfg.numAttrs         = n_attrs;
+                CUDA_CHECK(cudaLaunchKernelEx(&cfg, fn,
+                    (const float *) stack->data, (const float *) cur->data, (const float *) query->data, dst_ptr,
+                    n4, (int) B, (int) Q, stack_s1 / 4, stack_s2 / 4, cur_s1 / 4, query_s1 / 4, norm_cur, eps, scale,
+                    post, post_norm_eps));
+                return true;
+            };
+            auto dispatch_cluster = [&](auto post_tag) -> bool {
+                if (B <= 4) {
+                    if (try_launch_cluster(std::integral_constant<int, 8>{}, std::integral_constant<int, 96>{},
+                                           std::integral_constant<int, 4>{}, post_tag)) {
+                        return true;
+                    }
+                    if (n4 <= 640 && try_launch_cluster(std::integral_constant<int, 4>{}, std::integral_constant<int, 160>{},
+                                                        std::integral_constant<int, 4>{}, post_tag)) {
+                        return true;
+                    }
+                    return try_launch_cluster(std::integral_constant<int, 4>{}, std::integral_constant<int, 192>{},
+                                              std::integral_constant<int, 4>{}, post_tag);
+                }
+                if (try_launch_cluster(std::integral_constant<int, 8>{}, std::integral_constant<int, 96>{},
+                                       std::integral_constant<int, 8>{}, post_tag)) {
+                    return true;
+                }
+                return try_launch_cluster(std::integral_constant<int, 4>{}, std::integral_constant<int, 192>{},
+                                          std::integral_constant<int, 8>{}, post_tag);
+            };
+            if (has_post ? dispatch_cluster(std::true_type{}) : dispatch_cluster(std::false_type{})) {
+                return;
+            }
+        }
+#endif
         const int block_size = (!has_post && n4 <= 768 && B <= 4) ? 256 : (n4 <= 256 ? 256 : 512);
         const dim3 grid(Q, T, 1);
         const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
