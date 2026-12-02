@@ -145,6 +145,60 @@ __global__ void exl3_had_out_pair(float * y0, const half * s0, float * y1, const
     exl3_had_out(blockIdx.z ? y1 : y0, blockIdx.z ? s1 : s0, n);
 }
 
+// Grouped input transform for sorted MoE prefill:
+// xh[row][k] (F16) = had128(x[row] * suh[expert_of_row[row]]) / sqrt(128).
+// 4 warps/CTA (128 threads, 4 rows/CTA): grid ((ne_active_rows + 3) / 4, k / 128), block 128.
+__global__ void exl3_had_in_grouped_kernel(
+        const float * __restrict__ x, const half * __restrict__ suh_base, size_t suh_stride,
+        const int32_t * __restrict__ expert_of_row, half * __restrict__ xh, int k, int n_rows) {
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= n_rows) {
+        return;
+    }
+    const int col  = blockIdx.y * 128 + lane * 4;
+    const int e    = expert_of_row[row];
+    const size_t base = size_t(row) * k + col;
+    const float4 xv   = *reinterpret_cast<const float4 *>(x + base);
+    const half * suh  = suh_base + size_t(e) * suh_stride;
+    const half2 s01   = *reinterpret_cast<const half2 *>(suh + col);
+    const half2 s23   = *reinterpret_cast<const half2 *>(suh + col + 2);
+    float v0 = xv.x * __low2float(s01);
+    float v1 = xv.y * __high2float(s01);
+    float v2 = xv.z * __low2float(s23);
+    float v3 = xv.w * __high2float(s23);
+    exl3_had::had128(v0, v1, v2, v3, lane);
+    half2 * out = reinterpret_cast<half2 *>(xh + base);
+    out[0] = __floats2half2_rn(v0 * EXL3_HAD_SCALE, v1 * EXL3_HAD_SCALE);
+    out[1] = __floats2half2_rn(v2 * EXL3_HAD_SCALE, v3 * EXL3_HAD_SCALE);
+}
+
+// Grouped output transform in place for sorted MoE prefill:
+// y[row][n] (F32) = had128(y[row]) / sqrt(128) * svh[expert_of_row[row]].
+// 4 warps/CTA (128 threads, 4 rows/CTA): grid ((ne_active_rows + 3) / 4, n / 128), block 128.
+__global__ void exl3_had_out_grouped_kernel(
+        float * __restrict__ y, const half * __restrict__ svh_base, size_t svh_stride,
+        const int32_t * __restrict__ expert_of_row, int n, int n_rows) {
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= n_rows) {
+        return;
+    }
+    const int col  = blockIdx.y * 128 + lane * 4;
+    const int e    = expert_of_row[row];
+    const size_t base = size_t(row) * n + col;
+    float4 v          = *reinterpret_cast<const float4 *>(y + base);
+    exl3_had::had128(v.x, v.y, v.z, v.w, lane);
+    const half * svh  = svh_base + size_t(e) * svh_stride;
+    const half2 s01   = *reinterpret_cast<const half2 *>(svh + col);
+    const half2 s23   = *reinterpret_cast<const half2 *>(svh + col + 2);
+    v.x = v.x * EXL3_HAD_SCALE * __low2float(s01);
+    v.y = v.y * EXL3_HAD_SCALE * __high2float(s01);
+    v.z = v.z * EXL3_HAD_SCALE * __low2float(s23);
+    v.w = v.w * EXL3_HAD_SCALE * __high2float(s23);
+    *reinterpret_cast<float4 *>(y + base) = v;
+}
+
 template <int bits, int cb>
 void exl3_gemv_launch(const half * A, const uint8_t * B, float * C, int m, int k, int n, int sms, cudaStream_t stream) {
     // Micro-benchmarked on A100 (bench_gemv.cu): 16 k-splits x 2 tiles/warp with a 4-deep prefetch
@@ -1372,6 +1426,132 @@ static void exl3_moe_fused_launch(ggml_backend_cuda_context & ctx, const exl3_mo
     // Persistent MoE kernel reads shared per-stream counters/ids immediately without ggml_cuda_pdl_sync().
     kernel<<<grid, exl3_moe_fused::THREADS, 0, ctx.stream()>>>(a);
     CUDA_CHECK(cudaGetLastError());
+}
+
+bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * dst,
+        const float * src1_sorted, float * dst_sorted,
+        const int32_t * tokens_per_expert, int64_t n_experts, int64_t ne_active_rows) {
+#if defined(GGML_USE_HIP)
+    GGML_UNUSED_VARS(ctx, src0, dst, src1_sorted, dst_sorted, tokens_per_expert, n_experts, ne_active_rows);
+    return false;
+#else
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!turing_mma_available(cc) || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_TURING) {
+        return false;
+    }
+    if (src0 == nullptr || dst == nullptr || src0->type != ggml_exl3_type(4, 2)) {
+        return false;
+    }
+    if (src0->buffer && ggml_backend_buffer_is_host(src0->buffer)) {
+        return false;
+    }
+    ggml_moe_cache_route_table route;
+    if (ggml_moe_cache_route_find(src0->data, route)) {
+        return false;
+    }
+    const ggml_tensor * svh = dst->src[3];
+    const ggml_tensor * suh = dst->src[4];
+    if (svh == nullptr || suh == nullptr) {
+        return false;
+    }
+    const int64_t k = src0->ne[0];
+    const int64_t n = src0->ne[1];
+    if (k <= 0 || n <= 0 || k % 128 != 0 || n % 128 != 0 || n_experts <= 0) {
+        return false;
+    }
+    if (svh->type != GGML_TYPE_F16 || suh->type != GGML_TYPE_F16 ||
+            !ggml_is_contiguous(svh) || !ggml_is_contiguous(suh) ||
+            svh->ne[0] != n || svh->ne[1] != n_experts ||
+            suh->ne[0] != k || suh->ne[1] != n_experts ||
+            svh->nb[1] % sizeof(half) != 0 || suh->nb[1] % sizeof(half) != 0) {
+        return false;
+    }
+    if (ne_active_rows <= 0) {
+        return true;
+    }
+    if (ne_active_rows > INT32_MAX || k / 128 > 65535 || n / 128 > 65535) {
+        return false;
+    }
+
+    int64_t active_experts = 0;
+    int64_t max_m = 0;
+    for (int64_t e = 0; e < n_experts; ++e) {
+        const int32_t m_e = tokens_per_expert[e];
+        if (m_e > 0) {
+            ++active_experts;
+            if (m_e > max_m) {
+                max_m = m_e;
+            }
+        }
+    }
+    if (active_experts == 0) {
+        return true;
+    }
+    const int64_t avg_m = (ne_active_rows + active_experts - 1) / active_experts;
+    const int bm = (max_m <= 32 || avg_m <= 16) ? 32
+                 : ((max_m <= 64 || avg_m <= 64) ? 64 : 128);
+
+    // Pack expert_of_row[ne_active_rows] followed by exl3_grouped_tile[n_tasks] into one buffer.
+    std::vector<int32_t> meta_host;
+    meta_host.reserve(size_t(ne_active_rows) + size_t(active_experts + ne_active_rows / bm + 1) * 3);
+    for (int64_t e = 0; e < n_experts; ++e) {
+        const int32_t m_e = tokens_per_expert[e];
+        for (int32_t r = 0; r < m_e; ++r) {
+            meta_host.push_back(int32_t(e));
+        }
+    }
+    GGML_ASSERT(int64_t(meta_host.size()) == ne_active_rows);
+
+    int64_t n_tasks = 0;
+    int32_t cur_row = 0;
+    for (int64_t e = 0; e < n_experts; ++e) {
+        const int32_t m_e = tokens_per_expert[e];
+        for (int32_t off = 0; off < m_e; off += bm) {
+            meta_host.push_back(int32_t(e));
+            meta_host.push_back(cur_row + off);
+            meta_host.push_back(std::min<int32_t>(bm, m_e - off));
+            ++n_tasks;
+        }
+        cur_row += m_e;
+    }
+    const size_t total_blocks = size_t(n_tasks) * size_t(n / 64);
+    if (n_tasks <= 0 || total_blocks > size_t(INT32_MAX)) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<int32_t> meta_dev(ctx.pool(), meta_host.size());
+    ggml_cuda_pool_alloc<half> xh(ctx.pool(), size_t(ne_active_rows) * size_t(k));
+    CUDA_CHECK(cudaMemcpyAsync(meta_dev.get(), meta_host.data(), meta_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    const int32_t * expert_of_row = meta_dev.get();
+    const exl3_grouped_tile * tasks = reinterpret_cast<const exl3_grouped_tile *>(meta_dev.get() + ne_active_rows);
+    const size_t suh_stride = suh->nb[1] / sizeof(half);
+    const size_t svh_stride = svh->nb[1] / sizeof(half);
+
+    exl3_had_in_grouped_kernel<<<dim3(unsigned((ne_active_rows + 3) / 4), unsigned(k / 128)), 128, 0, stream>>>(
+        src1_sorted, static_cast<const half *>(suh->data), suh_stride, expert_of_row, xh.get(), int(k), int(ne_active_rows));
+
+    const uint8_t * w_base = static_cast<const uint8_t *>(src0->data);
+    if (bm == 32) {
+        exl3_gemm_grouped_kernel<4, 2, 32, 3><<<unsigned(total_blocks), 256, 0, stream>>>(
+            w_base, src0->nb[2], xh.get(), dst_sorted, tasks, int(k), int(n));
+    } else if (bm == 64) {
+        exl3_gemm_grouped_kernel<4, 2, 64, 2><<<unsigned(total_blocks), 256, 0, stream>>>(
+            w_base, src0->nb[2], xh.get(), dst_sorted, tasks, int(k), int(n));
+    } else {
+        exl3_gemm_grouped_kernel<4, 2, 128, 2><<<unsigned(total_blocks), 256, 0, stream>>>(
+            w_base, src0->nb[2], xh.get(), dst_sorted, tasks, int(k), int(n));
+    }
+
+    exl3_had_out_grouped_kernel<<<dim3(unsigned((ne_active_rows + 3) / 4), unsigned(n / 128)), 128, 0, stream>>>(
+        dst_sorted, static_cast<const half *>(svh->data), svh_stride, expert_of_row, int(n), int(ne_active_rows));
+
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#endif
 }
 
 bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate,

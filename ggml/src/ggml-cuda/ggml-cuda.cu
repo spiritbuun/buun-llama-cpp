@@ -3669,25 +3669,57 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
-        for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
-            for (int64_t iex = 0; iex < n_expert_used; ++iex) {
-                const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-                if (expert_to_use < 0) {
-                    continue; // expert-parallel window: routed to another device
-                }
-                assert(expert_to_use < ne02);
-                if (expert_to_use == i02) {
-                    ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
-                    ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
-                    tokens_per_expert[i02]++;
+    // O(T * n_used + n_experts) 2-pass counting sort (exact same ordering & duplicate-within-row semantics
+    // as the original O(n_experts * T * n_used) triple loop, 128x faster on 128-expert MoE prefill).
+    for (int64_t i12 = 0; i12 < ne12; ++i12) {
+        const char * row_ptr = ids_host.data() + i12 * ids->nb[1];
+        for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+            const int32_t expert_to_use = *(const int32_t *)(row_ptr + iex * ids->nb[0]);
+            if (expert_to_use < 0) {
+                continue; // expert-parallel window: routed to another device
+            }
+            assert(expert_to_use < ne02);
+            bool dup = false;
+            for (int64_t prev = 0; prev < iex; ++prev) {
+                if (*(const int32_t *)(row_ptr + prev * ids->nb[0]) == expert_to_use) {
+                    dup = true;
                     break;
                 }
             }
+            if (!dup) {
+                tokens_per_expert[expert_to_use]++;
+            }
         }
     }
-    GGML_ASSERT(ids_to_sorted_host.size() <= size_t(ne_get_rows));
-    ids_to_sorted_host.resize(ne_get_rows, 0); // pad (foreign rows) so the buffer layout below stays fixed
+    std::vector<int32_t> expert_offsets(ne02, 0);
+    int64_t ne_active_rows = 0;
+    for (int64_t i02 = 0; i02 < ne02; ++i02) {
+        expert_offsets[i02] = int32_t(ne_active_rows);
+        ne_active_rows += tokens_per_expert[i02];
+    }
+    GGML_ASSERT(ne_active_rows <= ne_get_rows);
+    ids_to_sorted_host.assign(ne_get_rows, 0); // pad (foreign rows) so the buffer layout below stays fixed
+    for (int64_t i12 = 0; i12 < ne12; ++i12) {
+        const char * row_ptr = ids_host.data() + i12 * ids->nb[1];
+        for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+            const int32_t expert_to_use = *(const int32_t *)(row_ptr + iex * ids->nb[0]);
+            if (expert_to_use < 0) {
+                continue;
+            }
+            bool dup = false;
+            for (int64_t prev = 0; prev < iex; ++prev) {
+                if (*(const int32_t *)(row_ptr + prev * ids->nb[0]) == expert_to_use) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                const int32_t pos = expert_offsets[expert_to_use]++;
+                ids_to_sorted_host[pos] = int32_t(i12 * ne11 + iex % ne11);
+                ids_from_sorted_host[i12 * n_expert_used + iex] = pos;
+            }
+        }
+    }
 
     ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
 
@@ -3703,6 +3735,17 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, stream);
     CUDA_CHECK(cudaGetLastError());
 
+    const bool exl3_prefill_done =
+        ggml_cuda_is_exl3(src0->type) &&
+        type_src1_sorted == GGML_TYPE_F32 &&
+        type_dst_sorted == GGML_TYPE_F32 &&
+        ggml_cuda_mul_mat_id_exl3_prefill(
+            ctx, src0, dst,
+            reinterpret_cast<const float *>(src1_sorted.ptr),
+            reinterpret_cast<float *>(dst_sorted.ptr),
+            tokens_per_expert.data(), ne02, ne_active_rows);
+
+    if (!exl3_prefill_done) {
     char * src1_data_cur = (char *) src1_sorted.ptr;
     char *  dst_data_cur = (char *)  dst_sorted.ptr;
     for (int64_t i02 = 0; i02 < ne02; ++i02) {
@@ -3768,6 +3811,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
         src1_data_cur += src1_slice.nb[2];
         dst_data_cur  +=  dst_slice.nb[2];
+    }
     }
 
     get_rows_cuda(dst_sorted.ptr, type_dst_sorted, ids_from_sorted, dst->data, dst->type,

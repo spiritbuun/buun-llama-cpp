@@ -59,6 +59,13 @@ bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const *
 bool ggml_cuda_exl3_mul_mat_id_fast(const ggml_tensor * dst);
 void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// Grouped tensor-core prefill for sorted EXL3 MUL_MAT_ID (replaces per-expert reconstruct+cuBLAS/gemv loop).
+// Returns false (nothing launched) if unsupported; caller falls back to per-expert loop.
+bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0, const ggml_tensor * dst,
+    const float * src1_sorted, float * dst_sorted,
+    const int32_t * tokens_per_expert, int64_t n_experts, int64_t ne_active_rows);
+
 // Non-persistent fused EXL3 4-bit MoE gate + up + Inkling-2 SITU for T == 1 decode.
 bool ggml_cuda_exl3_moe_gate_up_situ(ggml_backend_cuda_context & ctx,
     const ggml_tensor * gate_mm, const ggml_tensor * up_mm,
