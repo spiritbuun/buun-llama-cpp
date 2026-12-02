@@ -434,10 +434,9 @@ struct depth_mix_post_ptrs {
 };
 
 // Fast vectorized depth_mix for 16-byte aligned float4 rows with contiguous [n, Q, T] output.
-// Specializes on MAX_B so small stacks (B <= 4 in Inkling-2-Mini) avoid 16-way unrolled reductions
-// and cache the 1..2 float4 elements per thread in registers when n4 <= 2*block_size (zero Pass-2 reads!).
+// Specializes on MAX_B and REG_ITERS (0 = streaming, >0 = register-cached Pass 2 with zero reloads).
 // When HAS_POST_NORM is true (Q == 1 or Q == 3), fuses trailing rms_norm(out[q], post_eps) * post.w[q] directly in registers.
-template <int block_size, int MAX_B, bool REG_CACHE, bool HAS_POST_NORM>
+template <int block_size, int MAX_B, int REG_ITERS, bool HAS_POST_NORM>
 static __global__ void depth_mix_f32_vec4(
         const float * __restrict__ stack, const float * __restrict__ cur, const float * __restrict__ query,
         float * __restrict__ dst, const int n4, const int B, const int Q,
@@ -466,15 +465,14 @@ static __global__ void depth_mix_f32_vec4(
         acc[r] = 0.0f;
     }
 
-    // Optional register cache for up to 2 float4s per thread (n <= 8*block_size = 4096 for block_size=512).
-    float4 c_xc[REG_CACHE ? 2 : 1];
-    float4 c_st[REG_CACHE ? 2 : 1][REG_CACHE ? MAX_B : 1];
+    float4 c_xc[REG_ITERS > 0 ? REG_ITERS : 1];
+    float4 c_st[REG_ITERS > 0 ? REG_ITERS : 1][REG_ITERS > 0 ? MAX_B : 1];
 
     ggml_cuda_pdl_sync();
 
-    if constexpr (REG_CACHE) {
+    if constexpr (REG_ITERS > 0) {
 #pragma unroll
-        for (int it = 0; it < 2; ++it) {
+        for (int it = 0; it < REG_ITERS; ++it) {
             const int i4 = tid + it * block_size;
             if (i4 < n4) {
                 const float4 qi = qv[i4];
@@ -561,11 +559,11 @@ static __global__ void depth_mix_f32_vec4(
     }
     p_cur *= inv * sc;
 
-    if constexpr (REG_CACHE) {
-        float4 o_cache[HAS_POST_NORM ? 2 : 1];
+    if constexpr (REG_ITERS > 0) {
+        float4 o_cache[HAS_POST_NORM ? REG_ITERS : 1];
         float ss_out = 0.0f;
 #pragma unroll
-        for (int it = 0; it < 2; ++it) {
+        for (int it = 0; it < REG_ITERS; ++it) {
             const int i4 = tid + it * block_size;
             if (i4 < n4) {
                 float4 o = make_float4(p_cur * c_xc[it].x, p_cur * c_xc[it].y, p_cur * c_xc[it].z, p_cur * c_xc[it].w);
@@ -601,7 +599,7 @@ static __global__ void depth_mix_f32_vec4(
             const float inv_rms = rsqrtf(total_ss / n + post_eps);
             const float4 * pw4 = reinterpret_cast<const float4 *>(post.w[q]);
 #pragma unroll
-            for (int it = 0; it < 2; ++it) {
+            for (int it = 0; it < REG_ITERS; ++it) {
                 const int i4 = tid + it * block_size;
                 if (i4 < n4) {
                     const float4 wi = pw4[i4];
@@ -818,7 +816,7 @@ static void ggml_cuda_op_depth_mix_dispatch(ggml_backend_cuda_context & ctx, con
 
     if (vec4_ok) {
         const int n4 = (int) (n / 4);
-        const int block_size = n4 <= 256 ? 256 : 512;
+        const int block_size = (!has_post && n4 <= 768 && B <= 4) ? 256 : (n4 <= 256 ? 256 : 512);
         const dim3 grid(Q, T, 1);
         const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
         auto launch = [&](auto fn) {
@@ -829,25 +827,27 @@ static void ggml_cuda_op_depth_mix_dispatch(ggml_backend_cuda_context & ctx, con
         };
         auto dispatch = [&](auto post_tag) {
             constexpr bool HP = decltype(post_tag)::value;
-            if (block_size == 512) {
-                if (B <= 4 && n4 <= 1024) {
-                    launch(depth_mix_f32_vec4<512, 4, true, HP>);
-                } else if (B <= 4) {
-                    launch(depth_mix_f32_vec4<512, 4, false, HP>);
-                } else if (B <= 8 && n4 <= 1024) {
-                    launch(depth_mix_f32_vec4<512, 8, true, HP>);
+            if (block_size == 256) {
+                if (B <= 4 && n4 <= 256) {
+                    launch(depth_mix_f32_vec4<256, 4, 1, HP>);
+                } else if (B <= 4 && n4 <= 768) {
+                    launch(depth_mix_f32_vec4<256, 4, 3, HP>);
                 } else if (B <= 8) {
-                    launch(depth_mix_f32_vec4<512, 8, false, HP>);
+                    launch(depth_mix_f32_vec4<256, 8, 2, HP>);
                 } else {
-                    launch(depth_mix_f32_vec4<512, GGML_CUDA_DEPTH_MIX_MAX_ROWS, false, HP>);
+                    launch(depth_mix_f32_vec4<256, GGML_CUDA_DEPTH_MIX_MAX_ROWS, 0, HP>);
                 }
             } else {
-                if (B <= 4) {
-                    launch(depth_mix_f32_vec4<256, 4, true, HP>);
+                if (B <= 4 && n4 <= 1024) {
+                    launch(depth_mix_f32_vec4<512, 4, 2, HP>);
+                } else if (B <= 4) {
+                    launch(depth_mix_f32_vec4<512, 4, 0, HP>);
+                } else if (B <= 8 && n4 <= 1024) {
+                    launch(depth_mix_f32_vec4<512, 8, 2, HP>);
                 } else if (B <= 8) {
-                    launch(depth_mix_f32_vec4<256, 8, true, HP>);
+                    launch(depth_mix_f32_vec4<512, 8, 0, HP>);
                 } else {
-                    launch(depth_mix_f32_vec4<256, GGML_CUDA_DEPTH_MIX_MAX_ROWS, false, HP>);
+                    launch(depth_mix_f32_vec4<512, GGML_CUDA_DEPTH_MIX_MAX_ROWS, 0, HP>);
                 }
             }
         };
