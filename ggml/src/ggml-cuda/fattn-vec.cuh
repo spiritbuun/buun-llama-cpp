@@ -293,6 +293,23 @@ static __global__ void flash_attn_ext_vec(
              // Increment pointers after each loop:
              K += gridDim.y*nthreads*nb11, V += gridDim.y*nthreads*nb21, maskh += gridDim.y*nthreads) {
 
+        if (mask && slope > 0.0f) {
+            bool any_valid = false;
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+                if (ncols == 1 || ic0 + j < int(ne01.z)) {
+                    uint16_t mbits;
+                    memcpy(&mbits, maskh + j*ne11 + tid, sizeof(mbits));
+                    if (mbits != 0xFC00u) {
+                        any_valid = true;
+                    }
+                }
+            }
+            if (!__any_sync(0xFFFFFFFFULL, any_valid)) {
+                continue;
+            }
+        }
+
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.
 
