@@ -51,21 +51,24 @@ void ggml_cuda_op_qwen35_recurrent_gates_f16(
         static_cast<float *>(beta->data), alpha_weight->ne[0], alpha_weight->ne[1]);
 }
 
-struct mmvf_f16_multi_args {
-    const half * w[MMVF_F16_MULTI_MAX];
+template <typename T>
+struct mmvf_multi_args {
+    const T    * w[MMVF_F16_MULTI_MAX];
     float      * dst[MMVF_F16_MULTI_MAX];
     float      * sigmoid_dst; // optional sigmoid of the last dst, same layout
-    int64_t      stride_w[MMVF_F16_MULTI_MAX];   // halves per row
+    int64_t      stride_w[MMVF_F16_MULTI_MAX];   // elements per row
     int64_t      stride_dst[MMVF_F16_MULTI_MAX]; // floats per token
     int          row_end[MMVF_F16_MULTI_MAX];    // cumulative row count
 };
 
 // One warp per output row over the concatenated rows of all matrices; x is read once per warp from L1/L2.
-template <int n_mats, int n_tokens>
-static __global__ void mul_mat_vec_f16_multi(
-        const mmvf_f16_multi_args args, const float * __restrict__ x, const int64_t stride_x, const int ncols) {
+template <typename T, int n_mats, int n_tokens>
+static __global__ void mul_mat_vec_multi(
+        const mmvf_multi_args<T> args, const float * __restrict__ x, const int64_t stride_x, const int ncols) {
+    ggml_cuda_pdl_lc();
     const int row  = blockIdx.x * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
+    ggml_cuda_pdl_sync();
     if (row >= args.row_end[n_mats - 1]) {
         return;
     }
@@ -75,10 +78,14 @@ static __global__ void mul_mat_vec_f16_multi(
         m += row >= args.row_end[k];
     }
     const int local = row - (m == 0 ? 0 : args.row_end[m - 1]);
-    const half * w = args.w[m] + local * args.stride_w[m];
+    const T * w = args.w[m] + local * args.stride_w[m];
 
     float sum[n_tokens] = { 0.0f };
-    mmvf_f16_row_dot<n_tokens>(w, x, stride_x, ncols, lane, sum);
+    if constexpr (std::is_same_v<T, half>) {
+        mmvf_f16_row_dot<n_tokens>(w, x, stride_x, ncols, lane, sum);
+    } else {
+        mmvf_bf16_row_dot<n_tokens>(w, x, stride_x, ncols, lane, sum);
+    }
 #pragma unroll
     for (int t = 0; t < n_tokens; ++t) {
         const float s = warp_reduce_sum(sum[t]);
@@ -94,9 +101,11 @@ static __global__ void mul_mat_vec_f16_multi(
 
 bool ggml_cuda_mul_mat_vec_f16_multi_supported(const ggml_tensor * mm, const ggml_tensor * src1) {
     const ggml_tensor * src0 = mm->src[0];
+    const bool type_ok = (src0->type == GGML_TYPE_F16 && src0->nb[0] == sizeof(half)) ||
+                         (src0->type == GGML_TYPE_BF16 && src0->nb[0] == sizeof(nv_bfloat16));
     return mm->op == GGML_OP_MUL_MAT && mm->src[1] == src1 &&
-        src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
-        src0->ne[0] == src1->ne[0] && src0->ne[0] % 8 == 0 && src0->nb[0] == sizeof(half) &&
+        type_ok && src1->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
+        src0->ne[0] == src1->ne[0] && src0->ne[0] % 8 == 0 &&
         src0->nb[1] % 16 == 0 && (uintptr_t) src0->data % 16 == 0 &&
         src0->ne[2] == 1 && src0->ne[3] == 1 &&
         src1->ne[1] >= 1 && src1->ne[1] <= MMVF_F16_MULTI_MAX_TOKENS && src1->ne[2] == 1 && src1->ne[3] == 1 &&
@@ -104,33 +113,34 @@ bool ggml_cuda_mul_mat_vec_f16_multi_supported(const ggml_tensor * mm, const ggm
         mm->nb[0] == sizeof(float);
 }
 
-template <int n_mats>
-static void mul_mat_vec_f16_multi_launch(const mmvf_f16_multi_args & args, const float * x, int64_t stride_x,
+template <typename T, int n_mats>
+static void mul_mat_vec_multi_launch(const mmvf_multi_args<T> & args, const float * x, int64_t stride_x,
         int ncols, int n_tokens, cudaStream_t stream) {
     constexpr int warps = 2;
     const dim3 grid((args.row_end[n_mats - 1] + warps - 1) / warps);
     const dim3 block(warps * WARP_SIZE);
+    const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
     switch (n_tokens) {
-        case 1: mul_mat_vec_f16_multi<n_mats, 1><<<grid, block, 0, stream>>>(args, x, stride_x, ncols); break;
-        case 2: mul_mat_vec_f16_multi<n_mats, 2><<<grid, block, 0, stream>>>(args, x, stride_x, ncols); break;
-        case 3: mul_mat_vec_f16_multi<n_mats, 3><<<grid, block, 0, stream>>>(args, x, stride_x, ncols); break;
-        case 4: mul_mat_vec_f16_multi<n_mats, 4><<<grid, block, 0, stream>>>(args, x, stride_x, ncols); break;
+        case 1: ggml_cuda_kernel_launch(mul_mat_vec_multi<T, n_mats, 1>, params, args, x, stride_x, ncols); break;
+        case 2: ggml_cuda_kernel_launch(mul_mat_vec_multi<T, n_mats, 2>, params, args, x, stride_x, ncols); break;
+        case 3: ggml_cuda_kernel_launch(mul_mat_vec_multi<T, n_mats, 3>, params, args, x, stride_x, ncols); break;
+        case 4: ggml_cuda_kernel_launch(mul_mat_vec_multi<T, n_mats, 4>, params, args, x, stride_x, ncols); break;
         default: GGML_ABORT("fatal error");
     }
 }
 
-void ggml_cuda_mul_mat_vec_f16_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
+template <typename T>
+static void mul_mat_vec_multi_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
         const ggml_tensor * sigmoid) {
-    GGML_ASSERT(n_mats >= 2 && n_mats <= MMVF_F16_MULTI_MAX);
     const ggml_tensor * src1 = mms[0]->src[1];
-    mmvf_f16_multi_args args = {};
+    mmvf_multi_args<T> args = {};
     int rows = 0;
     for (int k = 0; k < n_mats; ++k) {
         const ggml_tensor * src0 = mms[k]->src[0];
         rows += src0->ne[1];
-        args.w[k]          = static_cast<const half *>(src0->data);
+        args.w[k]          = static_cast<const T *>(src0->data);
         args.dst[k]        = static_cast<float *>(mms[k]->data);
-        args.stride_w[k]   = src0->nb[1] / sizeof(half);
+        args.stride_w[k]   = src0->nb[1] / sizeof(T);
         args.stride_dst[k] = mms[k]->nb[1] / sizeof(float);
         args.row_end[k]    = rows;
     }
@@ -142,10 +152,22 @@ void ggml_cuda_mul_mat_vec_f16_multi(ggml_backend_cuda_context & ctx, ggml_tenso
     const int ncols = src1->ne[0];
     const int n_tokens = src1->ne[1];
     switch (n_mats) {
-        case 2: mul_mat_vec_f16_multi_launch<2>(args, x, stride_x, ncols, n_tokens, ctx.stream()); break;
-        case 3: mul_mat_vec_f16_multi_launch<3>(args, x, stride_x, ncols, n_tokens, ctx.stream()); break;
-        case 4: mul_mat_vec_f16_multi_launch<4>(args, x, stride_x, ncols, n_tokens, ctx.stream()); break;
+        case 2: mul_mat_vec_multi_launch<T, 2>(args, x, stride_x, ncols, n_tokens, ctx.stream()); break;
+        case 3: mul_mat_vec_multi_launch<T, 3>(args, x, stride_x, ncols, n_tokens, ctx.stream()); break;
+        case 4: mul_mat_vec_multi_launch<T, 4>(args, x, stride_x, ncols, n_tokens, ctx.stream()); break;
+        case 5: mul_mat_vec_multi_launch<T, 5>(args, x, stride_x, ncols, n_tokens, ctx.stream()); break;
+        case 6: mul_mat_vec_multi_launch<T, 6>(args, x, stride_x, ncols, n_tokens, ctx.stream()); break;
         default: GGML_ABORT("fatal error");
+    }
+}
+
+void ggml_cuda_mul_mat_vec_f16_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
+        const ggml_tensor * sigmoid) {
+    GGML_ASSERT(n_mats >= 2 && n_mats <= MMVF_F16_MULTI_MAX);
+    if (mms[0]->src[0]->type == GGML_TYPE_BF16) {
+        mul_mat_vec_multi_dispatch<nv_bfloat16>(ctx, mms, n_mats, sigmoid);
+    } else {
+        mul_mat_vec_multi_dispatch<half>(ctx, mms, n_mats, sigmoid);
     }
 }
 

@@ -61,3 +61,10 @@ void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 // loop controller: gate = w_down . [rms_norm(cur); rms_norm(msg)], dst = cur - tanh(w_forget . gate)*cur + tanh(w_gain . gate)*msg
 void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg, float eps,
         const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * gate, ggml_tensor * dst);
+
+// Batched 3x loop controller (Q, K, V) with optional fused trailing rms_norm(out, norm_eps) * norm_w[j].
+// Uses ctx.pool() for internal gate/ctrl scratch when norm_w[0] != nullptr so aliased intermediates cannot collide.
+void ggml_cuda_op_loop_ctrl_batch3(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * const cur[3], const ggml_tensor * const msg[3], float eps,
+        const ggml_tensor * const w_down[3], const ggml_tensor * const w_gain[3], const ggml_tensor * const w_forget[3],
+        ggml_tensor * const dst[3], const ggml_tensor * const norm_w[3], float norm_eps);
