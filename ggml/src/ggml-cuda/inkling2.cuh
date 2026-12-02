@@ -115,3 +115,40 @@ void ggml_cuda_op_loop_ctrl_batch3(ggml_backend_cuda_context & ctx,
         const ggml_tensor * const cur[3], const ggml_tensor * const msg[3], float eps,
         const ggml_tensor * const w_down[3], const ggml_tensor * const w_gain[3], const ggml_tensor * const w_forget[3],
         ggml_tensor * const dst[3], const ggml_tensor * const norm_w[3], float norm_eps);
+
+// Fused T == 1, S == 1 parallel pre-attention chain:
+//   [optional Q l2_clip (d=128)] + [R l2_clip + rel_bias_f32_d16] + [K short_conv_kv_f32_d128] + [V short_conv_kv_f32_d128]
+// Runs all independent pre-attention chains concurrently across SMs in a single 128-thread/CTA launch.
+struct ggml_cuda_pre_attn_args {
+    bool          has_q;
+    bool          q_self_overlap;
+    const float * q_x;
+    const float * q_w;
+    const float * q_f;
+    float       * q_dst;
+    int64_t       q_w_s1;
+    int           q_n_head;
+    float         q_eps;
+    float         q_scale;
+    float         q_bias;
+
+    const float * rb_w;
+    const float * r_x;
+    const float * r_sinks;
+    float       * rb_dst;
+    const float * r_clip_w;
+    const float * r_clip_f;
+    int64_t       r_clip_w_s1;
+    int           rb_n_ext;
+    int           rb_n_head;
+    float         r_clip_eps;
+    float         r_clip_scale;
+    float         r_clip_bias;
+
+    ggml_cuda_short_conv_kv_args k;
+    ggml_cuda_short_conv_kv_args v;
+
+    bool prefetch_static;
+};
+
+void ggml_cuda_op_pre_attn(ggml_backend_cuda_context & ctx, const ggml_cuda_pre_attn_args & args);

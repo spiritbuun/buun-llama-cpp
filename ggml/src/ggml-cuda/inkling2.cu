@@ -2146,3 +2146,339 @@ void ggml_cuda_op_loop_ctrl_batch3(ggml_backend_cuda_context & ctx,
         }
     }
 }
+
+// Fused T == 1, S == 1 parallel pre-attention chain:
+// Runs [optional Q l2_clip (d=128)], [K short_conv_kv (d=128)], [V short_conv_kv (d=128)], and
+// [R l2_clip + rel_bias_f32_d16] concurrently across SMs in a single 128-thread/CTA launch.
+// When q_overlap is true (q_dst partially overlaps q_x), a single CTA stages all Q heads into shared memory
+// before writing any of q_dst, eliminating read-after-write hazards without falling back to unfused ops.
+template <bool has_dyn, bool q_overlap, bool prefetch_static, typename kv_t>
+static __global__ void inkling2_pre_attn_fused_f32(const ggml_cuda_pre_attn_args a) {
+    ggml_cuda_pdl_lc();
+
+    constexpr int M      = GGML_CUDA_SHORT_CONV_MAX_K;
+    constexpr int D      = 128;
+    constexpr int NW     = D / WARP_SIZE; // 4
+    constexpr int H_TILE = 4;
+
+    const int cta  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
+
+    const int n_q_ctas  = a.has_q ? (q_overlap ? 1 : a.q_n_head) : 0;
+    const int n_k_ctas  = a.k.n_kv_heads;
+    const int n_v_ctas  = a.v.n_kv_heads;
+    const int n_d_tiles = (a.rb_n_ext + 1 + D - 1) / D;
+
+    __shared__ float  s_ss[NW];
+    __shared__ float4 s_r[H_TILE][4];
+    __shared__ float  s_s[H_TILE];
+    __shared__ float  s_q[q_overlap ? 32 : 1][q_overlap ? D : 1];
+    __shared__ float  s_q_ss[q_overlap ? 32 : 1][q_overlap ? NW : 1];
+
+    // 1. Q l2_clip
+    if (cta < n_q_ctas) {
+        if constexpr (q_overlap) {
+            ggml_cuda_pdl_sync();
+            const int n_head = a.q_n_head;
+            for (int h = 0; h < n_head; ++h) {
+                float v = a.q_x[(int64_t) h * D + tid];
+                if (a.q_w) {
+                    v *= a.q_w[(int64_t) h * a.q_w_s1 + tid];
+                }
+                s_q[h][tid] = v;
+                const float ss = warp_reduce_sum(v * v);
+                if (lane == 0) {
+                    s_q_ss[h][warp] = ss;
+                }
+            }
+            __syncthreads();
+            const float fc = a.q_f ? a.q_f[0] : 1.0f;
+            const float eps2 = a.q_eps * a.q_eps;
+            for (int h = 0; h < n_head; ++h) {
+                float total_ss = 0.0f;
+#pragma unroll
+                for (int wi = 0; wi < NW; ++wi) {
+                    total_ss += s_q_ss[h][wi];
+                }
+                const float l2 = rsqrtf(fmaxf(total_ss, eps2));
+                const float yi = a.q_scale * (l2 * s_q[h][tid]) + a.q_bias;
+                a.q_dst[(int64_t) h * D + tid] = a.q_f ? (yi * fc) : yi;
+            }
+        } else {
+            const int h = cta;
+            float qw = 1.0f;
+            if constexpr (prefetch_static) {
+                if (a.q_w) {
+                    qw = a.q_w[(int64_t) h * a.q_w_s1 + tid];
+                }
+            }
+            ggml_cuda_pdl_sync();
+            if constexpr (!prefetch_static) {
+                if (a.q_w) {
+                    qw = a.q_w[(int64_t) h * a.q_w_s1 + tid];
+                }
+            }
+            const float xv = a.q_x[(int64_t) h * D + tid];
+            const float v  = a.q_w ? (xv * qw) : xv;
+            const float ss = warp_reduce_sum(v * v);
+            if (lane == 0) {
+                s_ss[warp] = ss;
+            }
+            __syncthreads();
+            float total_ss = 0.0f;
+#pragma unroll
+            for (int wi = 0; wi < NW; ++wi) {
+                total_ss += s_ss[wi];
+            }
+            const float l2 = rsqrtf(fmaxf(total_ss, a.q_eps * a.q_eps));
+            const float yi = a.q_scale * (l2 * v) + a.q_bias;
+            a.q_dst[(int64_t) h * D + tid] = a.q_f ? (yi * a.q_f[0]) : yi;
+        }
+        return;
+    }
+
+    // 2 & 3. K or V short_conv_kv (d = 128, Ts = 1, S = 1, kw = 1)
+    if (cta < n_q_ctas + n_k_ctas + n_v_ctas) {
+        const bool is_v = cta >= n_q_ctas + n_k_ctas;
+        const ggml_cuda_short_conv_kv_args & kv = is_v ? a.v : a.k;
+        const int h = is_v ? (cta - n_q_ctas - n_k_ctas) : (cta - n_q_ctas);
+        const int c = h * D + tid;
+        const int K = kv.sc.K;
+
+        float w[M];
+        if constexpr (prefetch_static) {
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                w[m] = m >= M - K ? kv.sc.w[c * K + m - (M - K)] : 0.0f;
+            }
+        }
+
+        ggml_cuda_pdl_sync();
+
+        if constexpr (!prefetch_static) {
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                w[m] = m >= M - K ? kv.sc.w[c * K + m - (M - K)] : 0.0f;
+            }
+        }
+
+        const float * pc = kv.sc.past + c * kv.sc.past_s1;
+        float x[M];
+#pragma unroll
+        for (int m = 0; m < M - 1; ++m) {
+            const int j = m - (M - K);
+            x[m] = j < 0 ? 0.0f : pc[j];
+        }
+        x[M - 1] = kv.sc.cur[c];
+
+        float y = 0.0f;
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            y += x[m] * w[m];
+        }
+
+        if constexpr (has_dyn) {
+            const float * dp = kv.sc.dyn + (c / (kv.sc.C / kv.sc.n_heads)) * K;
+#pragma unroll
+            for (int lag = 0; lag < M; ++lag) {
+                if (lag < K) {
+                    y = __fadd_rn(y, __fmul_rn(x[M - 1 - lag], dp[lag]));
+                }
+            }
+        }
+
+        const float o = kv.sc.scale * __fadd_rn(x[M - 1], y) + kv.sc.bias;
+
+#pragma unroll
+        for (int m = 0; m < M - 1; ++m) {
+            x[m] = x[m + 1];
+        }
+        float * st = kv.sc.state + c * kv.sc.state_ch_s;
+#pragma unroll
+        for (int m = 0; m < M - 1; ++m) {
+            if (m >= M - K) {
+                st[m - (M - K)] = x[m];
+            }
+        }
+
+        const float ss = warp_reduce_sum(o * o);
+        if (lane == 0) {
+            s_ss[warp] = ss;
+        }
+        __syncthreads();
+        float total_ss = 0.0f;
+#pragma unroll
+        for (int wi = 0; wi < NW; ++wi) {
+            total_ss += s_ss[wi];
+        }
+
+        float out;
+        if (is_v) {
+            out = o * rsqrtf(total_ss * (1.0f / 128.0f) + kv.norm_eps);
+        } else {
+            const float l2 = rsqrtf(fmaxf(total_ss, kv.norm_eps * kv.norm_eps));
+            out = kv.clip_scale * (l2 * o) + kv.clip_bias;
+        }
+
+        const int64_t dst_row = kv.idx_is_i64
+            ? reinterpret_cast<const int64_t *>(kv.idxs)[0]
+            : (int64_t) reinterpret_cast<const int32_t *>(kv.idxs)[0];
+        if (dst_row >= 0) {
+            reinterpret_cast<kv_t *>(kv.kv_dst)[dst_row * kv.kv_s1 + c] = inkling2_f32_to_kv<kv_t>(out);
+        }
+        return;
+    }
+
+    // 4. R l2_clip + rel_bias_f32_d16 (128 distance slots x 4 heads per CTA)
+    const int r_cta  = cta - (n_q_ctas + n_k_ctas + n_v_ctas);
+    const int d_tile = r_cta % n_d_tiles;
+    const int h_tile = r_cta / n_d_tiles;
+    const int dd     = d_tile * D + tid;
+    const int h0     = h_tile * H_TILE;
+    const int n_out  = a.rb_n_ext + 1;
+
+    float4 w0, w1, w2, w3;
+    float4 cw_pre = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    if constexpr (prefetch_static) {
+        if (dd < a.rb_n_ext) {
+            const float4 * wd = reinterpret_cast<const float4 *>(a.rb_w + (int64_t) dd * 16);
+            w0 = wd[0]; w1 = wd[1]; w2 = wd[2]; w3 = wd[3];
+        }
+        if (tid < H_TILE * 4 && a.r_clip_w != nullptr) {
+            const int hh = tid >> 2;
+            const int kk = tid & 3;
+            const int h  = h0 + hh;
+            if (h < a.rb_n_head) {
+                cw_pre = reinterpret_cast<const float4 *>(a.r_clip_w + (int64_t) h * a.r_clip_w_s1)[kk];
+            }
+        }
+    }
+
+    ggml_cuda_pdl_sync();
+
+    if constexpr (!prefetch_static) {
+        if (dd < a.rb_n_ext) {
+            const float4 * wd = reinterpret_cast<const float4 *>(a.rb_w + (int64_t) dd * 16);
+            w0 = wd[0]; w1 = wd[1]; w2 = wd[2]; w3 = wd[3];
+        }
+        if (tid < H_TILE * 4 && a.r_clip_w != nullptr) {
+            const int hh = tid >> 2;
+            const int kk = tid & 3;
+            const int h  = h0 + hh;
+            if (h < a.rb_n_head) {
+                cw_pre = reinterpret_cast<const float4 *>(a.r_clip_w + (int64_t) h * a.r_clip_w_s1)[kk];
+            }
+        }
+    }
+
+    if (tid < WARP_SIZE) {
+        const int hh = tid >> 2;
+        const int kk = tid & 3;
+        const int h  = h0 + hh;
+        float4 rv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (tid < H_TILE * 4 && h < a.rb_n_head) {
+            rv = reinterpret_cast<const float4 *>(a.r_x + (int64_t) h * 16)[kk];
+            if (a.r_clip_w != nullptr) {
+                rv.x *= cw_pre.x; rv.y *= cw_pre.y; rv.z *= cw_pre.z; rv.w *= cw_pre.w;
+            }
+        }
+        float ss = rv.x * rv.x + rv.y * rv.y + rv.z * rv.z + rv.w * rv.w;
+        ss += __shfl_xor_sync(0xffffffffu, ss, 1);
+        ss += __shfl_xor_sync(0xffffffffu, ss, 2);
+        if (tid < H_TILE * 4) {
+            if (h < a.rb_n_head) {
+                const float l2 = rsqrtf(fmaxf(ss, a.r_clip_eps * a.r_clip_eps));
+                float y0 = a.r_clip_scale * (l2 * rv.x) + a.r_clip_bias;
+                float y1 = a.r_clip_scale * (l2 * rv.y) + a.r_clip_bias;
+                float y2 = a.r_clip_scale * (l2 * rv.z) + a.r_clip_bias;
+                float y3 = a.r_clip_scale * (l2 * rv.w) + a.r_clip_bias;
+                if (a.r_clip_f != nullptr) {
+                    const float fc = a.r_clip_f[0];
+                    y0 *= fc; y1 *= fc; y2 *= fc; y3 *= fc;
+                }
+                s_r[hh][kk] = make_float4(y0, y1, y2, y3);
+            } else {
+                s_r[hh][kk] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+        if (tid < H_TILE) {
+            const int hs = h0 + tid;
+            s_s[tid] = (hs < a.rb_n_head) ? a.r_sinks[hs] : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    if (dd < a.rb_n_ext) {
+#pragma unroll
+        for (int hh = 0; hh < H_TILE; ++hh) {
+            const int h = h0 + hh;
+            if (h < a.rb_n_head) {
+                const float4 r0 = s_r[hh][0];
+                const float4 r1 = s_r[hh][1];
+                const float4 r2 = s_r[hh][2];
+                const float4 r3 = s_r[hh][3];
+                const float dot =
+                    w0.x * r0.x + w0.y * r0.y + w0.z * r0.z + w0.w * r0.w +
+                    w1.x * r1.x + w1.y * r1.y + w1.z * r1.z + w1.w * r1.w +
+                    w2.x * r2.x + w2.y * r2.y + w2.z * r2.z + w2.w * r2.w +
+                    w3.x * r3.x + w3.y * r3.y + w3.z * r3.z + w3.w * r3.w;
+                a.rb_dst[(int64_t) h * n_out + dd] = dot - s_s[hh];
+            }
+        }
+    } else if (dd == a.rb_n_ext) {
+#pragma unroll
+        for (int hh = 0; hh < H_TILE; ++hh) {
+            const int h = h0 + hh;
+            if (h < a.rb_n_head) {
+                a.rb_dst[(int64_t) h * n_out + a.rb_n_ext] = -s_s[hh];
+            }
+        }
+    }
+}
+
+template <bool has_dyn, bool q_overlap, bool prefetch_static>
+static void launch_pre_attn_kv_type(const ggml_cuda_pre_attn_args & a, const ggml_cuda_kernel_launch_params & params) {
+    switch (a.k.kv_type) {
+        case GGML_TYPE_F16:  ggml_cuda_kernel_launch(inkling2_pre_attn_fused_f32<has_dyn, q_overlap, prefetch_static, half>,        params, a); break;
+        case GGML_TYPE_BF16: ggml_cuda_kernel_launch(inkling2_pre_attn_fused_f32<has_dyn, q_overlap, prefetch_static, nv_bfloat16>, params, a); break;
+        case GGML_TYPE_F32:  ggml_cuda_kernel_launch(inkling2_pre_attn_fused_f32<has_dyn, q_overlap, prefetch_static, float>,       params, a); break;
+        default: GGML_ABORT("unsupported kv_type in ggml_cuda_op_pre_attn");
+    }
+}
+
+void ggml_cuda_op_pre_attn(ggml_backend_cuda_context & ctx, const ggml_cuda_pre_attn_args & a) {
+    GGML_ASSERT(a.k.sc.Ts == 1 && a.k.sc.S == 1 && a.k.sc.kw == 1 && a.k.head_dim == 128);
+    GGML_ASSERT(a.v.sc.Ts == 1 && a.v.sc.S == 1 && a.v.sc.kw == 1 && a.v.head_dim == 128);
+    GGML_ASSERT(a.k.kv_type == a.v.kv_type);
+    GGML_ASSERT((a.k.sc.dyn != nullptr) == (a.v.sc.dyn != nullptr));
+    GGML_ASSERT(!a.has_q || (!a.q_self_overlap || a.q_n_head <= 32));
+
+    const int n_q_ctas  = a.has_q ? (a.q_self_overlap ? 1 : a.q_n_head) : 0;
+    const int n_d_tiles = (a.rb_n_ext + 1 + 127) / 128;
+    const int n_h_tiles = (a.rb_n_head + 3) / 4;
+    const int total_ctas = n_q_ctas + a.k.n_kv_heads + a.v.n_kv_heads + n_d_tiles * n_h_tiles;
+
+    const ggml_cuda_kernel_launch_params params(dim3((unsigned) total_ctas, 1, 1), dim3(128, 1, 1), 0, ctx.stream());
+    const bool has_dyn = a.k.sc.dyn != nullptr;
+    const bool q_ov    = a.has_q && a.q_self_overlap;
+
+    if (has_dyn) {
+        if (q_ov) {
+            if (a.prefetch_static) { launch_pre_attn_kv_type<true,  true,  true >(a, params); }
+            else                   { launch_pre_attn_kv_type<true,  true,  false>(a, params); }
+        } else {
+            if (a.prefetch_static) { launch_pre_attn_kv_type<true,  false, true >(a, params); }
+            else                   { launch_pre_attn_kv_type<true,  false, false>(a, params); }
+        }
+    } else {
+        if (q_ov) {
+            if (a.prefetch_static) { launch_pre_attn_kv_type<false, true,  true >(a, params); }
+            else                   { launch_pre_attn_kv_type<false, true,  false>(a, params); }
+        } else {
+            if (a.prefetch_static) { launch_pre_attn_kv_type<false, false, true >(a, params); }
+            else                   { launch_pre_attn_kv_type<false, false, false>(a, params); }
+        }
+    }
+}
