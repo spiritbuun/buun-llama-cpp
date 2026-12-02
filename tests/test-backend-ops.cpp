@@ -5362,8 +5362,10 @@ struct test_inkling2_fusions : public test_case {
             verify.push_back(out);
             return out;
         }
-        if (mode == 5) {
-            // moe_reduce_short_conv rollback slot-order tensor (Ts=2 -> non-zero [1,0]) marked OUTPUT & read externally
+        if (mode == 5 || mode == 11) {
+            // moe_reduce_short_conv rollback slot-order tensor (Ts=2 -> non-zero [1,0]):
+            // mode=5 tests GGML_TENSOR_FLAG_OUTPUT only; mode=11 tests an external second reader expanded AFTER out
+            // so SSM_CONV stays immediately after SET_ROWS and genuinely exercises the rollback guard.
             const int64_t C = 128, U = 2, Ts = 2, K = 4, n_slots = 4;
             ggml_tensor * exps  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, U, Ts);
             ggml_tensor * wts   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, U, Ts);
@@ -5380,19 +5382,114 @@ struct test_inkling2_fusions : public test_case {
             ggml_tensor * sb    = ggml_scale_bias(ctx, ar, -1.0f, (float) (n_slots - 1));
             ggml_tensor * cs    = ggml_cast(ctx, sb, GGML_TYPE_I32);
             ggml_tensor * ord   = ggml_view_1d(ctx, cs, Ts, (n_slots - Ts) * sizeof(int32_t));
-            ggml_set_output(ord);
-            ggml_tensor * ord_obs = ggml_scale(ctx, ggml_cast(ctx, ord, GGML_TYPE_F32), 2.0f);
+            if (mode == 5) {
+                ggml_set_output(ord);
+            }
             ggml_tensor * sl    = ggml_view_4d(ctx, state, K - 1, n_slots, C, 1, state->nb[1], state->nb[2], state->nb[3], 0);
             ggml_tensor * sr    = ggml_set_rows(ctx, sl, win, ord);
             if (gf) {
                 ggml_build_forward_expand(gf, sr);
-                ggml_build_forward_expand(gf, ord_obs);
             }
             ggml_tensor * conv  = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, cw), C, Ts);
             ggml_tensor * out   = ggml_scale(ctx, ggml_add(ctx, sum, conv), 0.5f);
-            verify.push_back(ord);
-            verify.push_back(ord_obs);
+            if (gf) {
+                ggml_build_forward_expand(gf, out);
+            }
             verify.push_back(sr);
+            verify.push_back(out);
+            if (mode == 5) {
+                verify.push_back(ord);
+                return out;
+            }
+            ggml_tensor * ord_obs = ggml_scale(ctx, ggml_cast(ctx, ord, GGML_TYPE_F32), 2.0f);
+            if (gf) {
+                ggml_build_forward_expand(gf, ord_obs);
+            }
+            verify.push_back(ord_obs);
+            return ord_obs;
+        }
+        if (mode == 12) {
+            // Self-query embedding-major depth_mix: states = concat(stack, norm), mul_mat(states, states)
+            const int64_t n = 128, B = 3;
+            ggml_tensor * stack  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, B, 1);
+            ggml_tensor * cur    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+            ggml_tensor * norm   = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, cur, n, 1, 1), 1e-6f);
+            ggml_tensor * states = ggml_concat(ctx, stack, norm, 1);
+            ggml_tensor * scores = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, states, states), nullptr, 1.0f / sqrtf((float) n), 0.0f);
+            ggml_tensor * out    = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, states)), scores);
+            verify.push_back(out);
+            return out;
+        }
+        if (mode == 13) {
+            // Standalone rel_bias self-PAD: p = pad(w), mm = mul_mat(p, p), sub(mm, sinks)
+            ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, 4);
+            ggml_tensor * sinks = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 5, 1);
+            ggml_tensor * p     = ggml_pad(ctx, w, 0, 1, 0, 0);
+            ggml_tensor * mm    = ggml_mul_mat(ctx, p, p);
+            ggml_tensor * out   = ggml_sub(ctx, mm, sinks);
+            verify.push_back(out);
+            return out;
+        }
+        if (mode == 14) {
+            // Single-controller loop_ctrl with down = mul_mat(rs, rs) (internal weight produced inside region)
+            const int64_t n = 64;
+            ggml_tensor * cur    = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1), 1.0f);
+            ggml_tensor * msg    = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1), 1.0f);
+            ggml_tensor * wg     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n);
+            ggml_tensor * wf     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n);
+            ggml_tensor * rs     = ggml_reshape_2d(ctx, ggml_rms_norm(ctx,
+                    ggml_concat(ctx, ggml_reshape_3d(ctx, cur, n, 1, 1), ggml_reshape_3d(ctx, msg, n, 1, 1), 1), 1e-6f), 2 * n, 1);
+            ggml_tensor * gate   = ggml_mul_mat(ctx, rs, rs);
+            ggml_tensor * forget = ggml_tanh(ctx, ggml_mul_mat(ctx, wf, gate));
+            ggml_tensor * gain   = ggml_tanh(ctx, ggml_mul_mat(ctx, wg, gate));
+            ggml_tensor * out    = ggml_add(ctx, ggml_sub(ctx, cur, ggml_mul(ctx, forget, cur)), ggml_mul(ctx, gain, msg));
+            verify.push_back(out);
+            return out;
+        }
+        if (mode == 15) {
+            // 3-way loop_ctrl where controller 0 ends with p0 = mul_inplace(W0, rn0) and v = view_1d(p0) is controller 1's norm_w
+            const int64_t n = 64, r = 8;
+            auto make_ctrl = [&](ggml_tensor * c, ggml_tensor * m, ggml_tensor * wd, ggml_tensor * wg, ggml_tensor * wf) {
+                ggml_tensor * g  = ggml_concat(ctx, ggml_reshape_3d(ctx, c, n, 1, 1), ggml_reshape_3d(ctx, m, n, 1, 1), 1);
+                g = ggml_reshape_2d(ctx, ggml_rms_norm(ctx, g, 1e-6f), 2 * n, 1);
+                g = ggml_mul_mat(ctx, wd, g);
+                ggml_tensor * fg = ggml_tanh(ctx, ggml_mul_mat(ctx, wf, g));
+                ggml_tensor * gn = ggml_tanh(ctx, ggml_mul_mat(ctx, wg, g));
+                return ggml_add(ctx, ggml_sub(ctx, c, ggml_mul(ctx, fg, c)), ggml_mul(ctx, gn, m));
+            };
+            ggml_tensor * c0  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+            ggml_tensor * m0  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+            ggml_tensor * c1  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+            ggml_tensor * m1  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+            ggml_tensor * c2  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+            ggml_tensor * m2  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+            ggml_tensor * wd0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * n, r);
+            ggml_tensor * wg0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
+            ggml_tensor * wf0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
+            ggml_tensor * wd1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * n, r);
+            ggml_tensor * wg1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
+            ggml_tensor * wf1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
+            ggml_tensor * wd2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * n, r);
+            ggml_tensor * wg2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
+            ggml_tensor * wf2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
+            ggml_tensor * w0  = ggml_scale(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n), 1.0f);
+            ggml_tensor * w2  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+            ggml_tensor * rn0 = ggml_rms_norm(ctx, make_ctrl(c0, m0, wd0, wg0, wf0), 1e-6f);
+            ggml_tensor * p0  = ggml_mul_inplace(ctx, w0, rn0);
+            ggml_tensor * v0  = ggml_view_1d(ctx, p0, n, 0);
+            ggml_tensor * rn1 = ggml_rms_norm(ctx, make_ctrl(c1, m1, wd1, wg1, wf1), 1e-6f);
+            ggml_tensor * p1  = ggml_mul(ctx, rn1, v0);
+            ggml_tensor * rn2 = ggml_rms_norm(ctx, make_ctrl(c2, m2, wd2, wg2, wf2), 1e-6f);
+            ggml_tensor * p2  = ggml_mul(ctx, rn2, w2);
+            if (gf) {
+                ggml_build_forward_expand(gf, p0);
+                ggml_build_forward_expand(gf, p1);
+                ggml_build_forward_expand(gf, p2);
+            }
+            ggml_tensor * out = ggml_add(ctx, ggml_add(ctx, p0, p1), p2);
+            verify.push_back(p0);
+            verify.push_back(p1);
+            verify.push_back(p2);
             verify.push_back(out);
             return out;
         }
@@ -12815,7 +12912,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_depth_mix(2304, 3, 3, T, false, true, true));
         test_cases.emplace_back(new test_depth_mix(2304, 3, 4, T, false, true, false));
     }
-    for (int mode = 0; mode <= 10; ++mode) {
+    for (int mode = 0; mode <= 15; ++mode) {
         test_cases.emplace_back(new test_inkling2_fusions(mode));
     }
     for (int64_t T : { 1, 4, 8 }) {

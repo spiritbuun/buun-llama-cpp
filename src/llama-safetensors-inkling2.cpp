@@ -1194,6 +1194,18 @@ llama_safetensors_inkling2_importer::llama_safetensors_inkling2_importer(
                 !hf_quant.at("model").at("parameter_groups").is_array()) {
             throw std::runtime_error("Inkling2: malformed hf_quant_config.json (missing model.parameter_groups)");
         }
+        // Collect consumed packed non-float text expert names first so uniqueness checks ignore unrelated components.
+        std::unordered_set<std::string> consumed_packed_experts;
+        for (uint32_t il = 0; il < n_layer_; ++il) {
+            const std::string lp = model_prefix_ + ".layers." + std::to_string(il) + ".mlp.experts.";
+            for (const char * suffix : { "w13_weight", "w2_weight" }) {
+                const std::string tn = lp + suffix;
+                const auto * wt = registry_.find(tn);
+                if (wt != nullptr && !is_float_dtype(wt->dtype)) {
+                    consumed_packed_experts.insert(tn);
+                }
+            }
+        }
         struct manifest_entry {
             std::string weight_transform;
             std::string scale_format;
@@ -1210,45 +1222,41 @@ llama_safetensors_inkling2_importer::llama_safetensors_inkling2_importer(
             for (const auto & tn_val : grp.at("tensors")) {
                 if (!tn_val.is_string()) continue;
                 const std::string tn = tn_val.get<std::string>();
+                if (consumed_packed_experts.find(tn) == consumed_packed_experts.end()) {
+                    continue;
+                }
                 if (!manifest.emplace(tn, manifest_entry{ wt_xform, sc_fmt }).second) {
                     throw std::runtime_error("Inkling2: duplicate hf_quant_config.json entry for '" + tn + "'");
                 }
             }
         }
         // Validate every consumed text layer packed expert against the manifest (unrelated components are ignored).
-        for (uint32_t il = 0; il < n_layer_; ++il) {
-            const std::string lp = model_prefix_ + ".layers." + std::to_string(il) + ".mlp.experts.";
-            for (const char * suffix : { "w13_weight", "w2_weight" }) {
-                const std::string tn = lp + suffix;
-                const auto * wt = registry_.find(tn);
-                if (wt == nullptr || is_float_dtype(wt->dtype)) {
-                    continue;
+        for (const std::string & tn : consumed_packed_experts) {
+            const auto * wt = registry_.find(tn);
+            const auto it = manifest.find(tn);
+            if (it == manifest.end()) {
+                throw std::runtime_error("Inkling2: packed expert '" + tn + "' missing from hf_quant_config.json");
+            }
+            const auto & entry = it->second;
+            if (entry.weight_transform != "nvfp4_nearest" && entry.weight_transform != "mxfp8_nearest") {
+                throw std::runtime_error("Inkling2: unsupported hf_quant_config.json weight_transform '" + entry.weight_transform + "' for '" + tn + "'");
+            }
+            if (entry.weight_transform == "nvfp4_nearest") {
+                if (entry.scale_format != "amax_denominator") {
+                    throw std::runtime_error("Inkling2: expected NVFP4 weight_scale_format 'amax_denominator' for '" + tn + "'");
                 }
-                const auto it = manifest.find(tn);
-                if (it == manifest.end()) {
-                    throw std::runtime_error("Inkling2: packed expert '" + tn + "' missing from hf_quant_config.json");
+                if (wt->dtype != llama_safetensors_dtype::U8 ||
+                        registry_.find(tn + "_scale") == nullptr ||
+                        registry_.find(tn + "_amax") == nullptr ||
+                        registry_.find(tn + "_outer_scale_denominator") == nullptr) {
+                    throw std::runtime_error("Inkling2: NVFP4 packed expert '" + tn + "' missing required companions or wrong dtype");
                 }
-                const auto & entry = it->second;
-                if (entry.weight_transform != "nvfp4_nearest" && entry.weight_transform != "mxfp8_nearest") {
-                    throw std::runtime_error("Inkling2: unsupported hf_quant_config.json weight_transform '" + entry.weight_transform + "' for '" + tn + "'");
-                }
-                if (entry.weight_transform == "nvfp4_nearest") {
-                    if (entry.scale_format != "amax_denominator") {
-                        throw std::runtime_error("Inkling2: expected NVFP4 weight_scale_format 'amax_denominator' for '" + tn + "'");
-                    }
-                    if (wt->dtype != llama_safetensors_dtype::U8 ||
-                            registry_.find(tn + "_scale") == nullptr ||
-                            registry_.find(tn + "_amax") == nullptr ||
-                            registry_.find(tn + "_outer_scale_denominator") == nullptr) {
-                        throw std::runtime_error("Inkling2: NVFP4 packed expert '" + tn + "' missing required companions or wrong dtype");
-                    }
-                } else {
-                    if (wt->dtype != llama_safetensors_dtype::F8_E4M3 ||
-                            registry_.find(tn + "_scale") == nullptr ||
-                            registry_.find(tn + "_amax") != nullptr ||
-                            registry_.find(tn + "_outer_scale_denominator") != nullptr) {
-                        throw std::runtime_error("Inkling2: MXFP8 packed expert '" + tn + "' has invalid companions or dtype");
-                    }
+            } else {
+                if (wt->dtype != llama_safetensors_dtype::F8_E4M3 ||
+                        registry_.find(tn + "_scale") == nullptr ||
+                        registry_.find(tn + "_amax") != nullptr ||
+                        registry_.find(tn + "_outer_scale_denominator") != nullptr) {
+                    throw std::runtime_error("Inkling2: MXFP8 packed expert '" + tn + "' has invalid companions or dtype");
                 }
             }
         }
