@@ -29,9 +29,15 @@ public:
         return on;
     }
 
+    // Shared by a slot's requests. A depth the controller stops running keeps
+    // whatever it last measured, e.g. a cold server's first request at seconds
+    // per cycle, and a trusted cost is never probed again. Costs expire after
+    // 256 cycles at other depths, and a cycle four times cheaper than its mean
+    // restarts the mean.
     struct calibration {
-        struct sample { double us = 0; int count = 0; };
+        struct sample { double us = 0; int count = 0; int64_t at = 0; };
         std::vector<sample> costs;
+        int64_t ticks = 0;
         void record(int depth, int64_t us) {
             if (depth >= (int) costs.size()) { costs.resize(depth + 1); }
             auto & s = costs[depth];
@@ -40,10 +46,15 @@ public:
                 s.count = std::min(s.count + 1, 3);
                 return;
             }
+            if (!fresh(s) || us * 4 < s.us) { s.count = 0; }
+            s.at = ++ticks;
             s.count = std::min(s.count + 1, 32);
             s.us += (us - s.us) / s.count;
         }
-        int count(int depth) const { return depth < (int) costs.size() ? costs[depth].count : 0; }
+        bool fresh(const sample & s) const { return cost_min() || ticks - s.at <= 256; }
+        int count(int depth) const {
+            return depth < (int) costs.size() && fresh(costs[depth]) ? costs[depth].count : 0;
+        }
         // Sweeps reuse a trusted cost without probing it again; a mean needs
         // more cycles than a minimum. Ranking uses every steady cycle so far.
         bool trusted(int depth) const { return count(depth) >= (cost_min() ? 3 : 8); }

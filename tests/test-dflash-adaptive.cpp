@@ -167,6 +167,26 @@ int main() {
         late = noisy.depth(3, 1, &noisy_timing);
     }
     assert(common_speculative_dflash_adaptive::cost_min() || late == 2);
+    // A cold server's first request runs seconds per cycle. Neither the depth
+    // it settled on nor the one it abandoned may keep pricing later requests.
+    if (offramp && !common_speculative_dflash_adaptive::cost_min()) {
+        for (int winner : {2, 0}) {
+            common_speculative_dflash_adaptive::calibration cold_timing;
+            int chosen = 0;
+            for (int request = 0; request < 8; ++request) {
+                common_speculative_dflash_adaptive cold;
+                for (int i = 0; i < 300; ++i) {
+                    const int depth = cold.depth(2, 1, &cold_timing);
+                    const int accepted = std::min(depth, i % 4);
+                    const int warm = depth == 0 ? 40000 : winner == 2 ? 80000 : 120000;
+                    const int scale = request > 0 ? 1 : depth == 0 ? (winner == 2 ? 45 : 60) : (winner == 2 ? 60 : 20);
+                    cold.observe(warm * scale, depth, accepted, accepted + 1);
+                    chosen += request == 7 && depth == winner;
+                }
+            }
+            assert(chosen >= 270);
+        }
+    }
     // Offloaded MoE at 3 GPUs: a target-only token (33 ms) beats drafting at
     // ~1.5 tokens per verify (52-58 ms/token), so the controller stops drafting.
     // A high-match phase must win drafting back although every drafting cost is
