@@ -3111,6 +3111,13 @@ static void moe_cache_log_stats(moe_cache_device & device) {
             device.full_fused_rows, device.full_fused_nodes,
             device.dedicated_down_mmv_dispatches,
             device.contention_bypasses);
+    int current = 0;
+    size_t free_bytes = 0;
+    if (cudaGetDevice(&current) == cudaSuccess && moe_cache_free_memory(device, &free_bytes)) {
+        MOE_CACHE_LOG("[moe-cache] CUDA%d device free=%zu MiB cache=%zu MiB\n",
+                device.physical, free_bytes >> 20, device.allocated_bytes >> 20);
+        cudaSetDevice(current);
+    }
     if (device.scratch_lends) {
         MOE_CACHE_LOG("[moe-cache] CUDA%d scratch lends=%lld slots=%lld reclaims=%lld\n",
                 device.physical, device.scratch_lends, device.scratch_lent_slots, device.scratch_reclaims);
@@ -7997,8 +8004,9 @@ extern "C" size_t ggml_moe_cache_trim(int device, size_t needed) {
     const int physical_device = info.devices[device].physical_device;
     size_t freed = 0;
     std::lock_guard<std::mutex> registry_lock(g_registry_mu);
+    // needed 0 still frees the trim's headroom once
     for (moe_cache_session * session : g_sessions) {
-        if (freed >= needed) {
+        if (freed > 0 && freed >= needed) {
             break;
         }
         freed += moe_cache_trim_session(*session, physical_device, needed - freed);

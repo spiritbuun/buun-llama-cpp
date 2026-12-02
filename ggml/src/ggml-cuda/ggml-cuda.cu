@@ -222,7 +222,8 @@ static void ggml_cuda_keep_free_floor(int device, size_t size) {
     constexpr size_t floor_bytes = 4 * ggml_cuda_compute_vmm_chunk;
     size_t free_bytes = 0, total_bytes = 0;
     if (ggml_cuda_device_memory_info(device, &free_bytes, &total_bytes) == cudaSuccess && free_bytes < size + floor_bytes) {
-        ggml_moe_cache_trim(device, size + floor_bytes - free_bytes);
+        // the trim frees the same floor beyond what it is asked for
+        ggml_moe_cache_trim(device, size > free_bytes ? size - free_bytes : 0);
     }
 }
 
