@@ -1725,6 +1725,7 @@ struct ggml_backend_cuda_context {
         int                 dev  = -1;           // device the buffer was allocated on
         const ggml_tensor * src1 = nullptr;      // key: tensor identity ...
         const void *        data = nullptr;      // ... and its data pointer
+        size_t              src_bytes = 0;       // source byte extent captured by value (never dereference src1 later)
         uint64_t            epoch = 0;           // valid only within this graph eval
         size_t              size = 0;            // quantized bytes
         int64_t             ne10_padded = 0;     // layout keys
@@ -1966,6 +1967,7 @@ struct ggml_backend_cuda_context {
 
     // EXL3 reductions can overlap across backend contexts and streams.
     int * exl3_int8_counter_storage[GGML_CUDA_MAX_STREAMS] = {};
+    bool  exl3_int8_counter_init[GGML_CUDA_MAX_STREAMS]    = {};
 
     // ggml_cuda_block_ticket counters, one per ggml_cuda_ticket_slot, so that launches on other
     // contexts and streams of the same device cannot take each other's tickets.

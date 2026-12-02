@@ -406,7 +406,7 @@ __global__ void __launch_bounds__(THREADS) gemv_int8_kernel(const uint8_t * B,
     // Visit adjacent K slices first for dense single-row SM86 decode. Keep the
     // same slice boundaries/scales and ordered reduction; only CTA order changes.
 #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ == 860
-    if constexpr (M == 1 && !GROUPED && !BUNDLE) {
+    if constexpr (M == 1 && !GROUPED && !BUNDLE && !MULTI) {
         const int linear_block = blockIdx.y * gridDim.x + blockIdx.x;
         column_block = linear_block / gridDim.y;
         k_block = linear_block % gridDim.y;
@@ -448,7 +448,7 @@ __global__ void __launch_bounds__(THREADS) gemv_int8_kernel(const uint8_t * B,
         B = ga.table ? static_cast<const uint8_t *>(ga.table[expert]) : B + size_t(expert) * ga.expert_stride;
         svh += size_t(expert) * n;
         suh += size_t(expert) * k;
-        x   += size_t(t) * ga.x_nb2 + (ga.ne11 == 1 ? 0 : size_t(e) * ga.x_nb1);
+        x   += size_t(t) * ga.x_nb2 + (ga.ne11 == 1 ? 0 : size_t(e % ga.ne11) * ga.x_nb1);
         y   += size_t(pair) * n;
         partials += size_t(pair) * k_blocks * M * n;
         counters += size_t(pair) * gridDim.x;
@@ -1355,7 +1355,7 @@ __global__ void __launch_bounds__(THREADS) exl3_moe_gate_up_situ_k4_kernel(const
         }
         const uint32_t * B32 = reinterpret_cast<const uint32_t *>(B_base + size_t(expert) * exp_stride);
         const half     * suh = suh_base + size_t(expert) * a.k;
-        const float    * xp  = a.x + (a.ga.ne11 == 1 ? 0 : size_t(e) * a.ga.x_nb1);
+        const float    * xp  = a.x + (a.ga.ne11 == 1 ? 0 : size_t(e % a.ga.ne11) * a.ga.x_nb1);
 
         float amax = 0.0f;
         for (int b = warp; b < kn / 128; b += THREADS / 32) {
@@ -1482,8 +1482,15 @@ __global__ void __launch_bounds__(THREADS) exl3_moe_gate_up_situ_k4_kernel(const
         if (column_block * COLS + b * 128 < a.n) {
             const int c  = b * 128 + lane * 4;
             const int gc = column_block * COLS + c;
+            auto situ = [&](float g, float u) {
+                const float act = a.situ_s[1] * tanhf(a.situ_s[0] * g + a.situ_b[0]) + a.situ_b[1];
+                const float sig = 1.0f / (1.0f + expf(-g));
+                const float lin = a.situ_s[3] * tanhf(a.situ_s[2] * u + a.situ_b[2]) + a.situ_b[3];
+                return __fmul_rn(__fmul_rn(act, sig), lin);
+            };
             if (expert < 0) {
-                *reinterpret_cast<float4 *>(y_out + gc) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                const float z = situ(0.0f, 0.0f);
+                *reinterpret_cast<float4 *>(y_out + gc) = make_float4(z, z, z, z);
             } else {
                 float g0 = sh_y[0][c], g1 = sh_y[0][c + 1], g2 = sh_y[0][c + 2], g3 = sh_y[0][c + 3];
                 float u0 = sh_y[1][c], u1 = sh_y[1][c + 1], u2 = sh_y[1][c + 2], u3 = sh_y[1][c + 3];
@@ -1503,12 +1510,6 @@ __global__ void __launch_bounds__(THREADS) exl3_moe_gate_up_situ_k4_kernel(const
                 u1 = u1 * exl3_had::SCALE * __high2float(su01);
                 u2 = u2 * exl3_had::SCALE * __low2float(su23);
                 u3 = u3 * exl3_had::SCALE * __high2float(su23);
-                auto situ = [&](float g, float u) {
-                    const float act = a.situ_s[1] * tanhf(a.situ_s[0] * g + a.situ_b[0]) + a.situ_b[1];
-                    const float sig = 1.0f / (1.0f + expf(-g));
-                    const float lin = a.situ_s[3] * tanhf(a.situ_s[2] * u + a.situ_b[2]) + a.situ_b[3];
-                    return __fmul_rn(__fmul_rn(act, sig), lin);
-                };
                 *reinterpret_cast<float4 *>(y_out + gc) = make_float4(situ(g0, u0), situ(g1, u1), situ(g2, u2), situ(g3, u3));
             }
         }
@@ -1573,7 +1574,7 @@ __global__ void __launch_bounds__(THREADS) exl3_moe_down_reduce_short_conv_k4_ke
     } else {
         const uint32_t * B32 = reinterpret_cast<const uint32_t *>(B_base + size_t(expert) * ga.expert_stride);
         const half     * suh = suh_base + size_t(expert) * k;
-        const float    * xp  = x_base + (ga.ne11 == 1 ? 0 : size_t(pair) * ga.x_nb1);
+        const float    * xp  = x_base + (ga.ne11 == 1 ? 0 : size_t(pair % ga.ne11) * ga.x_nb1);
 
         float amax = 0.0f;
         for (int b = warp; b < kn / 128; b += THREADS / 32) {
@@ -1733,7 +1734,8 @@ __global__ void __launch_bounds__(THREADS) exl3_moe_down_reduce_short_conv_k4_ke
         for (int e = 0; e < a.n_expert_used; ++e) {
             float sc = 1.0f;
             if constexpr (has_scale_table) {
-                sc = a.scale_table[a.ids[e]];
+                const int32_t sid = a.ids[e];
+                sc = sid >= 0 ? a.scale_table[sid] : 0.0f;
             } else if constexpr (has_scale_flat) {
                 sc = a.expert_scale[e];
             }

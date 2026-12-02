@@ -2002,8 +2002,17 @@ bool ggml_cuda_should_use_mmvf(enum ggml_type type, int cc, int warp_size, const
 
 namespace {
 
+static __device__ __forceinline__ int4 mmvf_load_cs_int4(const void * p) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return __ldcs(reinterpret_cast<const int4 *>(p));
+#else
+    return *reinterpret_cast<const int4 *>(p);
+#endif
+}
+
 template <typename T>
 static __device__ __forceinline__ float mmvf_dot8_f32(const int4 raw, const float4 x0, const float4 x1) {
+    // Round F32 activations to weight format T before F32 accumulation, matching NVIDIA mmf.cuh operand precision.
     if constexpr (std::is_same_v<T, nv_bfloat16>) {
         const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&raw);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -2011,22 +2020,34 @@ static __device__ __forceinline__ float mmvf_dot8_f32(const int4 raw, const floa
         const float2 w1 = __bfloat1622float2(h[1]);
         const float2 w2 = __bfloat1622float2(h[2]);
         const float2 w3 = __bfloat1622float2(h[3]);
+        const float2 a0 = __bfloat1622float2(__float22bfloat162_rn(make_float2(x0.x, x0.y)));
+        const float2 a1 = __bfloat1622float2(__float22bfloat162_rn(make_float2(x0.z, x0.w)));
+        const float2 a2 = __bfloat1622float2(__float22bfloat162_rn(make_float2(x1.x, x1.y)));
+        const float2 a3 = __bfloat1622float2(__float22bfloat162_rn(make_float2(x1.z, x1.w)));
 #else
         const float2 w0 = make_float2(__bfloat162float(h[0].x), __bfloat162float(h[0].y));
         const float2 w1 = make_float2(__bfloat162float(h[1].x), __bfloat162float(h[1].y));
         const float2 w2 = make_float2(__bfloat162float(h[2].x), __bfloat162float(h[2].y));
         const float2 w3 = make_float2(__bfloat162float(h[3].x), __bfloat162float(h[3].y));
+        const float2 a0 = make_float2(__bfloat162float(__float2bfloat16(x0.x)), __bfloat162float(__float2bfloat16(x0.y)));
+        const float2 a1 = make_float2(__bfloat162float(__float2bfloat16(x0.z)), __bfloat162float(__float2bfloat16(x0.w)));
+        const float2 a2 = make_float2(__bfloat162float(__float2bfloat16(x1.x)), __bfloat162float(__float2bfloat16(x1.y)));
+        const float2 a3 = make_float2(__bfloat162float(__float2bfloat16(x1.z)), __bfloat162float(__float2bfloat16(x1.w)));
 #endif
-        return w0.x * x0.x + w0.y * x0.y + w1.x * x0.z + w1.y * x0.w +
-               w2.x * x1.x + w2.y * x1.y + w3.x * x1.z + w3.y * x1.w;
+        return w0.x * a0.x + w0.y * a0.y + w1.x * a1.x + w1.y * a1.y +
+               w2.x * a2.x + w2.y * a2.y + w3.x * a3.x + w3.y * a3.y;
     } else {
         const half2 * h = reinterpret_cast<const half2 *>(&raw);
         const float2 w0 = __half22float2(h[0]);
         const float2 w1 = __half22float2(h[1]);
         const float2 w2 = __half22float2(h[2]);
         const float2 w3 = __half22float2(h[3]);
-        return w0.x * x0.x + w0.y * x0.y + w1.x * x0.z + w1.y * x0.w +
-               w2.x * x1.x + w2.y * x1.y + w3.x * x1.z + w3.y * x1.w;
+        const float2 a0 = __half22float2(__float22half2_rn(make_float2(x0.x, x0.y)));
+        const float2 a1 = __half22float2(__float22half2_rn(make_float2(x0.z, x0.w)));
+        const float2 a2 = __half22float2(__float22half2_rn(make_float2(x1.x, x1.y)));
+        const float2 a3 = __half22float2(__float22half2_rn(make_float2(x1.z, x1.w)));
+        return w0.x * a0.x + w0.y * a0.y + w1.x * a1.x + w1.y * a1.y +
+               w2.x * a2.x + w2.y * a2.y + w3.x * a3.x + w3.y * a3.y;
     }
 }
 
@@ -2057,30 +2078,25 @@ static __global__ void mmvf_moe_gate_up_situ_f32(
     ggml_cuda_pdl_sync();
 
     const int32_t expert = ids_ptr[e];
-    if (expert < 0) {
-        if (lane == 0) {
-            dst_ptr[int64_t(e) * stride_ch_dst + row] = 0.0f;
-        }
-        return;
-    }
-
-    const T     * wg = w_ptr + int64_t(expert) * stride_exp_w + int64_t(row) * stride_row_w;
-    const T     * wu = wg + int64_t(n_ff) * stride_row_w;
-    const float * xe = x_ptr + (nchannels_y == 1 ? 0 : int64_t(e) * stride_ch_x);
-
     float acc_g = 0.0f;
     float acc_u = 0.0f;
-    for (int c = lane * 8; c < ncols; c += WARP_SIZE * 8) {
-        const float4 x0    = *reinterpret_cast<const float4 *>(xe + c);
-        const float4 x1    = *reinterpret_cast<const float4 *>(xe + c + 4);
-        const int4   raw_g = __ldcs(reinterpret_cast<const int4 *>(wg + c));
-        const int4   raw_u = __ldcs(reinterpret_cast<const int4 *>(wu + c));
-        acc_g += mmvf_dot8_f32<T>(raw_g, x0, x1);
-        acc_u += mmvf_dot8_f32<T>(raw_u, x0, x1);
-    }
+    if (expert >= 0) {
+        const T     * wg = w_ptr + int64_t(expert) * stride_exp_w + int64_t(row) * stride_row_w;
+        const T     * wu = wg + int64_t(n_ff) * stride_row_w;
+        const float * xe = x_ptr + (nchannels_y == 1 ? 0 : int64_t(e % nchannels_y) * stride_ch_x);
 
-    acc_g = warp_reduce_sum(acc_g);
-    acc_u = warp_reduce_sum(acc_u);
+        for (int c = lane * 8; c < ncols; c += WARP_SIZE * 8) {
+            const float4 x0    = *reinterpret_cast<const float4 *>(xe + c);
+            const float4 x1    = *reinterpret_cast<const float4 *>(xe + c + 4);
+            const int4   raw_g = mmvf_load_cs_int4(wg + c);
+            const int4   raw_u = mmvf_load_cs_int4(wu + c);
+            acc_g += mmvf_dot8_f32<T>(raw_g, x0, x1);
+            acc_u += mmvf_dot8_f32<T>(raw_u, x0, x1);
+        }
+
+        acc_g = warp_reduce_sum(acc_g);
+        acc_u = warp_reduce_sum(acc_u);
+    }
 
     if (lane == 0) {
         const float act = situ.s[1] * tanhf(situ.s[0] * acc_g + situ.b[0]) + situ.b[1];
@@ -2119,9 +2135,9 @@ static __global__ void mmvf_moe_down_reduce_short_conv_f32(
         const int32_t expert = down_ids_ptr[e];
         if (expert >= 0) {
             const T     * wr = w_ptr + int64_t(expert) * stride_exp_w + int64_t(row) * stride_row_w;
-            const float * xe = x_ptr + (nchannels_y == 1 ? 0 : int64_t(e) * stride_ch_x);
+            const float * xe = x_ptr + (nchannels_y == 1 ? 0 : int64_t(e % nchannels_y) * stride_ch_x);
             for (int c = sub_lane * 8; c < ncols; c += SUBWARP * 8) {
-                const int4   raw = __ldcs(reinterpret_cast<const int4 *>(wr + c));
+                const int4   raw = mmvf_load_cs_int4(wr + c);
                 const float4 x0  = *reinterpret_cast<const float4 *>(xe + c);
                 const float4 x1  = *reinterpret_cast<const float4 *>(xe + c + 4);
                 dot += mmvf_dot8_f32<T>(raw, x0, x1);
@@ -2135,14 +2151,14 @@ static __global__ void mmvf_moe_down_reduce_short_conv_f32(
     }
 
     if (sub_lane == 0 && e < a.n_expert_used && row < nrows) {
-        float ew = a.weights[e];
+        float sc_e = 1.0f;
         if constexpr (has_scale_table) {
             const int32_t id = a.ids[e];
-            ew = __fmul_rn(ew, a.scale_table[id]);
+            sc_e = id >= 0 ? a.scale_table[id] : 0.0f;
         } else if constexpr (has_scale_flat) {
-            ew = __fmul_rn(ew, a.expert_scale[e]);
+            sc_e = a.expert_scale[e];
         }
-        s_exp[r_local][e] = __fmul_rn(dot, ew);
+        s_exp[r_local][e] = __fmul_rn(__fmul_rn(dot, sc_e), a.weights[e]);
     }
 
     __syncthreads();
@@ -2221,7 +2237,7 @@ bool ggml_cuda_mmvf_moe_gate_up_situ(ggml_backend_cuda_context & ctx,
             src1->ne[0] != ncols || src1->ne[2] != 1 || src1->ne[3] != 1 ||
             src0->ne[3] != 1 || ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
             dst->ne[0] != nrows_full / 2 || dst->ne[1] != n_expert_used || dst->ne[2] != 1 || dst->ne[3] != 1 ||
-            n_expert_used < 1 || (src1->ne[1] != 1 && src1->ne[1] != n_expert_used) ||
+            n_expert_used < 1 || src1->ne[1] <= 0 || n_expert_used % src1->ne[1] != 0 ||
             src0->nb[1] % 16 != 0 || src0->nb[2] % 16 != 0 || (uintptr_t) src0->data % 16 != 0 ||
             src1->nb[0] != sizeof(float) || src1->nb[1] % 16 != 0 || (uintptr_t) src1->data % 16 != 0 ||
             ids->nb[0] != sizeof(int32_t) || !ggml_is_contiguous(dst)) {
@@ -2282,7 +2298,7 @@ bool ggml_cuda_mmvf_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
     const int64_t nrows = down_w->ne[1];
     if (nrows != args.sc.C || ncols < 8 || ncols % 8 != 0 ||
             down_x->ne[0] != ncols || down_x->ne[2] != 1 || down_x->ne[3] != 1 ||
-            (down_x->ne[1] != 1 && down_x->ne[1] != args.n_expert_used) ||
+            down_x->ne[1] <= 0 || args.n_expert_used % down_x->ne[1] != 0 ||
             down_w->ne[3] != 1 || down_ids->ne[0] != args.n_expert_used ||
             down_ids->ne[1] != 1 || down_ids->ne[2] != 1 || down_ids->ne[3] != 1 ||
             down_w->nb[1] % 16 != 0 || down_w->nb[2] % 16 != 0 || (uintptr_t) down_w->data % 16 != 0 ||

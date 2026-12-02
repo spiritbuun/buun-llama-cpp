@@ -3038,6 +3038,7 @@ char * ggml_cuda_q8_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tens
     }
     qe->src1        = src1;
     qe->data        = src1->data;
+    qe->src_bytes   = ggml_nbytes(src1);
     qe->epoch       = ctx.graph_epoch;
     qe->size        = q8_bytes;
     qe->ne10_padded = ne10_padded;
@@ -3210,7 +3211,8 @@ static __global__ void nvfp4_moe_down_reduce_short_conv_f32(
 
             float sc_e = 1.0f;
             if constexpr (has_scale_table) {
-                sc_e = a.scale_table[a.ids[e]];
+                const int32_t sid = a.ids[e];
+                sc_e = sid >= 0 ? a.scale_table[sid] : 0.0f;
             } else if constexpr (has_scale_flat) {
                 sc_e = a.expert_scale[e];
             }
@@ -3355,7 +3357,8 @@ bool ggml_cuda_nvfp4_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
     const int64_t ncols_x = down_w->ne[0];
     const int64_t nrows_x = down_w->ne[1];
     if (nrows_x != args.sc.C || ncols_x < QK_NVFP4 || ncols_x % QK_NVFP4 != 0 ||
-            down_x->ne[0] != ncols_x || down_x->ne[2] != 1 || down_x->ne[3] != 1 ||
+            down_x->ne[0] != ncols_x || down_x->ne[1] <= 0 || args.n_expert_used % down_x->ne[1] != 0 ||
+            down_x->ne[2] != 1 || down_x->ne[3] != 1 ||
             down_w->ne[3] != 1 || down_ids->ne[0] != args.n_expert_used ||
             down_ids->ne[1] != 1 || down_ids->ne[2] != 1 || down_ids->ne[3] != 1 ||
             down_w->nb[0] != sizeof(block_nvfp4) ||
@@ -3641,7 +3644,7 @@ static __global__ void __launch_bounds__(256, 2) mmvq_moe_down_reduce_short_conv
                 }
             }
         } else {
-            const int y_row  = ne11 == 1 ? 0 : warp;
+            const int y_row  = ne11 == 1 ? 0 : (warp % ne11);
             const block_q8_1 * y_e = y_q8_ptr + (int64_t) y_row * stride_col_y;
             const char * w_e = (const char *) vx_ptr + (int64_t) expert * stride_channel_x_bytes;
 
@@ -3694,7 +3697,8 @@ static __global__ void __launch_bounds__(256, 2) mmvq_moe_down_reduce_short_conv
             for (int e = 0; e < a.n_expert_used; ++e) {
                 float sc = 1.0f;
                 if constexpr (has_scale_table) {
-                    sc = a.scale_table[a.ids[e]];
+                    const int32_t sid = a.ids[e];
+                    sc = sid >= 0 ? a.scale_table[sid] : 0.0f;
                 } else if constexpr (has_scale_flat) {
                     sc = a.expert_scale[e];
                 }
@@ -3783,7 +3787,7 @@ bool ggml_cuda_mmvq_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
             args.n_expert_used < 2 || args.n_expert_used > 8 ||
             down_ids->ne[0] != args.n_expert_used || down_ids->ne[1] != 1 || down_ids->ne[2] != 1 || down_ids->ne[3] != 1 ||
             down_x->ne[2] != 1 || down_x->ne[3] != 1 ||
-            (down_x->ne[1] != 1 && down_x->ne[1] != args.n_expert_used) ||
+            down_x->ne[1] <= 0 || args.n_expert_used % down_x->ne[1] != 0 ||
             down_w->ne[1] != args.sc.C || down_w->ne[3] != 1) {
         return false;
     }
@@ -4110,7 +4114,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
     // marker and FWHT paths use different quantizers and stay uncached, as does MUL_MAT_ID.
     const size_t q8_bytes = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
     const bool q8_cacheable = !conv_prefix && ids == nullptr && !fp8_marker && !fwht_input && !src1_mul &&
-        ggml_cuda_q8_cacheable(ctx, q8_bytes);
+        src1->buffer != nullptr && ggml_cuda_q8_cacheable(ctx, q8_bytes);
     ggml_backend_cuda_context::q8_cache_entry * qe =
         q8_cacheable ? ggml_cuda_q8_cache_find(ctx, src1, src0->type, q8_bytes, ne10_padded) : nullptr;
     char * src1_q8_1_d = nullptr;      // cache buffer to write/read (hit or claim), else nullptr
@@ -4593,13 +4597,14 @@ void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, ggml_tensor 
     int n_pool_slots = 0;
     for (int u = 0; u < n_uniq; ++u) {
         const ggml_tensor * s1 = uniq_src1[u];
+        const bool s1_cacheable = q8_cacheable && all_same_type && s1->buffer != nullptr;
         ggml_backend_cuda_context::q8_cache_entry * qe =
-            (q8_cacheable && all_same_type) ? ggml_cuda_q8_cache_find(ctx, s1, w_type, q8_bytes, ne10_padded) : nullptr;
+            s1_cacheable ? ggml_cuda_q8_cache_find(ctx, s1, w_type, q8_bytes, ne10_padded) : nullptr;
         if (qe != nullptr) {
             qe->last_use = ++ctx.q8_cache.tick;
             uniq_q8[u]  = qe->ptr;
             uniq_hit[u] = true;
-        } else if (q8_cacheable && all_same_type && n_uniq == 1 && !uniq0_aliased) {
+        } else if (s1_cacheable && n_uniq == 1 && !uniq0_aliased) {
             uniq_q8[u] = ggml_cuda_q8_cache_claim(ctx, s1, w_type, q8_bytes, ne10_padded);
         }
         if (uniq_q8[u] == nullptr) {
@@ -4638,9 +4643,9 @@ void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, ggml_tensor 
         const char * p = static_cast<const char *>(out_t->data);
         const size_t n = ggml_nbytes(out_t);
         for (auto & e : ctx.q8_cache.entries) {
-            if (e.epoch == ctx.graph_epoch && e.src1 != nullptr && e.data != nullptr) {
+            if (e.epoch == ctx.graph_epoch && e.data != nullptr && e.src_bytes > 0) {
                 const char * ep = static_cast<const char *>(e.data);
-                const size_t en = ggml_nbytes(e.src1);
+                const size_t en = e.src_bytes;
                 if (p < ep + en && ep < p + n) {
                     e.epoch = 0;
                 }

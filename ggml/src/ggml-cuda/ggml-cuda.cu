@@ -3282,6 +3282,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         }
 
         ggml_tensor rounded = *src1;
+        rounded.buffer = nullptr; // transient stack descriptor: never cache in q8_cache
         rounded.data = fused_fp8_prepare ? src1->data : rounded_input.get();
         ordinary.src[1] = &rounded;
         ordinary.src[2] = dst->src[2];
@@ -3580,7 +3581,10 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return false;
     }
 
-    if (ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+    // Small-batch MMF (ncols_dst <= 16) uses channel_y = channel_dst with only 1->n_used broadcast;
+    // intermediate repeats (1 < ne11 < ids->ne[0]) must fall through to the sorted path.
+    const bool mmf_repeat_ok = src1->ne[2] > 16 || src1->ne[1] == 1 || src1->ne[1] == dst->src[2]->ne[0];
+    if (mmf_repeat_ok && ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
         return false;
     }
 
@@ -3632,7 +3636,8 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return;
         }
 
-        if (ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+        const bool mmf_repeat_ok = src1->ne[2] > 16 || src1->ne[1] == 1 || src1->ne[1] == ids->ne[0];
+        if (mmf_repeat_ok && ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
             return;
         }
@@ -3671,22 +3676,16 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     // O(T * n_used + n_experts) 2-pass counting sort (exact same ordering & duplicate-within-row semantics
     // as the original O(n_experts * T * n_used) triple loop, 128x faster on 128-expert MoE prefill).
+    std::vector<int64_t> last_seen_tok(ne02, -1);
     for (int64_t i12 = 0; i12 < ne12; ++i12) {
         const char * row_ptr = ids_host.data() + i12 * ids->nb[1];
         for (int64_t iex = 0; iex < n_expert_used; ++iex) {
             const int32_t expert_to_use = *(const int32_t *)(row_ptr + iex * ids->nb[0]);
-            if (expert_to_use < 0) {
-                continue; // expert-parallel window: routed to another device
+            if (expert_to_use < 0 || expert_to_use >= ne02) {
+                continue; // expert-parallel window or out-of-range id: ignored identically to legacy loop
             }
-            assert(expert_to_use < ne02);
-            bool dup = false;
-            for (int64_t prev = 0; prev < iex; ++prev) {
-                if (*(const int32_t *)(row_ptr + prev * ids->nb[0]) == expert_to_use) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) {
+            if (last_seen_tok[expert_to_use] != i12) {
+                last_seen_tok[expert_to_use] = i12;
                 tokens_per_expert[expert_to_use]++;
             }
         }
@@ -3699,21 +3698,16 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
     GGML_ASSERT(ne_active_rows <= ne_get_rows);
     ids_to_sorted_host.assign(ne_get_rows, 0); // pad (foreign rows) so the buffer layout below stays fixed
+    std::fill(last_seen_tok.begin(), last_seen_tok.end(), int64_t(-1));
     for (int64_t i12 = 0; i12 < ne12; ++i12) {
         const char * row_ptr = ids_host.data() + i12 * ids->nb[1];
         for (int64_t iex = 0; iex < n_expert_used; ++iex) {
             const int32_t expert_to_use = *(const int32_t *)(row_ptr + iex * ids->nb[0]);
-            if (expert_to_use < 0) {
+            if (expert_to_use < 0 || expert_to_use >= ne02) {
                 continue;
             }
-            bool dup = false;
-            for (int64_t prev = 0; prev < iex; ++prev) {
-                if (*(const int32_t *)(row_ptr + prev * ids->nb[0]) == expert_to_use) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) {
+            if (last_seen_tok[expert_to_use] != i12) {
+                last_seen_tok[expert_to_use] = i12;
                 const int32_t pos = expert_offsets[expert_to_use]++;
                 ids_to_sorted_host[pos] = int32_t(i12 * ne11 + iex % ne11);
                 ids_from_sorted_host[i12 * n_expert_used + iex] = pos;
@@ -3762,7 +3756,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
         ggml_tensor src1_slice;
         memset(&src1_slice, 0, sizeof(src1_slice));
-        src1_slice.buffer = src1->buffer;
+        src1_slice.buffer = nullptr; // transient stack descriptor backed by src1_sorted pool: never cache in q8_cache
         src1_slice.type   = type_src1_sorted;
         src1_slice.ne[0]  = ne10;
         src1_slice.ne[1]  = tokens_per_expert[i02];
@@ -10275,6 +10269,7 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
                 ggml_is_contiguous(sig->src[0]) && ggml_is_contiguous(last);
             for (int k = 0; fuse_sig && k < n_mats; ++k) {
                 if ((k < n_mats - 1 && ggml_cuda_tensors_overlap(sig, mms[k])) ||
+                        (k == n_mats - 1 && sig->data != last->data && ggml_cuda_tensors_overlap(sig, last)) ||
                         ggml_cuda_tensors_overlap(sig, mms[k]->src[0]) ||
                         ggml_cuda_tensors_overlap(sig, mms[k]->src[1])) {
                     fuse_sig = false;
@@ -10331,6 +10326,7 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
                 ggml_is_contiguous(sig) && ggml_is_contiguous(sig->src[0]) && ggml_is_contiguous(last);
             for (int k = 0; fuse_sig && k < n_mats; ++k) {
                 if ((k < n_mats - 1 && ggml_cuda_tensors_overlap(sig, mms[k])) ||
+                        (k == n_mats - 1 && sig->data != last->data && ggml_cuda_tensors_overlap(sig, last)) ||
                         ggml_cuda_tensors_overlap(sig, mms[k]->src[0])) {
                     fuse_sig = false;
                 }

@@ -370,7 +370,8 @@ static __global__ void moe_reduce_short_conv_f32(const ggml_cuda_moe_reduce_shor
         const uint64_t first_row = (uint64_t) ts * n_used;
         float sc0 = 1.0f;
         if constexpr (has_scale_table) {
-            sc0 = a.scale_table[a.ids[ts * a.ids_s1]];
+            const int32_t sid0 = a.ids[ts * a.ids_s1];
+            sc0 = sid0 >= 0 ? a.scale_table[sid0] : 0.0f;
         } else if constexpr (has_scale_flat) {
             sc0 = a.expert_scale[first_row];
         }
@@ -379,7 +380,8 @@ static __global__ void moe_reduce_short_conv_f32(const ggml_cuda_moe_reduce_shor
             const uint64_t row = first_row + e;
             float sce = 1.0f;
             if constexpr (has_scale_table) {
-                sce = a.scale_table[a.ids[ts * a.ids_s1 + e]];
+                const int32_t side = a.ids[ts * a.ids_s1 + e];
+                sce = side >= 0 ? a.scale_table[side] : 0.0f;
             } else if constexpr (has_scale_flat) {
                 sce = a.expert_scale[row];
             }
@@ -1690,7 +1692,7 @@ static __global__ void loop_ctrl_down_split3_f32_vec4(
 template <bool prefetch_w>
 static __global__ void loop_ctrl_up_split3_f32_vec4(
         const float * cur, const float * msg, const float4 * part,
-        const float * wg, const float * wf, float * dst,
+        const float * wg, const float * wf, float * gate_dst, float * dst,
         const int n, const float eps,
         const int64_t wg_s1_4, const int64_t wf_s1_4) {
     ggml_cuda_pdl_lc();
@@ -1726,7 +1728,11 @@ static __global__ void loop_ctrl_up_split3_f32_vec4(
         const float ssy = p0.y + p1.y + p2.y;
         const float ddx = p0.z + p1.z + p2.z;
         const float ddy = p0.w + p1.w + p2.w;
-        s_gate[tid] = rsqrtf(ssx / n + eps) * ddx + rsqrtf(ssy / n + eps) * ddy;
+        const float gv  = rsqrtf(ssx / n + eps) * ddx + rsqrtf(ssy / n + eps) * ddy;
+        s_gate[tid] = gv;
+        if (blockIdx.x == 0 && gate_dst != nullptr) {
+            gate_dst[tid] = gv;
+        }
     }
     __syncthreads();
 
@@ -2310,12 +2316,12 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
         if (wu_static) {
             ggml_cuda_kernel_launch(loop_ctrl_up_split3_f32_vec4<true>, up,
                 (const float *) cur->data, (const float *) msg->data, part_alloc.ptr,
-                (const float *) w_gain->data, (const float *) w_forget->data, (float *) dst->data,
+                (const float *) w_gain->data, (const float *) w_forget->data, (float *) gate->data, (float *) dst->data,
                 (int) n, eps, wg_s1 / 4, wf_s1 / 4);
         } else {
             ggml_cuda_kernel_launch(loop_ctrl_up_split3_f32_vec4<false>, up,
                 (const float *) cur->data, (const float *) msg->data, part_alloc.ptr,
-                (const float *) w_gain->data, (const float *) w_forget->data, (float *) dst->data,
+                (const float *) w_gain->data, (const float *) w_forget->data, (float *) gate->data, (float *) dst->data,
                 (int) n, eps, wg_s1 / 4, wf_s1 / 4);
         }
         return;

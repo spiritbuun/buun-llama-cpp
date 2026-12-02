@@ -265,9 +265,11 @@ static __global__ void rms_norm_mul_bcast_f32(const float * x,
 #pragma unroll
         for (int i = 0; i < cached_values; ++i) {
             const int col = tid + i*block_size;
-            values[i] = x[col];
-            gains[i] = mul[col];
-            tmp += values[i] * values[i];
+            if (col < ncols) {
+                values[i] = x[col];
+                gains[i] = mul[col];
+                tmp += values[i] * values[i];
+            }
         }
     } else {
         for (int col = tid; col < ncols; col += block_size) {
@@ -285,77 +287,14 @@ static __global__ void rms_norm_mul_bcast_f32(const float * x,
     if constexpr (cached_values > 0) {
 #pragma unroll
         for (int i = 0; i < cached_values; ++i) {
-            dst[tid + i*block_size] = scale * values[i] * gains[i];
+            const int col = tid + i*block_size;
+            if (col < ncols) {
+                dst[col] = scale * values[i] * gains[i];
+            }
         }
     } else {
         for (int col = tid; col < ncols; col += block_size) {
             dst[col] = scale * x[col] * mul[col];
-        }
-    }
-}
-
-// Single-pass vectorized float4 RMS norm + broadcast mul with PDL (covers 16B-aligned ncols <= 4096 in <= 2 float4/thread).
-template <int block_size>
-static __global__ void rms_norm_mul_bcast_f32_vec4(const float * x,
-                                                   const float * mul,
-                                                   float       * dst,
-                                                   const int     n4,
-                                                   const int64_t stride_row_4,
-                                                   const int64_t stride_channel_4,
-                                                   const int64_t stride_sample_4,
-                                                   const float   eps) {
-    ggml_cuda_pdl_lc();
-    constexpr int NW = block_size / WARP_SIZE;
-
-    const int nrows     = gridDim.x;
-    const int nchannels = gridDim.y;
-    const int row       = blockIdx.x;
-    const int channel   = blockIdx.y;
-    const int sample    = blockIdx.z;
-    const int tid       = threadIdx.x;
-    const int lane      = tid % WARP_SIZE;
-    const int warp      = tid / WARP_SIZE;
-
-    const float4 * x4   = reinterpret_cast<const float4 *>(x) + sample*stride_sample_4 + channel*stride_channel_4 + row*stride_row_4;
-    const float4 * w4   = reinterpret_cast<const float4 *>(mul);
-    float4       * dst4 = reinterpret_cast<float4 *>(dst) + ((int64_t) (sample*nchannels + channel)*nrows + row)*n4;
-
-    float4 cache[2];
-    float ss = 0.0f;
-
-    ggml_cuda_pdl_sync();
-
-#pragma unroll
-    for (int it = 0; it < 2; ++it) {
-        const int i4 = tid + it * block_size;
-        if (i4 < n4) {
-            const float4 v = x4[i4];
-            cache[it] = v;
-            ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-        }
-    }
-
-    __shared__ float s_ss[NW];
-    ss = warp_reduce_sum(ss);
-    if (lane == 0) {
-        s_ss[warp] = ss;
-    }
-    __syncthreads();
-    float total_ss = 0.0f;
-#pragma unroll
-    for (int w = 0; w < NW; ++w) {
-        total_ss += s_ss[w];
-    }
-    const float inv_rms = rsqrtf(total_ss / (n4 * 4) + eps);
-
-#pragma unroll
-    for (int it = 0; it < 2; ++it) {
-        const int i4 = tid + it * block_size;
-        if (i4 < n4) {
-            const float4 wi = w4[i4];
-            const float4 v  = cache[it];
-            dst4[i4] = make_float4((v.x * inv_rms) * wi.x, (v.y * inv_rms) * wi.y,
-                                   (v.z * inv_rms) * wi.z, (v.w * inv_rms) * wi.w);
         }
     }
 }
@@ -762,32 +701,20 @@ static void rms_norm_mul_f32_cuda(const float *  x,
     // rows/channels/samples (the standard rms_norm weight), no add. Bit-identical to the
     // general kernel here but with far fewer params -> higher occupancy on the big block.
     if (add == nullptr && mul_nrows == 1 && mul_nchannels == 1 && mul_nsamples == 1 && ncols > 0 && mul_ncols == (uint32_t) ncols) {
-        const bool vec4_ok = (ncols % 4 == 0) && (ncols >= 512) && (ncols <= 4096) &&
-            (stride_row % 4 == 0) && (stride_channel % 4 == 0) && (stride_sample % 4 == 0) &&
-            (((uintptr_t) x | (uintptr_t) mul | (uintptr_t) dst) & 15) == 0;
-        if (vec4_ok) {
-            const int n4 = ncols / 4;
-            const int bs = n4 <= 512 ? 256 : 512;
-            const ggml_cuda_kernel_launch_params lp{blocks_num, dim3(bs, 1, 1), 0, stream};
-            if (bs == 256) {
-                ggml_cuda_kernel_launch(rms_norm_mul_bcast_f32_vec4<256>, lp,
-                    x, mul, dst, n4, stride_row / 4, stride_channel / 4, stride_sample / 4, eps);
-            } else {
-                ggml_cuda_kernel_launch(rms_norm_mul_bcast_f32_vec4<512>, lp,
-                    x, mul, dst, n4, stride_row / 4, stride_channel / 4, stride_sample / 4, eps);
-            }
-            return;
-        }
         const int block_size = ncols <= 128 ? 128 : ncols < 1024 ? 256 : 1024;
         const dim3 block_dims(block_size, 1, 1);
         const size_t nbytes_shared = block_size > WARP_SIZE ? 32 * sizeof(float) : 0;
         const ggml_cuda_kernel_launch_params launch_params{blocks_num, block_dims, nbytes_shared, stream};
-        // Overlap gain loads with the unchanged sum-of-squares reduction.
-        // This fixed-width cache pays off on SM86 and Blackwell, including prefill.
+        // Overlap gain loads with the unchanged sum-of-squares reduction (bit-identical to uncached loop).
         if (ncols == 5120 && nchannels == 1 && nsamples == 1 &&
                 (ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_BLACKWELL ||
                  ggml_cuda_info().devices[ggml_cuda_get_device()].cc == 860)) {
             ggml_cuda_kernel_launch(rms_norm_mul_bcast_f32<1024, float, 5>, launch_params,
+                x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+            return;
+        }
+        if (block_size == 1024 && ncols <= 3072) {
+            ggml_cuda_kernel_launch(rms_norm_mul_bcast_f32<1024, float, 3>, launch_params,
                 x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps);
             return;
         }
