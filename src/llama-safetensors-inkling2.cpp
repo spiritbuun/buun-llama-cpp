@@ -32,10 +32,14 @@ enum class target_kind {
     FP8_BLOCK_WEIGHT,      // 128x128 block-FP8 weight (F8_E4M3) inside EXL3 checkpoint
     FP8_BLOCK_SCALE,       // 128x128 block-FP8 scale transposed to [n_out/128, n_in/128] F32
     FP8_BLOCK_DEQUANT_BF16,// ceil-divided block-FP8 (non-128-aligned dims, e.g. unembed) -> BF16
-    CONV_SQUEEZE,          // [C, 1, K] -> ggml {K, C} F32
-    CONV_STATIC,           // [K, C] flipped on dim 0 + transposed -> ggml {K, C} F32
-    REL_BIAS_TRANSPOSE,    // [d_rel, extent] transposed -> ggml {d_rel, extent} F32
-    LOOP_MSG_QUERY,        // stack [q[2k], kv[2k], kv[2k+1], q[2k+1]] -> ggml {n_embd, 4} F32
+    CONV_SQUEEZE,              // [C, 1, K] -> ggml {K, C} F32
+    CONV_STATIC,               // [K, C] flipped on dim 0 + transposed -> ggml {K, C} F32
+    REL_BIAS_TRANSPOSE,        // [d_rel, extent] transposed -> ggml {d_rel, extent} F32
+    LOOP_MSG_QUERY,            // stack [q[2k], kv[2k], kv[2k+1], q[2k+1]] -> ggml {n_embd, 4} F32
+    PACKED_EXPERTS_NVFP4,      // 3D HF NVFP4 experts [E, R, C/2] U8 + [E, R, C/16] E4M3 -> GGML_TYPE_NVFP4
+    PACKED_EXPERTS_NVFP4_SCALE,// 3D HF NVFP4 per-expert scale: amax[E] / outer_scale_denominator[1] -> F32
+    PACKED_EXPERTS_MXFP8_Q8_0, // 3D HF MXFP8 experts [E, R, C] E4M3 + [E, R, C/32] UE8M0 -> GGML_TYPE_Q8_0
+    PACKED_EXPERTS_PLAIN,      // 3D HF float experts [E, R, C] (deinterleaves w13 [gate, up])
 };
 
 struct target_spec {
@@ -46,6 +50,7 @@ struct target_spec {
     llama_safetensors_quant_role role = llama_safetensors_quant_role::WEIGHT;
     std::string expert_projection;
     bool force_f32 = false;
+    bool w13 = false;
     int group = -1;
     uint32_t layer_idx = 0;
 };
@@ -500,6 +505,208 @@ std::vector<uint8_t> decode_fp8_block_bf16(
     return out_bytes;
 }
 
+// Losslessly repack HF 3D NVFP4 experts ([E, R, C/2] U8 + [E, R, C/16] E4M3 scales) to GGML_TYPE_NVFP4.
+// For w13 (gate_up), deinterleaves rows [gate0, up0, gate1, up1, ...] -> [gate; up].
+std::vector<uint8_t> repack_packed_experts_nvfp4(
+        const llama_safetensors_registry & registry,
+        const llama_safetensors_tensor & weight_t,
+        const llama_safetensors_tensor & scale_t,
+        bool w13,
+        size_t target_size) {
+    if (weight_t.dtype != llama_safetensors_dtype::U8 || weight_t.shape.size() != 3 ||
+        scale_t.dtype != llama_safetensors_dtype::F8_E4M3 || scale_t.shape.size() != 3) {
+        throw std::runtime_error("invalid Inkling2 packed NVFP4 expert contract for '" + weight_t.name + "'");
+    }
+    const size_t E      = static_cast<size_t>(weight_t.shape[0]);
+    const size_t R      = static_cast<size_t>(weight_t.shape[1]);
+    const size_t C_half = static_cast<size_t>(weight_t.shape[2]);
+    const size_t C      = checked_mul_size(C_half, 2, "nvfp4 cols");
+    if (E == 0 || R == 0 || C == 0 || (C % 64) != 0 || (w13 && (R % 2) != 0)) {
+        throw std::runtime_error("unsupported Inkling2 packed NVFP4 dimensions for '" + weight_t.name + "'");
+    }
+    const size_t n_blocks = C / 16;
+    const size_t n_super  = C / 64;
+    if (scale_t.shape[0] != E || scale_t.shape[1] != R || scale_t.shape[2] != n_blocks) {
+        throw std::runtime_error("Inkling2 packed NVFP4 scale shape mismatch for '" + scale_t.name + "'");
+    }
+    const size_t row_out_bytes = checked_mul_size(n_super, 36, "nvfp4 row bytes");
+    const size_t exp_out_bytes = checked_mul_size(R, row_out_bytes, "nvfp4 expert bytes");
+    const size_t expected_bytes = checked_mul_size(E, exp_out_bytes, "nvfp4 total bytes");
+    if (target_size != expected_bytes) {
+        throw std::runtime_error("Inkling2 packed NVFP4 output size mismatch");
+    }
+
+    const std::vector<uint8_t> w_bytes = registry.read(weight_t);
+    const std::vector<uint8_t> s_bytes = registry.read(scale_t);
+    std::vector<uint8_t> out_bytes(target_size);
+
+    run_parallel(E, 1, [&](size_t /*tid*/, size_t e0, size_t e1) {
+        const size_t half_r = R / 2;
+        for (size_t e = e0; e < e1; ++e) {
+            const uint8_t * w_e = w_bytes.data() + e * R * C_half;
+            const uint8_t * s_e = s_bytes.data() + e * R * n_blocks;
+            uint8_t       * d_e = out_bytes.data() + e * exp_out_bytes;
+            for (size_t out_r = 0; out_r < R; ++out_r) {
+                const size_t src_r = w13
+                    ? (out_r < half_r ? (2 * out_r) : (2 * (out_r - half_r) + 1))
+                    : out_r;
+                const uint8_t * wp = w_e + src_r * C_half;
+                const uint8_t * sp = s_e + src_r * n_blocks;
+                uint8_t       * dp = d_e + out_r * row_out_bytes;
+                for (size_t sb = 0; sb < n_super; ++sb) {
+                    uint8_t * blk = dp + sb * 36;
+                    for (int b = 0; b < 4; ++b) {
+                        const uint8_t s = sp[sb * 4 + b];
+                        if ((s & 0x80u) != 0u || s == 0x7Fu) {
+                            throw std::runtime_error("Inkling2 NVFP4 block scale must be finite and nonnegative");
+                        }
+                        blk[b] = s;
+                    }
+                    for (int b = 0; b < 4; ++b) {
+                        const uint8_t * p = wp + (sb * 4 + b) * 8;
+                        uint8_t       * q = blk + 4 + b * 8;
+                        for (int j = 0; j < 8; ++j) {
+                            const uint8_t lo = (j & 1) ? static_cast<uint8_t>(p[j >> 1] >> 4)
+                                                       : static_cast<uint8_t>(p[j >> 1] & 0x0Fu);
+                            const uint8_t hi = (j & 1) ? static_cast<uint8_t>(p[4 + (j >> 1)] >> 4)
+                                                       : static_cast<uint8_t>(p[4 + (j >> 1)] & 0x0Fu);
+                            q[j] = static_cast<uint8_t>(lo | (hi << 4));
+                        }
+                    }
+                }
+            }
+        }
+    });
+    return out_bytes;
+}
+
+// Convert HF 3D MXFP8 experts ([E, R, C] E4M3 + [E, R, C/32] UE8M0) 1-to-1 per 32-block to GGML_TYPE_Q8_0.
+std::vector<uint8_t> convert_packed_experts_mxfp8_q8_0(
+        const llama_safetensors_registry & registry,
+        const llama_safetensors_tensor & weight_t,
+        const llama_safetensors_tensor & scale_t,
+        bool w13,
+        size_t target_size) {
+    const bool scale_ok = scale_t.dtype == llama_safetensors_dtype::U8 ||
+                          scale_t.dtype == llama_safetensors_dtype::F8_E8M0;
+    if (weight_t.dtype != llama_safetensors_dtype::F8_E4M3 || weight_t.shape.size() != 3 ||
+        !scale_ok || scale_t.shape.size() != 3) {
+        throw std::runtime_error("invalid Inkling2 packed MXFP8 expert contract for '" + weight_t.name + "'");
+    }
+    const size_t E = static_cast<size_t>(weight_t.shape[0]);
+    const size_t R = static_cast<size_t>(weight_t.shape[1]);
+    const size_t C = static_cast<size_t>(weight_t.shape[2]);
+    if (E == 0 || R == 0 || C == 0 || (C % 32) != 0 || (w13 && (R % 2) != 0)) {
+        throw std::runtime_error("unsupported Inkling2 packed MXFP8 dimensions for '" + weight_t.name + "'");
+    }
+    const size_t n_blocks = C / 32;
+    if (scale_t.shape[0] != E || scale_t.shape[1] != R || scale_t.shape[2] != n_blocks) {
+        throw std::runtime_error("Inkling2 packed MXFP8 scale shape mismatch for '" + scale_t.name + "'");
+    }
+    const size_t row_out_bytes  = checked_mul_size(n_blocks, 34, "q8_0 row bytes");
+    const size_t exp_out_bytes  = checked_mul_size(R, row_out_bytes, "q8_0 expert bytes");
+    const size_t expected_bytes = checked_mul_size(E, exp_out_bytes, "q8_0 total bytes");
+    if (target_size != expected_bytes) {
+        throw std::runtime_error("Inkling2 packed MXFP8->Q8_0 output size mismatch");
+    }
+
+    const std::vector<uint8_t> w_bytes = registry.read(weight_t);
+    const std::vector<uint8_t> s_bytes = registry.read(scale_t);
+    std::vector<uint8_t> out_bytes(target_size);
+
+    float fp8_lut[256];
+    for (int i = 0; i < 256; ++i) {
+        fp8_lut[i] = fp8_e4m3_to_f32(static_cast<uint8_t>(i));
+    }
+
+    run_parallel(E, 1, [&](size_t /*tid*/, size_t e0, size_t e1) {
+        const size_t half_r = R / 2;
+        for (size_t e = e0; e < e1; ++e) {
+            const uint8_t * w_e = w_bytes.data() + e * R * C;
+            const uint8_t * s_e = s_bytes.data() + e * R * n_blocks;
+            uint8_t       * d_e = out_bytes.data() + e * exp_out_bytes;
+            for (size_t out_r = 0; out_r < R; ++out_r) {
+                const size_t src_r = w13
+                    ? (out_r < half_r ? (2 * out_r) : (2 * (out_r - half_r) + 1))
+                    : out_r;
+                const uint8_t * wp = w_e + src_r * C;
+                const uint8_t * sp = s_e + src_r * n_blocks;
+                uint8_t       * dp = d_e + out_r * row_out_bytes;
+                for (size_t blk_i = 0; blk_i < n_blocks; ++blk_i) {
+                    const uint8_t sb = sp[blk_i];
+                    if (sb == 255u) {
+                        throw std::runtime_error("Inkling2 MXFP8 UE8M0 scale byte 255 is NaN");
+                    }
+                    const float bscale = std::ldexp(1.0f, static_cast<int>(sb) - 127);
+                    const uint8_t * wb = wp + blk_i * 32;
+                    float vals[32];
+                    float amax = 0.0f;
+                    for (int j = 0; j < 32; ++j) {
+                        if ((wb[j] & 0x7Fu) == 0x7Fu) {
+                            throw std::runtime_error("Inkling2 MXFP8 E4M3FN NaN weight");
+                        }
+                        const float v = fp8_lut[wb[j]] * bscale;
+                        vals[j] = v;
+                        const float av = std::fabs(v);
+                        if (av > amax) amax = av;
+                    }
+                    if (!std::isfinite(amax)) {
+                        throw std::runtime_error("Inkling2 MXFP8 non-finite dequantized weight");
+                    }
+                    const float d  = amax / 127.0f;
+                    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+                    const ggml_fp16_t d16 = ggml_fp32_to_fp16(d);
+                    uint8_t * dst_blk = dp + blk_i * 34;
+                    std::memcpy(dst_blk, &d16, sizeof(d16));
+                    auto * qs = reinterpret_cast<int8_t *>(dst_blk + 2);
+                    for (int j = 0; j < 32; ++j) {
+                        const int q = static_cast<int>(std::lround(vals[j] * id));
+                        qs[j] = static_cast<int8_t>(std::max(-127, std::min(127, q)));
+                    }
+                }
+            }
+        }
+    });
+    return out_bytes;
+}
+
+std::vector<uint8_t> deinterleave_packed_experts_plain(
+        const llama_safetensors_registry & registry,
+        const llama_safetensors_tensor & weight_t,
+        bool w13,
+        size_t target_size) {
+    if (!is_float_dtype(weight_t.dtype) || weight_t.shape.size() != 3) {
+        throw std::runtime_error("invalid Inkling2 plain 3D expert tensor '" + weight_t.name + "'");
+    }
+    const size_t E = static_cast<size_t>(weight_t.shape[0]);
+    const size_t R = static_cast<size_t>(weight_t.shape[1]);
+    const size_t C = static_cast<size_t>(weight_t.shape[2]);
+    const size_t elem_bytes = weight_t.dtype == llama_safetensors_dtype::F32 ? 4 : 2;
+    const size_t row_bytes  = checked_mul_size(C, elem_bytes, "plain expert row bytes");
+    const size_t exp_bytes  = checked_mul_size(R, row_bytes, "plain expert bytes");
+    const size_t expected   = checked_mul_size(E, exp_bytes, "plain expert total bytes");
+    if (target_size != expected || (w13 && (R % 2) != 0)) {
+        throw std::runtime_error("Inkling2 plain 3D expert size mismatch");
+    }
+    std::vector<uint8_t> raw = registry.read(weight_t);
+    if (!w13) {
+        return raw;
+    }
+    std::vector<uint8_t> out(target_size);
+    const size_t half_r = R / 2;
+    run_parallel(E, 1, [&](size_t /*tid*/, size_t e0, size_t e1) {
+        for (size_t e = e0; e < e1; ++e) {
+            const uint8_t * s_e = raw.data() + e * exp_bytes;
+            uint8_t       * d_e = out.data() + e * exp_bytes;
+            for (size_t out_r = 0; out_r < R; ++out_r) {
+                const size_t src_r = out_r < half_r ? (2 * out_r) : (2 * (out_r - half_r) + 1);
+                std::memcpy(d_e + out_r * row_bytes, s_e + src_r * row_bytes, row_bytes);
+            }
+        }
+    });
+    return out;
+}
+
 llama_safetensors_quant_role split_role(const std::string & name, std::string & base) {
     static const struct { const char * suffix; llama_safetensors_quant_role role; } roles[] = {
         { ".expert_map",  llama_safetensors_quant_role::WEIGHT },
@@ -666,6 +873,61 @@ target_spec map_target(
         }
     }
 
+    // Packed 3D HF routed experts (mlp.experts.{w13_weight,w2_weight}: NVFP4, MXFP8, or plain float)
+    if (base == "ffn_gate_up_exps" || base == "ffn_down_exps") {
+        const bool is_w13 = (base == "ffn_gate_up_exps");
+        const std::string wname = lp + "mlp.experts." + (is_w13 ? "w13_weight" : "w2_weight");
+        const auto * wt = registry.find(wname);
+        if (wt != nullptr && wt->shape.size() == 3) {
+            const auto * sc  = registry.find(wname + "_scale");
+            const auto * amx = registry.find(wname + "_amax");
+            const auto * den = registry.find(wname + "_outer_scale_denominator");
+            if (wt->dtype == llama_safetensors_dtype::U8 && sc != nullptr &&
+                    sc->dtype == llama_safetensors_dtype::F8_E4M3 && amx != nullptr && den != nullptr) {
+                if (role == llama_safetensors_quant_role::WEIGHT) {
+                    target_spec s;
+                    s.kind   = target_kind::PACKED_EXPERTS_NVFP4;
+                    s.source = wname;
+                    s.aux    = wname + "_scale";
+                    s.w13    = is_w13;
+                    return s;
+                }
+                if (role == llama_safetensors_quant_role::WEIGHT_SCALE) {
+                    target_spec s;
+                    s.kind   = target_kind::PACKED_EXPERTS_NVFP4_SCALE;
+                    s.source = wname + "_amax";
+                    s.aux    = wname + "_outer_scale_denominator";
+                    return s;
+                }
+                return {};
+            }
+            if (wt->dtype == llama_safetensors_dtype::F8_E4M3 && sc != nullptr &&
+                    (sc->dtype == llama_safetensors_dtype::U8 || sc->dtype == llama_safetensors_dtype::F8_E8M0) &&
+                    amx == nullptr && den == nullptr) {
+                if (role != llama_safetensors_quant_role::WEIGHT) {
+                    return {};
+                }
+                target_spec s;
+                s.kind   = target_kind::PACKED_EXPERTS_MXFP8_Q8_0;
+                s.source = wname;
+                s.aux    = wname + "_scale";
+                s.w13    = is_w13;
+                return s;
+            }
+            if (is_float_dtype(wt->dtype) && sc == nullptr && amx == nullptr && den == nullptr) {
+                if (role != llama_safetensors_quant_role::WEIGHT) {
+                    return {};
+                }
+                target_spec s;
+                s.kind   = target_kind::PACKED_EXPERTS_PLAIN;
+                s.source = wname;
+                s.w13    = is_w13;
+                return s;
+            }
+            throw std::runtime_error("unsupported Inkling2 3D packed expert tensor '" + wname + "'");
+        }
+    }
+
     // Split EXL3 routed experts (mlp.experts.{e}.{gate_proj,up_proj,down_proj})
     if (base == "ffn_gate_exps" || base == "ffn_up_exps" || base == "ffn_down_exps") {
         const std::string proj = base == "ffn_gate_exps" ? "gate_proj" :
@@ -773,7 +1035,7 @@ target_spec map_target(
         { "attn_rel_clip.weight",    "attn.rel_l2_clip.scale",       true  },
         { "attn_k_conv_proj.weight", "attn.k_sconv.weight_proj",     false },
         { "attn_v_conv_proj.weight", "attn.v_sconv.weight_proj",     false },
-        { "ffn_gate_inp.weight",     "mlp.gate.weight",              false },
+        { "ffn_gate_inp.weight",     "mlp.gate.weight",              true  },
         { "exp_probs_b.bias",        "mlp.gate.bias",                true  },
     };
     for (const auto & plain : plains) {
@@ -896,7 +1158,6 @@ llama_safetensors_inkling2_importer::llama_safetensors_inkling2_importer(
     }
 
     registry_ = llama_safetensors_registry::load(model_dir_, io_mode);
-    quant_    = std::make_unique<llama_safetensors_quant_adapters>(config_, registry_);
 
     if (registry_.find("model.llm.embed_norm.weight") != nullptr) {
         model_prefix_ = "model.llm";
@@ -905,6 +1166,20 @@ llama_safetensors_inkling2_importer::llama_safetensors_inkling2_importer(
     } else {
         model_prefix_ = "model";
     }
+
+    // Official Thinking Machines HF checkpoints declare {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+    // for their 3D packed experts (w13_weight/w2_weight), while dense .weight tensors stay BF16.
+    // This importer handles 3D packed NVFP4/MXFP8 experts directly, so strip that modelopt tag before
+    // handing off to the generic 2D quant adapter.
+    llama_safetensors_json quant_config = config_;
+    if (registry_.find(model_prefix_ + ".layers.0.mlp.experts.w13_weight") != nullptr &&
+            quant_config.contains("quantization_config") && quant_config.at("quantization_config").is_object()) {
+        const std::string qm = quant_config.at("quantization_config").value("quant_method", std::string());
+        if (qm == "modelopt") {
+            quant_config.erase("quantization_config");
+        }
+    }
+    quant_ = std::make_unique<llama_safetensors_quant_adapters>(quant_config, registry_);
 }
 
 bool llama_safetensors_inkling2_importer::probe(const llama_safetensors_json & config) {
@@ -921,7 +1196,11 @@ gguf_context * llama_safetensors_inkling2_importer::build_metadata() const {
     sink.set_string("general.architecture", arch);
     sink.set_string("general.type", "model");
     sink.set_string("general.name", model_dir_.filename().empty() ? "Inkling2 Safetensors" : model_dir_.filename().string());
-    sink.set_u32("general.file_type", quant_->file_type());
+    uint32_t ftype = quant_->file_type();
+    if (registry_.find(model_prefix_ + ".layers.0.mlp.experts.w13_weight_amax") != nullptr) {
+        ftype = LLAMA_FTYPE_MOSTLY_NVFP4;
+    }
+    sink.set_u32("general.file_type", ftype);
     sink.set_u32("general.quantization_version", 2);
     llama_safetensors_emit_sampling_defaults(sink, generation_);
 
@@ -1179,6 +1458,43 @@ bool llama_safetensors_inkling2_importer::describe(
             shape = { static_cast<int64_t>(hidden_size_), 4 };
             break;
         }
+        case target_kind::PACKED_EXPERTS_NVFP4: {
+            const auto & w = require_tensor(registry_, spec.source);
+            if (w.shape.size() != 3) return false;
+            const size_t cols = checked_mul_size(static_cast<size_t>(w.shape[2]), 2, "nvfp4 describe cols");
+            if (cols % 64 != 0 ||
+                cols > static_cast<size_t>(std::numeric_limits<int64_t>::max()) ||
+                w.shape[1] > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+                w.shape[0] > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                return false;
+            }
+            type  = GGML_TYPE_NVFP4;
+            shape = { static_cast<int64_t>(cols), static_cast<int64_t>(w.shape[1]), static_cast<int64_t>(w.shape[0]) };
+            break;
+        }
+        case target_kind::PACKED_EXPERTS_NVFP4_SCALE: {
+            const auto & amx = require_tensor(registry_, spec.source);
+            if (amx.shape.size() != 1 || amx.shape[0] > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                return false;
+            }
+            type  = GGML_TYPE_F32;
+            shape = { static_cast<int64_t>(amx.shape[0]) };
+            break;
+        }
+        case target_kind::PACKED_EXPERTS_MXFP8_Q8_0: {
+            const auto & w = require_tensor(registry_, spec.source);
+            if (w.shape.size() != 3 || w.shape[2] % 32 != 0) return false;
+            type  = GGML_TYPE_Q8_0;
+            shape = reverse_shape(w);
+            break;
+        }
+        case target_kind::PACKED_EXPERTS_PLAIN: {
+            const auto & w = require_tensor(registry_, spec.source);
+            if (w.shape.size() != 3) return false;
+            type  = plain_type(w, false);
+            shape = reverse_shape(w);
+            break;
+        }
         case target_kind::PLAIN: {
             const auto * src = registry_.find(spec.source);
             if (src == nullptr) return false;
@@ -1391,6 +1707,50 @@ std::vector<uint8_t> llama_safetensors_inkling2_importer::materialize(
                 std::memcpy(dst.data() + 3 * n_embd, q.data()  + (2 * k + 1) * n_embd, n_embd * sizeof(float));
                 result.resize(checked_mul_size(dst_elems, sizeof(float), "loop_msg_query bytes"));
                 std::memcpy(result.data(), dst.data(), result.size());
+                break;
+            }
+            case target_kind::PACKED_EXPERTS_NVFP4: {
+                const auto & w = require_tensor(registry_, spec.source);
+                const auto & s = require_tensor(registry_, spec.aux);
+                result = repack_packed_experts_nvfp4(registry_, w, s, spec.w13, target_size);
+                break;
+            }
+            case target_kind::PACKED_EXPERTS_NVFP4_SCALE: {
+                const auto & amx_t = require_tensor(registry_, spec.source);
+                const auto & den_t = require_tensor(registry_, spec.aux);
+                if (amx_t.dtype != llama_safetensors_dtype::F32 || amx_t.shape.size() != 1 ||
+                    den_t.dtype != llama_safetensors_dtype::F32 || den_t.shape.size() != 1 || den_t.shape[0] != 1) {
+                    throw std::runtime_error("invalid Inkling2 NVFP4 outer scale tensors");
+                }
+                const std::vector<float> amx = read_as_f32(registry_, amx_t);
+                const std::vector<float> den = read_as_f32(registry_, den_t);
+                const float d = den[0];
+                if (!std::isfinite(d) || d <= 0.0f) {
+                    throw std::runtime_error("Inkling2 NVFP4 outer_scale_denominator must be finite and positive");
+                }
+                std::vector<float> out(amx.size());
+                for (size_t e = 0; e < amx.size(); ++e) {
+                    if (!std::isfinite(amx[e]) || amx[e] < 0.0f) {
+                        throw std::runtime_error("Inkling2 NVFP4 amax must be finite and nonnegative");
+                    }
+                    out[e] = amx[e] / d;
+                    if (!std::isfinite(out[e])) {
+                        throw std::runtime_error("Inkling2 NVFP4 non-finite outer scale");
+                    }
+                }
+                result.resize(out.size() * sizeof(float));
+                std::memcpy(result.data(), out.data(), result.size());
+                break;
+            }
+            case target_kind::PACKED_EXPERTS_MXFP8_Q8_0: {
+                const auto & w = require_tensor(registry_, spec.source);
+                const auto & s = require_tensor(registry_, spec.aux);
+                result = convert_packed_experts_mxfp8_q8_0(registry_, w, s, spec.w13, target_size);
+                break;
+            }
+            case target_kind::PACKED_EXPERTS_PLAIN: {
+                const auto & w = require_tensor(registry_, spec.source);
+                result = deinterleave_packed_experts_plain(registry_, w, spec.w13, target_size);
                 break;
             }
         }
