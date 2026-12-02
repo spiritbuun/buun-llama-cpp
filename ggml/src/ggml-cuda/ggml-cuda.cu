@@ -10489,8 +10489,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (a && b && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
                 ggml_are_same_shape(a, b) && ggml_are_same_stride(a, b) &&
                 ggml_is_contiguous(a) && ggml_is_contiguous(b)) {
-            // Try extended fusion with trailing static short_conv (+ optional residual ADD) for T == 1 BF16/F16 wo.
-            if ((mm->src[0]->type == GGML_TYPE_BF16 || mm->src[0]->type == GGML_TYPE_F16) &&
+            // Try extended fusion with trailing static short_conv (+ optional residual ADD) for T == 1 BF16/F16/MMVQ wo.
+            const bool sc_mmvf = mm->src[0]->type == GGML_TYPE_BF16 || mm->src[0]->type == GGML_TYPE_F16;
+            const bool sc_mmvq = !sc_mmvf && ggml_cuda_mul_mat_vec_q_mul_in_sc_supported(mm->src[0]->type) &&
+                ggml_cuda_should_fuse_mul_mat_vec_q(mm);
+            if ((sc_mmvf || sc_mmvq) &&
                     mm->ne[1] == 1 && mm->ne[2] == 1 && mm->ne[3] == 1) {
                 int sc_i = i + 2;
                 while (sc_i < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[sc_i])) {
@@ -10654,7 +10657,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                                         sc_ep.K          = (int) K;
                                         sc_ep.scale      = ggml_get_op_params_f32(sc, 0);
                                         sc_ep.bias       = ggml_get_op_params_f32(sc, 1);
-                                        if (ggml_cuda_mul_mat_vec_f_mul_in(*cuda_ctx, mm->src[0], a, b, mm, &sc_ep)) {
+                                        if (sc_mmvf) {
+                                            if (ggml_cuda_mul_mat_vec_f_mul_in(*cuda_ctx, mm->src[0], a, b, mm, &sc_ep)) {
+                                                return total_n - 1;
+                                            }
+                                        } else if (ggml_cuda_mul_mat_vec_q_mul_in_sc(*cuda_ctx, mm->src[0], a, b, sc_ep)) {
                                             return total_n - 1;
                                         }
                                     }
@@ -12362,15 +12369,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT) {
-        // consecutive small-batch same-type quantized MUL_MATs reading the same activations (e.g. QKV/gate/rel/sink)
+        // consecutive small-batch same-type quantized MUL_MATs (e.g. QKV/gate/rel/sink, including per-matrix src1)
         ggml_tensor * mms[MMVQ_MULTI_MAX];
         int n_mats = 0;
-        const ggml_tensor * src1 = node->src[1];
+        const ggml_tensor * ref_src1 = node->src[1];
         const ggml_type w_type = node->src[0] ? node->src[0]->type : GGML_TYPE_COUNT;
         while (n_mats < MMVQ_MULTI_MAX && i + n_mats < cgraph->n_nodes) {
             ggml_tensor * mm = cgraph->nodes[i + n_mats];
-            if (!ggml_cuda_mul_mat_vec_q_multi_supported(mm, src1) ||
-                    mm->src[0]->type != w_type || ggml_cuda_tensors_overlap(mm, src1) ||
+            if (!ggml_cuda_mul_mat_vec_q_multi_supported(mm, ref_src1) ||
+                    mm->src[0]->type != w_type || ggml_cuda_tensors_overlap(mm, mm->src[1]) ||
                     ggml_cuda_tensors_overlap(mm, mm->src[0])) {
                 break;
             }
@@ -12378,7 +12385,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             for (int k = 0; k < n_mats; ++k) {
                 if (ggml_cuda_tensors_overlap(mm, mms[k]) ||
                         ggml_cuda_tensors_overlap(mm, mms[k]->src[0]) ||
-                        ggml_cuda_tensors_overlap(mms[k], mm->src[0])) {
+                        ggml_cuda_tensors_overlap(mm, mms[k]->src[1]) ||
+                        ggml_cuda_tensors_overlap(mms[k], mm->src[0]) ||
+                        ggml_cuda_tensors_overlap(mms[k], mm->src[1])) {
                     overlap_prev = true;
                     break;
                 }
@@ -12395,11 +12404,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             bool fuse_sig = sig && sig->op == GGML_OP_UNARY && ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID &&
                 sig->type == GGML_TYPE_F32 && sig->src[0]->data == last->data &&
                 ggml_nelements(sig) == ggml_nelements(last) && sig->ne[0] == last->ne[0] &&
-                ggml_is_contiguous(sig) && ggml_is_contiguous(sig->src[0]) && ggml_is_contiguous(last) &&
-                !ggml_cuda_tensors_overlap(sig, src1);
+                ggml_is_contiguous(sig) && ggml_is_contiguous(sig->src[0]) && ggml_is_contiguous(last);
             for (int k = 0; fuse_sig && k < n_mats; ++k) {
                 if ((k < n_mats - 1 && ggml_cuda_tensors_overlap(sig, mms[k])) ||
-                        ggml_cuda_tensors_overlap(sig, mms[k]->src[0])) {
+                        ggml_cuda_tensors_overlap(sig, mms[k]->src[0]) ||
+                        ggml_cuda_tensors_overlap(sig, mms[k]->src[1])) {
                     fuse_sig = false;
                 }
             }

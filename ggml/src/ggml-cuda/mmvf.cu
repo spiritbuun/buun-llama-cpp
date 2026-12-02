@@ -82,11 +82,106 @@ static __global__ void mul_mat_vec_f_vec4(
     } else {
         mmvf_bf16_row_dot<n_tokens>(w, x, stride_x, ncols, lane, sum);
     }
-#pragma unroll
+    #pragma unroll
     for (int t = 0; t < n_tokens; ++t) {
         const float s = warp_reduce_sum(sum[t]);
         if (lane == 0) {
             dst[int64_t(t) * stride_dst + row] = s;
+        }
+    }
+}
+
+// 4-row-per-warp streaming GEMV for large vocab projections (lm_head, n_tokens == 1):
+// loads x once per 4 rows (4x less L1/L2 x-traffic) and uses evict-first __ldcs on weights
+// so streaming a ~922 MB lm_head does not thrash hot layer weights out of L2 cache.
+template <typename T>
+static __global__ void mul_mat_vec_f_vec4_r4(
+        const T * __restrict__ w_base, const float * __restrict__ x, float * __restrict__ dst,
+        const int ncols, const int nrows, const int64_t stride_row) {
+    ggml_cuda_pdl_lc();
+    const int warp_id = blockIdx.x * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE;
+    const int lane    = threadIdx.x % WARP_SIZE;
+    const int row0    = warp_id * 4;
+    ggml_cuda_pdl_sync();
+    if (row0 >= nrows) {
+        return;
+    }
+
+    constexpr int STEP = WARP_SIZE * 8;
+    if (row0 + 3 < nrows) {
+        const T * w0 = w_base + int64_t(row0 + 0) * stride_row;
+        const T * w1 = w_base + int64_t(row0 + 1) * stride_row;
+        const T * w2 = w_base + int64_t(row0 + 2) * stride_row;
+        const T * w3 = w_base + int64_t(row0 + 3) * stride_row;
+        float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+
+        auto load_vec = [](const T * p) -> int4 {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            return __ldcs(reinterpret_cast<const int4 *>(p));
+#else
+            return *reinterpret_cast<const int4 *>(p);
+#endif
+        };
+        auto dot8 = [](const int4 & raw, const float4 & x0, const float4 & x1) -> float {
+            float2 wf[4];
+            if constexpr (std::is_same_v<T, half>) {
+                const half2 * h = reinterpret_cast<const half2 *>(&raw);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    wf[k] = __half22float2(h[k]);
+                }
+            } else {
+                const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&raw);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    wf[k] = __bfloat1622float2(h[k]);
+#else
+                    wf[k] = make_float2(__bfloat162float(h[k].x), __bfloat162float(h[k].y));
+#endif
+                }
+            }
+            return wf[0].x * x0.x + wf[0].y * x0.y + wf[1].x * x0.z + wf[1].y * x0.w +
+                   wf[2].x * x1.x + wf[2].y * x1.y + wf[3].x * x1.z + wf[3].y * x1.w;
+        };
+
+#pragma unroll 4
+        for (int c = lane * 8; c < ncols; c += STEP) {
+            const float4 x0 = *reinterpret_cast<const float4 *>(x + c);
+            const float4 x1 = *reinterpret_cast<const float4 *>(x + c + 4);
+            const int4 r0 = load_vec(w0 + c);
+            const int4 r1 = load_vec(w1 + c);
+            const int4 r2 = load_vec(w2 + c);
+            const int4 r3 = load_vec(w3 + c);
+            sum0 += dot8(r0, x0, x1);
+            sum1 += dot8(r1, x0, x1);
+            sum2 += dot8(r2, x0, x1);
+            sum3 += dot8(r3, x0, x1);
+        }
+        sum0 = warp_reduce_sum(sum0);
+        sum1 = warp_reduce_sum(sum1);
+        sum2 = warp_reduce_sum(sum2);
+        sum3 = warp_reduce_sum(sum3);
+        if (lane == 0) {
+            dst[row0 + 0] = sum0;
+            dst[row0 + 1] = sum1;
+            dst[row0 + 2] = sum2;
+            dst[row0 + 3] = sum3;
+        }
+        return;
+    }
+
+    for (int r = row0; r < nrows; ++r) {
+        const T * w = w_base + int64_t(r) * stride_row;
+        float sum[1] = { 0.0f };
+        if constexpr (std::is_same_v<T, half>) {
+            mmvf_f16_row_dot<1>(w, x, 0, ncols, lane, sum);
+        } else {
+            mmvf_bf16_row_dot<1>(w, x, 0, ncols, lane, sum);
+        }
+        const float s = warp_reduce_sum(sum[0]);
+        if (lane == 0) {
+            dst[r] = s;
         }
     }
 }
@@ -1490,6 +1585,14 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
                 ncols % 8 == 0 && nrows >= 512 &&
                 (uintptr_t) x % 16 == 0 && stride_row % 8 == 0 &&
                 (uintptr_t) y % 16 == 0 && stride_col_y % 4 == 0) {
+            if (ncols_dst == 1 && nrows >= 16384 && ncols >= 512) {
+                constexpr int warps = 4;
+                const dim3 grid((nrows + warps * 4 - 1) / (warps * 4));
+                const dim3 block(warps * WARP_SIZE);
+                const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_r4<T>, params, x, y, dst, (int) ncols, (int) nrows, stride_row);
+                return;
+            }
             const int warps = nrows <= 4096 ? 1 : 4;
             const dim3 grid((nrows + warps - 1) / warps);
             const dim3 block(warps * WARP_SIZE);
