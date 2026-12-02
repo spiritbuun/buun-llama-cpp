@@ -37,9 +37,9 @@ void ggml_moe_tier_log_stats(const ggml_moe_tier * tier, int device);
 
 // table is the route's device table (entries outside VRAM null); null when RAM cannot
 // hold the minimum arena of these experts, when no slot class can hold them, or when they
-// lie outside a registered mapping.
+// lie outside a registered mapping. layer is the group route_link will join, -1 for none.
 ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier * tier, const void * host_base,
-        int64_t n_expert, size_t expert_size, const void ** table);
+        int64_t n_expert, size_t expert_size, const void ** table, int layer);
 // Once the route's table is live: routes of one group (a layer) share ids, so a
 // resolve of one also prefetches the others.
 void ggml_moe_tier_route_link(ggml_moe_tier_route * route, int group);
@@ -51,6 +51,7 @@ void ggml_moe_tier_unpin(ggml_moe_tier_route * route, int32_t expert);
 void ggml_moe_tier_set_vram(ggml_moe_tier_route * route, int32_t expert, bool vram);
 // An expert size of the device's routed tensors, and the experts of that size its cache pools
 // can hold. Budgets split between tiers, and between a tier's slot sizes, by the experts beyond them.
+// SIZE_MAX while the pools are still to be sized: the size's slots stay at a resolve's minimum till then.
 struct ggml_moe_tier_shape {
     size_t expert_size;
     size_t vram_slots;

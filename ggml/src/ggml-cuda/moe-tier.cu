@@ -29,7 +29,7 @@ void ggml_moe_tier_free(ggml_moe_tier *) {
 void ggml_moe_tier_log_stats(const ggml_moe_tier *, int) {
 }
 
-ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier *, const void *, int64_t, size_t, const void **) {
+ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier *, const void *, int64_t, size_t, const void **, int) {
     return nullptr;
 }
 
@@ -196,6 +196,8 @@ struct moe_tier_class {
     int vram_hand = 0; // the backfill's: next slot it checks for a VRAM-resident copy
     int n_pinned = 0; // slots with pins, kept clear of what a resolve may need
     size_t n_expert = 0; // of its routes: slots past one each would never fill
+    std::unordered_map<int, size_t> layer_experts; // of its routes by layer, -1 unknown
+    size_t set_max = 0; // the most of its experts a resolve demands: one layer's
     size_t vram_slots = 0; // copies the device's cache pools hold: their experts need no RAM slot
     size_t target = SIZE_MAX; // slots the grower pins at most, set by moe_tier_retarget
 };
@@ -1089,9 +1091,15 @@ static int moe_tier_class_slot(const moe_tier_class & cls, int i) {
     return cls.chunks[i / cls.chunk_slots] << moe_tier_chunk_bits | i % cls.chunk_slots;
 }
 
+// The slots a resolve's demanded set may take: its x, gate and sibling routes read one layer's experts
+// (next-layer hints get slots only while some are left).
+static int moe_tier_class_set(const moe_tier_class & cls) {
+    return (int) std::min<size_t>(moe_tier_box_max, cls.set_max);
+}
+
 // A resolve must always find slots outside its own set.
 static int moe_tier_class_min(const moe_tier_class & cls) {
-    return (int) std::min<size_t>(moe_tier_box_max, cls.n_expert) + 64;
+    return moe_tier_class_set(cls) + 64;
 }
 
 static bool moe_tier_chunk_far(int chunk) {
@@ -1316,8 +1324,8 @@ static int moe_tier_grow_pick(const ggml_moe_tier * tier, int & count) {
     return pick;
 }
 
-// Pins class c up to the slots a resolve needs once its routes gain extra experts; false when it cannot.
-static bool moe_tier_grow_min(ggml_moe_tier * tier, int c, size_t extra) {
+// Pins class c up to the slots a resolve needs once a layer of it holds set experts; false when it cannot.
+static bool moe_tier_grow_min(ggml_moe_tier * tier, int c, size_t set) {
 #ifdef __linux__
     cpu_set_t old;
     const bool pinned = moe_tier_numa_pin(tier->device, &old);
@@ -1328,7 +1336,7 @@ static bool moe_tier_grow_min(ggml_moe_tier * tier, int c, size_t extra) {
         {
             std::lock_guard<std::mutex> lock(tier->mu);
             const moe_tier_class & cls = tier->classes[c];
-            count = (int) std::min<size_t>(moe_tier_box_max, cls.n_expert + extra) + 64 - cls.n_ready;
+            count = (int) std::min<size_t>(moe_tier_box_max, std::max(cls.set_max, set)) + 64 - cls.n_ready;
         }
         if (count <= 0 || moe_tier_grow_class(tier, c, count, false) == 0) {
             ok = count <= 0;
@@ -2171,7 +2179,7 @@ void ggml_moe_tier_log_stats(const ggml_moe_tier * tier, int device) {
 }
 
 ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier * tier, const void * host_base,
-        int64_t n_expert, size_t expert_size, const void ** table) {
+        int64_t n_expert, size_t expert_size, const void ** table, int layer) {
     char path[64];
     uint64_t file_id = 0;
     uint64_t offset = 0;
@@ -2200,13 +2208,18 @@ ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier * tier, const void *
     }
     int cls;
     bool started;
+    size_t set = 0;
     {
         std::lock_guard<std::mutex> lock(tier->mu);
         cls = moe_tier_class_for(tier, slot_bytes);
         started = tier->arena != nullptr;
+        if (cls >= 0) {
+            const auto it = tier->classes[cls].layer_experts.find(layer);
+            set = (it == tier->classes[cls].layer_experts.end() ? 0 : it->second) + (size_t) n_expert;
+        }
     }
     // once the arena is up, a resolve must find a whole set of the class's slots right away
-    if (cls < 0 || (started && !moe_tier_grow_min(tier, cls, (size_t) n_expert))) {
+    if (cls < 0 || (started && !moe_tier_grow_min(tier, cls, set))) {
         return nullptr;
     }
     ggml_moe_tier_route * added = nullptr;
@@ -2223,7 +2236,9 @@ ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier * tier, const void *
         route->file = file->second;
         route->id = (int) tier->routes.size();
         route->cls = cls;
-        tier->classes[cls].n_expert += (size_t) n_expert;
+        moe_tier_class & c = tier->classes[cls];
+        c.n_expert += (size_t) n_expert;
+        c.set_max = std::max(c.set_max, c.layer_experts[layer] += (size_t) n_expert);
         tier->n_expert += (size_t) n_expert;
         tier->grow_cv.notify_all();
         tier->routes.push_back(std::move(route));
@@ -2250,7 +2265,7 @@ void ggml_moe_tier_set_shapes(ggml_moe_tier * tier, const ggml_moe_tier_shape * 
         for (const ggml_moe_tier_shape & shape : sorted) {
             const int c = moe_tier_class_for(tier, moe_tier_slot_bytes(shape.expert_size));
             if (c >= 0) {
-                vram[c] += shape.vram_slots;
+                vram[c] = shape.vram_slots > SIZE_MAX - vram[c] ? SIZE_MAX : vram[c] + shape.vram_slots;
             }
         }
         bool changed = false;
@@ -2283,7 +2298,7 @@ static const void * moe_tier_pin_locked(ggml_moe_tier_route * route, int32_t exp
     if (slot.pins == 0) {
         // fills may wait behind a resolve, which must still find a whole set of the class's slots
         moe_tier_class & cls = tier->classes[route->cls];
-        if (cls.n_pinned + (int) std::min<size_t>(moe_tier_box_max, cls.n_expert) >= cls.n_ready) {
+        if (cls.n_pinned + moe_tier_class_set(cls) >= cls.n_ready) {
             return nullptr;
         }
         cls.n_pinned++;

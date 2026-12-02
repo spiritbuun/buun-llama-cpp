@@ -2907,7 +2907,7 @@ static void moe_cache_tier_vram_locked(const moe_cache_device & device) {
     }
     std::vector<ggml_moe_tier_shape> shapes;
     for (const moe_cache_shape & shape : device.shapes) {
-        shapes.push_back({shape.expert_size, 0});
+        shapes.push_back({shape.expert_size, !shape.finished && shape.n_tensors > 0 ? SIZE_MAX : 0});
     }
     for (const auto & pool : device.pools) {
         shapes.push_back({pool->expert_size, (size_t)std::min(pool->n_slots, pool->first_shared)});
@@ -2927,6 +2927,7 @@ static void moe_cache_build_pending(
                 shape.finished = true;
             }
         }
+        moe_cache_tier_vram_locked(device);
         return;
     }
 
@@ -2943,6 +2944,7 @@ static void moe_cache_build_pending(
                 shape.finished = true;
             }
         }
+        moe_cache_tier_vram_locked(device);
         return;
     }
 
@@ -5590,10 +5592,11 @@ static bool moe_cache_route_register(
     route->wtype = weights->type;
     route->profile_key = moe_cache_tensor_profile_key(session, weights->name, route->expert_size, route->wtype, route->n_expert);
 
+    const bool layered = moe_cache_layer_number(weights->name, route->layer);
     cudaError_t error = cudaMalloc((void **)&route->table, route->n_expert * sizeof(void *));
     if (error == cudaSuccess && tiered) {
         route->tier = ggml_moe_tier_route_add(device.tier, route->host_base, route->n_expert,
-                route->expert_size, route->table);
+                route->expert_size, route->table, layered ? route->layer : -1);
         error = route->tier ? cudaSuccess : cudaErrorInvalidValue;
         moe_cache_tier_vram_locked(device);
     }
@@ -5656,7 +5659,7 @@ static bool moe_cache_route_register(
         moe_cache_route_free(*route);
         return false;
     }
-    if (moe_cache_layer_number(weights->name, route->layer) && route->tier) {
+    if (layered && route->tier) {
         ggml_moe_tier_route_link(route->tier, route->layer);
     }
     if (!route->tier) {
