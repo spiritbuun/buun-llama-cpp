@@ -42,45 +42,25 @@ static void inkling_split_media(
     out.reserve(prompt.size() + 64);
 
     size_t pos = 0;
-    while (pos < prompt.size()) {
-        size_t first_idx = 0;
-        const size_t media_beg = find_next(prompt, pos, prompt.size(), first_idx);
-        if (media_beg == std::string::npos) {
+    while (true) {
+        const size_t text_pos = prompt.find(TEXT, pos);
+        if (text_pos == std::string::npos) {
+            break;
+        }
+        const size_t body_pos = text_pos + TEXT.size();
+        const size_t end_pos  = prompt.find(END, body_pos);
+        if (end_pos == std::string::npos) {
             break;
         }
 
-        // Locate the enclosing <|message_*|><|content_text|>...<|end_message|> block that owns media_beg.
-        // Finding the real closing <|end_message|> right before the next <|message_ (or EOF) ensures
-        // quoted <|end_message|> literals inside user text cannot skip or leak a real media nonce.
-        const size_t text_pos   = prompt.rfind(TEXT, media_beg);
-        const size_t header_pos = (text_pos != std::string::npos && text_pos >= pos)
-                                      ? prompt.rfind("<|message_", text_pos)
-                                      : std::string::npos;
+        size_t first_idx = 0;
+        const size_t media_beg = find_next(prompt, body_pos, end_pos, first_idx);
+        const bool   has_media = media_beg != std::string::npos;
 
-        if (text_pos == std::string::npos || text_pos < pos || header_pos == std::string::npos || header_pos < pos) {
-            // Nonce is outside a <|content_text|> block: replace in place so it never leaks.
-            out.append(prompt, pos, media_beg - pos);
-            out += replacements[first_idx].second;
-            pos = media_beg + replacements[first_idx].first.size();
-            continue;
-        }
-
-        const size_t body_pos = text_pos + TEXT.size();
-        const size_t after_first = media_beg + replacements[first_idx].first.size();
-        const size_t next_msg = prompt.find("<|message_", after_first);
-        const size_t search_limit = (next_msg == std::string::npos) ? prompt.size() : next_msg;
-        size_t end_pos = std::string::npos;
-        if (search_limit >= END.size()) {
-            const size_t cand = prompt.rfind(END, search_limit - END.size());
-            if (cand != std::string::npos && cand >= after_first) {
-                end_pos = cand;
-            }
-        }
-        if (end_pos == std::string::npos) {
-            // Unterminated block: still replace the nonce in place so it never leaks.
-            out.append(prompt, pos, media_beg - pos);
-            out += replacements[first_idx].second;
-            pos = after_first;
+        const size_t header_pos = has_media ? prompt.rfind("<|message_", text_pos) : std::string::npos;
+        if (!has_media || header_pos == std::string::npos || header_pos < pos) {
+            out.append(prompt, pos, end_pos + END.size() - pos);
+            pos = end_pos + END.size();
             continue;
         }
 
@@ -113,11 +93,47 @@ static void inkling_split_media(
     prompt = std::move(out);
 }
 
+static void inkling_restore_text_nonces(
+        std::string & prompt,
+        const std::vector<std::pair<std::string, std::string>> & text_nonces) {
+    if (text_nonces.empty()) {
+        return;
+    }
+    // Single left-to-right non-recursive pass so restored user prose is never rescanned.
+    std::string out;
+    out.reserve(prompt.size() + 64);
+    size_t pos = 0;
+    while (pos < prompt.size()) {
+        size_t best_pos = std::string::npos;
+        size_t best_idx = 0;
+        for (size_t i = 0; i < text_nonces.size(); ++i) {
+            const auto & needle = text_nonces[i].first;
+            if (needle.empty()) {
+                continue;
+            }
+            const size_t p = prompt.find(needle, pos);
+            if (p != std::string::npos && p < best_pos) {
+                best_pos = p;
+                best_idx = i;
+            }
+        }
+        if (best_pos == std::string::npos) {
+            break;
+        }
+        out.append(prompt, pos, best_pos - pos);
+        out.append(text_nonces[best_idx].second);
+        pos = best_pos + text_nonces[best_idx].first.size();
+    }
+    out.append(prompt, pos, std::string::npos);
+    prompt = std::move(out);
+}
+
 void inkling_finalize_media_prompt(std::string & prompt, const autoparser::generation_params & inputs) {
     if (!inputs.media_nonces.empty()) {
         inkling_split_media(prompt, inputs.media_nonces);
-    } else if (!inputs.has_typed_content) {
-        inkling_split_media(prompt, { { "<__media__>", "<__media__>" } });
+    }
+    if (!inputs.inkling_text_nonces.empty()) {
+        inkling_restore_text_nonces(prompt, inputs.inkling_text_nonces);
     }
 }
 

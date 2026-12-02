@@ -260,6 +260,27 @@ static int generate_response(mtmd_cli_context & ctx, int n_predict) {
 static std::string chat_add_and_format(mtmd_cli_context & ctx, common_chat_msg & new_msg) {
     LOG_DBG("chat_add_and_format: new_msg.role='%s', new_msg.content='%s'\n",
         new_msg.role.c_str(), new_msg.content.c_str());
+    if (ctx.use_jinja && new_msg.role == "user" && !ctx.bitmaps.entries.empty() && new_msg.content_parts.empty()) {
+        const std::string marker = mtmd_default_marker();
+        if (new_msg.content.find(marker) != std::string::npos) {
+            size_t pos = 0;
+            while (pos <= new_msg.content.size()) {
+                const size_t found = new_msg.content.find(marker, pos);
+                if (found == std::string::npos) {
+                    if (pos < new_msg.content.size()) {
+                        new_msg.content_parts.push_back({ "text", new_msg.content.substr(pos) });
+                    }
+                    break;
+                }
+                if (found > pos) {
+                    new_msg.content_parts.push_back({ "text", new_msg.content.substr(pos, found - pos) });
+                }
+                new_msg.content_parts.push_back({ "media_marker", marker });
+                pos = found + marker.size();
+            }
+            new_msg.content.clear();
+        }
+    }
     auto formatted = common_chat_format_single(ctx.tmpls.get(), ctx.chat_history,
         new_msg, new_msg.role == "user",
         ctx.use_jinja);

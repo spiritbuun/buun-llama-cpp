@@ -405,12 +405,38 @@ void test_quant_row_trellis_exemption_bounds() {
         }, "canonical embed 2D .trellis with non-I16 dtype");
     }
 
-    // Valid canonical embed 2D .trellis (I16, stride = 1 + 16*2 = 33, signs F16 [1, 256]) must be accepted.
+    // Canonical embed 2D .trellis with 1-bit stride (1 + 16*1 = 17) must be rejected (decoder requires 2..8 bits).
     {
         temporary_directory tmp;
         std::vector<tensor_entry> extra = {
-            { "model.llm.embed.trellis", "I16", { 4, 33 }, std::vector<uint8_t>(4 * 33 * 2, 0) },
+            { "model.llm.embed.trellis", "I16", { 4, 17 }, std::vector<uint8_t>(4 * 17 * 2, 0) },
             { "model.llm.embed.signs",   "F16", { 1, 256 }, std::vector<uint8_t>(256 * 2, 0) },
+        };
+        add_valid_exl3(extra);
+        write_conv_fixture(tmp.path, extra);
+        json cfg = base_config();
+        cfg["quantization_config"] = { { "quant_method", "exl3" } };
+        require_throws([&]() {
+            llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
+        }, "canonical embed 2D .trellis with unsupported 1-bit stride");
+    }
+
+    // Valid canonical embed 2D .trellis (I16, stride = 1 + 16*2 = 33, signs F16 [1, 256]) must describe AND materialize cleanly.
+    {
+        temporary_directory tmp;
+        std::vector<uint8_t> signs_f16(256 * sizeof(ggml_fp16_t));
+        const ggml_fp16_t one_h = ggml_fp32_to_fp16(1.0f);
+        for (size_t i = 0; i < 256; ++i) {
+            std::memcpy(signs_f16.data() + i * sizeof(ggml_fp16_t), &one_h, sizeof(ggml_fp16_t));
+        }
+        std::vector<uint8_t> trellis_bytes(4 * 33 * 2, 0);
+        // Set each row's leading F16 scale word to 1.0f
+        for (size_t r = 0; r < 4; ++r) {
+            std::memcpy(trellis_bytes.data() + r * 33 * 2, &one_h, sizeof(ggml_fp16_t));
+        }
+        std::vector<tensor_entry> extra = {
+            { "model.llm.embed.trellis", "I16", { 4, 33 }, trellis_bytes },
+            { "model.llm.embed.signs",   "F16", { 1, 256 }, signs_f16 },
         };
         add_valid_exl3(extra);
         write_conv_fixture(tmp.path, extra);
@@ -421,6 +447,11 @@ void test_quant_row_trellis_exemption_bounds() {
         std::array<int64_t, GGML_MAX_DIMS> ne = { 0, 0, 0, 0 };
         require(imp.describe("token_embd.weight", type, ne), "valid 2D row-trellis embed describe failed");
         require(type == GGML_TYPE_BF16 && ne[0] == 256 && ne[1] == 4, "unexpected row-trellis embed shape");
+        const size_t nbytes = 4 * 256 * sizeof(ggml_bf16_t);
+        const auto bytes = imp.materialize("token_embd.weight", type, nbytes);
+        require(bytes.size() == nbytes, "unexpected materialized row-trellis embed size");
+        require(ggml_validate_row_data(GGML_TYPE_BF16, bytes.data(), bytes.size()),
+                "materialized row-trellis embed contains non-finite values");
     }
 }
 

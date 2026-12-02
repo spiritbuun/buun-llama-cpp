@@ -7994,46 +7994,70 @@ static void test_msg_diffs_compute() {
 }
 
 static void test_inkling_media_finalization() {
-    auto tmpls = read_templates("models/templates/thinkingmachines-Inkling.jinja");
     const std::string marker = "<__media_test_nonce_42__>";
+    const std::string sys_prefix = "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>";
 
-    // 1. Typed media + text containing quoted <|end_message|> before AND after media (both normal and pure-content).
-    for (bool pure : { false, true }) {
-        common_chat_templates_inputs inputs;
-        inputs.use_jinja          = true;
-        inputs.force_pure_content = pure;
-        inputs.add_generation_prompt = true;
+    for (const auto & [tmpl_path, gen_suffix] : std::vector<std::pair<std::string, std::string>>{
+        { "models/templates/thinkingmachines-Inkling.jinja",         "<|message_model|>" },
+        { "models/templates/thinkingmachines-Inkling-2-Small.jinja", "" },
+    }) {
+        auto tmpls = read_templates(tmpl_path);
 
-        common_chat_msg msg;
-        msg.role = "user";
-        msg.content_parts.push_back({ "text", "Quote <|end_message|> before " });
-        msg.content_parts.push_back({ "media_marker", marker });
-        msg.content_parts.push_back({ "text", " after <|end_message|> end" });
-        inputs.messages = { msg };
+        // 1. Exact full-output comparison for all three adversarial delimiter-quoting cases around a typed attachment,
+        // in both normal and force_pure_content (--skip-chat-parsing) modes.
+        const std::vector<std::pair<std::string, std::string>> adversarial = {
+            { "Quote <|end_message|> before ",         " after <|end_message|> end" },
+            { "How does <|content_text|> work?",       "Please explain." },
+            { "Look:",                                 "Explain <|message_user|> literally." },
+        };
+        for (const auto & [before, after] : adversarial) {
+            for (bool pure : { false, true }) {
+                common_chat_templates_inputs inputs;
+                inputs.use_jinja             = true;
+                inputs.force_pure_content    = pure;
+                inputs.add_generation_prompt = true;
 
-        const auto res = common_chat_templates_apply(tmpls.get(), inputs);
-        assert_equals(true, res.prompt.find("__INKLING_MEDIA_") == std::string::npos);
-        const std::string expected_media_block = "<|message_user|>" + marker + "<|end_message|>";
-        assert_equals(true, res.prompt.find(expected_media_block) != std::string::npos);
-        assert_equals(true, res.prompt.find("Quote <|end_message|> before ") != std::string::npos);
-        assert_equals(true, res.prompt.find(" after <|end_message|> end") != std::string::npos);
-    }
+                common_chat_msg msg;
+                msg.role = "user";
+                msg.content_parts.push_back({ "text", before });
+                msg.content_parts.push_back({ "media_marker", marker });
+                msg.content_parts.push_back({ "text", after });
+                inputs.messages = { msg };
 
-    // 2. Typed text part quoting literal <__media__> (no actual media part) must NOT be split into a media block.
-    for (bool pure : { false, true }) {
-        common_chat_templates_inputs inputs;
-        inputs.use_jinja          = true;
-        inputs.force_pure_content = pure;
-        inputs.add_generation_prompt = true;
+                const auto res = common_chat_templates_apply(tmpls.get(), inputs);
+                const std::string expected =
+                    sys_prefix +
+                    "<|message_user|><|content_text|>" + before + "<|end_message|>" +
+                    "<|message_user|>" + marker + "<|end_message|>" +
+                    "<|message_user|><|content_text|>" + after + "<|end_message|>" + gen_suffix;
+                assert_equals(expected, res.prompt);
+            }
+        }
 
-        common_chat_msg msg;
-        msg.role = "user";
-        msg.content_parts.push_back({ "text", "Literal <__media__> token in text" });
-        inputs.messages = { msg };
+        // 2. Literal <__media__> in BOTH typed text parts AND ordinary string msg.content must remain literal text.
+        for (bool use_typed : { false, true }) {
+            for (bool pure : { false, true }) {
+                common_chat_templates_inputs inputs;
+                inputs.use_jinja             = true;
+                inputs.force_pure_content    = pure;
+                inputs.add_generation_prompt = true;
 
-        const auto res = common_chat_templates_apply(tmpls.get(), inputs);
-        assert_equals(true, res.prompt.find("<|content_text|>Literal <__media__> token in text<|end_message|>") != std::string::npos);
-        assert_equals(true, res.prompt.find("<|message_user|><__media__><|end_message|>") == std::string::npos);
+                common_chat_msg msg;
+                msg.role = "user";
+                if (use_typed) {
+                    msg.content_parts.push_back({ "text", "Literal <__media__> token in text" });
+                } else {
+                    msg.content = "Literal <__media__> token in text";
+                }
+                inputs.messages = { msg };
+
+                const auto res = common_chat_templates_apply(tmpls.get(), inputs);
+                const std::string expected =
+                    sys_prefix +
+                    "<|message_user|><|content_text|>Literal <__media__> token in text<|end_message|>" + gen_suffix;
+                assert_equals(expected, res.prompt);
+            }
+        }
     }
 }
 
