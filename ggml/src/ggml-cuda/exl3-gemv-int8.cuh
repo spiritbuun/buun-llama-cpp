@@ -22,6 +22,7 @@
 #include "exl3-dq.cuh"
 #include "exl3-had.cuh"
 #include "exl3-gemv.cuh"
+#include "mmvf.cuh"
 #include "unary.cuh"
 
 namespace exl3_int8 {
@@ -301,24 +302,90 @@ struct bundle_args {
     int n, nrows, ksplit, first_blocks, second_blocks;
 };
 
-// Clamped SwiGLU applied while loading the input: x holds the gate, up the same-shaped up rows.
+constexpr int EXL3_MULTI_MAX = 6;
+
+// N-way single-token dense projection bundle with independent input vectors and optional trailing sigmoid on last slot.
+struct multi_args {
+    const uint8_t * weights[EXL3_MULTI_MAX];
+    const float   * x[EXL3_MULTI_MAX];
+    const half    * suh[EXL3_MULTI_MAX];
+    const half    * svh[EXL3_MULTI_MAX];
+    float         * output[EXL3_MULTI_MAX];
+    float         * partials[EXL3_MULTI_MAX];
+    int           * counters[EXL3_MULTI_MAX];
+    int             n[EXL3_MULTI_MAX];
+    int             nrows[EXL3_MULTI_MAX];
+    int             ksplit[EXL3_MULTI_MAX];
+    int             block_end[EXL3_MULTI_MAX];
+    int             n_proj;
+    bool            sigmoid_last;
+};
+
+// Clamped SwiGLU or elementwise MUL applied while loading the input: x holds the gate/a, up holds up/b.
 // add (optional): [M][n] rows added to the output; y may alias it.
+// sc (optional): fused T==1 static short_conv (+ optional residual ADD) epilogue when sc.dst != nullptr.
 struct glu_args {
     const float * up;
     float limit;
     const float * add;
     bool mul_in;
+    ggml_cuda_mmvf_short_conv_epilogue sc;
 };
 
-template <int bits, int cb, int M, bool RESID, bool GROUPED, bool BUNDLE = false, input_mode INPUT = input_mode::inline_quantize, bool GLU = false>
+template <int bits, int cb, int M, bool RESID, bool GROUPED, bool BUNDLE = false, input_mode INPUT = input_mode::inline_quantize, bool GLU = false, bool MULTI = false>
 __global__ void __launch_bounds__(THREADS) gemv_int8_kernel(const uint8_t * B,
         const float * x, const half * suh, const half * svh, float * y,
         float * partials, int * counters, int k, int n, int nrows_max, grouped_args ga, bundle_args bundle = {}, uint8_t * prepared = nullptr,
-        glu_args glu = {}) {
-    static_assert(!GLU || (INPUT == input_mode::inline_quantize && !GROUPED && !BUNDLE));
+        glu_args glu = {}, multi_args multi = {}) {
+    static_assert(!GLU || (INPUT == input_mode::inline_quantize && !GROUPED && !BUNDLE && !MULTI));
+    static_assert(!MULTI || (M == 1 && INPUT == input_mode::inline_quantize && !GROUPED && !BUNDLE && !GLU));
     ggml_cuda_pdl_lc();
     int column_block = blockIdx.x, k_block = blockIdx.y, k_blocks = gridDim.y;
-    if constexpr (BUNDLE) {
+    bool apply_sigmoid = false;
+    if constexpr (MULTI) {
+        const int flat = blockIdx.x;
+        int index = flat;
+        // Compile-time constant slot indexing keeps multi_args in CONSTANT[0] (zero local stack spills).
+        if (flat < multi.block_end[0]) {
+            B = multi.weights[0]; x = multi.x[0]; suh = multi.suh[0]; svh = multi.svh[0];
+            y = multi.output[0]; partials = multi.partials[0]; counters = multi.counters[0];
+            n = multi.n[0]; nrows_max = multi.nrows[0]; k_blocks = multi.ksplit[0];
+            apply_sigmoid = multi.sigmoid_last && (multi.n_proj == 1);
+        } else if (flat < multi.block_end[1]) {
+            index = flat - multi.block_end[0];
+            B = multi.weights[1]; x = multi.x[1]; suh = multi.suh[1]; svh = multi.svh[1];
+            y = multi.output[1]; partials = multi.partials[1]; counters = multi.counters[1];
+            n = multi.n[1]; nrows_max = multi.nrows[1]; k_blocks = multi.ksplit[1];
+            apply_sigmoid = multi.sigmoid_last && (multi.n_proj == 2);
+        } else if (flat < multi.block_end[2]) {
+            index = flat - multi.block_end[1];
+            B = multi.weights[2]; x = multi.x[2]; suh = multi.suh[2]; svh = multi.svh[2];
+            y = multi.output[2]; partials = multi.partials[2]; counters = multi.counters[2];
+            n = multi.n[2]; nrows_max = multi.nrows[2]; k_blocks = multi.ksplit[2];
+            apply_sigmoid = multi.sigmoid_last && (multi.n_proj == 3);
+        } else if (flat < multi.block_end[3]) {
+            index = flat - multi.block_end[2];
+            B = multi.weights[3]; x = multi.x[3]; suh = multi.suh[3]; svh = multi.svh[3];
+            y = multi.output[3]; partials = multi.partials[3]; counters = multi.counters[3];
+            n = multi.n[3]; nrows_max = multi.nrows[3]; k_blocks = multi.ksplit[3];
+            apply_sigmoid = multi.sigmoid_last && (multi.n_proj == 4);
+        } else if (flat < multi.block_end[4]) {
+            index = flat - multi.block_end[3];
+            B = multi.weights[4]; x = multi.x[4]; suh = multi.suh[4]; svh = multi.svh[4];
+            y = multi.output[4]; partials = multi.partials[4]; counters = multi.counters[4];
+            n = multi.n[4]; nrows_max = multi.nrows[4]; k_blocks = multi.ksplit[4];
+            apply_sigmoid = multi.sigmoid_last && (multi.n_proj == 5);
+        } else {
+            index = flat - multi.block_end[4];
+            B = multi.weights[5]; x = multi.x[5]; suh = multi.suh[5]; svh = multi.svh[5];
+            y = multi.output[5]; partials = multi.partials[5]; counters = multi.counters[5];
+            n = multi.n[5]; nrows_max = multi.nrows[5]; k_blocks = multi.ksplit[5];
+            apply_sigmoid = multi.sigmoid_last && (multi.n_proj == 6);
+        }
+        const int columns = (n + COLS - 1) / COLS;
+        column_block = index % columns;
+        k_block = index / columns;
+    } else if constexpr (BUNDLE) {
         static_assert(!GROUPED);
         // Alternate independent projection blocks; append any unmatched tail.
         const int paired = min(bundle.first_blocks, bundle.second_blocks);
@@ -1143,7 +1210,55 @@ __global__ void __launch_bounds__(THREADS) gemv_int8_kernel(const uint8_t * B,
         o.y = v1 * exl3_had::SCALE * __high2float(s01);
         o.z = v2 * exl3_had::SCALE * __low2float(s23);
         o.w = v3 * exl3_had::SCALE * __high2float(s23);
+        if constexpr (MULTI) {
+            if (apply_sigmoid) {
+                o.x = ggml_cuda_op_sigmoid_single(o.x);
+                o.y = ggml_cuda_op_sigmoid_single(o.y);
+                o.z = ggml_cuda_op_sigmoid_single(o.z);
+                o.w = ggml_cuda_op_sigmoid_single(o.w);
+            }
+        }
         if constexpr (GLU) {
+            if (glu.sc.dst) {
+                const float vals[4] = { o.x, o.y, o.z, o.w };
+                const int K  = glu.sc.K;
+                const int K1 = K - 1;
+#pragma unroll
+                for (int ci = 0; ci < 4; ++ci) {
+                    const int row = gc + ci;
+                    const float s = vals[ci];
+                    const float * pc = glu.sc.past + int64_t(row) * glu.sc.past_s1;
+                    const float * wc = glu.sc.w + int64_t(row) * K;
+                    float xbuf[8];
+#pragma unroll
+                    for (int ki = 0; ki < 7; ++ki) {
+                        if (ki < K1) {
+                            xbuf[ki] = pc[ki];
+                        }
+                    }
+                    xbuf[K1] = s;
+                    float ys = 0.0f;
+#pragma unroll
+                    for (int ki = 0; ki < 8; ++ki) {
+                        if (ki < K) {
+                            ys += xbuf[ki] * wc[ki];
+                        }
+                    }
+                    float ov = glu.sc.scale * __fadd_rn(s, ys) + glu.sc.bias;
+                    if (glu.sc.res) {
+                        ov = __fadd_rn(glu.sc.res[row], ov);
+                    }
+                    glu.sc.dst[row] = ov;
+                    float * st = glu.sc.state + int64_t(row) * glu.sc.state_ch_s;
+#pragma unroll
+                    for (int ki = 0; ki < 7; ++ki) {
+                        if (ki < K1) {
+                            st[ki] = xbuf[ki + 1];
+                        }
+                    }
+                }
+                continue;
+            }
             if (glu.add) {
                 // explicit adds: no FMA contraction, matching a separate ADD
                 const float4 a = *reinterpret_cast<const float4 *>(glu.add + size_t(r) * n + gc);

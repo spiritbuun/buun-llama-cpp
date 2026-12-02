@@ -386,53 +386,40 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * Kdyn   = is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]);
         ggml_tensor * Vdyn   = is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]);
 
-        const bool f16_bf16_dense = layer.wq && (layer.wq->type == GGML_TYPE_BF16 || layer.wq->type == GGML_TYPE_F16);
-        if (inputs[1] == inputs[0] && inputs[2] == inputs[0]) {
-            // Keep Vraw then Qcur first so mixed-type K-quants (e.g. Q3_K_M upgrading V to Q6_K and Q to Q4_K)
-            // still leave {Kraw, Rcur, sinks, Gate+sigmoid} (or {Qcur..Gate+sigmoid}) as one contiguous same-type run.
+        // Group attention linear projections by weight type with Gate_s last in the primary group so
+        // backends can batch all same-type projections + trailing sigmoid into a single launch
+        // (mmvf_multi for BF16/F16, mmvq_multi for K-quants/Q8_0, exl3_multi for EXL3), and batch
+        // any secondary-type projections (e.g. F16 sinks/Kdyn/Vdyn on EXL3) contiguously as well.
+        const ggml_type primary_type = layer.wq ? layer.wq->type : GGML_TYPE_F32;
+        const bool v_same    = layer.wv && layer.wv->type == primary_type;
+        const bool k_same    = layer.wk && layer.wk->type == primary_type;
+        const bool r_same    = layer.attn_rel && layer.attn_rel->type == primary_type;
+        const bool s_same    = layer.attn_sink_proj && layer.attn_sink_proj->type == primary_type;
+        const bool g_same    = layer.wqkv_gate && layer.wqkv_gate->type == primary_type;
+        const bool kdyn_same = Kdyn && layer.attn_k_conv_proj && layer.attn_k_conv_proj->type == primary_type;
+        const bool vdyn_same = Vdyn && layer.attn_v_conv_proj && layer.attn_v_conv_proj->type == primary_type;
+
+        // Emit Vraw first when upgraded (e.g. Q6_K/Q5_K in Q4_K_M/Q3_K_M) so it stays adjacent to the
+        // primary group without splitting it.
+        if (!v_same) {
             ggml_build_forward_expand(gf, Vraw);
-            ggml_build_forward_expand(gf, Qcur);
-            ggml_build_forward_expand(gf, Kraw);
-            ggml_build_forward_expand(gf, Rcur);
-            ggml_build_forward_expand(gf, sinks);
-            ggml_build_forward_expand(gf, Gate_s);
-            if (f16_bf16_dense) {
-                if (Kdyn) {
-                    ggml_build_forward_expand(gf, Kdyn);
-                }
-                if (Vdyn) {
-                    ggml_build_forward_expand(gf, Vdyn);
-                }
-            }
-        } else if (f16_bf16_dense) {
-            // Looped BF16/F16 layers: keep all 6..8 dense projections contiguous with Gate_s last so
-            // multi-src1 mmvf_multi fuses all of them + trailing sigmoid in one launch.
-            ggml_build_forward_expand(gf, Vraw);
-            if (Vdyn) {
-                ggml_build_forward_expand(gf, Vdyn);
-            }
-            ggml_build_forward_expand(gf, Kraw);
-            if (Kdyn) {
-                ggml_build_forward_expand(gf, Kdyn);
-            }
-            ggml_build_forward_expand(gf, Qcur);
-            ggml_build_forward_expand(gf, Rcur);
-            ggml_build_forward_expand(gf, sinks);
-            ggml_build_forward_expand(gf, Gate_s);
-        } else {
-            ggml_build_forward_expand(gf, Qcur);
-            ggml_build_forward_expand(gf, Rcur);
-            ggml_build_forward_expand(gf, sinks);
-            ggml_build_forward_expand(gf, Gate_s);
-            ggml_build_forward_expand(gf, Kraw);
-            if (Kdyn) {
-                ggml_build_forward_expand(gf, Kdyn);
-            }
-            ggml_build_forward_expand(gf, Vraw);
-            if (Vdyn) {
-                ggml_build_forward_expand(gf, Vdyn);
-            }
         }
+        if (v_same)    { ggml_build_forward_expand(gf, Vraw); }
+        if (k_same)    { ggml_build_forward_expand(gf, Kraw); }
+        ggml_build_forward_expand(gf, Qcur);
+        if (r_same)    { ggml_build_forward_expand(gf, Rcur); }
+        if (s_same)    { ggml_build_forward_expand(gf, sinks); }
+        if (kdyn_same) { ggml_build_forward_expand(gf, Kdyn); }
+        if (vdyn_same) { ggml_build_forward_expand(gf, Vdyn); }
+        if (g_same)    { ggml_build_forward_expand(gf, Gate_s); }
+
+        // Secondary-type projections grouped contiguously after the primary run (e.g. F16 sinks/Kdyn/Vdyn on EXL3).
+        if (!k_same)           { ggml_build_forward_expand(gf, Kraw); }
+        if (!r_same)           { ggml_build_forward_expand(gf, Rcur); }
+        if (!g_same)           { ggml_build_forward_expand(gf, Gate_s); }
+        if (!s_same)           { ggml_build_forward_expand(gf, sinks); }
+        if (Kdyn && !kdyn_same) { ggml_build_forward_expand(gf, Kdyn); }
+        if (Vdyn && !vdyn_same) { ggml_build_forward_expand(gf, Vdyn); }
 
         Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
         Rcur = clip(ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_tokens), layer.attn_rel_clip, hparams.f_relative_clip);

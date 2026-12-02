@@ -9714,6 +9714,87 @@ static int ggml_cuda_try_fuse_exl3_bundle(ggml_backend_cuda_context * cuda_ctx, 
         return 0;
     }
     const int exl3_cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    // N-way single-token EXL3 multi-projection bundle (allows distinct src[1] inputs + optional trailing sigmoid).
+    if (GGML_CUDA_CC_IS_NVIDIA(exl3_cc) && exl3_cc >= GGML_CUDA_CC_AMPERE &&
+            node->ne[1] == 1 && ggml_cuda_exl3_codebook(node->src[0]->type) == 2 &&
+            i + 1 < fuse_end) {
+        ggml_tensor * mms[GGML_CUDA_EXL3_MULTI_MAX];
+        const ggml_type ref_type = node->src[0]->type;
+        const int64_t   ref_k    = node->src[0]->ne[0];
+        int n_mats = 0;
+        while (n_mats < GGML_CUDA_EXL3_MULTI_MAX && i + n_mats < fuse_end) {
+            ggml_tensor * m = cgraph->nodes[i + n_mats];
+            if (m->op != GGML_OP_MUL_MAT || m->src[0] == nullptr || m->src[0]->type != ref_type ||
+                    m->ne[1] != 1 || m->src[0]->ne[0] != ref_k ||
+                    !ggml_cuda_exl3_supports_mul_mat(m) || !m->src[2] || !m->src[3]) {
+                break;
+            }
+            mms[n_mats++] = m;
+        }
+        if (n_mats >= 2) {
+            // Optional trailing SIGMOID on the last projection (e.g. Gate_s = sigmoid(Gate)).
+            ggml_tensor * sig_node = nullptr;
+            if (i + n_mats < fuse_end) {
+                ggml_tensor * cand = cgraph->nodes[i + n_mats];
+                if (cand->op == GGML_OP_UNARY && ggml_get_unary_op(cand) == GGML_UNARY_OP_SIGMOID &&
+                        cand->src[0] == mms[n_mats - 1] &&
+                        cand->type == GGML_TYPE_F32 && ggml_is_contiguous(cand) &&
+                        ggml_are_same_shape(cand, mms[n_mats - 1])) {
+                    sig_node = cand;
+                }
+            }
+            auto try_multi = [&](ggml_tensor * sig) -> int {
+                const int total_n = n_mats + (sig ? 1 : 0);
+                ggml_op ops[GGML_CUDA_EXL3_MULTI_MAX + 1];
+                int outputs[GGML_CUDA_EXL3_MULTI_MAX];
+                for (int p = 0; p < n_mats; ++p) {
+                    ops[p]     = GGML_OP_MUL_MAT;
+                    outputs[p] = (sig && p == n_mats - 1) ? (i + n_mats) : (i + p);
+                }
+                if (sig) {
+                    ops[n_mats] = GGML_OP_UNARY;
+                }
+                if (!ggml_can_fuse_subgraph(cgraph, i, total_n, ops, outputs, n_mats) ||
+                        !ggml_cuda_check_fusion_memory_ranges(cgraph, i, total_n, outputs, n_mats)) {
+                    return 0;
+                }
+                // Verify all inputs are produced outside the fused range and all outputs are pairwise disjoint
+                // from each other and from every slot's inputs (including own inputs since k-split writes partials/y).
+                for (int p = 0; p < n_mats; ++p) {
+                    const ggml_tensor * out_p = cgraph->nodes[outputs[p]];
+                    const ggml_tensor * ins_p[4] = { mms[p]->src[0], mms[p]->src[1], mms[p]->src[2], mms[p]->src[3] };
+                    for (const ggml_tensor * in_t : ins_p) {
+                        if (in_t && ggml_cuda_tensor_produced_in_range(cgraph, i, total_n, in_t)) {
+                            return 0;
+                        }
+                    }
+                    for (int q = 0; q < n_mats; ++q) {
+                        if (p != q && ggml_cuda_tensors_overlap(out_p, cgraph->nodes[outputs[q]])) {
+                            return 0;
+                        }
+                        const ggml_tensor * ins_q[4] = { mms[q]->src[0], mms[q]->src[1], mms[q]->src[2], mms[q]->src[3] };
+                        for (const ggml_tensor * in_t : ins_q) {
+                            if (in_t && ggml_cuda_tensors_overlap(out_p, in_t)) {
+                                return 0;
+                            }
+                        }
+                    }
+                }
+                if (ggml_cuda_exl3_multi(*cuda_ctx, mms, n_mats, sig)) {
+                    return total_n - 1;
+                }
+                return 0;
+            };
+            if (sig_node) {
+                if (int adv = try_multi(sig_node)) {
+                    return adv;
+                }
+            }
+            if (int adv = try_multi(nullptr)) {
+                return adv;
+            }
+        }
+    }
     if (i + 1 < fuse_end && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT &&
             ((exl3_cc == 860 && (node->ne[1] <= 8 || node->ne[1] == 13)) ||
              (GGML_CUDA_CC_IS_NVIDIA(exl3_cc) && exl3_cc >= GGML_CUDA_CC_AMPERE && node->ne[1] == 1))) {
@@ -9753,11 +9834,12 @@ static int ggml_cuda_try_fuse_mul_mm(ggml_backend_cuda_context * cuda_ctx, ggml_
         return 0;
     }
 
-    // Try extended fusion with trailing static short_conv (+ optional residual ADD) for T == 1 BF16/F16/MMVQ wo.
+    // Try extended fusion with trailing static short_conv (+ optional residual ADD) for T == 1 BF16/F16/MMVQ/EXL3 wo.
     const bool sc_mmvf = mm->src[0]->type == GGML_TYPE_BF16 || mm->src[0]->type == GGML_TYPE_F16;
-    const bool sc_mmvq = !sc_mmvf && ggml_cuda_mul_mat_vec_q_mul_in_sc_supported(mm->src[0]->type) &&
+    const bool sc_exl3 = !sc_mmvf && ggml_cuda_is_exl3(mm->src[0]->type);
+    const bool sc_mmvq = !sc_mmvf && !sc_exl3 && ggml_cuda_mul_mat_vec_q_mul_in_sc_supported(mm->src[0]->type) &&
         ggml_cuda_should_fuse_mul_mat_vec_q(mm);
-    if ((sc_mmvf || sc_mmvq) && mm->ne[1] == 1 && mm->ne[2] == 1 && mm->ne[3] == 1) {
+    if ((sc_mmvf || sc_mmvq || sc_exl3) && mm->ne[1] == 1 && mm->ne[2] == 1 && mm->ne[3] == 1) {
         int sc_i = i + 2;
         while (sc_i < fuse_end && ggml_cuda_is_view_or_noop(cgraph->nodes[sc_i])) {
             ++sc_i;
@@ -9890,7 +9972,7 @@ static int ggml_cuda_try_fuse_mul_mm(ggml_backend_cuda_context * cuda_ctx, ggml_
                             }
                             const int total_n = k - i;
                             const int outs[]  = { st_idx, k - 1 };
-                            const ggml_tensor * exts[] = { mm->src[0], a, b, past, conv_w, resid };
+                            const ggml_tensor * exts[] = { mm->src[0], mm->src[2], mm->src[3], a, b, past, conv_w, resid };
                             bool ok = ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops, outs, 2) &&
                                 !ggml_cuda_tensors_overlap(cell, sc_dst);
                             for (const ggml_tensor * ext : exts) {
@@ -9902,7 +9984,7 @@ static int ggml_cuda_try_fuse_mul_mm(ggml_backend_cuda_context * cuda_ctx, ggml_
                             if (ok) {
                                 // Role-specific overlap checks: only the past role may alias cell (when past_in_place),
                                 // and only the resid role may alias sc_dst (when resid->data == sc_dst->data).
-                                const ggml_tensor * non_past_reads[] = { mm->src[0], a, b, conv_w, resid };
+                                const ggml_tensor * non_past_reads[] = { mm->src[0], mm->src[2], mm->src[3], a, b, conv_w, resid };
                                 for (const ggml_tensor * t : non_past_reads) {
                                     if (t && ggml_cuda_tensors_overlap(cell, t)) {
                                         ok = false;
@@ -9911,7 +9993,7 @@ static int ggml_cuda_try_fuse_mul_mm(ggml_backend_cuda_context * cuda_ctx, ggml_
                                 if (ggml_cuda_tensors_overlap(cell, past) && !past_in_place) {
                                     ok = false;
                                 }
-                                const ggml_tensor * non_resid_reads[] = { mm->src[0], a, b, past, conv_w };
+                                const ggml_tensor * non_resid_reads[] = { mm->src[0], mm->src[2], mm->src[3], a, b, past, conv_w };
                                 for (const ggml_tensor * t : non_resid_reads) {
                                     if (t && ggml_cuda_tensors_overlap(sc_dst, t)) {
                                         ok = false;
@@ -9935,6 +10017,10 @@ static int ggml_cuda_try_fuse_mul_mm(ggml_backend_cuda_context * cuda_ctx, ggml_
                                 sc_ep.bias       = ggml_get_op_params_f32(sc, 1);
                                 if (sc_mmvf) {
                                     if (ggml_cuda_mul_mat_vec_f_mul_in(*cuda_ctx, mm->src[0], a, b, mm, &sc_ep)) {
+                                        return total_n - 1;
+                                    }
+                                } else if (sc_exl3) {
+                                    if (ggml_cuda_mul_mat_exl3_mul_in(*cuda_ctx, a, b, mm, &sc_ep)) {
                                         return total_n - 1;
                                     }
                                 } else if (ggml_cuda_mul_mat_vec_q_mul_in_sc(*cuda_ctx, mm->src[0], a, b, sc_ep)) {

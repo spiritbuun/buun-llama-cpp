@@ -1,3 +1,5 @@
+#pragma once
+
 #include "common.cuh"
 
 #define MMVF_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVF kernels.

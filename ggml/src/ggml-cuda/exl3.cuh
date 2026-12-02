@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "mmvf.cuh"
 
 // EXL3 (exllamav3) trellis-coded weights.  See docs/development/exl3-format-plan.md.
 // Tensor: [k, n] with type GGML_TYPE_EXL3_{K}; data = 16x16 tiles in n-tile-major order
@@ -37,13 +38,21 @@ void ggml_cuda_mul_mat_exl3(ggml_backend_cuda_context & ctx, const ggml_tensor *
 bool ggml_cuda_mul_mat_exl3_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, ggml_tensor * dst,
         const ggml_tensor * residual = nullptr, ggml_tensor * sum = nullptr);
 
-// dst = MUL_MAT(exl3, a * b) for single-token int8 decode, fusing elementwise MUL into input load.
+// dst = MUL_MAT(exl3, a * b) for single-token int8 decode, fusing elementwise MUL into input load,
+// and optionally fusing a trailing T==1 static short_conv (+ residual add) epilogue when sc != nullptr.
 bool ggml_cuda_mul_mat_exl3_mul_in(ggml_backend_cuda_context & ctx,
-        const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * dst);
+        const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * dst,
+        const ggml_cuda_mmvf_short_conv_epilogue * sc = nullptr);
 
 // Pair independent dense projections sharing an input, preserving both outputs.
 // Caller validates graph dependencies and memory ranges; false retains ordinary execution.
 bool ggml_cuda_exl3_bundle(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b);
+
+// Batch up to EXL3_MULTI_MAX (6) single-token same-type dense EXL3 projections (allowing distinct src[1]
+// inputs) into one launch, optionally applying sigmoid to the last projection into sigmoid_dst.
+constexpr int GGML_CUDA_EXL3_MULTI_MAX = 6;
+bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
+        ggml_tensor * sigmoid_dst = nullptr);
 
 // MUL_MAT_ID with EXL3 experts: grouped kernel (no host sync) for decode shapes; src[3] = svh
 // [n, n_expert], src[4] = suh [k, n_expert].
