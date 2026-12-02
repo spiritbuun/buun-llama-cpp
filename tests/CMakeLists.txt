@@ -981,6 +981,21 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
                 LABEL "main;backend" ARGS --case kv_hooks)
             set_tests_properties(test-inkling2-wave2-ragged PROPERTIES
                 SKIP_RETURN_CODE 77 TIMEOUT 120 ENVIRONMENT "TURBO_RAGGED_SCHEDULE=default=t4")
+
+            add_executable(test-inkling2-wave3 test-inkling2-wave3.cu)
+            target_include_directories(test-inkling2-wave3 PRIVATE ../ggml/src ../ggml/src/ggml-cuda)
+            if (INKLING2_W2_CUDA_DEFS)
+                target_compile_definitions(test-inkling2-wave3 PRIVATE ${INKLING2_W2_CUDA_DEFS})
+            endif()
+            if (INKLING2_W2_CUDA_DIR_DEFS)
+                target_compile_definitions(test-inkling2-wave3 PRIVATE ${INKLING2_W2_CUDA_DIR_DEFS})
+            endif()
+            target_link_libraries(test-inkling2-wave3 PRIVATE ggml CUDA::cudart)
+            set_target_properties(test-inkling2-wave3 PROPERTIES
+                CUDA_STANDARD 17 CUDA_ARCHITECTURES "${MOE_SHARE_CUDA_ARCHITECTURES}"
+                CUDA_RUNTIME_LIBRARY Shared)
+            llama_test(test-inkling2-wave3 LABEL "main;backend")
+            set_tests_properties(test-inkling2-wave3 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
         endif()
         llama_build(test-cuda-moe-cache-flat-hits.cpp)
         target_link_libraries(test-cuda-moe-cache-flat-hits PRIVATE ggml-cuda CUDA::cudart)
