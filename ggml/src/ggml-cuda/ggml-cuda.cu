@@ -11458,15 +11458,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT) {
-        // consecutive small-batch f16/bf16 MUL_MATs reading the same activations (e.g. QKV/gate/rel/sink projections)
+        // consecutive small-batch f16/bf16 MUL_MATs (same ncols/n_tokens; allows distinct src1 inputs)
         ggml_tensor * mms[MMVF_F16_MULTI_MAX];
         int n_mats = 0;
-        const ggml_tensor * src1 = node->src[1];
+        const ggml_tensor * ref_src1 = node->src[1];
         const ggml_type w_type = node->src[0] ? node->src[0]->type : GGML_TYPE_COUNT;
         while (n_mats < MMVF_F16_MULTI_MAX && i + n_mats < cgraph->n_nodes) {
             ggml_tensor * mm = cgraph->nodes[i + n_mats];
-            if (!ggml_cuda_mul_mat_vec_f16_multi_supported(mm, src1) ||
-                    mm->src[0]->type != w_type || ggml_cuda_tensors_overlap(mm, src1) ||
+            if (!ggml_cuda_mul_mat_vec_f16_multi_supported(mm, ref_src1) ||
+                    mm->src[0]->type != w_type || ggml_cuda_tensors_overlap(mm, mm->src[1]) ||
                     ggml_cuda_tensors_overlap(mm, mm->src[0])) {
                 break;
             }
@@ -11474,7 +11474,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             for (int k = 0; k < n_mats; ++k) {
                 if (ggml_cuda_tensors_overlap(mm, mms[k]) ||
                         ggml_cuda_tensors_overlap(mm, mms[k]->src[0]) ||
-                        ggml_cuda_tensors_overlap(mms[k], mm->src[0])) {
+                        ggml_cuda_tensors_overlap(mm, mms[k]->src[1]) ||
+                        ggml_cuda_tensors_overlap(mms[k], mm->src[0]) ||
+                        ggml_cuda_tensors_overlap(mms[k], mm->src[1])) {
                     overlap_prev = true;
                     break;
                 }
@@ -11492,10 +11494,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             bool fuse_sig = sig && sig->op == GGML_OP_UNARY && ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID &&
                 sig->type == GGML_TYPE_F32 && sig->src[0]->data == last->data &&
                 ggml_nelements(sig) == ggml_nelements(last) && ggml_is_contiguous(sig) &&
-                ggml_is_contiguous(sig->src[0]) && ggml_is_contiguous(last) && !ggml_cuda_tensors_overlap(sig, src1);
+                ggml_is_contiguous(sig->src[0]) && ggml_is_contiguous(last);
             for (int k = 0; fuse_sig && k < n_mats; ++k) {
                 if ((k < n_mats - 1 && ggml_cuda_tensors_overlap(sig, mms[k])) ||
-                        ggml_cuda_tensors_overlap(sig, mms[k]->src[0])) {
+                        ggml_cuda_tensors_overlap(sig, mms[k]->src[0]) ||
+                        ggml_cuda_tensors_overlap(sig, mms[k]->src[1])) {
                     fuse_sig = false;
                 }
             }

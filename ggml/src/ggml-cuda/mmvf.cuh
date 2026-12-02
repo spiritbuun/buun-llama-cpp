@@ -15,16 +15,42 @@ void ggml_cuda_op_mul_mat_vec_f(
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream);
 
-#define MMVF_F16_MULTI_MAX        6 // Max. matrices sharing src1 in one fused launch.
+#define MMVF_F16_MULTI_MAX        8 // Max. matrices batched in one fused launch.
 #define MMVF_F16_MULTI_MAX_TOKENS 4
 
 // One warp's partial dot products of an f16 row w with n_tokens f32 rows of x, 8 columns per lane
 // per step; w, x and stride_x must keep 16-byte alignment. The caller reduces sum across the warp.
-template <int n_tokens>
+// When do_pdl_sync is true, prefetches the first static weight chunk before ggml_cuda_pdl_sync().
+template <int n_tokens, bool do_pdl_sync = false>
 static __device__ __forceinline__ void mmvf_f16_row_dot(const half * w, const float * x, const int64_t stride_x,
         const int ncols, const int lane, float (&sum)[n_tokens]) {
+    constexpr int STEP = WARP_SIZE * 8;
+    int c = lane * 8;
+    if constexpr (do_pdl_sync) {
+        int4 raw0 = {};
+        if (c < ncols) {
+            raw0 = *reinterpret_cast<const int4 *>(w + c);
+        }
+        ggml_cuda_pdl_sync();
+        if (c < ncols) {
+            const half2 * h = reinterpret_cast<const half2 *>(&raw0);
+            float2 wf[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                wf[k] = __half22float2(h[k]);
+            }
+#pragma unroll
+            for (int t = 0; t < n_tokens; ++t) {
+                const float4 x0 = *reinterpret_cast<const float4 *>(x + t * stride_x + c);
+                const float4 x1 = *reinterpret_cast<const float4 *>(x + t * stride_x + c + 4);
+                sum[t] += wf[0].x * x0.x + wf[0].y * x0.y + wf[1].x * x0.z + wf[1].y * x0.w +
+                          wf[2].x * x1.x + wf[2].y * x1.y + wf[3].x * x1.z + wf[3].y * x1.w;
+            }
+            c += STEP;
+        }
+    }
 #pragma unroll 4
-    for (int c = lane * 8; c < ncols; c += WARP_SIZE * 8) {
+    for (; c < ncols; c += STEP) {
         const int4 raw = *reinterpret_cast<const int4 *>(w + c);
         const half2 * h = reinterpret_cast<const half2 *>(&raw);
         float2 wf[4];
@@ -42,12 +68,71 @@ static __device__ __forceinline__ void mmvf_f16_row_dot(const half * w, const fl
     }
 }
 
-template <int n_tokens>
+template <int n_tokens, bool do_pdl_sync = false>
 static __device__ __forceinline__ void mmvf_bf16_row_dot(const nv_bfloat16 * w, const float * x, const int64_t stride_x,
         const int ncols, const int lane, float (&sum)[n_tokens]) {
     constexpr int STEP = WARP_SIZE * 8;
     float sum1[n_tokens] = { 0.0f };
     int c = lane * 8;
+    if constexpr (do_pdl_sync) {
+        int4 raw0 = {};
+        int4 raw1 = {};
+        const bool has_pair = (c + STEP < ncols);
+        if (has_pair) {
+            raw0 = *reinterpret_cast<const int4 *>(w + c);
+            raw1 = *reinterpret_cast<const int4 *>(w + c + STEP);
+        } else if (c < ncols) {
+            raw0 = *reinterpret_cast<const int4 *>(w + c);
+        }
+        ggml_cuda_pdl_sync();
+        if (has_pair) {
+            const nv_bfloat162 * h0 = reinterpret_cast<const nv_bfloat162 *>(&raw0);
+            const nv_bfloat162 * h1 = reinterpret_cast<const nv_bfloat162 *>(&raw1);
+            float2 wf0[4], wf1[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                wf0[k] = __bfloat1622float2(h0[k]);
+                wf1[k] = __bfloat1622float2(h1[k]);
+#else
+                wf0[k] = make_float2(__bfloat162float(h0[k].x), __bfloat162float(h0[k].y));
+                wf1[k] = make_float2(__bfloat162float(h1[k].x), __bfloat162float(h1[k].y));
+#endif
+            }
+#pragma unroll
+            for (int t = 0; t < n_tokens; ++t) {
+                const float * xt = x + t * stride_x;
+                const float4 x0 = *reinterpret_cast<const float4 *>(xt + c);
+                const float4 x1 = *reinterpret_cast<const float4 *>(xt + c + 4);
+                const float4 y0 = *reinterpret_cast<const float4 *>(xt + c + STEP);
+                const float4 y1 = *reinterpret_cast<const float4 *>(xt + c + STEP + 4);
+                sum[t]  += wf0[0].x * x0.x + wf0[0].y * x0.y + wf0[1].x * x0.z + wf0[1].y * x0.w +
+                           wf0[2].x * x1.x + wf0[2].y * x1.y + wf0[3].x * x1.z + wf0[3].y * x1.w;
+                sum1[t] += wf1[0].x * y0.x + wf1[0].y * y0.y + wf1[1].x * y0.z + wf1[1].y * y0.w +
+                           wf1[2].x * y1.x + wf1[2].y * y1.y + wf1[3].x * y1.z + wf1[3].y * y1.w;
+            }
+            c += 2 * STEP;
+        } else if (c < ncols) {
+            const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&raw0);
+            float2 wf[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                wf[k] = __bfloat1622float2(h[k]);
+#else
+                wf[k] = make_float2(__bfloat162float(h[k].x), __bfloat162float(h[k].y));
+#endif
+            }
+#pragma unroll
+            for (int t = 0; t < n_tokens; ++t) {
+                const float4 x0 = *reinterpret_cast<const float4 *>(x + t * stride_x + c);
+                const float4 x1 = *reinterpret_cast<const float4 *>(x + t * stride_x + c + 4);
+                sum[t] += wf[0].x * x0.x + wf[0].y * x0.y + wf[1].x * x0.z + wf[1].y * x0.w +
+                          wf[2].x * x1.x + wf[2].y * x1.y + wf[3].x * x1.z + wf[3].y * x1.w;
+            }
+            c += STEP;
+        }
+    }
     for (; c + STEP < ncols; c += 2 * STEP) {
         const int4 raw0 = *reinterpret_cast<const int4 *>(w + c);
         const int4 raw1 = *reinterpret_cast<const int4 *>(w + c + STEP);

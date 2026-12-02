@@ -3580,14 +3580,24 @@ static __global__ void mul_mat_vec_q_multi(
         return;
     }
 
-    int m = 0;
+    int local = row;
+    const void * vx = args.w[0];
+    int64_t srx = args.stride_row_x[0];
+    float * dst = args.dst[0];
+    int64_t stride_dst = args.stride_dst[0];
+    bool is_last = (n_mats == 1);
 #pragma unroll
-    for (int k = 0; k < n_mats - 1; ++k) {
-        m += row >= args.row_end[k];
+    for (int k = 1; k < n_mats; ++k) {
+        if (row >= args.row_end[k - 1]) {
+            local      = row - args.row_end[k - 1];
+            vx         = args.w[k];
+            srx        = args.stride_row_x[k];
+            dst        = args.dst[k];
+            stride_dst = args.stride_dst[k];
+            is_last    = (k == n_mats - 1);
+        }
     }
-    const int local = row - (m == 0 ? 0 : args.row_end[m - 1]);
-    const int64_t kbx_offset = int64_t(local) * args.stride_row_x[m];
-    const void * vx = args.w[m];
+    const int64_t kbx_offset = int64_t(local) * srx;
     const block_q8_1 * y = static_cast<const block_q8_1 *>(vy);
     const int blocks_per_row_x = ncols_x / qk;
 
@@ -3621,9 +3631,9 @@ static __global__ void mul_mat_vec_q_multi(
     for (int t = 0; t < ncols_dst; ++t) {
         const float s = warp_reduce_sum<warp_size>(sum[t]);
         if (lane == 0) {
-            const int64_t index = int64_t(t) * args.stride_dst[m] + local;
-            args.dst[m][index] = s;
-            if (m == n_mats - 1 && args.sigmoid_dst) {
+            const int64_t index = int64_t(t) * stride_dst + local;
+            dst[index] = s;
+            if (is_last && args.sigmoid_dst) {
                 args.sigmoid_dst[index] = ggml_cuda_op_sigmoid_single(s);
             }
         }

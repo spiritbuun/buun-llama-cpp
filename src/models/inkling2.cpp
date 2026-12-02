@@ -386,12 +386,36 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * Kdyn   = is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]);
         ggml_tensor * Vdyn   = is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]);
 
+        const bool f16_bf16_dense = layer.wq && (layer.wq->type == GGML_TYPE_BF16 || layer.wq->type == GGML_TYPE_F16);
         if (inputs[1] == inputs[0] && inputs[2] == inputs[0]) {
-            // Keep Vraw first so mixed-type K-quants (which upgrade attn_v to Q6_K/Q5_K)
-            // still leave {Qcur, Kraw, Rcur, sinks, Gate+sigmoid} as one contiguous same-type run.
+            // Keep Vraw then Qcur first so mixed-type K-quants (e.g. Q3_K_M upgrading V to Q6_K and Q to Q4_K)
+            // still leave {Kraw, Rcur, sinks, Gate+sigmoid} (or {Qcur..Gate+sigmoid}) as one contiguous same-type run.
             ggml_build_forward_expand(gf, Vraw);
             ggml_build_forward_expand(gf, Qcur);
             ggml_build_forward_expand(gf, Kraw);
+            ggml_build_forward_expand(gf, Rcur);
+            ggml_build_forward_expand(gf, sinks);
+            ggml_build_forward_expand(gf, Gate_s);
+            if (f16_bf16_dense) {
+                if (Kdyn) {
+                    ggml_build_forward_expand(gf, Kdyn);
+                }
+                if (Vdyn) {
+                    ggml_build_forward_expand(gf, Vdyn);
+                }
+            }
+        } else if (f16_bf16_dense) {
+            // Looped BF16/F16 layers: keep all 6..8 dense projections contiguous with Gate_s last so
+            // multi-src1 mmvf_multi fuses all of them + trailing sigmoid in one launch.
+            ggml_build_forward_expand(gf, Vraw);
+            if (Vdyn) {
+                ggml_build_forward_expand(gf, Vdyn);
+            }
+            ggml_build_forward_expand(gf, Kraw);
+            if (Kdyn) {
+                ggml_build_forward_expand(gf, Kdyn);
+            }
+            ggml_build_forward_expand(gf, Qcur);
             ggml_build_forward_expand(gf, Rcur);
             ggml_build_forward_expand(gf, sinks);
             ggml_build_forward_expand(gf, Gate_s);
