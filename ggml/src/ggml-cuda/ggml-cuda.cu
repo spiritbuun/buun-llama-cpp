@@ -3490,7 +3490,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // A wide BF16 projection (an output head) at decode width streams faster
     // through the cuBLAS GEMM than through the vector kernels: A100 Qwen3.8-27B
     // head 1.40 ms vs 1.66 ms (mmvf) and 1.45 ms (mmf) per token.
+    // Skip when GGML_PREC_F32 is requested: cuBLAS falls back to chunked BF16->F32
+    // conversion + F32 gemvx (~5x slower), whereas mmvf accumulates in F32 directly.
     if (src0->type == GGML_TYPE_BF16 && ne01 >= 32768 && ne11 <= 4 &&
+            ggml_prec(dst->op_params[0]) != GGML_PREC_F32 &&
             GGML_CUDA_CC_IS_NVIDIA(cc) && ampere_mma_available(cc)) {
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
         return;
@@ -4475,7 +4478,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, int64_t * n_
         }
 
         if (node->op == GGML_OP_MUL_MAT) {
-            *n_tokens = std::max(*n_tokens, node->ne[1]);
+            // Depth-mix weighted sum is MUL_MAT(SOFT_MAX [B, Q, T], CONT(TRANSPOSE(states)) [B, n_embd, T]),
+            // where ne[1] is n_embd (not token count) and ne[2] is T; counting ne[1] would misclassify
+            // single-token decode as wide prefill and disable CUDA graph capture.
+            const bool is_depth_mix_mm =
+                node->src[0] != nullptr && node->src[0]->op == GGML_OP_SOFT_MAX &&
+                node->src[1] != nullptr && node->src[1]->op == GGML_OP_CONT &&
+                node->src[1]->src[0] != nullptr && node->src[1]->src[0]->op == GGML_OP_TRANSPOSE;
+            *n_tokens = std::max(*n_tokens, is_depth_mix_mm ? node->ne[2] : node->ne[1]);
         }
 
         if (node->op == GGML_OP_MUL_MAT_ID) {
