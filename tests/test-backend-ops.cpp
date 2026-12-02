@@ -5363,8 +5363,71 @@ struct test_inkling2_fusions : public test_case {
             return out;
         }
         if (mode == 5) {
-            // moe_reduce_short_conv rollback slot-order tensor marked OUTPUT & read externally: must materialize!
-            const int64_t C = 128, U = 2, K = 4, n_slots = 4;
+            // moe_reduce_short_conv rollback slot-order tensor (Ts=2 -> non-zero [1,0]) marked OUTPUT & read externally
+            const int64_t C = 128, U = 2, Ts = 2, K = 4, n_slots = 4;
+            ggml_tensor * exps  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, U, Ts);
+            ggml_tensor * wts   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, U, Ts);
+            ggml_tensor * prod  = ggml_mul(ctx, exps, wts);
+            ggml_tensor * sum   = ggml_add(ctx,
+                    ggml_view_2d(ctx, prod, C, Ts, prod->nb[2], 0),
+                    ggml_view_2d(ctx, prod, C, Ts, prod->nb[2], prod->nb[1]));
+            ggml_tensor * past  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K - 1, C, 1);
+            ggml_tensor * state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K - 1, n_slots, C);
+            ggml_tensor * cw    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, C);
+            ggml_tensor * x     = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, sum, C, Ts, 1)), 0);
+            ggml_tensor * win   = ggml_view_4d(ctx, x, K - 1, Ts, C, 1, sizeof(float), x->nb[1], x->nb[2], (Ts - 1) * sizeof(float));
+            ggml_tensor * ar    = ggml_arange(ctx, 0.0f, (float) n_slots, 1.0f);
+            ggml_tensor * sb    = ggml_scale_bias(ctx, ar, -1.0f, (float) (n_slots - 1));
+            ggml_tensor * cs    = ggml_cast(ctx, sb, GGML_TYPE_I32);
+            ggml_tensor * ord   = ggml_view_1d(ctx, cs, Ts, (n_slots - Ts) * sizeof(int32_t));
+            ggml_set_output(ord);
+            ggml_tensor * ord_obs = ggml_scale(ctx, ggml_cast(ctx, ord, GGML_TYPE_F32), 2.0f);
+            ggml_tensor * sl    = ggml_view_4d(ctx, state, K - 1, n_slots, C, 1, state->nb[1], state->nb[2], state->nb[3], 0);
+            ggml_tensor * sr    = ggml_set_rows(ctx, sl, win, ord);
+            if (gf) {
+                ggml_build_forward_expand(gf, sr);
+                ggml_build_forward_expand(gf, ord_obs);
+            }
+            ggml_tensor * conv  = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, cw), C, Ts);
+            ggml_tensor * out   = ggml_scale(ctx, ggml_add(ctx, sum, conv), 0.5f);
+            verify.push_back(ord);
+            verify.push_back(ord_obs);
+            verify.push_back(sr);
+            verify.push_back(out);
+            return out;
+        }
+        if (mode == 7) {
+            // Embedding-major depth_mix with repeated 4D query [n, Q, T, 2]: matcher must refuse so both slabs match CPU!
+            const int64_t n = 128, B = 3, Q = 2, T = 1;
+            ggml_tensor * stack   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, B, T);
+            ggml_tensor * cur     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T);
+            ggml_tensor * query   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, Q);
+            ggml_tensor * norm    = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, cur, n, 1, T), 1e-6f);
+            ggml_tensor * states  = ggml_concat(ctx, stack, norm, 1);
+            ggml_tensor * queries = ggml_repeat(ctx, query, ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n, Q, T, 2));
+            ggml_tensor * scores  = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, states, queries), nullptr, 1.0f / sqrtf((float) n), 0.0f);
+            ggml_tensor * out     = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, states)), scores);
+            verify.push_back(out);
+            return out;
+        }
+        if (mode == 8) {
+            // Embedding-major depth_mix Q=1, T=1 with squared RMS output mul(rn, rn): post-norm fold must refuse!
+            const int64_t n = 128, B = 3;
+            ggml_tensor * stack  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, B, 1);
+            ggml_tensor * cur    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+            ggml_tensor * query  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+            ggml_tensor * norm   = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, cur, n, 1, 1), 1e-6f);
+            ggml_tensor * states = ggml_concat(ctx, stack, norm, 1);
+            ggml_tensor * scores = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, states, query), nullptr, 1.0f / sqrtf((float) n), 0.0f);
+            ggml_tensor * mm2    = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, states)), scores);
+            ggml_tensor * rn     = ggml_rms_norm(ctx, ggml_reshape_2d(ctx, mm2, n, 1), 1e-6f);
+            ggml_tensor * out    = ggml_mul(ctx, rn, rn);
+            verify.push_back(out);
+            return out;
+        }
+        if (mode == 9) {
+            // moe_reduce_short_conv with trailing residual add(sc, moe_out): residual fold must refuse!
+            const int64_t C = 128, U = 2, K = 4;
             ggml_tensor * exps  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, U, 1);
             ggml_tensor * wts   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, U, 1);
             ggml_tensor * prod  = ggml_mul(ctx, exps, wts);
@@ -5372,22 +5435,29 @@ struct test_inkling2_fusions : public test_case {
                     ggml_view_2d(ctx, prod, C, 1, prod->nb[2], 0),
                     ggml_view_2d(ctx, prod, C, 1, prod->nb[2], prod->nb[1]));
             ggml_tensor * past  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K - 1, C, 1);
-            ggml_tensor * state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K - 1, n_slots, C);
+            ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K - 1) * C, 1);
             ggml_tensor * cw    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, C);
             ggml_tensor * x     = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, sum, C, 1, 1)), 0);
-            ggml_tensor * win   = ggml_view_4d(ctx, x, K - 1, 1, C, 1, sizeof(float), x->nb[1], x->nb[2], sizeof(float));
-            ggml_tensor * ar    = ggml_arange(ctx, 0.0f, (float) n_slots, 1.0f);
-            ggml_tensor * sb    = ggml_scale_bias(ctx, ar, -1.0f, (float) (n_slots - 1));
-            ggml_tensor * cs    = ggml_cast(ctx, sb, GGML_TYPE_I32);
-            ggml_tensor * ord   = ggml_view_1d(ctx, cs, 1, (n_slots - 1) * sizeof(int32_t));
-            ggml_set_output(ord);
-            ggml_tensor * sl    = ggml_view_4d(ctx, state, K - 1, n_slots, C, 1, state->nb[1], state->nb[2], state->nb[3], 0);
-            ggml_tensor * sr    = ggml_set_rows(ctx, sl, win, ord);
-            if (gf) ggml_build_forward_expand(gf, sr);
+            ggml_tensor * tail  = ggml_view_3d(ctx, x, K - 1, C, 1, x->nb[1], x->nb[2], sizeof(float));
+            ggml_tensor * cell  = ggml_view_2d(ctx, state, (K - 1) * C, 1, state->nb[1], 0);
+            ggml_tensor * cpy   = ggml_cpy(ctx, tail, cell);
+            if (gf) ggml_build_forward_expand(gf, cpy);
             ggml_tensor * conv  = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, cw), C, 1);
-            ggml_tensor * out   = ggml_scale(ctx, ggml_add(ctx, sum, conv), 0.5f);
-            verify.push_back(ord);
-            verify.push_back(sr);
+            ggml_tensor * sc    = ggml_scale(ctx, ggml_add(ctx, sum, conv), 0.5f);
+            ggml_tensor * out   = ggml_add(ctx, sc, sum);
+            verify.push_back(cpy);
+            verify.push_back(out);
+            return out;
+        }
+        if (mode == 10) {
+            // l2_clip [16, 4] feeding BOTH PAD (left weight) and right operand of rel_bias MUL_MAT: extended fold must refuse!
+            const int64_t H = 4;
+            ggml_tensor * x     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 16, H, 1);
+            ggml_tensor * sinks = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, H, 1);
+            ggml_tensor * r     = ggml_scale(ctx, ggml_l2_norm(ctx, x, 1e-6f), 8.0f);
+            ggml_tensor * pad   = ggml_pad(ctx, r, 0, 1, 0, 0);
+            ggml_tensor * mm    = ggml_mul_mat(ctx, pad, r);
+            ggml_tensor * out   = ggml_sub(ctx, mm, sinks);
             verify.push_back(out);
             return out;
         }
@@ -12745,7 +12815,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_depth_mix(2304, 3, 3, T, false, true, true));
         test_cases.emplace_back(new test_depth_mix(2304, 3, 4, T, false, true, false));
     }
-    for (int mode = 0; mode <= 6; ++mode) {
+    for (int mode = 0; mode <= 10; ++mode) {
         test_cases.emplace_back(new test_inkling2_fusions(mode));
     }
     for (int64_t T : { 1, 4, 8 }) {

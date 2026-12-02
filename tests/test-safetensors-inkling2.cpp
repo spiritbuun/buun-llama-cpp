@@ -456,14 +456,39 @@ void test_quant_row_trellis_exemption_bounds() {
 }
 
 void test_packed_nvfp4_and_mxfp8_experts() {
-    // 1. Valid 3D packed NVFP4 experts + non-unit per-expert outer scales + valid hf_quant_config.json
+    // 1. Valid 3D packed NVFP4 experts with distinct gate/up nibbles & block scales + exact repacked byte verification
     {
         temporary_directory tmp;
         const size_t E = 2, R_w13 = 4, R_w2 = 2, C = 64;
-        std::vector<uint8_t> w13_u8(E * R_w13 * (C / 2), 0x22); // E2M1 nibbles = 1.0f
-        std::vector<uint8_t> w13_sc(E * R_w13 * (C / 16), 0x38); // E4M3 = 1.0f
-        std::vector<uint8_t> w2_u8(E * R_w2 * (C / 2), 0x22);
-        std::vector<uint8_t> w2_sc(E * R_w2 * (C / 16), 0x38);
+        // Distinct bytes per (expert, row, byte) and distinct nonnegative finite E4M3 scales per (expert, row, subblock)
+        std::vector<uint8_t> w13_u8(E * R_w13 * (C / 2));
+        std::vector<uint8_t> w13_sc(E * R_w13 * (C / 16));
+        for (size_t e = 0; e < E; ++e) {
+            for (size_t r = 0; r < R_w13; ++r) {
+                for (size_t b = 0; b < C / 2; ++b) {
+                    const uint8_t lo = static_cast<uint8_t>((e * 5 + r * 3 + b) & 0x0Fu);
+                    const uint8_t hi = static_cast<uint8_t>((e * 7 + r * 2 + b + 1) & 0x0Fu);
+                    w13_u8[(e * R_w13 + r) * (C / 2) + b] = static_cast<uint8_t>(lo | (hi << 4));
+                }
+                for (size_t s = 0; s < C / 16; ++s) {
+                    w13_sc[(e * R_w13 + r) * (C / 16) + s] = static_cast<uint8_t>(0x28 + e * 16 + r * 4 + s);
+                }
+            }
+        }
+        std::vector<uint8_t> w2_u8(E * R_w2 * (C / 2));
+        std::vector<uint8_t> w2_sc(E * R_w2 * (C / 16));
+        for (size_t e = 0; e < E; ++e) {
+            for (size_t r = 0; r < R_w2; ++r) {
+                for (size_t b = 0; b < C / 2; ++b) {
+                    const uint8_t lo = static_cast<uint8_t>((e * 3 + r * 5 + b + 2) & 0x0Fu);
+                    const uint8_t hi = static_cast<uint8_t>((e * 2 + r * 7 + b + 4) & 0x0Fu);
+                    w2_u8[(e * R_w2 + r) * (C / 2) + b] = static_cast<uint8_t>(lo | (hi << 4));
+                }
+                for (size_t s = 0; s < C / 16; ++s) {
+                    w2_sc[(e * R_w2 + r) * (C / 16) + s] = static_cast<uint8_t>(0x30 + e * 8 + r * 4 + s);
+                }
+            }
+        }
         std::vector<tensor_entry> extra = {
             { "model.llm.layers.0.mlp.experts.w13_weight",                        "U8",      { E, R_w13, C / 2 },  w13_u8 },
             { "model.llm.layers.0.mlp.experts.w13_weight_scale",                  "F8_E4M3", { E, R_w13, C / 16 }, w13_sc },
@@ -485,6 +510,11 @@ void test_packed_nvfp4_and_mxfp8_experts() {
                         "model.llm.layers.0.mlp.experts.w2_weight",
                     }) },
                 },
+                {
+                    // Unrelated unused component group must be ignored rather than failing load
+                    { "weight_transform", "vision_only_custom" },
+                    { "tensors", json::array({ "model.vision.layers.0.mlp.experts.w13_weight" }) },
+                },
             }) } } }
         };
         {
@@ -495,6 +525,21 @@ void test_packed_nvfp4_and_mxfp8_experts() {
         cfg["quantization_config"] = { { "quant_method", "modelopt" }, { "quant_algo", "NVFP4" } };
         llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
 
+        auto verify_nvfp4_block = [](const uint8_t * dst_blk, const uint8_t * src_w_row, const uint8_t * src_s_row) {
+            for (int b = 0; b < 4; ++b) {
+                require(dst_blk[b] == src_s_row[b], "NVFP4 repacked block scale mismatch");
+                const uint8_t * p = src_w_row + b * 8;
+                const uint8_t * q = dst_blk + 4 + b * 8;
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t lo = (j & 1) ? static_cast<uint8_t>(p[j >> 1] >> 4)
+                                               : static_cast<uint8_t>(p[j >> 1] & 0x0Fu);
+                    const uint8_t hi = (j & 1) ? static_cast<uint8_t>(p[4 + (j >> 1)] >> 4)
+                                               : static_cast<uint8_t>(p[4 + (j >> 1)] & 0x0Fu);
+                    require(q[j] == static_cast<uint8_t>(lo | (hi << 4)), "NVFP4 repacked nibble mismatch");
+                }
+            }
+        };
+
         ggml_type type = GGML_TYPE_COUNT;
         std::array<int64_t, GGML_MAX_DIMS> ne = { 0, 0, 0, 0 };
         require(imp.describe("blk.0.ffn_gate_up_exps.weight", type, ne), "describe failed for packed NVFP4 w13");
@@ -502,6 +547,27 @@ void test_packed_nvfp4_and_mxfp8_experts() {
                 "unexpected NVFP4 w13 shape/type");
         const auto w13_bytes = imp.materialize("blk.0.ffn_gate_up_exps.weight", type, E * R_w13 * (C / 64) * 36);
         require(w13_bytes.size() == E * R_w13 * 36, "unexpected materialized NVFP4 w13 size");
+        // Check deinterleave [gate0, up0, gate1, up1] -> [gate0, gate1, up0, up1] for every expert
+        for (size_t e = 0; e < E; ++e) {
+            for (size_t out_r = 0; out_r < R_w13; ++out_r) {
+                const size_t src_r = out_r < (R_w13 / 2) ? (2 * out_r) : (2 * (out_r - R_w13 / 2) + 1);
+                verify_nvfp4_block(
+                    w13_bytes.data() + (e * R_w13 + out_r) * 36,
+                    w13_u8.data() + (e * R_w13 + src_r) * (C / 2),
+                    w13_sc.data() + (e * R_w13 + src_r) * (C / 16));
+            }
+        }
+
+        require(imp.describe("blk.0.ffn_down_exps.weight", type, ne), "describe failed for packed NVFP4 w2");
+        const auto w2_bytes = imp.materialize("blk.0.ffn_down_exps.weight", type, E * R_w2 * 36);
+        for (size_t e = 0; e < E; ++e) {
+            for (size_t r = 0; r < R_w2; ++r) {
+                verify_nvfp4_block(
+                    w2_bytes.data() + (e * R_w2 + r) * 36,
+                    w2_u8.data() + (e * R_w2 + r) * (C / 2),
+                    w2_sc.data() + (e * R_w2 + r) * (C / 16));
+            }
+        }
 
         require(imp.describe("blk.0.ffn_gate_up_exps.scale", type, ne), "describe failed for NVFP4 w13 scale");
         require(type == GGML_TYPE_F32 && ne[0] == (int64_t) E, "unexpected NVFP4 w13 scale shape");
@@ -509,6 +575,51 @@ void test_packed_nvfp4_and_mxfp8_experts() {
         const auto * scf = reinterpret_cast<const float *>(sc_bytes.data());
         require(std::fabs(scf[0] - 2.0f) < 1e-6f && std::fabs(scf[1] - 4.0f) < 1e-6f,
                 "unexpected NVFP4 per-expert outer scale values");
+    }
+
+    // 1b. Present hf_quant_config.json omitting a consumed packed text expert must throw
+    {
+        temporary_directory tmp;
+        const size_t E = 2, R = 4, C = 64;
+        std::vector<tensor_entry> extra = {
+            { "model.llm.layers.0.mlp.experts.w13_weight",                        "U8",      { E, R, C / 2 },  std::vector<uint8_t>(E * R * (C / 2), 0x22) },
+            { "model.llm.layers.0.mlp.experts.w13_weight_scale",                  "F8_E4M3", { E, R, C / 16 }, std::vector<uint8_t>(E * R * (C / 16), 0x38) },
+            { "model.llm.layers.0.mlp.experts.w13_weight_amax",                   "F32",     { E },            f32_bytes({ 3.0f, 6.0f }) },
+            { "model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator","F32",     { 1 },            f32_bytes({ 1.5f }) },
+        };
+        write_conv_fixture(tmp.path, extra);
+        json hq = { { "model", { { "parameter_groups", json::array() } } } };
+        { std::ofstream out(tmp.path / "hf_quant_config.json"); out << hq.dump(); }
+        json cfg = base_config();
+        require_throws([&]() {
+            llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
+        }, "hf_quant_config.json omitting consumed packed expert");
+    }
+
+    // 1c. Duplicate hf_quant_config.json entry for the same tensor must throw
+    {
+        temporary_directory tmp;
+        const size_t E = 2, R = 4, C = 64;
+        std::vector<tensor_entry> extra = {
+            { "model.llm.layers.0.mlp.experts.w13_weight",                        "U8",      { E, R, C / 2 },  std::vector<uint8_t>(E * R * (C / 2), 0x22) },
+            { "model.llm.layers.0.mlp.experts.w13_weight_scale",                  "F8_E4M3", { E, R, C / 16 }, std::vector<uint8_t>(E * R * (C / 16), 0x38) },
+            { "model.llm.layers.0.mlp.experts.w13_weight_amax",                   "F32",     { E },            f32_bytes({ 3.0f, 6.0f }) },
+            { "model.llm.layers.0.mlp.experts.w13_weight_outer_scale_denominator","F32",     { 1 },            f32_bytes({ 1.5f }) },
+        };
+        write_conv_fixture(tmp.path, extra);
+        json hq = {
+            { "model", { { "parameter_groups", json::array({
+                { { "weight_transform", "nvfp4_nearest" }, { "weight_scale_format", "amax_denominator" },
+                  { "tensors", json::array({ "model.llm.layers.0.mlp.experts.w13_weight" }) } },
+                { { "weight_transform", "nvfp4_nearest" }, { "weight_scale_format", "amax_denominator" },
+                  { "tensors", json::array({ "model.llm.layers.0.mlp.experts.w13_weight" }) } },
+            }) } } }
+        };
+        { std::ofstream out(tmp.path / "hf_quant_config.json"); out << hq.dump(); }
+        json cfg = base_config();
+        require_throws([&]() {
+            llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
+        }, "duplicate hf_quant_config.json tensor entry");
     }
 
     // 2. Malformed rank-2 _amax ([E, 1]) must throw when describing the NVFP4 weight (cannot silently drop outer scale)

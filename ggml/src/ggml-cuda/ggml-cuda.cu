@@ -2016,7 +2016,7 @@ struct ggml_cuda_step_graph {
     cudaGraphExec_t instance = nullptr;
 };
 
-static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, int64_t * n_tokens);
+static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, int device, int64_t * n_tokens);
 
 // Prefill-width splits are compute bound, so replay saves little, while each executable pins VRAM
 // per split. Graphs are kept for decode, verify and draft widths, and for pipelined prefill.
@@ -2033,7 +2033,7 @@ static bool ggml_backend_cuda_step_capturable(ggml_backend_t backend, ggml_cgrap
         return false;
     }
     int64_t n_tokens = 0;
-    return ggml_cuda_graph_check_compability(cgraph, &n_tokens) && n_tokens <= ggml_cuda_graph_max_tokens;
+    return ggml_cuda_graph_check_compability(cgraph, cuda_ctx->device, &n_tokens) && n_tokens <= ggml_cuda_graph_max_tokens;
 #else
     GGML_UNUSED(backend); GGML_UNUSED(cgraph);
     return false;
@@ -4465,7 +4465,7 @@ static bool ggml_cuda_single_use(const ggml_cgraph * cgraph, const ggml_tensor *
 
 #ifdef USE_CUDA_GRAPH
 // n_tokens: set to the widest matmul batch in the graph
-static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, int64_t * n_tokens) {
+static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, int device, int64_t * n_tokens) {
 
     bool use_cuda_graph = true;
     *n_tokens = 0;
@@ -4492,7 +4492,7 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, int64_t * n_
         if (node->op == GGML_OP_MUL_MAT_ID) {
             // under these conditions, the mul_mat_id operation will need to synchronize the stream, so we cannot use CUDA graphs
             // TODO: figure out a way to enable for larger batch sizes, without hurting performance
-            const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+            const int cc = ggml_cuda_info().devices[device].cc;
             if (ggml_cuda_mul_mat_id_needs_sync(node, cc)) {
                 // the mul_mat_id fallback path synchronizes the stream, so we cannot use CUDA graphs
                 // ref: https://github.com/ggml-org/llama.cpp/pull/18958
@@ -4507,7 +4507,7 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, int64_t * n_
         // captured: a graph holding such a node always runs eagerly. With GGML_CUDA_PREFILL_KV_MIB=0
         // / off the check returns at once.
         if (node->op == GGML_OP_FLASH_ATTN_EXT &&
-                ggml_cuda_flash_attn_ext_bounded_prefill_applies(ggml_cuda_get_device(), node)) {
+                ggml_cuda_flash_attn_ext_bounded_prefill_applies(device, node)) {
             use_cuda_graph = false;
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: disabling CUDA graphs due to bounded fattn prefill\n", __func__);
@@ -4555,7 +4555,7 @@ static uint64_t ggml_cuda_graph_get_key(ggml_cgraph * cgraph, int device, bool *
             }
         }
         int64_t n_tokens = 0;
-        const bool compatible = ggml_cuda_graph_check_compability(cgraph, &n_tokens);
+        const bool compatible = ggml_cuda_graph_check_compability(cgraph, device, &n_tokens);
         const bool wide = n_tokens > ggml_cuda_graph_max_tokens;
         const uint64_t key = compatible && (!wide || cgraph->pipelined) ? ggml_cuda_graph_shape_key(cgraph) : ggml_cuda_graph_uncapturable_key;
         cache[next_slot & 3] = { cgraph->uid, device, cgraph->n_nodes, cgraph->pipelined, wide, key };
@@ -4567,7 +4567,7 @@ static uint64_t ggml_cuda_graph_get_key(ggml_cgraph * cgraph, int device, bool *
     }
 
     int64_t n_tokens = 0;
-    const bool compatible = ggml_cuda_graph_check_compability(cgraph, &n_tokens);
+    const bool compatible = ggml_cuda_graph_check_compability(cgraph, device, &n_tokens);
     const bool wide = n_tokens > ggml_cuda_graph_max_tokens;
     if (prefill) {
         *prefill = wide;
@@ -7343,6 +7343,21 @@ static bool ggml_cuda_can_bcast_to(const ggml_tensor * src, const ggml_tensor * 
     return true;
 }
 
+// Returns true if tensor `t` (or any backing view_src) is computed by a non-view node in cgraph->nodes[first .. first + count - 1].
+static bool ggml_cuda_tensor_produced_in_range(const ggml_cgraph * cgraph, int first, int count, const ggml_tensor * t) {
+    for (const ggml_tensor * cur = t; cur != nullptr; cur = cur->view_src) {
+        if (ggml_cuda_is_view_or_noop(cur)) {
+            continue;
+        }
+        for (int idx = first; idx < first + count; ++idx) {
+            if (cgraph->nodes[idx] == cur) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // [MUL by a per-column weight] -> L2_NORM -> SCALE [-> MUL by a per-channel/sample factor]
 static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     const ggml_tensor * node  = cgraph->nodes[i];
@@ -7441,7 +7456,10 @@ static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml
                         !ggml_cuda_tensors_overlap(sub, sinks) &&
                         (!w || !ggml_cuda_tensors_overlap(sub, w)) &&
                         (!f || !ggml_cuda_tensors_overlap(sub, f));
-                    if (no_overlap && ggml_can_fuse_subgraph_ext(cgraph, c_idxs, c_n, c_ops, &c_out, 1)) {
+                    const bool ext_inputs_ok =
+                        !ggml_cuda_tensor_produced_in_range(cgraph, i, n + n_rb, rb_w) &&
+                        !ggml_cuda_tensor_produced_in_range(cgraph, i, n + n_rb, sinks);
+                    if (no_overlap && ext_inputs_ok && ggml_can_fuse_subgraph_ext(cgraph, c_idxs, c_n, c_ops, &c_out, 1)) {
                         ggml_cuda_op_rel_bias(*cuda_ctx, rb_w, x, sinks, sub,
                                 true, w, ggml_get_op_params_f32(l2, 0),
                                 ggml_get_op_params_f32(sc, 0), ggml_get_op_params_f32(sc, 1), f);
@@ -7626,11 +7644,13 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
         }
     }
     const bool shape_ok = dst_ne_major ? (mm2->ne[0] == ne && mm2->ne[1] == Q) : (mm2->ne[0] == Q && mm2->ne[1] == ne);
+    const ggml_tensor * eff_query = mm1->src[1];
     if (cur->nb[0] != sizeof(float) || cur->ne[1] != 1 || cur->ne[3] != 1 || !ggml_is_contiguous(stack) ||
         stack->ne[0] != ne || stack->ne[2] != T || stack->ne[3] != 1 || B < 1 || B > GGML_CUDA_DEPTH_MIX_MAX_ROWS ||
         T > 65535 || Q > 65535 ||
         !ggml_is_contiguous(query) || query->ne[0] != ne || query->ne[2] != 1 || query->ne[3] != 1 || (!has_rep && T != 1) ||
-        !shape_ok || mm2->ne[2] != T || !ggml_is_contiguous(mm2)) {
+        eff_query->ne[0] != ne || eff_query->ne[1] != Q || eff_query->ne[2] != T || eff_query->ne[3] != 1 ||
+        !shape_ok || mm2->ne[2] != T || mm2->ne[3] != 1 || !ggml_is_contiguous(mm2)) {
         return 0;
     }
 
@@ -7672,7 +7692,8 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
                 ops_ext[n_ext++] = GGML_OP_RMS_NORM;
                 ops_ext[n_ext++] = GGML_OP_MUL;
                 const int out_ext = i + n_ext - 1;
-                if (ggml_can_fuse_subgraph(cgraph, i, n_ext, ops_ext, &out_ext, 1) &&
+                if (!ggml_cuda_tensor_produced_in_range(cgraph, i, n_ext, post_w) &&
+                        ggml_can_fuse_subgraph(cgraph, i, n_ext, ops_ext, &out_ext, 1) &&
                         ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_ext, &out_ext, 1)) {
                     const float post_eps = ggml_get_op_params_f32(post_rn, 0);
                     ggml_cuda_op_depth_mix(*cuda_ctx, stack, cur, has_norm, eps, query,
@@ -7748,6 +7769,9 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
             post_w[qj]   = pw;
         }
         if (ok3 &&
+                !ggml_cuda_tensor_produced_in_range(cgraph, i, n_ext, post_w[0]) &&
+                !ggml_cuda_tensor_produced_in_range(cgraph, i, n_ext, post_w[1]) &&
+                !ggml_cuda_tensor_produced_in_range(cgraph, i, n_ext, post_w[2]) &&
                 !ggml_cuda_tensors_overlap(post_m[0], post_m[1]) &&
                 !ggml_cuda_tensors_overlap(post_m[0], post_m[2]) &&
                 !ggml_cuda_tensors_overlap(post_m[1], post_m[2]) &&
@@ -7995,6 +8019,18 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
                 const int out_k = ms[k]->out_idx;
                 if (!ggml_can_fuse_subgraph(cgraph, ms[k]->start, ctrl_n, ctrl_ops_14, &out_k, 1)) {
                     can_batch = false;
+                }
+                if (can_batch) {
+                    const ggml_tensor * ext_inputs[] = {
+                        ms[k]->cur, ms[k]->msg, ms[k]->wd, ms[k]->wg, ms[k]->wf,
+                        m0.has_norm ? ms[k]->norm_w : nullptr,
+                    };
+                    for (const ggml_tensor * ext : ext_inputs) {
+                        if (ext && ggml_cuda_tensor_produced_in_range(cgraph, i, total_n, ext)) {
+                            can_batch = false;
+                            break;
+                        }
+                    }
                 }
                 for (int j = 0; j < 3 && can_batch; ++j) {
                     if (k != j) {
@@ -8347,7 +8383,8 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
         (cgraph->nodes[k]->src[0] == sc || cgraph->nodes[k]->src[1] == sc)) {
         ggml_tensor *       add = cgraph->nodes[k];
         const ggml_tensor * r   = add->src[0] == sc ? add->src[1] : add->src[0];
-        if (r != sc && r->type == GGML_TYPE_F32 && ggml_is_contiguous(r) && ggml_are_same_shape(r, sc) &&
+        if (r != sc && !ggml_cuda_tensor_produced_in_range(cgraph, i, k - i, r) &&
+            r->type == GGML_TYPE_F32 && ggml_is_contiguous(r) && ggml_are_same_shape(r, sc) &&
             ggml_is_contiguous(add) && add->type == GGML_TYPE_F32) {
             int     outs[] = { cpy_idx, k };
             add_node(k);
@@ -8645,7 +8682,8 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
             (cgraph->nodes[k]->src[0] == sc || cgraph->nodes[k]->src[1] == sc)) {
         ggml_tensor *       add = cgraph->nodes[k];
         const ggml_tensor * r   = add->src[0] == sc ? add->src[1] : add->src[0];
-        if (r != sc && r->type == GGML_TYPE_F32 && ggml_is_contiguous(r) && ggml_are_same_shape(r, sc) &&
+        if (r != sc && !ggml_cuda_tensor_produced_in_range(cgraph, i, k - i, r) &&
+                r->type == GGML_TYPE_F32 && ggml_is_contiguous(r) && ggml_are_same_shape(r, sc) &&
                 ggml_is_contiguous(add) && add->type == GGML_TYPE_F32 && add_node(k)) {
             const int outs_try[] = { st_idx, k };
             if (ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops, outs_try, 2)) {
