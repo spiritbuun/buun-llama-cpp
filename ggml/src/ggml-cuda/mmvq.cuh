@@ -16,6 +16,13 @@ void ggml_cuda_mul_mat_vec_q_situ(ggml_backend_cuda_context & ctx,
         const ggml_tensor * expert_scale, const float * situ_s, const float * situ_b, ggml_tensor * dst);
 
 struct ggml_cuda_mmvf_short_conv_epilogue;
+struct ggml_cuda_moe_reduce_short_conv_args;
+
+// Fused quantized MoE down_exps + weighted expert combine + static short_conv [+ residual add] for T == 1.
+bool ggml_cuda_mmvq_moe_down_reduce_short_conv_supported(ggml_type type);
+bool ggml_cuda_mmvq_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * down_w, const ggml_tensor * down_x, const ggml_tensor * down_ids,
+        const ggml_cuda_moe_reduce_short_conv_args & args);
 
 // Fused elementwise multiply (src1 * src1_mul) into q8_1 quantization + quantized GEMV.
 void ggml_cuda_mul_mat_vec_q_mul_in(ggml_backend_cuda_context & ctx,

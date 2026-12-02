@@ -486,6 +486,23 @@ static bool exl3_int8_bundle_launch(ggml_backend_cuda_context & ctx, ggml_tensor
     return true;
 }
 
+struct exl3_stage_x_args {
+    const float * src[exl3_int8::EXL3_MULTI_MAX];
+    float       * dst[exl3_int8::EXL3_MULTI_MAX];
+    int           n4;
+};
+
+static __global__ void exl3_stage_x_f32_vec4(const exl3_stage_x_args a) {
+    ggml_cuda_pdl_lc();
+    const int v = blockIdx.x;
+    const float4 * s = reinterpret_cast<const float4 *>(a.src[v]);
+    float4       * d = reinterpret_cast<float4 *>(a.dst[v]);
+    ggml_cuda_pdl_sync();
+    for (int i = threadIdx.x; i < a.n4; i += blockDim.x) {
+        d[i] = s[i];
+    }
+}
+
 template <int bits, bool RESID>
 static bool exl3_int8_multi_launch(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
         ggml_tensor * sigmoid_dst) {
@@ -521,7 +538,62 @@ static bool exl3_int8_multi_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
         ggml_cuda_set_max_dynamic_smem(kernel, int(cap));
         attr_set[ctx.device] = true;
     }
-    ggml_cuda_pool_alloc<float> partials(ctx.pool(), total_partials);
+
+    // If any projection output aliases an earlier slot's dead src[1] buffer (common on looped SWA
+    // layers where inputs[1]/inputs[2] die after K/V), stage the aliased src[1] vectors into fresh
+    // pool memory first so the single fused EXL3 multi-projection launch is race-free.
+    auto ranges_overlap = [](const void * a, size_t na, const void * b, size_t nb) {
+        const char * pa = static_cast<const char *>(a);
+        const char * pb = static_cast<const char *>(b);
+        return pa < pb + nb && pb < pa + na;
+    };
+    const float * staged_srcs[exl3_int8::EXL3_MULTI_MAX] = {};
+    int slot_stage_idx[exl3_int8::EXL3_MULTI_MAX];
+    int n_stage = 0;
+    for (int p = 0; p < n_mats; ++p) {
+        slot_stage_idx[p] = -1;
+        const ggml_tensor * in_p = mms[p]->src[1];
+        const size_t in_bytes = ggml_nbytes(in_p);
+        bool aliased = false;
+        for (int q = 0; q < n_mats; ++q) {
+            const ggml_tensor * out_q = (q == n_mats - 1 && sigmoid_dst) ? sigmoid_dst : mms[q];
+            if (ranges_overlap(out_q->data, ggml_nbytes(out_q), in_p->data, in_bytes)) {
+                aliased = true;
+                break;
+            }
+        }
+        if (aliased) {
+            if (((uintptr_t) in_p->data & 15) != 0 || (k % 4) != 0) {
+                return false;
+            }
+            const float * ptr = static_cast<const float *>(in_p->data);
+            int idx = -1;
+            for (int s = 0; s < n_stage; ++s) {
+                if (staged_srcs[s] == ptr) {
+                    idx = s;
+                    break;
+                }
+            }
+            if (idx < 0) {
+                idx = n_stage++;
+                staged_srcs[idx] = ptr;
+            }
+            slot_stage_idx[p] = idx;
+        }
+    }
+
+    ggml_cuda_pool_alloc<float> partials(ctx.pool(), total_partials + size_t(n_stage) * size_t(k));
+    float * stage_base = partials.get() + total_partials;
+    if (n_stage > 0) {
+        exl3_stage_x_args sa {};
+        sa.n4 = k / 4;
+        for (int s = 0; s < n_stage; ++s) {
+            sa.src[s] = staged_srcs[s];
+            sa.dst[s] = stage_base + size_t(s) * size_t(k);
+        }
+        const ggml_cuda_kernel_launch_params slp(dim3(n_stage), dim3(256), 0, ctx.stream());
+        ggml_cuda_kernel_launch(exl3_stage_x_f32_vec4, slp, sa);
+    }
     int * counters = exl3_int8_counters(ctx);
 
     exl3_int8::multi_args ma {};
@@ -534,7 +606,9 @@ static bool exl3_int8_multi_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
         const int np = int(mms[p]->ne[0]);
         const bool is_last = (p == n_mats - 1);
         ma.weights[p]  = static_cast<const uint8_t *>(mms[p]->src[0]->data);
-        ma.x[p]        = static_cast<const float *>(mms[p]->src[1]->data);
+        ma.x[p]        = slot_stage_idx[p] >= 0
+            ? (stage_base + size_t(slot_stage_idx[p]) * size_t(k))
+            : static_cast<const float *>(mms[p]->src[1]->data);
         ma.suh[p]      = static_cast<const half *>(mms[p]->src[3]->data);
         ma.svh[p]      = static_cast<const half *>(mms[p]->src[2]->data);
         ma.output[p]   = static_cast<float *>((is_last && sigmoid_dst) ? sigmoid_dst->data : mms[p]->data);

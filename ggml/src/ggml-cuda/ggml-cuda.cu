@@ -8553,6 +8553,9 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
         const bool is_mmvf  = dn->src[0]->type == GGML_TYPE_BF16 || dn->src[0]->type == GGML_TYPE_F16;
         const bool is_exl3  = dn->src[0]->type == ggml_exl3_type(4, 2) &&
             dn->src[3] != nullptr && dn->src[4] != nullptr && ggml_cuda_exl3_mul_mat_id_fast(dn);
+        const bool is_mmvq  = !is_nvfp4 && !is_mmvf && !is_exl3 &&
+            dn->src[3] == nullptr && dn->src[4] == nullptr &&
+            ggml_cuda_mmvq_moe_down_reduce_short_conv_supported(dn->src[0]->type);
         if (is_nvfp4) {
             if (!blackwell_mma_available(cc) ||
                     dn->src[0]->ne[0] < QK_NVFP4 || dn->src[0]->ne[0] > 2048 ||
@@ -8561,6 +8564,11 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
             }
         } else if (is_mmvf) {
             if (dn->src[0]->ne[0] < 8 || dn->src[0]->ne[0] % 8 != 0) {
+                return 0;
+            }
+        } else if (is_mmvq) {
+            const int64_t qk0 = ggml_blck_size(dn->src[0]->type);
+            if (dn->src[0]->ne[0] < QK8_1 || dn->src[0]->ne[0] % qk0 != 0 || dn->src[0]->ne[0] % QK8_1 != 0) {
                 return 0;
             }
         } else if (!is_exl3) {
@@ -8930,8 +8938,12 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
             if (!ggml_cuda_exl3_moe_down_reduce_short_conv(*cuda_ctx, down_node, args)) {
                 return 0;
             }
-        } else {
+        } else if (down_w_src->type == GGML_TYPE_BF16 || down_w_src->type == GGML_TYPE_F16) {
             if (!ggml_cuda_mmvf_moe_down_reduce_short_conv(*cuda_ctx, down_w_src, down_x_src, down_ids_src, args)) {
+                return 0;
+            }
+        } else {
+            if (!ggml_cuda_mmvq_moe_down_reduce_short_conv(*cuda_ctx, down_w_src, down_x_src, down_ids_src, args)) {
                 return 0;
             }
         }
@@ -9868,12 +9880,13 @@ static int ggml_cuda_try_fuse_exl3_bundle(ggml_backend_cuda_context * cuda_ctx, 
                 if (sig) {
                     ops[n_mats] = GGML_OP_UNARY;
                 }
-                if (!ggml_can_fuse_subgraph(cgraph, i, total_n, ops, outputs, n_mats) ||
-                        !ggml_cuda_check_fusion_memory_ranges(cgraph, i, total_n, outputs, n_mats)) {
+                if (!ggml_can_fuse_subgraph(cgraph, i, total_n, ops, outputs, n_mats)) {
                     return 0;
                 }
                 // Verify all inputs are produced outside the fused range and all outputs are pairwise disjoint
-                // from each other and from every slot's inputs (including own inputs since k-split writes partials/y).
+                // from each other and from weights/scales and any later slot's src[1]. Overlap with an earlier
+                // or own src[1] (p >= q) is safe because ggml_cuda_exl3_multi stages aliased src[1] vectors
+                // into fresh pool memory before launching the fused kernel.
                 for (int p = 0; p < n_mats; ++p) {
                     const ggml_tensor * out_p = cgraph->nodes[outputs[p]];
                     const ggml_tensor * ins_p[4] = { mms[p]->src[0], mms[p]->src[1], mms[p]->src[2], mms[p]->src[3] };
@@ -9886,11 +9899,11 @@ static int ggml_cuda_try_fuse_exl3_bundle(ggml_backend_cuda_context * cuda_ctx, 
                         if (p != q && ggml_cuda_tensors_overlap(out_p, cgraph->nodes[outputs[q]])) {
                             return 0;
                         }
-                        const ggml_tensor * ins_q[4] = { mms[q]->src[0], mms[q]->src[1], mms[q]->src[2], mms[q]->src[3] };
-                        for (const ggml_tensor * in_t : ins_q) {
-                            if (in_t && ggml_cuda_tensors_overlap(out_p, in_t)) {
-                                return 0;
-                            }
+                        if (mms[q]->src[0] && ggml_cuda_tensors_overlap(out_p, mms[q]->src[0])) { return 0; }
+                        if (mms[q]->src[2] && ggml_cuda_tensors_overlap(out_p, mms[q]->src[2])) { return 0; }
+                        if (mms[q]->src[3] && ggml_cuda_tensors_overlap(out_p, mms[q]->src[3])) { return 0; }
+                        if (p < q && mms[q]->src[1] && ggml_cuda_tensors_overlap(out_p, mms[q]->src[1])) {
+                            return 0;
                         }
                     }
                 }
@@ -10241,15 +10254,17 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
                     (mm->src[0] != nullptr && ggml_cuda_marlin_owner_is_repacked(mm->src[0])) ||
 #endif
                     !ggml_cuda_mul_mat_vec_q_multi_supported(mm, ref_src1) ||
-                    ggml_cuda_tensors_overlap(mm, mm->src[1]) ||
                     ggml_cuda_tensors_overlap(mm, mm->src[0])) {
                 break;
             }
+            // Note: mm overlapping its own or an earlier slot's src[1] (k <= n_mats) is safe because
+            // ggml_cuda_mul_mat_vec_q_multi quantizes all src[1] inputs into separate pool/cache q8_1
+            // buffers BEFORE writing any mm output. Earlier output mms[k] overlapping later mm->src[1]
+            // (data dependency / overwrite order) is still forbidden.
             bool overlap_prev = false;
             for (int k = 0; k < n_mats; ++k) {
                 if (ggml_cuda_tensors_overlap(mm, mms[k]) ||
                         ggml_cuda_tensors_overlap(mm, mms[k]->src[0]) ||
-                        ggml_cuda_tensors_overlap(mm, mms[k]->src[1]) ||
                         ggml_cuda_tensors_overlap(mms[k], mm->src[0]) ||
                         ggml_cuda_tensors_overlap(mms[k], mm->src[1])) {
                     overlap_prev = true;
@@ -10272,8 +10287,7 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
                 ggml_is_contiguous(sig) && ggml_is_contiguous(sig->src[0]) && ggml_is_contiguous(last);
             for (int k = 0; fuse_sig && k < n_mats; ++k) {
                 if ((k < n_mats - 1 && ggml_cuda_tensors_overlap(sig, mms[k])) ||
-                        ggml_cuda_tensors_overlap(sig, mms[k]->src[0]) ||
-                        ggml_cuda_tensors_overlap(sig, mms[k]->src[1])) {
+                        ggml_cuda_tensors_overlap(sig, mms[k]->src[0])) {
                     fuse_sig = false;
                 }
             }
