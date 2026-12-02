@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "inkling2.cuh"
 
 #define MMVF_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVF kernels.
 
@@ -25,6 +26,16 @@ struct ggml_cuda_mmvf_short_conv_epilogue {
 bool ggml_cuda_mul_mat_vec_f_mul_in(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src1_mul, ggml_tensor * dst,
     const ggml_cuda_mmvf_short_conv_epilogue * sc = nullptr);
+
+// Fused BF16/F16 merged gate_up MUL_MAT_ID + Inkling-2 SITU activation for T == 1 decode.
+bool ggml_cuda_mmvf_moe_gate_up_situ(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
+    const float situ_s[4], const float situ_b[4], ggml_tensor * dst);
+
+// Fused BF16/F16 8-expert-in-1-block down_exps MUL_MAT_ID + weighted expert reduction + static short_conv (+ residual).
+bool ggml_cuda_mmvf_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * down_w, const ggml_tensor * down_x, const ggml_tensor * down_ids,
+    const ggml_cuda_moe_reduce_short_conv_args & args);
 
 void ggml_cuda_op_mul_mat_vec_f(
     ggml_backend_cuda_context & ctx,

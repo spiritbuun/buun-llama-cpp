@@ -8542,13 +8542,26 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
     if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID) {
         const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
         const ggml_tensor * dn = cgraph->nodes[i];
-        if (!blackwell_mma_available(cc) || !dn->src[0] || !dn->src[1] || !dn->src[2] ||
+        if (!dn->src[0] || !dn->src[1] || !dn->src[2] ||
                 ggml_mmid_window_n_local(dn) != 0 ||
-                dn->src[0]->type != GGML_TYPE_NVFP4 || dn->src[1]->type != GGML_TYPE_F32 ||
+                dn->src[1]->type != GGML_TYPE_F32 ||
                 dn->src[2]->type != GGML_TYPE_I32 || dn->type != GGML_TYPE_F32 ||
-                dn->ne[2] != 1 || dn->ne[3] != 1 || dn->ne[1] < 2 || dn->ne[1] > 8 ||
-                dn->src[0]->ne[0] < QK_NVFP4 || dn->src[0]->ne[0] > 2048 ||
-                dn->src[0]->ne[0] % QK_NVFP4 != 0) {
+                dn->ne[2] != 1 || dn->ne[3] != 1 || dn->ne[1] < 2 || dn->ne[1] > 8) {
+            return 0;
+        }
+        const bool is_nvfp4 = dn->src[0]->type == GGML_TYPE_NVFP4;
+        const bool is_mmvf  = dn->src[0]->type == GGML_TYPE_BF16 || dn->src[0]->type == GGML_TYPE_F16;
+        if (is_nvfp4) {
+            if (!blackwell_mma_available(cc) ||
+                    dn->src[0]->ne[0] < QK_NVFP4 || dn->src[0]->ne[0] > 2048 ||
+                    dn->src[0]->ne[0] % QK_NVFP4 != 0) {
+                return 0;
+            }
+        } else if (is_mmvf) {
+            if (dn->src[0]->ne[0] < 8 || dn->src[0]->ne[0] % 8 != 0) {
+                return 0;
+            }
+        } else {
             return 0;
         }
         down_node = dn;
@@ -8905,8 +8918,14 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
     args.n_expert_used   = (int) match.experts->ne[1];
 
     if (down_node) {
-        if (!ggml_cuda_nvfp4_moe_down_reduce_short_conv(*cuda_ctx, down_w_src, down_x_src, down_ids_src, args)) {
-            return 0;
+        if (down_w_src->type == GGML_TYPE_NVFP4) {
+            if (!ggml_cuda_nvfp4_moe_down_reduce_short_conv(*cuda_ctx, down_w_src, down_x_src, down_ids_src, args)) {
+                return 0;
+            }
+        } else {
+            if (!ggml_cuda_mmvf_moe_down_reduce_short_conv(*cuda_ctx, down_w_src, down_x_src, down_ids_src, args)) {
+                return 0;
+            }
         }
         return k - i - 1;
     }
@@ -8918,12 +8937,19 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
 // Fused merged gate_up MUL_MAT_ID [+ optional NVFP4 expert scale] + Inkling-2 SITU activation.
 static int ggml_cuda_try_fuse_gate_up_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, int fuse_end) {
     const ggml_tensor * mm = cgraph->nodes[i];
-    if (mm->op != GGML_OP_MUL_MAT_ID || !ggml_cuda_should_fuse_mul_mat_vec_q(mm)) {
+    if (mm->op != GGML_OP_MUL_MAT_ID || !mm->src[0] || !mm->src[1] || !mm->src[2]) {
         return 0;
     }
     const ggml_tensor * src0 = mm->src[0];
     const ggml_tensor * src1 = mm->src[1];
     const ggml_tensor * ids  = mm->src[2];
+    const bool is_mmvf = (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F16) &&
+        mm->ne[2] == 1 && mm->ne[3] == 1 && ggml_mmid_window_n_local(mm) == 0 &&
+        src1->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && mm->type == GGML_TYPE_F32;
+    const bool is_mmvq = !is_mmvf && ggml_cuda_should_fuse_mul_mat_vec_q(mm);
+    if (!is_mmvf && !is_mmvq) {
+        return 0;
+    }
     if (src0->type == GGML_TYPE_F8_E4M3 || mm->ne[0] % 2 != 0 || (mm->ne[0] / 2) % 4 != 0 ||
             mm->ne[3] != 1 || src0->ne[3] != 1 || src1->ne[3] != 1) {
         return 0;
@@ -9020,9 +9046,15 @@ static int ggml_cuda_try_fuse_gate_up_situ(ggml_backend_cuda_context * cuda_ctx,
     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops, &out_idx, 1)) {
         return 0;
     }
+    for (const ggml_tensor * ext : { src0, src1, ids, scale_table }) {
+        if (ext && ggml_cuda_tensor_produced_in_range(cgraph, i, n_total, ext)) {
+            return 0;
+        }
+    }
     if (ggml_cuda_tensors_overlap(dst, src0) || ggml_cuda_tensors_overlap(dst, ids) ||
             (scale_table && ggml_cuda_tensors_overlap(dst, scale_table)) ||
-            (ggml_cuda_tensors_overlap(dst, src1) && !ggml_is_contiguous(src1))) {
+            (is_mmvf && ggml_cuda_tensors_overlap(dst, src1)) ||
+            (!is_mmvf && ggml_cuda_tensors_overlap(dst, src1) && !ggml_is_contiguous(src1))) {
         return 0;
     }
 
@@ -9034,6 +9066,13 @@ static int ggml_cuda_try_fuse_gate_up_situ(ggml_backend_cuda_context * cuda_ctx,
         ggml_get_op_params_f32(nd[1], 1), ggml_get_op_params_f32(nd[3], 1),
         ggml_get_op_params_f32(nd[7], 1), ggml_get_op_params_f32(nd[9], 1),
     };
+
+    if (is_mmvf) {
+        if (scale_table != nullptr || !ggml_cuda_mmvf_moe_gate_up_situ(*cuda_ctx, src0, src1, ids, situ_s, situ_b, dst)) {
+            return 0;
+        }
+        return n_total - 1;
+    }
 
     ggml_cuda_mul_mat_vec_q_situ(*cuda_ctx, src0, src1, ids, scale_table, situ_s, situ_b, dst);
     return n_total - 1;
