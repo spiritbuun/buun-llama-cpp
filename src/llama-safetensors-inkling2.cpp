@@ -115,13 +115,28 @@ inline uint32_t load_le32(const uint8_t * p) {
            (static_cast<uint32_t>(p[3]) << 24);
 }
 
+void require_little_endian_host() {
+    const uint16_t one = 1;
+    uint8_t low_byte = 0;
+    std::memcpy(&low_byte, &one, 1);
+    if (low_byte != 1) {
+        throw std::runtime_error("native Inkling2 safetensors importer requires a little-endian host");
+    }
+}
+
+size_t choose_worker_count(size_t n_items, size_t min_per_thread) {
+    if (n_items == 0) {
+        return 0;
+    }
+    const size_t hw = std::max<size_t>(1, std::min<size_t>(16, std::thread::hardware_concurrency()));
+    return std::min(hw, std::max<size_t>(1, n_items / std::max<size_t>(1, min_per_thread)));
+}
+
 template <typename Fn>
-void run_parallel(size_t n_items, size_t min_per_thread, Fn && fn) {
+void run_parallel_workers(size_t n_items, size_t n_threads, Fn && fn) {
     if (n_items == 0) {
         return;
     }
-    const size_t hw = std::max<size_t>(1, std::min<size_t>(16, std::thread::hardware_concurrency()));
-    const size_t n_threads = std::min(hw, std::max<size_t>(1, n_items / std::max<size_t>(1, min_per_thread)));
     if (n_threads <= 1) {
         fn(0, 0, n_items);
         return;
@@ -165,6 +180,11 @@ void run_parallel(size_t n_items, size_t min_per_thread, Fn && fn) {
     if (first_exc) {
         std::rethrow_exception(first_exc);
     }
+}
+
+template <typename Fn>
+void run_parallel(size_t n_items, size_t min_per_thread, Fn && fn) {
+    run_parallel_workers(n_items, choose_worker_count(n_items, min_per_thread), std::forward<Fn>(fn));
 }
 
 ggml_type plain_type(const llama_safetensors_tensor & tensor, bool force_f32) {
@@ -396,11 +416,11 @@ std::vector<uint8_t> decode_exl3_tile_embed_bf16(
     const float inv_sqrt128 = 1.0f / std::sqrt(128.0f);
     const size_t tile_bytes = static_cast<size_t>(n_words) * 4;
 
-    // Pre-allocate one 16-row scratch strip per worker thread on the loader thread.
-    const size_t max_workers = std::max<size_t>(1, std::min<size_t>(16, std::thread::hardware_concurrency()));
-    std::vector<std::vector<float>> strips(max_workers, std::vector<float>(16 * n_embd));
+    // Compute worker count once and pre-allocate one 16-row scratch strip per worker on the loader thread.
+    const size_t n_workers = choose_worker_count(rt_count, 64);
+    std::vector<std::vector<float>> strips(n_workers, std::vector<float>(16 * n_embd));
 
-    run_parallel(rt_count, 64, [&](size_t tid, size_t rt0, size_t rt1) {
+    run_parallel_workers(rt_count, n_workers, [&](size_t tid, size_t rt0, size_t rt1) {
         std::vector<float> & strip = strips[tid];
         for (size_t rt = rt0; rt < rt1; ++rt) {
             for (size_t ct = 0; ct < ct_count; ++ct) {
@@ -776,15 +796,19 @@ llama_safetensors_inkling2_importer::llama_safetensors_inkling2_importer(
         llama_safetensors_json config,
         llama_safetensors_io_mode io_mode) :
     model_dir_(model_dir), config_(std::move(config)), generation_(llama_safetensors_json::object()) {
+    require_little_endian_host();
     if (!probe(config_)) {
         throw std::runtime_error("native Inkling2 importer received the wrong architecture");
     }
     const auto & text = text_config(config_);
     const std::string mtype = config_.value("model_type", std::string());
-    is_loop_     = (mtype == "inkling2_loop" || mtype == "inkling2_loop_text" || text.contains("loop_config"));
-    n_layer_     = require_u32_in_range(text, "num_hidden_layers", 1, LLAMA_MAX_LAYERS);
-    n_expert_    = require_u32_in_range(text, "n_routed_experts",  1, LLAMA_MAX_EXPERTS);
-    hidden_size_ = require_u32_in_range(text, "hidden_size",       1, 1u << 24);
+    is_loop_             = (mtype == "inkling2_loop" || mtype == "inkling2_loop_text" || text.contains("loop_config"));
+    n_layer_             = require_u32_in_range(text, "num_hidden_layers", 1, LLAMA_MAX_LAYERS);
+    n_expert_            = require_u32_in_range(text, "n_routed_experts",  1, LLAMA_MAX_EXPERTS);
+    n_expert_used_       = require_u32_in_range(text, "num_experts_per_tok", 1, n_expert_);
+    hidden_size_         = require_u32_in_range(text, "hidden_size",       1, 1u << 24);
+    vocab_size_          = require_u32_in_range(text, "vocab_size",        1, 1u << 22);
+    vocab_size_unpadded_ = require_u32_in_range(text, "unpadded_vocab_size", 1, vocab_size_);
 
     // Reject unsupported model config options (mirroring conversion/inkling2.py).
     if (text.value("n_shared_experts", 0) != 0) {
@@ -804,6 +828,8 @@ llama_safetensors_inkling2_importer::llama_safetensors_inkling2_importer(
     }
 
     // Mirror conversion/inkling2.py: prefer layer_types first, else local_layer_ids.
+    // Canonical Inkling layer_types are "hybrid" (full attention) and "hybrid_sliding" (sliding window);
+    // "full_attention"/"global_attention" and "sliding_attention"/"local_attention" are accepted as native aliases.
     is_swa_.assign(n_layer_, false);
     if (text.contains("layer_types") && !text.at("layer_types").is_null()) {
         const auto types = text.at("layer_types").get<std::vector<std::string>>();
@@ -812,16 +838,20 @@ llama_safetensors_inkling2_importer::llama_safetensors_inkling2_importer(
         }
         for (uint32_t i = 0; i < n_layer_; ++i) {
             const auto & lt = types[i];
-            if (lt == "hybrid" || lt == "hybrid_sliding" || lt == "sliding_attention" || lt == "local_attention") {
+            if (lt == "hybrid_sliding" || lt == "sliding_attention" || lt == "local_attention") {
                 is_swa_[i] = true;
-            } else if (lt == "full_attention" || lt == "global_attention") {
+            } else if (lt == "hybrid" || lt == "full_attention" || lt == "global_attention") {
                 is_swa_[i] = false;
             } else {
                 throw std::runtime_error("unsupported Inkling2 layer_type '" + lt + "'");
             }
         }
     } else if (text.contains("local_layer_ids") && !text.at("local_layer_ids").is_null()) {
-        for (const auto & item : text.at("local_layer_ids")) {
+        const auto & ids = text.at("local_layer_ids");
+        if (!ids.is_array()) {
+            throw std::runtime_error("Inkling2 local_layer_ids must be an array");
+        }
+        for (const auto & item : ids) {
             if (!item.is_number_integer()) {
                 throw std::runtime_error("Inkling2 local_layer_ids entries must be integers");
             }
@@ -841,7 +871,7 @@ llama_safetensors_inkling2_importer::llama_safetensors_inkling2_importer(
         loop_start_ = require_u32_in_range(loop, "core_start", 1, n_layer_ - 1);
         loop_end_   = require_u32_in_range(loop, "core_end",   loop_start_ + 1, n_layer_);
         const bool is_varloop = loop.at("is_varloop").get<bool>();
-        const uint32_t num_passes = require_u32_in_range(loop, "num_passes", is_varloop ? 1u : 2u, 64u);
+        const uint32_t num_passes = require_u32_in_range(loop, "num_passes", is_varloop ? 1u : 2u, LLAMA_MAX_LAYERS);
         (void) require_u32_in_range(loop, "gate_rank", 1, 1u << 20);
         const size_t n_slot = static_cast<size_t>(n_layer_) + static_cast<size_t>(num_passes - 1) * (loop_end_ - loop_start_);
         if (loop_start_ % block_size != 0 || loop_end_ % block_size != 0 || n_slot > LLAMA_MAX_LAYERS) {
@@ -904,13 +934,13 @@ gguf_context * llama_safetensors_inkling2_importer::build_metadata() const {
 
     sink.set_u32(arch + ".block_count", n_layer_);
     sink.set_u32(arch + ".context_length", ctx_len);
-    sink.set_u32(arch + ".embedding_length", text.at("hidden_size").get<uint32_t>());
+    sink.set_u32(arch + ".embedding_length", hidden_size_);
     sink.set_u32(arch + ".feed_forward_length", n_ff);
     sink.set_u32(arch + ".expert_feed_forward_length", n_ff);
     sink.set_u32(arch + ".expert_count", n_expert_);
-    sink.set_u32(arch + ".expert_used_count", text.at("num_experts_per_tok").get<uint32_t>());
-    sink.set_u32(arch + ".vocab_size", text.at("vocab_size").get<uint32_t>());
-    sink.set_u32(arch + ".vocab_size_unpadded", text.at("unpadded_vocab_size").get<uint32_t>());
+    sink.set_u32(arch + ".expert_used_count", n_expert_used_);
+    sink.set_u32(arch + ".vocab_size", vocab_size_);
+    sink.set_u32(arch + ".vocab_size_unpadded", vocab_size_unpadded_);
 
     const uint32_t n_head_full    = text.at("num_attention_heads").get<uint32_t>();
     const uint32_t n_head_swa     = text.value("swa_num_attention_heads", n_head_full);
@@ -971,10 +1001,9 @@ gguf_context * llama_safetensors_inkling2_importer::build_metadata() const {
                               config_.contains("eos_token_id")     ? config_.at("eos_token_id") :
                                                                      text.at("eos_token_id");
     const uint32_t eos = llama_safetensors_first_token_id(eos_source, "Inkling2 eos_token_id");
-    const uint32_t n_vocab_unpadded = text.at("unpadded_vocab_size").get<uint32_t>();
 
     llama_safetensors_emit_bpe_tokenizer(sink, tokenizer_, {
-        "inkling2", n_vocab_unpadded, eos, eos,
+        "inkling2", vocab_size_unpadded_, eos, eos,
         std::string("<|endoftext|>"), true, {}, false,
     }, chat_template_);
     sink.set_u32("tokenizer.ggml.eot_token_id", eos);

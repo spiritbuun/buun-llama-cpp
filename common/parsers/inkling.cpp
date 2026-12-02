@@ -42,25 +42,45 @@ static void inkling_split_media(
     out.reserve(prompt.size() + 64);
 
     size_t pos = 0;
-    while (true) {
-        const size_t text_pos = prompt.find(TEXT, pos);
-        if (text_pos == std::string::npos) {
-            break;
-        }
-        const size_t body_pos = text_pos + TEXT.size();
-        const size_t end_pos  = prompt.find(END, body_pos);
-        if (end_pos == std::string::npos) {
-            break;
-        }
-
+    while (pos < prompt.size()) {
         size_t first_idx = 0;
-        const size_t media_beg = find_next(prompt, body_pos, end_pos, first_idx);
-        const bool   has_media = media_beg != std::string::npos;
+        const size_t media_beg = find_next(prompt, pos, prompt.size(), first_idx);
+        if (media_beg == std::string::npos) {
+            break;
+        }
 
-        const size_t header_pos = has_media ? prompt.rfind("<|message_", text_pos) : std::string::npos;
-        if (!has_media || header_pos == std::string::npos || header_pos < pos) {
-            out.append(prompt, pos, end_pos + END.size() - pos);
-            pos = end_pos + END.size();
+        // Locate the enclosing <|message_*|><|content_text|>...<|end_message|> block that owns media_beg.
+        // Finding the real closing <|end_message|> right before the next <|message_ (or EOF) ensures
+        // quoted <|end_message|> literals inside user text cannot skip or leak a real media nonce.
+        const size_t text_pos   = prompt.rfind(TEXT, media_beg);
+        const size_t header_pos = (text_pos != std::string::npos && text_pos >= pos)
+                                      ? prompt.rfind("<|message_", text_pos)
+                                      : std::string::npos;
+
+        if (text_pos == std::string::npos || text_pos < pos || header_pos == std::string::npos || header_pos < pos) {
+            // Nonce is outside a <|content_text|> block: replace in place so it never leaks.
+            out.append(prompt, pos, media_beg - pos);
+            out += replacements[first_idx].second;
+            pos = media_beg + replacements[first_idx].first.size();
+            continue;
+        }
+
+        const size_t body_pos = text_pos + TEXT.size();
+        const size_t after_first = media_beg + replacements[first_idx].first.size();
+        const size_t next_msg = prompt.find("<|message_", after_first);
+        const size_t search_limit = (next_msg == std::string::npos) ? prompt.size() : next_msg;
+        size_t end_pos = std::string::npos;
+        if (search_limit >= END.size()) {
+            const size_t cand = prompt.rfind(END, search_limit - END.size());
+            if (cand != std::string::npos && cand >= after_first) {
+                end_pos = cand;
+            }
+        }
+        if (end_pos == std::string::npos) {
+            // Unterminated block: still replace the nonce in place so it never leaks.
+            out.append(prompt, pos, media_beg - pos);
+            out += replacements[first_idx].second;
+            pos = after_first;
             continue;
         }
 

@@ -1,0 +1,437 @@
+#include "ggml.h"
+#include "gguf.h"
+#include "llama-safetensors-inkling2.h"
+
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using json = llama_safetensors_json;
+
+void require(bool condition, const std::string & message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+template <typename Fn>
+void require_throws(Fn && fn, const std::string & label) {
+    bool threw = false;
+    try {
+        fn();
+    } catch (const std::exception &) {
+        threw = true;
+    }
+    require(threw, "expected exception for: " + label);
+}
+
+struct temporary_directory {
+    std::filesystem::path path;
+
+    temporary_directory() {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        for (unsigned i = 0; i < 200; ++i) {
+            auto candidate = std::filesystem::temp_directory_path() /
+                ("llama-native-inkling2-" + std::to_string(stamp) + "-" + std::to_string(i));
+            if (std::filesystem::create_directory(candidate)) {
+                path = std::move(candidate);
+                return;
+            }
+        }
+        throw std::runtime_error("cannot create native Inkling2 test directory");
+    }
+
+    ~temporary_directory() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+struct tensor_entry {
+    std::string name;
+    std::string dtype;
+    std::vector<uint64_t> shape;
+    std::vector<uint8_t> bytes;
+};
+
+std::vector<uint8_t> f32_bytes(const std::vector<float> & vals) {
+    std::vector<uint8_t> out(vals.size() * sizeof(float));
+    std::memcpy(out.data(), vals.data(), out.size());
+    return out;
+}
+
+void write_safetensors(const std::filesystem::path & file, const std::vector<tensor_entry> & tensors) {
+    json header = json::object();
+    std::vector<uint8_t> payload;
+    for (const auto & t : tensors) {
+        const size_t begin = payload.size();
+        payload.insert(payload.end(), t.bytes.begin(), t.bytes.end());
+        header[t.name] = {
+            { "dtype",        t.dtype },
+            { "shape",        t.shape },
+            { "data_offsets", { begin, payload.size() } },
+        };
+    }
+    const std::string header_str = header.dump();
+    const uint64_t header_len = header_str.size();
+    std::ofstream out(file, std::ios::binary);
+    require(out.good(), "cannot open safetensors output: " + file.string());
+    out.write(reinterpret_cast<const char *>(&header_len), sizeof(header_len));
+    out.write(header_str.data(), static_cast<std::streamsize>(header_str.size()));
+    if (!payload.empty()) {
+        out.write(reinterpret_cast<const char *>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    }
+    require(out.good(), "failed writing safetensors output: " + file.string());
+}
+
+void write_minimal_tokenizer(const std::filesystem::path & dir) {
+    json vocab = json::object();
+    vocab["<|endoftext|>"] = 0;
+    for (int i = 1; i < 64; ++i) {
+        vocab["tok_" + std::to_string(i)] = i;
+    }
+    json tok = {
+        { "model", {
+            { "type",   "BPE" },
+            { "vocab",  vocab },
+            { "merges", json::array() },
+        } },
+        { "added_tokens", json::array({
+            { { "id", 0 }, { "content", "<|endoftext|>" }, { "special", true } },
+        }) },
+    };
+    std::ofstream out(dir / "tokenizer.json");
+    out << tok.dump();
+}
+
+json base_config() {
+    return {
+        { "model_type", "inkling2" },
+        { "num_hidden_layers", 2 },
+        { "n_routed_experts", 2 },
+        { "num_experts_per_tok", 1 },
+        { "hidden_size", 16 },
+        { "moe_intermediate_size", 16 },
+        { "vocab_size", 64 },
+        { "unpadded_vocab_size", 64 },
+        { "max_position_embeddings", 256 },
+        { "num_attention_heads", 4 },
+        { "swa_num_attention_heads", 2 },
+        { "num_key_value_heads", 2 },
+        { "swa_num_key_value_heads", 1 },
+        { "head_dim", 8 },
+        { "swa_head_dim", 8 },
+        { "rms_norm_eps", 1e-6 },
+        { "sliding_window_size", 64 },
+        { "conv_kernel_size", 3 },
+        { "route_scale", 1.0 },
+        { "mlp_gate_softcap", 10.0 },
+        { "mlp_up_softcap", 10.0 },
+        { "n_layers_per_attn_res_block", 1 },
+        { "d_rel", 4 },
+        { "rel_extent", 8 },
+        { "qk_l2_clip_threshold", 0.0 },
+        { "rel_l2_clip_threshold", 0.0 },
+        { "log_scaling_n_floor", 32 },
+        { "log_scaling_alpha", 1.0 },
+        { "eos_token_id", 0 },
+        { "layer_types", { "hybrid", "hybrid_sliding" } },
+    };
+}
+
+// Create a directory with distinct conv tensors on layers 0 and 1:
+//   attn.k_sconv.static_w : [K=3, C=4]  (full-attention CONV_STATIC source)
+//   attn.k_sconv.weight   : [C=4, 1, K=3] (sliding-attention CONV_SQUEEZE source)
+void write_conv_fixture(const std::filesystem::path & dir, const std::vector<tensor_entry> & extra = {}) {
+    write_minimal_tokenizer(dir);
+    std::vector<tensor_entry> tensors;
+    tensors.push_back({ "model.llm.embed_norm.weight", "F32", { 16 }, f32_bytes(std::vector<float>(16, 1.0f)) });
+
+    for (int l = 0; l < 2; ++l) {
+        const std::string lp = "model.llm.layers." + std::to_string(l) + ".";
+        // static_w [K=3, C=4]: value = 100*l + 10*k + c  -> after CONV_STATIC transpose [K, C], ggml(k, c) = static_w[k, c]
+        std::vector<float> static_w(3 * 4);
+        for (int k = 0; k < 3; ++k) {
+            for (int c = 0; c < 4; ++c) {
+                static_w[k * 4 + c] = float(100 * (l + 1) + 10 * k + c);
+            }
+        }
+        // weight [C=4, 1, K=3]: value = -(100*(l+1) + 10*c + k) -> after CONV_SQUEEZE [C, 1, K] -> [K, C], ggml(k, c) = weight[c, 0, k]
+        std::vector<float> swa_w(4 * 3);
+        for (int c = 0; c < 4; ++c) {
+            for (int k = 0; k < 3; ++k) {
+                swa_w[c * 3 + k] = -float(100 * (l + 1) + 10 * c + k);
+            }
+        }
+        tensors.push_back({ lp + "attn.k_sconv.static_w", "F32", { 3, 4 },    f32_bytes(static_w) });
+        tensors.push_back({ lp + "attn.k_sconv.weight",   "F32", { 4, 1, 3 }, f32_bytes(swa_w) });
+    }
+    for (const auto & e : extra) {
+        tensors.push_back(e);
+    }
+    write_safetensors(dir / "model.safetensors", tensors);
+}
+
+void assert_swa_and_conv(const llama_safetensors_inkling2_importer & imp,
+                         const std::array<bool, 2> & expected_swa) {
+    gguf_context * ctx = imp.build_metadata();
+    require(ctx != nullptr, "build_metadata returned null");
+    struct gguf_guard {
+        gguf_context * c;
+        ~gguf_guard() { gguf_free(c); }
+    } guard{ ctx };
+
+    const int64_t pat_key = gguf_find_key(ctx, "inkling2.attention.sliding_window_pattern");
+    require(pat_key >= 0, "missing sliding_window_pattern");
+    require(gguf_get_arr_n(ctx, pat_key) == 2, "unexpected sliding_window_pattern length");
+    const auto * pat_data = static_cast<const int8_t *>(gguf_get_arr_data(ctx, pat_key));
+    require((pat_data[0] != 0) == expected_swa[0], "layer 0 SWA mismatch");
+    require((pat_data[1] != 0) == expected_swa[1], "layer 1 SWA mismatch");
+
+    const int64_t hc_key = gguf_find_key(ctx, "inkling2.attention.head_count");
+    require(hc_key >= 0, "missing head_count");
+    const auto * hc_data = static_cast<const uint32_t *>(gguf_get_arr_data(ctx, hc_key));
+    require(hc_data[0] == (expected_swa[0] ? 2u : 4u), "layer 0 head_count mismatch");
+    require(hc_data[1] == (expected_swa[1] ? 2u : 4u), "layer 1 head_count mismatch");
+
+    for (int l = 0; l < 2; ++l) {
+        const std::string target = "blk." + std::to_string(l) + ".attn_k_conv.weight";
+        ggml_type type = GGML_TYPE_COUNT;
+        std::array<int64_t, GGML_MAX_DIMS> ne = { 0, 0, 0, 0 };
+        require(imp.describe(target, type, ne), "describe failed for " + target);
+        require(type == GGML_TYPE_F32 && ne[0] == 3 && ne[1] == 4, "unexpected conv shape for " + target);
+        const auto bytes = imp.materialize(target, type, 3 * 4 * sizeof(float));
+        const auto * vals = reinterpret_cast<const float *>(bytes.data());
+        for (int c = 0; c < 4; ++c) {
+            for (int k = 0; k < 3; ++k) {
+                const float got = vals[c * 3 + k];
+                const float want = expected_swa[l]
+                    ? -float(100 * (l + 1) + 10 * c + k)
+                    :  float(100 * (l + 1) + 10 * (3 - 1 - k) + c);
+                require(got == want, "conv materialize mismatch at layer " + std::to_string(l));
+            }
+        }
+    }
+}
+
+void test_swa_schedule_and_conv_selection() {
+    temporary_directory tmp;
+    write_conv_fixture(tmp.path);
+
+    // 1. Canonical layer_types: "hybrid" = full (false), "hybrid_sliding" = sliding (true).
+    {
+        json cfg = base_config();
+        llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
+        assert_swa_and_conv(imp, { false, true });
+    }
+
+    // 2. Both keys present: layer_types is authoritative over conflicting local_layer_ids.
+    {
+        json cfg = base_config();
+        cfg["local_layer_ids"] = { 0 };
+        llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
+        assert_swa_and_conv(imp, { false, true });
+    }
+
+    // 3. local_layer_ids-only fallback when layer_types is absent.
+    {
+        json cfg = base_config();
+        cfg.erase("layer_types");
+        cfg["local_layer_ids"] = { 0 };
+        llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
+        assert_swa_and_conv(imp, { true, false });
+    }
+}
+
+void test_negative_config_validation() {
+    temporary_directory tmp;
+    write_conv_fixture(tmp.path);
+
+    // Negative unpadded_vocab_size
+    {
+        json cfg = base_config();
+        cfg["unpadded_vocab_size"] = -1;
+        require_throws([&]() {
+            llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
+        }, "negative unpadded_vocab_size");
+    }
+
+    // Oversized unpadded_vocab_size (> vocab_size)
+    {
+        json cfg = base_config();
+        cfg["unpadded_vocab_size"] = 999;
+        require_throws([&]() {
+            llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
+        }, "unpadded_vocab_size > vocab_size");
+    }
+
+    // Zero num_experts_per_tok
+    {
+        json cfg = base_config();
+        cfg["num_experts_per_tok"] = 0;
+        require_throws([&]() {
+            llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
+        }, "zero num_experts_per_tok");
+    }
+
+    // num_experts_per_tok > n_routed_experts
+    {
+        json cfg = base_config();
+        cfg["num_experts_per_tok"] = 5;
+        require_throws([&]() {
+            llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
+        }, "num_experts_per_tok > n_routed_experts");
+    }
+
+    // Non-array local_layer_ids
+    {
+        json cfg = base_config();
+        cfg.erase("layer_types");
+        cfg["local_layer_ids"] = 0;
+        require_throws([&]() {
+            llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
+        }, "non-array local_layer_ids");
+    }
+
+    // Unsupported layer_type string
+    {
+        json cfg = base_config();
+        cfg["layer_types"] = { "hybrid", "bogus_layer_type" };
+        require_throws([&]() {
+            llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
+        }, "unsupported layer_type");
+    }
+}
+
+void test_negative_short_loop_query_bank() {
+    temporary_directory tmp;
+    // Loop config: core_start=1, core_end=2 -> 1 looped layer -> expects [2*1, 16] = [2, 16], provide short [1, 16]
+    std::vector<tensor_entry> extra = {
+        { "model.llm.middle_cycle_cross_pass_queries",    "F32", { 1, 16 }, f32_bytes(std::vector<float>(16, 0.5f)) },
+        { "model.llm.middle_cycle_cross_pass_kv_queries", "F32", { 2, 16 }, f32_bytes(std::vector<float>(32, 0.5f)) },
+    };
+    write_conv_fixture(tmp.path, extra);
+
+    json cfg = base_config();
+    cfg["model_type"] = "inkling2_loop";
+    cfg["loop_config"] = {
+        { "core_start", 1 },
+        { "core_end", 2 },
+        { "num_passes", 3 },
+        { "gate_rank", 4 },
+        { "is_varloop", false },
+    };
+    llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
+    ggml_type type = GGML_TYPE_COUNT;
+    std::array<int64_t, GGML_MAX_DIMS> ne = { 0, 0, 0, 0 };
+    require_throws([&]() {
+        (void) imp.describe("blk.1.loop_msg_query.weight", type, ne);
+    }, "short middle_cycle_cross_pass_queries");
+}
+
+void test_fp8_nan_preserved_for_checked_load() {
+    temporary_directory tmp;
+    std::vector<uint8_t> fp8_small(16 * 16, 0x38); // 0x38 = 1.0 in E4M3FN
+    fp8_small[3] = 0x7F; // E4M3FN NaN
+    std::vector<tensor_entry> extra = {
+        { "model.llm.layers.0.attn.wo_ud.trellis",          "I16",     { 8, 8, 64 }, std::vector<uint8_t>(8 * 8 * 64 * 2, 0) },
+        { "model.llm.layers.0.attn.wo_ud.suh",              "F16",     { 128 },      std::vector<uint8_t>(128 * 2, 0) },
+        { "model.llm.layers.0.attn.wo_ud.svh",              "F16",     { 128 },      std::vector<uint8_t>(128 * 2, 0) },
+        { "model.llm.layers.0.attn.wq_du.weight",           "F8_E4M3", { 16, 16 },   fp8_small },
+        { "model.llm.layers.0.attn.wq_du.weight_scale_inv", "F32",     { 1, 1 },     f32_bytes({ 1.0f }) },
+    };
+    write_conv_fixture(tmp.path, extra);
+
+    json cfg = base_config();
+    cfg["quantization_config"] = { { "quant_method", "exl3" } };
+    llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
+    ggml_type type = GGML_TYPE_COUNT;
+    std::array<int64_t, GGML_MAX_DIMS> ne = { 0, 0, 0, 0 };
+    require(imp.describe("blk.0.attn_q.weight", type, ne), "describe failed for FP8 attn_q");
+    require(type == GGML_TYPE_BF16, "expected BF16 for FP8_DEQUANT attn_q");
+    const auto bytes = imp.materialize("blk.0.attn_q.weight", type, 16 * 16 * sizeof(ggml_bf16_t));
+    const auto * bf = reinterpret_cast<const ggml_bf16_t *>(bytes.data());
+    require(std::isnan(ggml_bf16_to_fp32(bf[3])), "E4M3FN NaN did not survive FP8 dequantization");
+    require(!ggml_validate_row_data(GGML_TYPE_BF16, bytes.data(), bytes.size()),
+            "ggml_validate_row_data should reject NaN BF16 payload");
+}
+
+void test_quant_row_trellis_exemption_bounds() {
+    auto add_valid_exl3 = [](std::vector<tensor_entry> & extra) {
+        extra.push_back({ "model.llm.layers.0.attn.wo_ud.trellis", "I16", { 8, 8, 64 }, std::vector<uint8_t>(8 * 8 * 64 * 2, 0) });
+        extra.push_back({ "model.llm.layers.0.attn.wo_ud.suh",     "F16", { 128 },      std::vector<uint8_t>(128 * 2, 0) });
+        extra.push_back({ "model.llm.layers.0.attn.wo_ud.svh",     "F16", { 128 },      std::vector<uint8_t>(128 * 2, 0) });
+    };
+
+    // Non-embed 2D .trellis with matching .signs must be rejected.
+    {
+        temporary_directory tmp;
+        std::vector<tensor_entry> extra = {
+            { "model.llm.layers.0.attn.wq_du.trellis", "I16", { 4, 17 }, std::vector<uint8_t>(4 * 17 * 2, 0) },
+            { "model.llm.layers.0.attn.wq_du.signs",   "F16", { 1, 256 }, std::vector<uint8_t>(256 * 2, 0) },
+        };
+        add_valid_exl3(extra);
+        write_conv_fixture(tmp.path, extra);
+        json cfg = base_config();
+        cfg["quantization_config"] = { { "quant_method", "exl3" } };
+        require_throws([&]() {
+            llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
+        }, "arbitrary non-embed 2D .trellis");
+    }
+
+    // Canonical embed 2D .trellis with wrong dtype (F16 instead of I16) must be rejected.
+    {
+        temporary_directory tmp;
+        std::vector<tensor_entry> extra = {
+            { "model.llm.embed.trellis", "F16", { 4, 17 }, std::vector<uint8_t>(4 * 17 * 2, 0) },
+            { "model.llm.embed.signs",   "F16", { 1, 256 }, std::vector<uint8_t>(256 * 2, 0) },
+        };
+        add_valid_exl3(extra);
+        write_conv_fixture(tmp.path, extra);
+        json cfg = base_config();
+        cfg["quantization_config"] = { { "quant_method", "exl3" } };
+        require_throws([&]() {
+            llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
+        }, "canonical embed 2D .trellis with non-I16 dtype");
+    }
+
+    // Valid canonical embed 2D .trellis (I16, stride = 1 + 16*2 = 33, signs F16 [1, 256]) must be accepted.
+    {
+        temporary_directory tmp;
+        std::vector<tensor_entry> extra = {
+            { "model.llm.embed.trellis", "I16", { 4, 33 }, std::vector<uint8_t>(4 * 33 * 2, 0) },
+            { "model.llm.embed.signs",   "F16", { 1, 256 }, std::vector<uint8_t>(256 * 2, 0) },
+        };
+        add_valid_exl3(extra);
+        write_conv_fixture(tmp.path, extra);
+        json cfg = base_config();
+        cfg["quantization_config"] = { { "quant_method", "exl3" } };
+        llama_safetensors_inkling2_importer imp(tmp.path, cfg, llama_safetensors_io_mode::MMAP);
+        ggml_type type = GGML_TYPE_COUNT;
+        std::array<int64_t, GGML_MAX_DIMS> ne = { 0, 0, 0, 0 };
+        require(imp.describe("token_embd.weight", type, ne), "valid 2D row-trellis embed describe failed");
+        require(type == GGML_TYPE_BF16 && ne[0] == 256 && ne[1] == 4, "unexpected row-trellis embed shape");
+    }
+}
+
+} // namespace
+
+int main() {
+    test_swa_schedule_and_conv_selection();
+    test_negative_config_validation();
+    test_negative_short_loop_query_bank();
+    test_fp8_nan_preserved_for_checked_load();
+    test_quant_row_trellis_exemption_bounds();
+    std::cout << "[test-safetensors-inkling2] all tests passed\n";
+    return 0;
+}

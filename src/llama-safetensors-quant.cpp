@@ -1087,10 +1087,25 @@ void llama_safetensors_quant_adapters::validate() {
         } else if (ends_with(tensor.name, ".trellis") && tensor.shape.size() == 2) {
             const std::string embed_mod = tensor.name.substr(0, tensor.name.size() - std::string_view(".trellis").size());
             const auto * signs = registry_.find(embed_mod + ".signs");
-            const bool is_embed_name = ends_with(embed_mod, ".embed") || ends_with(embed_mod, ".embed_tokens") || embed_mod == "embed";
-            if (is_embed_name && signs != nullptr &&
+            const bool is_canonical_embed =
+                embed_mod == "embed" || embed_mod == "embed_tokens" ||
+                embed_mod == "model.embed" || embed_mod == "model.embed_tokens" ||
+                embed_mod == "model.llm.embed" || embed_mod == "model.llm.embed_tokens" ||
+                embed_mod == "model.language_model.embed" || embed_mod == "model.language_model.embed_tokens";
+            bool valid_row_trellis = false;
+            if (is_canonical_embed &&
+                    tensor.dtype == llama_safetensors_dtype::I16 &&
+                    signs != nullptr &&
                     signs->dtype == llama_safetensors_dtype::F16 &&
-                    signs->shape.size() == 2 && signs->shape[1] == 256) {
+                    signs->shape.size() == 2 && signs->shape[0] > 0 && signs->shape[1] == 256 &&
+                    tensor.shape[1] % signs->shape[0] == 0) {
+                const uint64_t blk_words = tensor.shape[1] / signs->shape[0];
+                if (blk_words > 1 && (blk_words - 1) % 16 == 0) {
+                    const uint64_t bits = (blk_words - 1) / 16;
+                    valid_row_trellis = (bits >= 1 && bits <= 8);
+                }
+            }
+            if (valid_row_trellis) {
                 continue;   // exllamav3 256-block token-embedding row trellis, handled by the arch importer
             }
             throw std::runtime_error("quantization contract does not match source tensor '" + tensor.name + "'");

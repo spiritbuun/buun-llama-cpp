@@ -7993,6 +7993,50 @@ static void test_msg_diffs_compute() {
     }
 }
 
+static void test_inkling_media_finalization() {
+    auto tmpls = read_templates("models/templates/thinkingmachines-Inkling.jinja");
+    const std::string marker = "<__media_test_nonce_42__>";
+
+    // 1. Typed media + text containing quoted <|end_message|> before AND after media (both normal and pure-content).
+    for (bool pure : { false, true }) {
+        common_chat_templates_inputs inputs;
+        inputs.use_jinja          = true;
+        inputs.force_pure_content = pure;
+        inputs.add_generation_prompt = true;
+
+        common_chat_msg msg;
+        msg.role = "user";
+        msg.content_parts.push_back({ "text", "Quote <|end_message|> before " });
+        msg.content_parts.push_back({ "media_marker", marker });
+        msg.content_parts.push_back({ "text", " after <|end_message|> end" });
+        inputs.messages = { msg };
+
+        const auto res = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(true, res.prompt.find("__INKLING_MEDIA_") == std::string::npos);
+        const std::string expected_media_block = "<|message_user|>" + marker + "<|end_message|>";
+        assert_equals(true, res.prompt.find(expected_media_block) != std::string::npos);
+        assert_equals(true, res.prompt.find("Quote <|end_message|> before ") != std::string::npos);
+        assert_equals(true, res.prompt.find(" after <|end_message|> end") != std::string::npos);
+    }
+
+    // 2. Typed text part quoting literal <__media__> (no actual media part) must NOT be split into a media block.
+    for (bool pure : { false, true }) {
+        common_chat_templates_inputs inputs;
+        inputs.use_jinja          = true;
+        inputs.force_pure_content = pure;
+        inputs.add_generation_prompt = true;
+
+        common_chat_msg msg;
+        msg.role = "user";
+        msg.content_parts.push_back({ "text", "Literal <__media__> token in text" });
+        inputs.messages = { msg };
+
+        const auto res = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(true, res.prompt.find("<|content_text|>Literal <__media__> token in text<|end_message|>") != std::string::npos);
+        assert_equals(true, res.prompt.find("<|message_user|><__media__><|end_message|>") == std::string::npos);
+    }
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -8077,6 +8121,7 @@ int main(int argc, char ** argv) {
         test_reasoning_effort_caps();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();
+        test_inkling_media_finalization();
         test_template_output_peg_parsers(detailed_debug);
         std::cout << "\n[chat] All tests passed!" << '\n';
     }
