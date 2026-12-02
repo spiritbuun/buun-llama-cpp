@@ -1984,16 +1984,19 @@ static int innerq_calibration_tokens() {
 }
 #define INNERQ_CALIBRATION_TOKENS innerq_calibration_tokens()
 
+static bool cert_dump_requested() {
+    static const bool requested = []() {
+        const char * e = getenv("TURBO_CERT_DUMP");
+        return e != nullptr && e[0] != '\0';
+    }();
+    return requested;
+}
+
 bool ggml_cuda_set_rows_direct_store_eligible(const ggml_tensor * dst, int64_t ne00) {
     if (!dst) {
         return false;
     }
-    if (cert_state == 0) {
-        const char * e = getenv("TURBO_CERT_DUMP");
-        if (e && e[0]) {
-            return false;
-        }
-    } else if (cert_state != -1) {
+    if (cert_dump_requested()) {
         return false;
     }
     if (dst->type == GGML_TYPE_F16 && ragged_schedule_active()) {

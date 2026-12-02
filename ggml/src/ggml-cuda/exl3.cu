@@ -488,7 +488,7 @@ static bool exl3_int8_bundle_launch(ggml_backend_cuda_context & ctx, ggml_tensor
 bool ggml_cuda_exl3_bundle(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const bool sm86 = exl3_sm86_available(cc);
-    const bool t1_ampere_plus = !GGML_CUDA_CC_IS_AMD(cc) && cc >= GGML_CUDA_CC_AMPERE && a->ne[1] == 1;
+    const bool t1_ampere_plus = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE && a->ne[1] == 1;
     // Each source keeps its own signs; concatenating these weights into an ordinary projection is not equivalent.
     if ((!sm86 && !t1_ampere_plus) ||
             exl3_int8_mode() == 0 || exl3_int8_mode() == 1 ||

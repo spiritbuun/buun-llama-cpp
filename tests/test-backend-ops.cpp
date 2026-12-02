@@ -5824,14 +5824,15 @@ struct test_inkling2_fusions : public test_case {
             return out;
         }
         if (mode == 27) {
-            // Finding 3A: dynamically-written BF16 weight (CPY into mutable ANY buffer) consumed by mmvf_multi
-            // Must NOT pre-PDL-load stale values from w0_dst before CPY completes.
+            // Finding 3A: dynamically-written BF16 weight produced by GPU compute kernels (SCALE + F32->BF16 CPY
+            // into mutable ANY buffer) consumed by mmvf_multi. Must use prefetch_w=false (no pre-PDL-sync load).
             const int64_t K_in = 256, R = 64;
             ggml_tensor * x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_in, 1);
-            ggml_tensor * w0_src = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, K_in, R);
+            ggml_tensor * w0_f32 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_in, R);
             ggml_tensor * w0_dst = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, K_in, R);
             ggml_tensor * w1     = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, K_in, R);
-            ggml_tensor * cpy    = ggml_cpy(ctx, w0_src, w0_dst);
+            ggml_tensor * scaled = ggml_scale(ctx, w0_f32, 1.5f);
+            ggml_tensor * cpy    = ggml_cpy(ctx, scaled, w0_dst);
             if (gf) ggml_build_forward_expand(gf, cpy);
             ggml_tensor * y0     = ggml_mul_mat(ctx, w0_dst, x);
             ggml_tensor * y1     = ggml_mul_mat(ctx, w1, x);
@@ -5842,6 +5843,32 @@ struct test_inkling2_fusions : public test_case {
             verify.push_back(y0);
             verify.push_back(y1);
             return y1;
+        }
+        if (mode == 28 || mode == 29) {
+            // mode 28 (R2 Finding 3A refusal): square BF16 wo+short_conv where `a` is BOTH activation and
+            // in-place residual in add_inplace(a, sc) -> must refuse short_conv epilogue and match CPU.
+            // mode 29 (positive control): identical square BF16 wo+short_conv with non-conflicting
+            // in-place residual add_inplace(res, sc) -> must still fuse and match CPU.
+            const int64_t K_in = 512, C = 512, K_conv = 4;
+            ggml_tensor * wo    = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, K_in, C);
+            ggml_tensor * a     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_in, 1);
+            ggml_tensor * b     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_in, 1);
+            ggml_tensor * past  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K_conv - 1, C, 1);
+            ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K_conv - 1) * C, 1);
+            ggml_tensor * cw    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_conv, C);
+            ggml_tensor * res   = mode == 28 ? a : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, 1);
+            ggml_tensor * mm    = ggml_mul_mat(ctx, wo, ggml_mul(ctx, a, b));
+            ggml_tensor * x     = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, mm, C, 1, 1)), 0);
+            ggml_tensor * tail  = ggml_view_3d(ctx, x, K_conv - 1, C, 1, x->nb[1], x->nb[2], sizeof(float));
+            ggml_tensor * cell  = ggml_view_2d(ctx, state, (K_conv - 1) * C, 1, state->nb[1], 0);
+            ggml_tensor * cpy   = ggml_cpy(ctx, tail, cell);
+            if (gf) ggml_build_forward_expand(gf, cpy);
+            ggml_tensor * conv  = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, cw), C, 1);
+            ggml_tensor * sc    = ggml_scale(ctx, ggml_add(ctx, mm, conv), 0.5f);
+            ggml_tensor * out   = ggml_add_inplace(ctx, res, sc);
+            verify.push_back(cpy);
+            verify.push_back(out);
+            return out;
         }
         if (mode == 7) {
             // Embedding-major depth_mix with repeated 4D query [n, Q, T, 2]: matcher must refuse so both slabs match CPU!
@@ -13274,7 +13301,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // Blackwell cluster depth_mix coverage: CS=8 (2304, B=6) and CS=4 (1024, B=5)
     test_cases.emplace_back(new test_depth_mix(2304, 6, 1, 1, false, true, true));
     test_cases.emplace_back(new test_depth_mix(1024, 5, 1, 1, false, true, false));
-    for (int mode = 0; mode <= 27; ++mode) {
+    for (int mode = 0; mode <= 29; ++mode) {
         test_cases.emplace_back(new test_inkling2_fusions(mode));
     }
     for (int64_t T : { 1, 4, 8 }) {

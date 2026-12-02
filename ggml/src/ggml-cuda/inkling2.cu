@@ -1057,18 +1057,23 @@ static void ggml_cuda_op_depth_mix_dispatch(ggml_backend_cuda_context & ctx, con
                         if (occ_err == cudaSuccess) {
                             ok_state = (max_cs >= CS) ? 1 : -1;
                             cached_ok[dev].store(ok_state, std::memory_order_release);
-                        } else if (occ_err == cudaErrorNotSupported || occ_err == cudaErrorInvalidDeviceFunction) {
+                        } else if (occ_err == cudaErrorNotSupported || occ_err == cudaErrorInvalidDeviceFunction ||
+                                   occ_err == cudaErrorInsufficientDriver || occ_err == cudaErrorInvalidValue) {
+                            (void) cudaGetLastError();
                             ok_state = -1;
                             cached_ok[dev].store(ok_state, std::memory_order_release);
                         } else {
-                            // Do not poison capability cache on unrelated/prior asynchronous runtime errors.
-                            return false;
+                            CUDA_CHECK(occ_err);
                         }
-                    } else if (attr_err == cudaSuccess || attr_err == cudaErrorInvalidDeviceFunction) {
+                    } else if (attr_err == cudaSuccess) {
+                        ok_state = -1;
+                        cached_ok[dev].store(ok_state, std::memory_order_release);
+                    } else if (attr_err == cudaErrorInvalidDeviceFunction || attr_err == cudaErrorNotSupported) {
+                        (void) cudaGetLastError();
                         ok_state = -1;
                         cached_ok[dev].store(ok_state, std::memory_order_release);
                     } else {
-                        return false;
+                        CUDA_CHECK(attr_err);
                     }
                 }
                 if (ok_state < 0) {

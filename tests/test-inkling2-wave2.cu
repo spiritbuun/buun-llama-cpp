@@ -1,0 +1,930 @@
+// Targeted CUDA tests for Inkling-2 Wave-2 fusion safety, scheduling boundaries,
+// role-specific aliasing, disabled-node handling, partial-warp NVFP4, q_self_overlap,
+// and KV direct-store hook gating.
+
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-backend-impl.h"
+#include "ggml-cuda/common.cuh"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#define TEST_CUDA_CHECK(call)                                                                     \
+    do {                                                                                          \
+        cudaError_t _err = (call);                                                                \
+        if (_err != cudaSuccess) {                                                                \
+            fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(_err)); \
+            exit(1);                                                                              \
+        }                                                                                         \
+    } while (0)
+
+static __global__ void busy_wait_cycles_kernel(unsigned long long cycles, volatile unsigned long long * sink) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const unsigned long long start = clock64();
+        unsigned long long cur = start;
+        while ((cur - start) < cycles) {
+            cur = clock64();
+        }
+        *sink = cur;
+    }
+}
+
+static void fill_f32(std::vector<float> & v, uint32_t seed, float scale = 0.5f) {
+    uint32_t s = seed;
+    for (float & x : v) {
+        s = s * 1664525u + 1013904223u;
+        x = (float(int32_t(s >> 8)) / float(1 << 23) - 0.5f) * 2.0f * scale;
+    }
+}
+
+static void set_tensor_f32(ggml_tensor * t, const std::vector<float> & src) {
+    const int64_t n = ggml_nelements(t);
+    GGML_ASSERT((int64_t) src.size() == n);
+    if (t->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_set(t, src.data(), 0, ggml_nbytes(t));
+    } else if (t->type == GGML_TYPE_BF16) {
+        std::vector<ggml_bf16_t> tmp(n);
+        ggml_fp32_to_bf16_row(src.data(), tmp.data(), n);
+        ggml_backend_tensor_set(t, tmp.data(), 0, ggml_nbytes(t));
+    } else if (t->type == GGML_TYPE_F16) {
+        std::vector<ggml_fp16_t> tmp(n);
+        ggml_fp32_to_fp16_row(src.data(), tmp.data(), n);
+        ggml_backend_tensor_set(t, tmp.data(), 0, ggml_nbytes(t));
+    } else {
+        std::vector<uint8_t> tmp(ggml_nbytes(t));
+        const int64_t nrows = ggml_nrows(t);
+        const int64_t ncols = t->ne[0];
+        ggml_quantize_chunk(t->type, src.data(), tmp.data(), 0, nrows, ncols, nullptr);
+        ggml_backend_tensor_set(t, tmp.data(), 0, ggml_nbytes(t));
+    }
+}
+
+static std::vector<float> get_tensor_f32(const ggml_tensor * t) {
+    const int64_t n = ggml_nelements(t);
+    std::vector<float> out(n);
+    if (t->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(t, out.data(), 0, ggml_nbytes(t));
+    } else if (t->type == GGML_TYPE_F16) {
+        std::vector<ggml_fp16_t> tmp(n);
+        ggml_backend_tensor_get(t, tmp.data(), 0, ggml_nbytes(t));
+        ggml_fp16_to_fp32_row(tmp.data(), out.data(), n);
+    } else {
+        GGML_ABORT("unsupported readout type");
+    }
+    return out;
+}
+
+static bool check_close(const char * label, const std::vector<float> & a, const std::vector<float> & b, float atol, float rtol = 2e-2f) {
+    if (a.size() != b.size()) {
+        fprintf(stderr, "FAIL [%s]: size mismatch %zu vs %zu\n", label, a.size(), b.size());
+        return false;
+    }
+    float max_err = 0.0f;
+    size_t max_idx = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            fprintf(stderr, "FAIL [%s]: non-finite at %zu: gpu=%g ref=%g\n", label, i, a[i], b[i]);
+            return false;
+        }
+        const float err = fabsf(a[i] - b[i]);
+        const float lim = atol + rtol * fabsf(b[i]);
+        if (err > max_err) {
+            max_err = err;
+            max_idx = i;
+        }
+        if (err > lim) {
+            fprintf(stderr, "FAIL [%s]: mismatch at %zu: gpu=%g ref=%g err=%g lim=%g\n",
+                    label, i, a[i], b[i], err, lim);
+            return false;
+        }
+    }
+    printf("  PASS [%s]: %zu elems, max_err=%.3e (at %zu)\n", label, a.size(), max_err, max_idx);
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// 1. Finding 1: deferred view of `past` placed INSIDE a matchable wo+short_conv
+//    candidate (after MUL_MAT `wo`, before CONCAT). The matcher must NOT cross
+//    the deferred view; the upload wait must precede CONCAT.
+// ----------------------------------------------------------------------------
+static bool test_deferred_view_wo_sc(ggml_backend_t cuda, ggml_backend_t cpu, bool with_deferred) {
+    const char * tag = with_deferred ? "deferred_view_wo_sc" : "deferred_view_wo_sc_ctrl";
+    printf("[%s]\n", tag);
+    const int64_t K_in = 512, C = 512, K_conv = 4;
+
+    std::vector<float> h_wo(K_in * C), h_a(K_in), h_b(K_in), h_past((K_conv - 1) * C), h_cw(K_conv * C), h_res(C);
+    fill_f32(h_wo, 101, 0.3f);
+    fill_f32(h_a,  102, 0.5f);
+    fill_f32(h_b,  103, 0.5f);
+    fill_f32(h_past, 104, 1.5f);
+    fill_f32(h_cw, 105, 0.4f);
+    fill_f32(h_res, 106, 0.5f);
+    std::vector<float> h_poison((K_conv - 1) * C, -999.0f);
+    std::vector<float> h_zeros((K_conv - 1) * C, 0.0f);
+
+    auto run = [&](ggml_backend_t be, bool use_deferred, std::vector<float> & out_v, std::vector<float> & st_v) {
+        ggml_init_params ip = { 64 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * wo    = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, K_in, C);
+        ggml_tensor * a     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_in, 1);
+        ggml_tensor * b     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_in, 1);
+        ggml_tensor * past0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K_conv - 1) * C, 1);
+        ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K_conv - 1) * C, 1);
+        ggml_tensor * cw    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_conv, C);
+        ggml_tensor * res   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, 1);
+
+        ggml_tensor * mm        = ggml_mul_mat(ctx, wo, ggml_mul(ctx, a, b));
+        ggml_tensor * past_view = ggml_view_3d(ctx, past0, K_conv - 1, C, 1, (K_conv - 1) * sizeof(float), (K_conv - 1) * C * sizeof(float), 0);
+        ggml_tensor * x         = ggml_concat(ctx, past_view, ggml_transpose(ctx, ggml_reshape_3d(ctx, mm, C, 1, 1)), 0);
+        ggml_tensor * tail      = ggml_view_3d(ctx, x, K_conv - 1, C, 1, x->nb[1], x->nb[2], sizeof(float));
+        ggml_tensor * cell      = ggml_view_2d(ctx, state, (K_conv - 1) * C, 1, state->nb[1], 0);
+        ggml_tensor * cpy       = ggml_cpy(ctx, tail, cell);
+        ggml_tensor * conv      = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, cw), C, 1);
+        ggml_tensor * sc        = ggml_scale(ctx, ggml_add(ctx, mm, conv), 0.5f);
+        ggml_tensor * out       = ggml_add(ctx, res, sc);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        // Place past_view AFTER mm (wo) and BEFORE concat!
+        ggml_build_forward_expand(gf, mm);
+        ggml_build_forward_expand(gf, past_view);
+        ggml_build_forward_expand(gf, cpy);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        set_tensor_f32(wo, h_wo);
+        set_tensor_f32(a, h_a);
+        set_tensor_f32(b, h_b);
+        set_tensor_f32(cw, h_cw);
+        set_tensor_f32(res, h_res);
+        set_tensor_f32(state, h_zeros);
+
+        cudaStream_t side = nullptr;
+        cudaEvent_t ready = nullptr;
+        unsigned long long * d_sink = nullptr;
+        float * h_pinned = nullptr;
+        if (use_deferred) {
+            set_tensor_f32(past0, h_poison);
+            ggml_backend_synchronize(be);
+            TEST_CUDA_CHECK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+            TEST_CUDA_CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+            TEST_CUDA_CHECK(cudaMalloc(&d_sink, sizeof(unsigned long long)));
+            TEST_CUDA_CHECK(cudaMallocHost(&h_pinned, h_past.size() * sizeof(float)));
+            memcpy(h_pinned, h_past.data(), h_past.size() * sizeof(float));
+            // ~20ms GPU delay on side stream before uploading real past values
+            busy_wait_cycles_kernel<<<1, 1, 0, side>>>(40000000ULL, d_sink);
+            TEST_CUDA_CHECK(cudaMemcpyAsync(past0->data, h_pinned, h_past.size() * sizeof(float), cudaMemcpyHostToDevice, side));
+            TEST_CUDA_CHECK(cudaEventRecord(ready, side));
+            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(be->context);
+            cuda_ctx->deferred_input = past0;
+            cuda_ctx->deferred_input_event = ready;
+        } else {
+            set_tensor_f32(past0, h_past);
+        }
+
+        ggml_status st = ggml_backend_graph_compute(be, gf);
+        GGML_ASSERT(st == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(be);
+        out_v = get_tensor_f32(out);
+        st_v  = get_tensor_f32(state);
+
+        if (use_deferred) {
+            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(be->context);
+            TEST_CUDA_CHECK(cudaStreamSynchronize(side));
+            cuda_ctx->stream_context().reset();
+            cuda_ctx->cuda_graphs.clear();
+            TEST_CUDA_CHECK(cudaFreeHost(h_pinned));
+            TEST_CUDA_CHECK(cudaFree(d_sink));
+            TEST_CUDA_CHECK(cudaEventDestroy(ready));
+            TEST_CUDA_CHECK(cudaStreamDestroy(side));
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    };
+
+    std::vector<float> ref_out, ref_st, gpu_out, gpu_st;
+    run(cpu,  false,         ref_out, ref_st);
+    run(cuda, with_deferred, gpu_out, gpu_st);
+    char l1[64], l2[64];
+    snprintf(l1, sizeof(l1), "%s.out", tag);
+    snprintf(l2, sizeof(l2), "%s.state", tag);
+    return check_close(l1, gpu_out, ref_out, 5e-2f) &&
+           check_close(l2, gpu_st,  ref_st,  5e-2f);
+}
+
+// ----------------------------------------------------------------------------
+// 2. Finding 2: two concurrent sibling branches reading a deferred upload.
+//    Tests both eager evaluation and CUDA-graph capture + replay against serial CPU.
+// ----------------------------------------------------------------------------
+static bool test_deferred_concurrent_siblings(ggml_backend_t cuda, ggml_backend_t cpu) {
+    printf("[test_deferred_concurrent_siblings]\n");
+    const int64_t N = 1024;
+    std::vector<float> h_x0(N), h_c1(N), h_c2(N), h_def(N), h_poison(N, -999.0f);
+    fill_f32(h_x0,  201, 0.5f);
+    fill_f32(h_c1,  202, 0.5f);
+    fill_f32(h_c2,  203, 0.5f);
+    fill_f32(h_def, 204, 1.5f);
+
+    auto build_and_run_cpu = [&](std::vector<float> & ref_b1, std::vector<float> & ref_b2, std::vector<float> & ref_out) {
+        ggml_init_params ip = { 16 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * x0  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+        ggml_tensor * c1  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+        ggml_tensor * c2  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+        ggml_tensor * def = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+        ggml_tensor * root = ggml_scale(ctx, x0, 1.1f);
+        ggml_tensor * b1   = ggml_scale(ctx, ggml_mul(ctx, ggml_add(ctx, root, c1), def), 0.75f);
+        ggml_tensor * b2   = ggml_scale(ctx, ggml_add(ctx, ggml_mul(ctx, root, c2), def), 1.25f);
+        ggml_tensor * out  = ggml_add(ctx, b1, b2);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+        set_tensor_f32(x0, h_x0);
+        set_tensor_f32(c1, h_c1);
+        set_tensor_f32(c2, h_c2);
+        set_tensor_f32(def, h_def);
+        GGML_ASSERT(ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS);
+        ref_b1  = get_tensor_f32(b1);
+        ref_b2  = get_tensor_f32(b2);
+        ref_out = get_tensor_f32(out);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    };
+
+    std::vector<float> ref_b1, ref_b2, ref_out;
+    build_and_run_cpu(ref_b1, ref_b2, ref_out);
+
+    ggml_init_params ip = { 16 * 1024 * 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * x0  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+    ggml_tensor * c1  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+    ggml_tensor * c2  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+    ggml_tensor * def = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N);
+    ggml_tensor * root = ggml_scale(ctx, x0, 1.1f);
+    ggml_tensor * b1a  = ggml_add(ctx, root, c1);
+    ggml_tensor * b1b  = ggml_mul(ctx, b1a, def);
+    ggml_tensor * b1   = ggml_scale(ctx, b1b, 0.75f);
+    ggml_tensor * b2a  = ggml_mul(ctx, root, c2);
+    ggml_tensor * b2b  = ggml_add(ctx, b2a, def);
+    ggml_tensor * b2   = ggml_scale(ctx, b2b, 1.25f);
+    ggml_tensor * out  = ggml_add(ctx, b1, b2);
+    ggml_set_output(b1);
+    ggml_set_output(b2);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+    set_tensor_f32(x0, h_x0);
+    set_tensor_f32(c1, h_c1);
+    set_tensor_f32(c2, h_c2);
+
+    cudaStream_t side = nullptr;
+    cudaEvent_t ready = nullptr;
+    unsigned long long * d_sink = nullptr;
+    float * h_pinned = nullptr;
+    TEST_CUDA_CHECK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+    TEST_CUDA_CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+    TEST_CUDA_CHECK(cudaMalloc(&d_sink, sizeof(unsigned long long)));
+    TEST_CUDA_CHECK(cudaMallocHost(&h_pinned, N * sizeof(float)));
+    memcpy(h_pinned, h_def.data(), N * sizeof(float));
+
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(cuda->context);
+    bool ok = true;
+    // Run 4 iterations (iter 0-1 eager/warmup, iter 2 CUDA graph capture, iter 3 CUDA graph replay)
+    for (int iter = 0; iter < 4 && ok; ++iter) {
+        // Explicitly arm a real 2-stream concurrent event on root -> {branch1, branch2} -> out
+        ggml_cuda_stream_context & sctx = cuda_ctx->stream_context();
+        sctx.reset();
+        ggml_cuda_concurrent_event ev(2);
+        ev.join_node = out;
+        ev.stream_mapping[b1a] = 1; ev.stream_mapping[b1b] = 1; ev.stream_mapping[b1] = 1;
+        ev.stream_mapping[b2a] = 2; ev.stream_mapping[b2b] = 2; ev.stream_mapping[b2] = 2;
+        ev.original_order = { b1a, b1b, b1, b2a, b2b, b2 };
+        GGML_ASSERT(ev.is_valid());
+        sctx.concurrent_events.emplace(root, std::move(ev));
+
+        // Poison `def` on device, then schedule a delayed side-stream upload of the real values
+        set_tensor_f32(def, h_poison);
+        ggml_backend_synchronize(cuda);
+        busy_wait_cycles_kernel<<<1, 1, 0, side>>>(30000000ULL, d_sink);
+        TEST_CUDA_CHECK(cudaMemcpyAsync(def->data, h_pinned, N * sizeof(float), cudaMemcpyHostToDevice, side));
+        TEST_CUDA_CHECK(cudaEventRecord(ready, side));
+        cuda_ctx->deferred_input = def;
+        cuda_ctx->deferred_input_event = ready;
+
+        GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(cuda);
+        TEST_CUDA_CHECK(cudaStreamSynchronize(side));
+
+        char lbl[64];
+        snprintf(lbl, sizeof(lbl), "deferred_siblings.iter%d.b1", iter);
+        ok &= check_close(lbl, get_tensor_f32(b1), ref_b1, 1e-4f);
+        snprintf(lbl, sizeof(lbl), "deferred_siblings.iter%d.b2", iter);
+        ok &= check_close(lbl, get_tensor_f32(b2), ref_b2, 1e-4f);
+        snprintf(lbl, sizeof(lbl), "deferred_siblings.iter%d.out", iter);
+        ok &= check_close(lbl, get_tensor_f32(out), ref_out, 1e-4f);
+    }
+
+    cuda_ctx->stream_context().reset();
+    cuda_ctx->cuda_graphs.clear();
+    TEST_CUDA_CHECK(cudaFreeHost(h_pinned));
+    TEST_CUDA_CHECK(cudaFree(d_sink));
+    TEST_CUDA_CHECK(cudaEventDestroy(ready));
+    TEST_CUDA_CHECK(cudaStreamDestroy(side));
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return ok;
+}
+
+// ----------------------------------------------------------------------------
+// 3. Finding 3B: Two-CTA NVFP4 down+reduce+short_conv (K_conv=2, C=n_used=8)
+//    where a single [1, 8, 1] F32 tensor is BOTH routing weights and past
+//    (with cell pointing to its storage). Must refuse fusion!
+//    Paired with a non-conflicting in-place past==cell positive control.
+// ----------------------------------------------------------------------------
+static bool test_nvfp4_probs_eq_past(ggml_backend_t cuda, ggml_backend_t cpu, bool alias_probs_past) {
+    const char * tag = alias_probs_past ? "nvfp4_probs_eq_past" : "nvfp4_past_inplace_ok";
+    printf("[%s]\n", tag);
+    const int64_t K_in = 256, C = 8, E = 8, U = 8, K_conv = 2;
+
+    std::vector<float> h_wdn(K_in * C * E), h_xdn(K_in * U), h_wts(U), h_past((K_conv - 1) * C), h_cw(K_conv * C);
+    fill_f32(h_wdn,  301, 0.4f);
+    fill_f32(h_xdn,  302, 0.5f);
+    fill_f32(h_wts,  303, 0.8f);
+    fill_f32(h_past, 304, 0.7f);
+    fill_f32(h_cw,   305, 0.4f);
+    std::vector<int32_t> h_ids = { 0, 1, 2, 3, 4, 5, 6, 7 };
+
+    auto run = [&](ggml_backend_t be, std::vector<float> & out_v, std::vector<float> & st_v) {
+        ggml_init_params ip = { 32 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * w_dn = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, K_in, C, E);
+        ggml_tensor * x_dn = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K_in, U, 1);
+        ggml_tensor * ids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, U, 1);
+        ggml_tensor * shared_past = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K_conv - 1, C, 1); // [1, 8, 1]
+        ggml_tensor * wts  = alias_probs_past ? shared_past : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, U, 1);
+        ggml_tensor * cw   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_conv, C);
+
+        ggml_tensor * dn   = ggml_mul_mat_id(ctx, w_dn, x_dn, ids);
+        ggml_tensor * prod = ggml_mul(ctx, dn, wts);
+        ggml_tensor * sum  = ggml_view_2d(ctx, prod, C, 1, prod->nb[2], 0);
+        for (int64_t u = 1; u < U; ++u) {
+            sum = ggml_add(ctx, sum, ggml_view_2d(ctx, prod, C, 1, prod->nb[2], u * prod->nb[1]));
+        }
+        ggml_tensor * x    = ggml_concat(ctx, shared_past, ggml_transpose(ctx, ggml_reshape_3d(ctx, sum, C, 1, 1)), 0);
+        ggml_tensor * tail = ggml_view_3d(ctx, x, K_conv - 1, C, 1, x->nb[1], x->nb[2], sizeof(float));
+        ggml_tensor * cell = ggml_view_2d(ctx, shared_past, (K_conv - 1) * C, 1, (K_conv - 1) * C * sizeof(float), 0);
+        ggml_tensor * cpy  = ggml_cpy(ctx, tail, cell);
+        ggml_tensor * conv = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, cw), C, 1);
+        ggml_tensor * out  = ggml_scale(ctx, ggml_add(ctx, sum, conv), 0.75f);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, cpy);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        set_tensor_f32(w_dn, h_wdn);
+        set_tensor_f32(x_dn, h_xdn);
+        ggml_backend_tensor_set(ids, h_ids.data(), 0, ggml_nbytes(ids));
+        set_tensor_f32(shared_past, alias_probs_past ? h_wts : h_past);
+        if (!alias_probs_past) {
+            set_tensor_f32(wts, h_wts);
+        }
+        set_tensor_f32(cw, h_cw);
+
+        GGML_ASSERT(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(be);
+        out_v = get_tensor_f32(out);
+        st_v  = get_tensor_f32(shared_past);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    };
+
+    std::vector<float> ref_out, ref_st, gpu_out, gpu_st;
+    run(cpu,  ref_out, ref_st);
+    run(cuda, gpu_out, gpu_st);
+    char l1[64], l2[64];
+    snprintf(l1, sizeof(l1), "%s.out", tag);
+    snprintf(l2, sizeof(l2), "%s.state", tag);
+    return check_close(l1, gpu_out, ref_out, 5e-2f) && check_close(l2, gpu_st, ref_st, 5e-2f);
+}
+
+// ----------------------------------------------------------------------------
+// 4. Finding 4: grouped MMVF/MMVQ must NOT execute non-COMPUTE MMs or
+//    ordered-but-disabled in-place sigmoids (ggml_build_forward_order).
+// ----------------------------------------------------------------------------
+static bool test_disabled_mm_and_sigmoid(ggml_backend_t cuda, ggml_backend_t cpu) {
+    printf("[test_disabled_mm_and_sigmoid]\n");
+    const int64_t K_in = 256, R = 64;
+    std::vector<float> h_x(K_in), h_w0(K_in * R), h_w1(K_in * R), h_sentinel(R, 42.0f);
+    fill_f32(h_x,  401, 0.5f);
+    fill_f32(h_w0, 402, 0.4f);
+    fill_f32(h_w1, 403, 0.4f);
+
+    bool ok = true;
+    for (ggml_type wt : { GGML_TYPE_BF16, GGML_TYPE_Q4_K }) {
+        const char * wname = wt == GGML_TYPE_BF16 ? "bf16" : "q4k";
+
+        // Subcase A: 2 enabled MMs followed by an order-only (disabled) in-place sigmoid of the 2nd.
+        auto run_sig = [&](ggml_backend_t be, std::vector<float> & v0, std::vector<float> & v1) {
+            ggml_init_params ip = { 32 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_in, 1);
+            ggml_tensor * w0 = ggml_new_tensor_2d(ctx, wt, K_in, R);
+            ggml_tensor * w1 = ggml_new_tensor_2d(ctx, wt, K_in, R);
+            ggml_tensor * y0 = ggml_mul_mat(ctx, w0, x);
+            ggml_tensor * y1 = ggml_mul_mat(ctx, w1, x);
+            ggml_tensor * sg = ggml_sigmoid_inplace(ctx, y1);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, y0);
+            ggml_build_forward_expand(gf, y1);
+            // Add in-place sigmoid to graph order WITHOUT GGML_TENSOR_FLAG_COMPUTE
+            ggml_build_forward_order(gf, sg);
+            GGML_ASSERT((y0->flags & GGML_TENSOR_FLAG_COMPUTE) != 0);
+            GGML_ASSERT((y1->flags & GGML_TENSOR_FLAG_COMPUTE) != 0);
+            GGML_ASSERT((sg->flags & GGML_TENSOR_FLAG_COMPUTE) == 0);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            set_tensor_f32(x, h_x);
+            set_tensor_f32(w0, h_w0);
+            set_tensor_f32(w1, h_w1);
+            GGML_ASSERT(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(be);
+            v0 = get_tensor_f32(y0);
+            v1 = get_tensor_f32(y1);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        };
+        std::vector<float> r0, r1, g0, g1;
+        run_sig(cpu, r0, r1);
+        run_sig(cuda, g0, g1);
+        char lbl[64];
+        snprintf(lbl, sizeof(lbl), "disabled_sig_%s.y0", wname);
+        ok &= check_close(lbl, g0, r0, 5e-2f);
+        snprintf(lbl, sizeof(lbl), "disabled_sig_%s.y1_linear", wname);
+        ok &= check_close(lbl, g1, r1, 5e-2f);
+
+        // Subcase B: 1 enabled MM + 1 order-only (disabled) MM initialized to 42.0f.
+        {
+            ggml_init_params ip = { 32 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_in, 1);
+            ggml_tensor * w0 = ggml_new_tensor_2d(ctx, wt, K_in, R);
+            ggml_tensor * w1 = ggml_new_tensor_2d(ctx, wt, K_in, R);
+            ggml_tensor * y0 = ggml_mul_mat(ctx, w0, x);
+            ggml_tensor * y1 = ggml_mul_mat(ctx, w1, x);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, y0);
+            ggml_build_forward_order(gf, y1);
+            GGML_ASSERT((y0->flags & GGML_TENSOR_FLAG_COMPUTE) != 0);
+            GGML_ASSERT((y1->flags & GGML_TENSOR_FLAG_COMPUTE) == 0);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+            set_tensor_f32(x, h_x);
+            set_tensor_f32(w0, h_w0);
+            set_tensor_f32(w1, h_w1);
+            set_tensor_f32(y1, h_sentinel);
+            GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(cuda);
+            snprintf(lbl, sizeof(lbl), "disabled_mm_%s.y0", wname);
+            ok &= check_close(lbl, get_tensor_f32(y0), r0, 5e-2f);
+            snprintf(lbl, sizeof(lbl), "disabled_mm_%s.y1_untouched", wname);
+            ok &= check_close(lbl, get_tensor_f32(y1), h_sentinel, 0.0f, 0.0f);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+    }
+    return ok;
+}
+
+// ----------------------------------------------------------------------------
+// 5. Follow-up 2A: Specific Finding-5 test: C=U=K_conv=4 where `dn` itself
+//    (shape [4, 4, 1], NO intervening reshape!) is passed as conv filter `cw`.
+//    Paired with identical positive control using external `cw`.
+// ----------------------------------------------------------------------------
+static bool test_nvfp4_dn_as_filter(ggml_backend_t cuda, ggml_backend_t cpu, bool use_dn_as_cw) {
+    const char * tag = use_dn_as_cw ? "nvfp4_dn_as_filter" : "nvfp4_dn_as_filter_ctrl";
+    printf("[%s]\n", tag);
+    const int64_t K_in = 256, C = 4, E = 8, U = 4, K_conv = 4;
+
+    std::vector<float> h_wdn(K_in * C * E), h_xdn(K_in * U), h_wts(U), h_past((K_conv - 1) * C), h_cw(K_conv * C), h_z((K_conv - 1) * C, 0.0f);
+    fill_f32(h_wdn,  501, 0.4f);
+    fill_f32(h_xdn,  502, 0.5f);
+    fill_f32(h_wts,  503, 0.5f);
+    fill_f32(h_past, 504, 0.5f);
+    fill_f32(h_cw,   505, 0.4f);
+    std::vector<int32_t> h_ids = { 0, 2, 5, 7 };
+
+    auto run = [&](ggml_backend_t be, std::vector<float> & out_v, std::vector<float> & st_v) {
+        ggml_init_params ip = { 32 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * w_dn  = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, K_in, C, E);
+        ggml_tensor * x_dn  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K_in, U, 1);
+        ggml_tensor * ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, U, 1);
+        ggml_tensor * wts   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, U, 1);
+        ggml_tensor * past  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K_conv - 1, C, 1);
+        ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K_conv - 1) * C, 1);
+        ggml_tensor * ext_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_conv, C);
+
+        ggml_tensor * dn    = ggml_mul_mat_id(ctx, w_dn, x_dn, ids); // [4, 4, 1] == [K_conv, C, 1]
+        ggml_tensor * prod  = ggml_mul(ctx, dn, wts);
+        ggml_tensor * sum   = ggml_view_2d(ctx, prod, C, 1, prod->nb[2], 0);
+        for (int64_t u = 1; u < U; ++u) {
+            sum = ggml_add(ctx, sum, ggml_view_2d(ctx, prod, C, 1, prod->nb[2], u * prod->nb[1]));
+        }
+        ggml_tensor * x     = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, sum, C, 1, 1)), 0);
+        ggml_tensor * tail  = ggml_view_3d(ctx, x, K_conv - 1, C, 1, x->nb[1], x->nb[2], sizeof(float));
+        ggml_tensor * cell  = ggml_view_2d(ctx, state, (K_conv - 1) * C, 1, state->nb[1], 0);
+        ggml_tensor * cpy   = ggml_cpy(ctx, tail, cell);
+        // NO intervening reshape: SSM_CONV directly follows CPY, reading `dn` itself as filter!
+        ggml_tensor * cw    = use_dn_as_cw ? dn : ext_w;
+        ggml_tensor * conv  = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, cw), C, 1);
+        ggml_tensor * out   = ggml_scale(ctx, ggml_add(ctx, sum, conv), 0.75f);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, cpy);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        set_tensor_f32(w_dn, h_wdn);
+        set_tensor_f32(x_dn, h_xdn);
+        ggml_backend_tensor_set(ids, h_ids.data(), 0, ggml_nbytes(ids));
+        set_tensor_f32(wts, h_wts);
+        set_tensor_f32(past, h_past);
+        set_tensor_f32(state, h_z);
+        set_tensor_f32(ext_w, h_cw);
+
+        GGML_ASSERT(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(be);
+        out_v = get_tensor_f32(out);
+        st_v  = get_tensor_f32(state);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    };
+
+    std::vector<float> ref_out, ref_st, gpu_out, gpu_st;
+    run(cpu,  ref_out, ref_st);
+    run(cuda, gpu_out, gpu_st);
+    char l1[64], l2[64];
+    snprintf(l1, sizeof(l1), "%s.out", tag);
+    snprintf(l2, sizeof(l2), "%s.state", tag);
+    return check_close(l1, gpu_out, ref_out, 5e-2f) && check_close(l2, gpu_st, ref_st, 5e-2f);
+}
+
+// ----------------------------------------------------------------------------
+// 6. Follow-up 1B: Partial-warp NVFP4 down+reduce+short_conv (C % 4 == 1, 2, 3)
+// ----------------------------------------------------------------------------
+static bool test_nvfp4_partial_warp(ggml_backend_t cuda, ggml_backend_t cpu) {
+    printf("[test_nvfp4_partial_warp]\n");
+    const int64_t K_in = 256, E = 8, U = 8, K_conv = 4;
+    bool ok = true;
+    for (int64_t C : { int64_t(5), int64_t(6), int64_t(7), int64_t(129), int64_t(130), int64_t(131) }) {
+        std::vector<float> h_wdn(K_in * C * E), h_xdn(K_in * U), h_wts(U), h_past((K_conv - 1) * C), h_cw(K_conv * C), h_z((K_conv - 1) * C, 0.0f);
+        fill_f32(h_wdn,  600 + (uint32_t) C, 0.4f);
+        fill_f32(h_xdn,  700 + (uint32_t) C, 0.5f);
+        fill_f32(h_wts,  800 + (uint32_t) C, 0.5f);
+        fill_f32(h_past, 900 + (uint32_t) C, 0.5f);
+        fill_f32(h_cw,  1000 + (uint32_t) C, 0.4f);
+        std::vector<int32_t> h_ids = { 0, 1, 2, 3, 4, 5, 6, 7 };
+
+        auto run = [&](ggml_backend_t be, std::vector<float> & out_v, std::vector<float> & st_v) {
+            ggml_init_params ip = { 32 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * w_dn  = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, K_in, C, E);
+            ggml_tensor * x_dn  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K_in, U, 1);
+            ggml_tensor * ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, U, 1);
+            ggml_tensor * wts   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, U, 1);
+            ggml_tensor * past  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K_conv - 1, C, 1);
+            ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K_conv - 1) * C, 1);
+            ggml_tensor * cw    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_conv, C);
+
+            ggml_tensor * dn    = ggml_mul_mat_id(ctx, w_dn, x_dn, ids);
+            ggml_tensor * prod  = ggml_mul(ctx, dn, wts);
+            ggml_tensor * sum   = ggml_view_2d(ctx, prod, C, 1, prod->nb[2], 0);
+            for (int64_t u = 1; u < U; ++u) {
+                sum = ggml_add(ctx, sum, ggml_view_2d(ctx, prod, C, 1, prod->nb[2], u * prod->nb[1]));
+            }
+            ggml_tensor * x     = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, sum, C, 1, 1)), 0);
+            ggml_tensor * tail  = ggml_view_3d(ctx, x, K_conv - 1, C, 1, x->nb[1], x->nb[2], sizeof(float));
+            ggml_tensor * cell  = ggml_view_2d(ctx, state, (K_conv - 1) * C, 1, state->nb[1], 0);
+            ggml_tensor * cpy   = ggml_cpy(ctx, tail, cell);
+            ggml_tensor * conv  = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, cw), C, 1);
+            ggml_tensor * out   = ggml_scale(ctx, ggml_add(ctx, sum, conv), 0.75f);
+
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, cpy);
+            ggml_build_forward_expand(gf, out);
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            set_tensor_f32(w_dn, h_wdn);
+            set_tensor_f32(x_dn, h_xdn);
+            ggml_backend_tensor_set(ids, h_ids.data(), 0, ggml_nbytes(ids));
+            set_tensor_f32(wts, h_wts);
+            set_tensor_f32(past, h_past);
+            set_tensor_f32(state, h_z);
+            set_tensor_f32(cw, h_cw);
+
+            GGML_ASSERT(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(be);
+            out_v = get_tensor_f32(out);
+            st_v  = get_tensor_f32(state);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        };
+
+        std::vector<float> ref_out, ref_st, gpu_out, gpu_st;
+        run(cpu,  ref_out, ref_st);
+        run(cuda, gpu_out, gpu_st);
+        char l1[64], l2[64];
+        snprintf(l1, sizeof(l1), "nvfp4_partial_C%lld.out", (long long) C);
+        snprintf(l2, sizeof(l2), "nvfp4_partial_C%lld.state", (long long) C);
+        ok &= check_close(l1, gpu_out, ref_out, 5e-2f) && check_close(l2, gpu_st, ref_st, 5e-2f);
+    }
+    return ok;
+}
+
+// ----------------------------------------------------------------------------
+// 7. Follow-up 1A: 4-way pre_attn with partial Q overlap (q_overlap=true)
+// ----------------------------------------------------------------------------
+static bool test_pre_attn_q_overlap(ggml_backend_t cuda, ggml_backend_t cpu) {
+    printf("[test_pre_attn_q_overlap]\n");
+    const int64_t D = 128, H_q = 6, H_kv = 2, D_rel = 16, n_ext = 8, K_conv = 4, n_ctx = 8;
+    const int64_t C_kv = D * H_kv;
+
+    std::vector<float> h_qbuf(D * (H_q + 1)), h_qw(D), h_qf(1, 1.3f);
+    std::vector<float> h_rin(D_rel * H_q), h_rw(D_rel * n_ext), h_sinks(H_q);
+    std::vector<float> h_kin(C_kv), h_kp((K_conv - 1) * C_kv), h_kcw(K_conv * C_kv);
+    std::vector<float> h_vin(C_kv), h_vp((K_conv - 1) * C_kv), h_vcw(K_conv * C_kv);
+    std::vector<float> h_z_st((K_conv - 1) * C_kv, 0.0f), h_z_kv(C_kv * n_ctx, 0.0f);
+    fill_f32(h_qbuf, 1101, 0.6f); fill_f32(h_qw, 1102, 0.5f);
+    fill_f32(h_rin, 1103, 0.5f);  fill_f32(h_rw, 1104, 0.4f); fill_f32(h_sinks, 1105, 0.3f);
+    fill_f32(h_kin, 1106, 0.5f);  fill_f32(h_kp, 1107, 0.5f); fill_f32(h_kcw, 1108, 0.4f);
+    fill_f32(h_vin, 1109, 0.5f);  fill_f32(h_vp, 1110, 0.5f); fill_f32(h_vcw, 1111, 0.4f);
+    int64_t idx_val = 3;
+
+    auto run = [&](ggml_backend_t be, bool force_overlap,
+                   std::vector<float> & qv, std::vector<float> & rv,
+                   std::vector<float> & kst, std::vector<float> & kkv,
+                   std::vector<float> & vst, std::vector<float> & vkv) {
+        ggml_init_params ip = { 64 * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * q_buf  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, H_q + 1, 1);
+        ggml_tensor * q_in   = ggml_view_3d(ctx, q_buf, D, H_q, 1, D * sizeof(float), D * H_q * sizeof(float), 0);
+        ggml_tensor * q_w    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
+        ggml_tensor * q_f    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_tensor * r_in   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D_rel, H_q, 1);
+        ggml_tensor * r_w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D_rel, n_ext);
+        ggml_tensor * sinks  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, H_q, 1);
+        ggml_tensor * k_in   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C_kv, 1);
+        ggml_tensor * k_past = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K_conv - 1, C_kv, 1);
+        ggml_tensor * k_st   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K_conv - 1) * C_kv, 1);
+        ggml_tensor * k_cw   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_conv, C_kv);
+        ggml_tensor * k_kv   = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, C_kv, n_ctx);
+        ggml_tensor * v_in   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C_kv, 1);
+        ggml_tensor * v_past = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K_conv - 1, C_kv, 1);
+        ggml_tensor * v_st   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K_conv - 1) * C_kv, 1);
+        ggml_tensor * v_cw   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_conv, C_kv);
+        ggml_tensor * v_kv   = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, C_kv, n_ctx);
+        ggml_tensor * idxs   = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+
+        ggml_tensor * q_out  = ggml_mul(ctx, ggml_scale(ctx, ggml_l2_norm(ctx, ggml_mul(ctx, q_in, q_w), 1e-6f), 4.0f), q_f);
+        ggml_tensor * r_clip = ggml_scale(ctx, ggml_l2_norm(ctx, r_in, 1e-6f), 4.0f);
+        ggml_tensor * r_out  = ggml_sub(ctx, ggml_mul_mat(ctx, ggml_pad(ctx, r_w, 0, 1, 0, 0), r_clip), sinks);
+
+        ggml_tensor * kx     = ggml_concat(ctx, k_past, ggml_transpose(ctx, ggml_reshape_3d(ctx, k_in, C_kv, 1, 1)), 0);
+        ggml_tensor * k_cpy  = ggml_cpy(ctx, ggml_view_3d(ctx, kx, K_conv - 1, C_kv, 1, kx->nb[1], kx->nb[2], sizeof(float)),
+                                             ggml_view_2d(ctx, k_st, (K_conv - 1) * C_kv, 1, k_st->nb[1], 0));
+        ggml_tensor * k_sc   = ggml_scale(ctx, ggml_add(ctx, k_in, ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, kx, k_cw), C_kv, 1)), 0.5f);
+        ggml_tensor * k_norm = ggml_scale(ctx, ggml_l2_norm(ctx, ggml_reshape_3d(ctx, k_sc, D, H_kv, 1), 1e-6f), 4.0f);
+        ggml_tensor * k_set  = ggml_set_rows(ctx, k_kv, ggml_view_2d(ctx, k_norm, C_kv, 1, C_kv * sizeof(float), 0), idxs);
+
+        ggml_tensor * vx     = ggml_concat(ctx, v_past, ggml_transpose(ctx, ggml_reshape_3d(ctx, v_in, C_kv, 1, 1)), 0);
+        ggml_tensor * v_cpy  = ggml_cpy(ctx, ggml_view_3d(ctx, vx, K_conv - 1, C_kv, 1, vx->nb[1], vx->nb[2], sizeof(float)),
+                                             ggml_view_2d(ctx, v_st, (K_conv - 1) * C_kv, 1, v_st->nb[1], 0));
+        ggml_tensor * v_sc   = ggml_scale(ctx, ggml_add(ctx, v_in, ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, vx, v_cw), C_kv, 1)), 0.5f);
+        ggml_tensor * v_norm = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, v_sc, D, H_kv, 1), 1e-6f);
+        ggml_tensor * v_set  = ggml_set_rows(ctx, v_kv, ggml_view_2d(ctx, v_norm, C_kv, 1, C_kv * sizeof(float), 0), idxs);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, q_out);
+        ggml_build_forward_expand(gf, r_clip);
+        ggml_build_forward_expand(gf, r_out);
+        ggml_build_forward_expand(gf, k_cpy);
+        ggml_build_forward_expand(gf, k_set);
+        ggml_build_forward_expand(gf, v_cpy);
+        ggml_build_forward_expand(gf, v_set);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        if (force_overlap) {
+            // Place q_out shifted by +1 head (D floats) inside q_buf so q_out partially overlaps q_in!
+            q_out->buffer = q_buf->buffer;
+            q_out->data   = (char *) q_buf->data + (size_t) D * sizeof(float);
+        }
+        set_tensor_f32(q_buf, h_qbuf);
+        set_tensor_f32(q_w, h_qw);
+        set_tensor_f32(q_f, h_qf);
+        set_tensor_f32(r_in, h_rin);
+        set_tensor_f32(r_w, h_rw);
+        set_tensor_f32(sinks, h_sinks);
+        set_tensor_f32(k_in, h_kin);
+        set_tensor_f32(k_past, h_kp);
+        set_tensor_f32(k_st, h_z_st);
+        set_tensor_f32(k_cw, h_kcw);
+        set_tensor_f32(k_kv, h_z_kv);
+        set_tensor_f32(v_in, h_vin);
+        set_tensor_f32(v_past, h_vp);
+        set_tensor_f32(v_st, h_z_st);
+        set_tensor_f32(v_cw, h_vcw);
+        set_tensor_f32(v_kv, h_z_kv);
+        ggml_backend_tensor_set(idxs, &idx_val, 0, sizeof(idx_val));
+
+        GGML_ASSERT(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(be);
+        qv  = get_tensor_f32(q_out);
+        rv  = get_tensor_f32(r_out);
+        kst = get_tensor_f32(k_st);
+        kkv = get_tensor_f32(k_kv);
+        vst = get_tensor_f32(v_st);
+        vkv = get_tensor_f32(v_kv);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    };
+
+    std::vector<float> rq, rr, rks, rkk, rvs, rvk;
+    std::vector<float> gq, gr, gks, gkk, gvs, gvk;
+    run(cpu,  false, rq, rr, rks, rkk, rvs, rvk);
+    run(cuda, true,  gq, gr, gks, gkk, gvs, gvk);
+    return check_close("pre_attn_q_overlap.q",    gq,  rq,  2e-3f) &&
+           check_close("pre_attn_q_overlap.r",    gr,  rr,  2e-3f) &&
+           check_close("pre_attn_q_overlap.k_st", gks, rks, 2e-3f) &&
+           check_close("pre_attn_q_overlap.k_kv", gkk, rkk, 5e-3f) &&
+           check_close("pre_attn_q_overlap.v_st", gvs, rvs, 2e-3f) &&
+           check_close("pre_attn_q_overlap.v_kv", gvk, rvk, 5e-3f);
+}
+
+// ----------------------------------------------------------------------------
+// 8. Follow-up 1C: Named K/V cache destinations ("cache_k_l0", "cache_v_l0")
+//    under TURBO_RAGGED_SCHEDULE and TURBO_CERT_DUMP.
+//    Dumps raw F16 KV bytes to file when --dump-kv <prefix> is given so a driver
+//    can compare normal vs GGML_CUDA_DISABLE_FUSION=1 bit-for-bit, or inspects
+//    TURBO_CERT_DUMP output directly.
+// ----------------------------------------------------------------------------
+static bool test_kv_hooks(ggml_backend_t cuda, const std::string & dump_prefix) {
+    printf("[test_kv_hooks]\n");
+    const int64_t D = 128, H_q = 4, H_kv = 2, D_rel = 16, n_ext = 8, K_conv = 4, n_ctx = 8;
+    const int64_t C_kv = D * H_kv;
+
+    std::vector<float> h_qin(D * H_q), h_qw(D), h_qf(1, 1.3f);
+    std::vector<float> h_rin(D_rel * H_q), h_rw(D_rel * n_ext), h_sinks(H_q);
+    std::vector<float> h_kin(C_kv), h_kp((K_conv - 1) * C_kv), h_kcw(K_conv * C_kv);
+    std::vector<float> h_vin(C_kv), h_vp((K_conv - 1) * C_kv), h_vcw(K_conv * C_kv);
+    std::vector<float> h_z_st((K_conv - 1) * C_kv, 0.0f), h_z_kv(C_kv * n_ctx, 0.0f);
+    fill_f32(h_qin, 1201, 0.6f); fill_f32(h_qw, 1202, 0.5f);
+    fill_f32(h_rin, 1203, 0.5f); fill_f32(h_rw, 1204, 0.4f); fill_f32(h_sinks, 1205, 0.3f);
+    fill_f32(h_kin, 1206, 0.5f); fill_f32(h_kp, 1207, 0.5f); fill_f32(h_kcw, 1208, 0.4f);
+    fill_f32(h_vin, 1209, 0.5f); fill_f32(h_vp, 1210, 0.5f); fill_f32(h_vcw, 1211, 0.4f);
+    int64_t idx_val = 2;
+
+    ggml_init_params ip = { 64 * 1024 * 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * q_in   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, H_q, 1);
+    ggml_tensor * q_w    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
+    ggml_tensor * q_f    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    ggml_tensor * r_in   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D_rel, H_q, 1);
+    ggml_tensor * r_w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D_rel, n_ext);
+    ggml_tensor * sinks  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, H_q, 1);
+    ggml_tensor * k_in   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C_kv, 1);
+    ggml_tensor * k_past = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K_conv - 1, C_kv, 1);
+    ggml_tensor * k_st   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K_conv - 1) * C_kv, 1);
+    ggml_tensor * k_cw   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_conv, C_kv);
+    ggml_tensor * k_kv   = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, C_kv, n_ctx);
+    ggml_tensor * v_in   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C_kv, 1);
+    ggml_tensor * v_past = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K_conv - 1, C_kv, 1);
+    ggml_tensor * v_st   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (K_conv - 1) * C_kv, 1);
+    ggml_tensor * v_cw   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K_conv, C_kv);
+    ggml_tensor * v_kv   = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, C_kv, n_ctx);
+    ggml_tensor * idxs   = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+
+    ggml_tensor * q_out  = ggml_mul(ctx, ggml_scale(ctx, ggml_l2_norm(ctx, ggml_mul(ctx, q_in, q_w), 1e-6f), 4.0f), q_f);
+    ggml_tensor * r_clip = ggml_scale(ctx, ggml_l2_norm(ctx, r_in, 1e-6f), 4.0f);
+    ggml_tensor * r_out  = ggml_sub(ctx, ggml_mul_mat(ctx, ggml_pad(ctx, r_w, 0, 1, 0, 0), r_clip), sinks);
+
+    ggml_tensor * kx     = ggml_concat(ctx, k_past, ggml_transpose(ctx, ggml_reshape_3d(ctx, k_in, C_kv, 1, 1)), 0);
+    ggml_tensor * k_cpy  = ggml_cpy(ctx, ggml_view_3d(ctx, kx, K_conv - 1, C_kv, 1, kx->nb[1], kx->nb[2], sizeof(float)),
+                                         ggml_view_2d(ctx, k_st, (K_conv - 1) * C_kv, 1, k_st->nb[1], 0));
+    ggml_tensor * k_sc   = ggml_scale(ctx, ggml_add(ctx, k_in, ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, kx, k_cw), C_kv, 1)), 0.5f);
+    ggml_tensor * k_norm = ggml_scale(ctx, ggml_l2_norm(ctx, ggml_reshape_3d(ctx, k_sc, D, H_kv, 1), 1e-6f), 4.0f);
+    ggml_tensor * k_set  = ggml_set_rows(ctx, k_kv, ggml_view_2d(ctx, k_norm, C_kv, 1, C_kv * sizeof(float), 0), idxs);
+    ggml_set_name(k_set, "cache_k_l0");
+
+    ggml_tensor * vx     = ggml_concat(ctx, v_past, ggml_transpose(ctx, ggml_reshape_3d(ctx, v_in, C_kv, 1, 1)), 0);
+    ggml_tensor * v_cpy  = ggml_cpy(ctx, ggml_view_3d(ctx, vx, K_conv - 1, C_kv, 1, vx->nb[1], vx->nb[2], sizeof(float)),
+                                         ggml_view_2d(ctx, v_st, (K_conv - 1) * C_kv, 1, v_st->nb[1], 0));
+    ggml_tensor * v_sc   = ggml_scale(ctx, ggml_add(ctx, v_in, ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, vx, v_cw), C_kv, 1)), 0.5f);
+    ggml_tensor * v_norm = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, v_sc, D, H_kv, 1), 1e-6f);
+    ggml_tensor * v_set  = ggml_set_rows(ctx, v_kv, ggml_view_2d(ctx, v_norm, C_kv, 1, C_kv * sizeof(float), 0), idxs);
+    ggml_set_name(v_set, "cache_v_l0");
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, q_out);
+    ggml_build_forward_expand(gf, r_clip);
+    ggml_build_forward_expand(gf, r_out);
+    ggml_build_forward_expand(gf, k_cpy);
+    ggml_build_forward_expand(gf, k_set);
+    ggml_build_forward_expand(gf, v_cpy);
+    ggml_build_forward_expand(gf, v_set);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+    set_tensor_f32(q_in, h_qin); set_tensor_f32(q_w, h_qw); set_tensor_f32(q_f, h_qf);
+    set_tensor_f32(r_in, h_rin); set_tensor_f32(r_w, h_rw); set_tensor_f32(sinks, h_sinks);
+    set_tensor_f32(k_in, h_kin); set_tensor_f32(k_past, h_kp); set_tensor_f32(k_st, h_z_st); set_tensor_f32(k_cw, h_kcw); set_tensor_f32(k_kv, h_z_kv);
+    set_tensor_f32(v_in, h_vin); set_tensor_f32(v_past, h_vp); set_tensor_f32(v_st, h_z_st); set_tensor_f32(v_cw, h_vcw); set_tensor_f32(v_kv, h_z_kv);
+    ggml_backend_tensor_set(idxs, &idx_val, 0, sizeof(idx_val));
+
+    GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cuda);
+
+    std::vector<uint8_t> k_bytes(ggml_nbytes(k_kv)), v_bytes(ggml_nbytes(v_kv));
+    ggml_backend_tensor_get(k_kv, k_bytes.data(), 0, k_bytes.size());
+    ggml_backend_tensor_get(v_kv, v_bytes.data(), 0, v_bytes.size());
+
+    if (!dump_prefix.empty()) {
+        std::ofstream fk(dump_prefix + "_k.bin", std::ios::binary);
+        fk.write(reinterpret_cast<const char *>(k_bytes.data()), k_bytes.size());
+        std::ofstream fv(dump_prefix + "_v.bin", std::ios::binary);
+        fv.write(reinterpret_cast<const char *>(v_bytes.data()), v_bytes.size());
+    }
+
+    const char * cert_env = getenv("TURBO_CERT_DUMP");
+    bool ok = true;
+    if (cert_env && cert_env[0]) {
+        const std::string kp = std::string(cert_env) + "/k_l000_w256.f32";
+        const std::string vp = std::string(cert_env) + "/v_l000_w256.f32";
+        const bool k_ok = std::filesystem::exists(kp) && std::filesystem::file_size(kp) == (size_t) C_kv * sizeof(float);
+        const bool v_ok = std::filesystem::exists(vp) && std::filesystem::file_size(vp) == (size_t) C_kv * sizeof(float);
+        if (!k_ok || !v_ok) {
+            fprintf(stderr, "FAIL [kv_hooks.cert_dump]: missing/wrong-size cert files (%s, %s)\n", kp.c_str(), vp.c_str());
+            ok = false;
+        } else {
+            printf("  PASS [kv_hooks.cert_dump]: wrote %s and %s (%zu bytes each)\n",
+                   kp.c_str(), vp.c_str(), (size_t) C_kv * sizeof(float));
+        }
+    } else {
+        printf("  PASS [kv_hooks]: executed named cache_k_l0 / cache_v_l0 (%zu bytes each)\n", k_bytes.size());
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return ok;
+}
+
+int main(int argc, char ** argv) {
+    std::string only_case;
+    std::string dump_prefix;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--case") == 0 && i + 1 < argc) {
+            only_case = argv[++i];
+        } else if (strcmp(argv[i], "--dump-kv") == 0 && i + 1 < argc) {
+            dump_prefix = argv[++i];
+        }
+    }
+
+    ggml_backend_load_all();
+    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!gpu_dev || strncmp(ggml_backend_dev_name(gpu_dev), "CUDA", 4) != 0) {
+        printf("No CUDA devices found; skipping.\n");
+        return 77;
+    }
+
+    ggml_backend_t cuda = ggml_backend_dev_init(gpu_dev, nullptr);
+    ggml_backend_t cpu  = ggml_backend_dev_init(cpu_dev, nullptr);
+    GGML_ASSERT(cuda != nullptr && cpu != nullptr);
+
+    auto want = [&](const char * name) {
+        return only_case.empty() || only_case == name;
+    };
+
+    bool ok = true;
+    if (want("deferred_view_wo_sc"))          ok &= test_deferred_view_wo_sc(cuda, cpu, true);
+    if (want("deferred_view_wo_sc_ctrl"))     ok &= test_deferred_view_wo_sc(cuda, cpu, false);
+    if (want("deferred_concurrent_siblings")) ok &= test_deferred_concurrent_siblings(cuda, cpu);
+    if (want("nvfp4_probs_eq_past"))          ok &= test_nvfp4_probs_eq_past(cuda, cpu, true);
+    if (want("nvfp4_past_inplace_ok"))        ok &= test_nvfp4_probs_eq_past(cuda, cpu, false);
+    if (want("disabled_mm_and_sigmoid"))      ok &= test_disabled_mm_and_sigmoid(cuda, cpu);
+    if (want("nvfp4_dn_as_filter"))           ok &= test_nvfp4_dn_as_filter(cuda, cpu, true);
+    if (want("nvfp4_dn_as_filter_ctrl"))      ok &= test_nvfp4_dn_as_filter(cuda, cpu, false);
+    if (want("nvfp4_partial_warp"))           ok &= test_nvfp4_partial_warp(cuda, cpu);
+    if (want("pre_attn_q_overlap"))           ok &= test_pre_attn_q_overlap(cuda, cpu);
+    if (want("kv_hooks"))                     ok &= test_kv_hooks(cuda, dump_prefix);
+
+    ggml_backend_free(cpu);
+    ggml_backend_free(cuda);
+
+    printf("%s\n", ok ? "ALL PASS" : "FAILED");
+    return ok ? 0 : 1;
+}
