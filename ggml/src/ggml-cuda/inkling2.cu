@@ -177,7 +177,8 @@ static __device__ __forceinline__ kv_t inkling2_f32_to_kv(float v) {
 }
 
 // Fused K/V short_conv + per-head l2_clip (K) or rms_norm (V) + direct KV-cache SET_ROWS write.
-// One block of 128 threads per (KV head, sequence); keeps the K-tap conv window in registers.
+// One block of 128 threads per (KV head, token run, sequence); parallelizes across Ts for prefill
+// while keeping the K-tap conv window in registers.
 template <bool has_dyn, bool is_v, typename kv_t, typename idx_t>
 static __global__ void short_conv_kv_f32_d128(const ggml_cuda_short_conv_kv_args a) {
     ggml_cuda_pdl_lc();
@@ -189,9 +190,11 @@ static __global__ void short_conv_kv_f32_d128(const ggml_cuda_short_conv_kv_args
     const int lane = d % WARP_SIZE;
     const int warp = d / WARP_SIZE;
     const int h    = blockIdx.x;
-    const int s    = blockIdx.y;
+    const int s    = blockIdx.z;
     const int c    = h * D + d;
     const int K    = a.sc.K;
+    const int run  = a.sc.run > 0 ? a.sc.run : a.sc.Ts;
+    const int n_runs = (a.sc.Ts + run - 1) / run;
 
     __shared__ float s_ss[NW];
 
@@ -208,74 +211,84 @@ static __global__ void short_conv_kv_f32_d128(const ggml_cuda_short_conv_kv_args
     const idx_t * idx_p = reinterpret_cast<const idx_t *>(a.idxs);
     kv_t        * kv_p  = reinterpret_cast<kv_t *>(a.kv_dst);
 
-    float x[M];
-#pragma unroll
-    for (int m = 0; m < M - 1; ++m) {
-        const int j = m - (M - K);
-        x[m] = j < 0 ? 0.0f : pc[j];
-    }
+    for (int r = blockIdx.y; r < n_runs; r += gridDim.y) {
+        const int t0 = r * run;
+        const int t1 = min(t0 + run, a.sc.Ts);
 
-    for (int ts = 0; ts < a.sc.Ts; ++ts) {
-        const int64_t t = (int64_t) s * a.sc.Ts + ts;
-        x[M - 1] = xc[(int64_t) ts * a.sc.C];
-
-        float y = 0.0f;
-#pragma unroll
-        for (int m = 0; m < M; ++m) {
-            y += x[m] * w[m];
-        }
-
-        if constexpr (has_dyn) {
-            const float * dp = a.sc.dyn + t * a.sc.dyn_s1 + (c / (a.sc.C / a.sc.n_heads)) * K;
-#pragma unroll
-            for (int lag = 0; lag < M; ++lag) {
-                if (lag < K) {
-                    y = __fadd_rn(y, __fmul_rn(x[M - 1 - lag], dp[lag]));
-                }
-            }
-        }
-
-        const float o = a.sc.scale * __fadd_rn(x[M - 1], y) + a.sc.bias;
-
+        float x[M];
 #pragma unroll
         for (int m = 0; m < M - 1; ++m) {
-            x[m] = x[m + 1];
-        }
-        if (ts >= a.sc.Ts - a.sc.kw) {
-            float * st = a.sc.state + (a.sc.Ts - 1 - ts) * a.sc.state_slot_s + c * a.sc.state_ch_s + s * a.sc.state_seq_s;
-#pragma unroll
-            for (int m = 0; m < M - 1; ++m) {
-                if (m >= M - K) {
-                    st[m - (M - K)] = x[m];
-                }
+            const int j = m - (M - K);
+            if (j < 0) {
+                x[m] = 0.0f;
+            } else {
+                const int t_prev = t0 - (K - 1 - j);
+                x[m] = t_prev < 0 ? pc[j + t0] : xc[(int64_t) t_prev * a.sc.C];
             }
         }
 
-        float ss = warp_reduce_sum(o * o);
-        if (lane == 0) {
-            s_ss[warp] = ss;
-        }
-        __syncthreads();
-        float total_ss = 0.0f;
+        for (int ts = t0; ts < t1; ++ts) {
+            const int64_t t = (int64_t) s * a.sc.Ts + ts;
+            x[M - 1] = xc[(int64_t) ts * a.sc.C];
+
+            float y = 0.0f;
 #pragma unroll
-        for (int wi = 0; wi < NW; ++wi) {
-            total_ss += s_ss[wi];
-        }
-        if (a.sc.Ts > 1) {
+            for (int m = 0; m < M; ++m) {
+                y += x[m] * w[m];
+            }
+
+            if constexpr (has_dyn) {
+                const float * dp = a.sc.dyn + t * a.sc.dyn_s1 + (c / (a.sc.C / a.sc.n_heads)) * K;
+#pragma unroll
+                for (int lag = 0; lag < M; ++lag) {
+                    if (lag < K) {
+                        y = __fadd_rn(y, __fmul_rn(x[M - 1 - lag], dp[lag]));
+                    }
+                }
+            }
+
+            const float o = a.sc.scale * __fadd_rn(x[M - 1], y) + a.sc.bias;
+
+#pragma unroll
+            for (int m = 0; m < M - 1; ++m) {
+                x[m] = x[m + 1];
+            }
+            if (ts >= a.sc.Ts - a.sc.kw) {
+                float * st = a.sc.state + (a.sc.Ts - 1 - ts) * a.sc.state_slot_s + c * a.sc.state_ch_s + s * a.sc.state_seq_s;
+#pragma unroll
+                for (int m = 0; m < M - 1; ++m) {
+                    if (m >= M - K) {
+                        st[m - (M - K)] = x[m];
+                    }
+                }
+            }
+
+            float ss = warp_reduce_sum(o * o);
+            if (lane == 0) {
+                s_ss[warp] = ss;
+            }
             __syncthreads();
-        }
+            float total_ss = 0.0f;
+#pragma unroll
+            for (int wi = 0; wi < NW; ++wi) {
+                total_ss += s_ss[wi];
+            }
+            if (a.sc.Ts > 1) {
+                __syncthreads();
+            }
 
-        float out;
-        if constexpr (is_v) {
-            out = o * rsqrtf(total_ss * (1.0f / 128.0f) + a.norm_eps);
-        } else {
-            const float l2 = rsqrtf(fmaxf(total_ss, a.norm_eps * a.norm_eps));
-            out = a.clip_scale * (l2 * o) + a.clip_bias;
-        }
+            float out;
+            if constexpr (is_v) {
+                out = o * rsqrtf(total_ss * (1.0f / 128.0f) + a.norm_eps);
+            } else {
+                const float l2 = rsqrtf(fmaxf(total_ss, a.norm_eps * a.norm_eps));
+                out = a.clip_scale * (l2 * o) + a.clip_bias;
+            }
 
-        const int64_t dst_row = (int64_t) idx_p[t * a.idx_s0];
-        if (dst_row >= 0) {
-            kv_p[dst_row * a.kv_s1 + c] = inkling2_f32_to_kv<kv_t>(out);
+            const int64_t dst_row = (int64_t) idx_p[t * a.idx_s0];
+            if (dst_row >= 0) {
+                kv_p[dst_row * a.kv_s1 + c] = inkling2_f32_to_kv<kv_t>(out);
+            }
         }
     }
 }
@@ -299,11 +312,16 @@ static void launch_short_conv_kv_type(const ggml_cuda_short_conv_kv_args & a, co
     }
 }
 
-void ggml_cuda_op_short_conv_kv(ggml_backend_cuda_context & ctx, const ggml_cuda_short_conv_kv_args & a) {
-    GGML_ASSERT(a.sc.K >= 2 && a.sc.K <= GGML_CUDA_SHORT_CONV_MAX_K);
-    GGML_ASSERT(a.head_dim == 128 && a.sc.C == a.head_dim * a.n_kv_heads);
+void ggml_cuda_op_short_conv_kv(ggml_backend_cuda_context & ctx, const ggml_cuda_short_conv_kv_args & a_in) {
+    GGML_ASSERT(a_in.sc.K >= 2 && a_in.sc.K <= GGML_CUDA_SHORT_CONV_MAX_K);
+    GGML_ASSERT(a_in.head_dim == 128 && a_in.sc.C == a_in.head_dim * a_in.n_kv_heads);
 
-    const dim3 grid((unsigned) a.n_kv_heads, (unsigned) a.sc.S, 1);
+    ggml_cuda_short_conv_kv_args a = a_in;
+    // Parallelize across Ts in chunks of 8 tokens for prefill (past/state are guaranteed disjoint when Ts > 1).
+    const int run = a.sc.Ts <= 8 ? a.sc.Ts : 8;
+    a.sc.run = run;
+    const int n_runs = (a.sc.Ts + run - 1) / run;
+    const dim3 grid((unsigned) a.n_kv_heads, (unsigned) std::min(n_runs, 65535), (unsigned) a.sc.S);
     const ggml_cuda_kernel_launch_params params(grid, dim3(128, 1, 1), 0, ctx.stream());
     if (a.sc.dyn) {
         if (a.is_v) {
@@ -321,14 +339,17 @@ void ggml_cuda_op_short_conv_kv(ggml_backend_cuda_context & ctx, const ggml_cuda
 }
 
 // Fused MoE weighted expert reduction + static short_conv + optional residual add.
-// Preserves exact __fmul_rn/__fadd_rn boundaries of moe_weighted_reduction_f32 and short_conv_f32.
+// Parallelizes across Ts in chunks of a.sc.run tokens during prefill (past/state disjoint when Ts > 1),
+// preserving exact __fmul_rn/__fadd_rn boundaries of moe_weighted_reduction_f32 and short_conv_f32.
 template <bool has_scale_table, bool has_scale_flat, bool has_res>
 static __global__ void moe_reduce_short_conv_f32(const ggml_cuda_moe_reduce_short_conv_args a) {
     ggml_cuda_pdl_lc();
     constexpr int M = GGML_CUDA_SHORT_CONV_MAX_K;
 
-    const int K  = a.sc.K;
-    const int c  = blockIdx.x * blockDim.x + threadIdx.x;
+    const int K      = a.sc.K;
+    const int c      = blockIdx.x * blockDim.x + threadIdx.x;
+    const int run    = a.sc.run > 0 ? a.sc.run : a.sc.Ts;
+    const int n_runs = (a.sc.Ts + run - 1) / run;
 
     ggml_cuda_pdl_sync();
     if (c >= a.sc.C) {
@@ -342,17 +363,10 @@ static __global__ void moe_reduce_short_conv_f32(const ggml_cuda_moe_reduce_shor
     }
 
     const float * pc = a.sc.past + c * a.sc.past_s1;
-    float x[M];
-#pragma unroll
-    for (int m = 0; m < M - 1; ++m) {
-        const int j = m - (M - K);
-        x[m] = j < 0 ? 0.0f : pc[j];
-    }
-
     const int n_used = a.n_expert_used;
     const int64_t C  = a.sc.C;
 
-    for (int ts = 0; ts < a.sc.Ts; ++ts) {
+    auto reduce_tok = [&](int ts) -> float {
         const uint64_t first_row = (uint64_t) ts * n_used;
         float sc0 = 1.0f;
         if constexpr (has_scale_table) {
@@ -371,44 +385,69 @@ static __global__ void moe_reduce_short_conv_f32(const ggml_cuda_moe_reduce_shor
             }
             cur_val = __fadd_rn(cur_val, __fmul_rn(__fmul_rn(a.experts[row * C + c], sce), a.weights[row]));
         }
+        return cur_val;
+    };
 
-        x[M - 1] = cur_val;
+    for (int r = blockIdx.y; r < n_runs; r += gridDim.y) {
+        const int t0 = r * run;
+        const int t1 = min(t0 + run, a.sc.Ts);
 
-        float y = 0.0f;
-#pragma unroll
-        for (int m = 0; m < M; ++m) {
-            y += x[m] * w[m];
-        }
-
-        float o = a.sc.scale * __fadd_rn(x[M - 1], y) + a.sc.bias;
-        if constexpr (has_res) {
-            o = __fadd_rn(a.sc.res[(int64_t) ts * C + c], o);
-        }
-        a.sc.dst[(int64_t) ts * C + c] = o;
-
+        float x[M];
 #pragma unroll
         for (int m = 0; m < M - 1; ++m) {
-            x[m] = x[m + 1];
+            const int j = m - (M - K);
+            if (j < 0) {
+                x[m] = 0.0f;
+            } else {
+                const int t_prev = t0 - (K - 1 - j);
+                x[m] = t_prev < 0 ? pc[j + t0] : reduce_tok(t_prev);
+            }
         }
 
-        if (ts >= a.sc.Ts - a.sc.kw) {
-            float * st = a.sc.state + (a.sc.Ts - 1 - ts) * a.sc.state_slot_s + c * a.sc.state_ch_s;
+        for (int ts = t0; ts < t1; ++ts) {
+            x[M - 1] = reduce_tok(ts);
+
+            float y = 0.0f;
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                y += x[m] * w[m];
+            }
+
+            float o = a.sc.scale * __fadd_rn(x[M - 1], y) + a.sc.bias;
+            if constexpr (has_res) {
+                o = __fadd_rn(a.sc.res[(int64_t) ts * C + c], o);
+            }
+            a.sc.dst[(int64_t) ts * C + c] = o;
+
 #pragma unroll
             for (int m = 0; m < M - 1; ++m) {
-                if (m >= M - K) {
-                    st[m - (M - K)] = x[m];
+                x[m] = x[m + 1];
+            }
+
+            if (ts >= a.sc.Ts - a.sc.kw) {
+                float * st = a.sc.state + (a.sc.Ts - 1 - ts) * a.sc.state_slot_s + c * a.sc.state_ch_s;
+#pragma unroll
+                for (int m = 0; m < M - 1; ++m) {
+                    if (m >= M - K) {
+                        st[m - (M - K)] = x[m];
+                    }
                 }
             }
         }
     }
 }
 
-void ggml_cuda_op_moe_reduce_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_reduce_short_conv_args & a) {
-    GGML_ASSERT(a.sc.K >= 2 && a.sc.K <= GGML_CUDA_SHORT_CONV_MAX_K);
-    GGML_ASSERT(a.sc.S == 1 && a.sc.dyn == nullptr && a.n_expert_used >= 2);
+void ggml_cuda_op_moe_reduce_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_reduce_short_conv_args & a_in) {
+    GGML_ASSERT(a_in.sc.K >= 2 && a_in.sc.K <= GGML_CUDA_SHORT_CONV_MAX_K);
+    GGML_ASSERT(a_in.sc.S == 1 && a_in.sc.dyn == nullptr && a_in.n_expert_used >= 2);
+
+    ggml_cuda_moe_reduce_short_conv_args a = a_in;
+    const int run = a.sc.Ts <= 8 ? a.sc.Ts : 16;
+    a.sc.run = run;
+    const int n_runs = (a.sc.Ts + run - 1) / run;
 
     const int block_size = 128;
-    const dim3 grid((a.sc.C + block_size - 1) / block_size, 1, 1);
+    const dim3 grid((unsigned) ((a.sc.C + block_size - 1) / block_size), (unsigned) std::min(n_runs, 65535), 1);
     const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
     const bool has_res = a.sc.res != nullptr;
     if (a.scale_table != nullptr) {
