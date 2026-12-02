@@ -882,14 +882,18 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
     }
 }
 
-// Fused relative-position bias for d_rel == 16:
+// Fused relative-position bias for d_rel == 16 (with optional fused leading l2_clip on R):
 //   dst[d, h, t] = dot(w[d, 0..15], r[0..15, h, t]) - sinks[h, t]  for d < n_ext
 //   dst[n_ext, h, t] = -sinks[h, t]                                 for d == n_ext
-// One warp per (32 distance slots, 4 heads, 1 token): loads 4 heads of Rcur + sinks into shared memory,
+// One warp per (32 distance slots, 4 heads, 1 token): loads 4 heads of R (+ optional l2_clip) & sinks into shared memory,
 // reads each w[d, 0..15] once via float4, and reuses it across 4 heads.
+template <bool has_clip, bool has_w, bool has_f>
 static __global__ void rel_bias_f32_d16(
         const float * __restrict__ w, const float * __restrict__ r, const float * __restrict__ sinks,
-        float * __restrict__ dst, const int n_ext, const int n_head) {
+        float * __restrict__ dst, const int n_ext, const int n_head,
+        const float * __restrict__ clip_w, const float * __restrict__ clip_f,
+        const int64_t clip_w_s1, const int64_t clip_w_s2, const int64_t clip_f_s2,
+        const float clip_eps, const float clip_scale, const float clip_bias) {
     ggml_cuda_pdl_lc();
     constexpr int H_TILE = 4;
 
@@ -904,13 +908,46 @@ static __global__ void rel_bias_f32_d16(
 
     ggml_cuda_pdl_sync();
 
-    if (lane < H_TILE * 4) {
+    if constexpr (has_clip) {
         const int hh = lane >> 2;
         const int kk = lane & 3;
         const int h  = h0 + hh;
-        s_r[hh][kk] = (h < n_head)
-            ? reinterpret_cast<const float4 *>(r + ((int64_t) t * n_head + h) * 16)[kk]
-            : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 rv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (lane < H_TILE * 4 && h < n_head) {
+            rv = reinterpret_cast<const float4 *>(r + ((int64_t) t * n_head + h) * 16)[kk];
+            if constexpr (has_w) {
+                const float4 cw = reinterpret_cast<const float4 *>(clip_w + t * clip_w_s2 + h * clip_w_s1)[kk];
+                rv.x *= cw.x; rv.y *= cw.y; rv.z *= cw.z; rv.w *= cw.w;
+            }
+        }
+        float ss = rv.x * rv.x + rv.y * rv.y + rv.z * rv.z + rv.w * rv.w;
+        ss += __shfl_xor_sync(0xffffffffu, ss, 1);
+        ss += __shfl_xor_sync(0xffffffffu, ss, 2);
+        if (lane < H_TILE * 4) {
+            if (h < n_head) {
+                const float l2 = rsqrtf(fmaxf(ss, clip_eps * clip_eps));
+                float y0 = clip_scale * (l2 * rv.x) + clip_bias;
+                float y1 = clip_scale * (l2 * rv.y) + clip_bias;
+                float y2 = clip_scale * (l2 * rv.z) + clip_bias;
+                float y3 = clip_scale * (l2 * rv.w) + clip_bias;
+                if constexpr (has_f) {
+                    const float fc = clip_f[t * clip_f_s2];
+                    y0 *= fc; y1 *= fc; y2 *= fc; y3 *= fc;
+                }
+                s_r[hh][kk] = make_float4(y0, y1, y2, y3);
+            } else {
+                s_r[hh][kk] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+    } else {
+        if (lane < H_TILE * 4) {
+            const int hh = lane >> 2;
+            const int kk = lane & 3;
+            const int h  = h0 + hh;
+            s_r[hh][kk] = (h < n_head)
+                ? reinterpret_cast<const float4 *>(r + ((int64_t) t * n_head + h) * 16)[kk]
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
     }
     if (lane < H_TILE) {
         const int h = h0 + lane;
@@ -978,7 +1015,10 @@ static __global__ void rel_bias_f32_generic(
 }
 
 void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * r,
-        const ggml_tensor * sinks, ggml_tensor * dst) {
+        const ggml_tensor * sinks, ggml_tensor * dst,
+        bool has_clip, const ggml_tensor * clip_w,
+        float clip_eps, float clip_scale, float clip_bias,
+        const ggml_tensor * clip_f) {
     const int64_t d_rel  = w->ne[0];
     const int64_t n_ext  = w->ne[1];
     const int64_t n_head = r->ne[1];
@@ -989,13 +1029,34 @@ void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     GGML_ASSERT(r->ne[0] == d_rel && dst->ne[0] == n_ext + 1 && dst->ne[1] == n_head && dst->ne[2] == T);
     GGML_ASSERT(T <= 65535 && n_head <= 65535);
 
-    const bool fast_d16 = (d_rel == 16) && ((((uintptr_t) w->data | (uintptr_t) r->data) & 15) == 0);
+    const bool fast_d16 = (d_rel == 16) && ((((uintptr_t) w->data | (uintptr_t) r->data) & 15) == 0) &&
+            (!clip_w || (((uintptr_t) clip_w->data & 15) == 0 && (clip_w->nb[1] & 15) == 0 && (clip_w->nb[2] & 15) == 0));
+    GGML_ASSERT(!has_clip || fast_d16);
+
     if (fast_d16) {
         const dim3 grid((int) ((n_ext + 1 + 31) / 32), (int) ((n_head + 3) / 4), (int) T);
         const ggml_cuda_kernel_launch_params params(grid, dim3(32, 1, 1), 0, ctx.stream());
-        ggml_cuda_kernel_launch(rel_bias_f32_d16, params,
-                (const float *) w->data, (const float *) r->data, (const float *) sinks->data, (float *) dst->data,
-                (int) n_ext, (int) n_head);
+        const float * cw_d  = clip_w ? (const float *) clip_w->data : nullptr;
+        const float * cf_d  = clip_f ? (const float *) clip_f->data : nullptr;
+        const int64_t cw_s1 = (clip_w && clip_w->ne[1] > 1) ? (clip_w->nb[1] / sizeof(float)) : 0;
+        const int64_t cw_s2 = (clip_w && clip_w->ne[2] > 1) ? (clip_w->nb[2] / sizeof(float)) : 0;
+        const int64_t cf_s2 = (clip_f && clip_f->ne[2] > 1) ? (clip_f->nb[2] / sizeof(float)) : 0;
+        auto launch = [&](auto kernel) {
+            ggml_cuda_kernel_launch(kernel, params,
+                    (const float *) w->data, (const float *) r->data, (const float *) sinks->data, (float *) dst->data,
+                    (int) n_ext, (int) n_head, cw_d, cf_d, cw_s1, cw_s2, cf_s2, clip_eps, clip_scale, clip_bias);
+        };
+        if (!has_clip) {
+            launch(rel_bias_f32_d16<false, false, false>);
+        } else if (clip_w && clip_f) {
+            launch(rel_bias_f32_d16<true, true, true>);
+        } else if (clip_w) {
+            launch(rel_bias_f32_d16<true, true, false>);
+        } else if (clip_f) {
+            launch(rel_bias_f32_d16<true, false, true>);
+        } else {
+            launch(rel_bias_f32_d16<true, false, false>);
+        }
     } else {
         const int block_size = 128;
         const dim3 grid((int) ((n_ext + 1 + block_size - 1) / block_size), (int) n_head, (int) T);

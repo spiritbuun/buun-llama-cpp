@@ -89,6 +89,123 @@ static __global__ void mul_mat_vec_f_vec4(
     }
 }
 
+// Vectorized F16/BF16 GEMV reading (x * x_mul) inline, fusing trailing attention gate multiply into wo.
+template <typename T, int n_tokens>
+static __global__ void mul_mat_vec_f_vec4_mul(
+        const T * w_base, const float * x, const float * x_mul, float * dst,
+        const int ncols, const int nrows, const int64_t stride_row,
+        const int64_t stride_x, const int64_t stride_mul, const int64_t stride_dst) {
+    ggml_cuda_pdl_lc();
+    const int row  = blockIdx.x * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    ggml_cuda_pdl_sync();
+    if (row >= nrows) {
+        return;
+    }
+    const T * w = w_base + int64_t(row) * stride_row;
+    float sum[n_tokens] = { 0.0f };
+#pragma unroll 4
+    for (int c = lane * 8; c < ncols; c += WARP_SIZE * 8) {
+        const int4 raw = *reinterpret_cast<const int4 *>(w + c);
+        float2 wf[4];
+        if constexpr (std::is_same_v<T, half>) {
+            const half2 * h = reinterpret_cast<const half2 *>(&raw);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                wf[k] = __half22float2(h[k]);
+            }
+        } else {
+            const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&raw);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                wf[k] = __bfloat1622float2(h[k]);
+#else
+                wf[k] = make_float2(__bfloat162float(h[k].x), __bfloat162float(h[k].y));
+#endif
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < n_tokens; ++t) {
+            const float4 x0 = *reinterpret_cast<const float4 *>(x + t * stride_x + c);
+            const float4 x1 = *reinterpret_cast<const float4 *>(x + t * stride_x + c + 4);
+            const float4 g0 = *reinterpret_cast<const float4 *>(x_mul + t * stride_mul + c);
+            const float4 g1 = *reinterpret_cast<const float4 *>(x_mul + t * stride_mul + c + 4);
+            sum[t] += wf[0].x * (x0.x * g0.x) + wf[0].y * (x0.y * g0.y) +
+                      wf[1].x * (x0.z * g0.z) + wf[1].y * (x0.w * g0.w) +
+                      wf[2].x * (x1.x * g1.x) + wf[2].y * (x1.y * g1.y) +
+                      wf[3].x * (x1.z * g1.z) + wf[3].y * (x1.w * g1.w);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < n_tokens; ++t) {
+        const float s = warp_reduce_sum(sum[t]);
+        if (lane == 0) {
+            dst[int64_t(t) * stride_dst + row] = s;
+        }
+    }
+}
+
+bool ggml_cuda_mul_mat_vec_f_mul_in(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src1_mul, ggml_tensor * dst) {
+    if ((src0->type != GGML_TYPE_BF16 && src0->type != GGML_TYPE_F16) ||
+            src1->type != GGML_TYPE_F32 || src1_mul->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t ncols = src0->ne[0];
+    const int64_t nrows = src0->ne[1];
+    const int64_t ntok  = src1->ne[1];
+    if (ntok < 1 || ntok > 4 || src0->ne[2] != 1 || src0->ne[3] != 1 ||
+            src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+            !ggml_are_same_shape(src1, src1_mul) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(src1_mul) ||
+            ncols % 8 != 0 || nrows < 512) {
+        return false;
+    }
+    const size_t ts0 = ggml_type_size(src0->type);
+    if (src0->nb[0] != ts0 || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const int64_t stride_row = src0->nb[1] / ts0;
+    const int64_t stride_x   = src1->nb[1] / sizeof(float);
+    const int64_t stride_mul = src1_mul->nb[1] / sizeof(float);
+    const int64_t stride_dst = dst->nb[1] / sizeof(float);
+    if ((uintptr_t) src0->data % 16 != 0 || stride_row % 8 != 0 ||
+            (uintptr_t) src1->data % 16 != 0 || stride_x % 4 != 0 ||
+            (uintptr_t) src1_mul->data % 16 != 0 || stride_mul % 4 != 0) {
+        return false;
+    }
+    const int id = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[id].cc;
+    const enum ggml_prec prec = fast_fp16_available(cc) ? ggml_prec(dst->op_params[0]) : GGML_PREC_F32;
+    if (src0->type == GGML_TYPE_F16 && prec != GGML_PREC_F32 && fast_fp16_available(cc)) {
+        return false;
+    }
+    constexpr int warps = 2;
+    const dim3 grid((nrows + warps - 1) / warps);
+    const dim3 block(warps * WARP_SIZE);
+    const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
+    if (src0->type == GGML_TYPE_BF16) {
+        const auto * w = (const nv_bfloat16 *) src0->data;
+        switch (ntok) {
+            case 1: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_mul<nv_bfloat16, 1>, params, w, (const float *) src1->data, (const float *) src1_mul->data, (float *) dst->data, (int) ncols, (int) nrows, stride_row, stride_x, stride_mul, stride_dst); return true;
+            case 2: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_mul<nv_bfloat16, 2>, params, w, (const float *) src1->data, (const float *) src1_mul->data, (float *) dst->data, (int) ncols, (int) nrows, stride_row, stride_x, stride_mul, stride_dst); return true;
+            case 3: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_mul<nv_bfloat16, 3>, params, w, (const float *) src1->data, (const float *) src1_mul->data, (float *) dst->data, (int) ncols, (int) nrows, stride_row, stride_x, stride_mul, stride_dst); return true;
+            case 4: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_mul<nv_bfloat16, 4>, params, w, (const float *) src1->data, (const float *) src1_mul->data, (float *) dst->data, (int) ncols, (int) nrows, stride_row, stride_x, stride_mul, stride_dst); return true;
+            default: return false;
+        }
+    } else {
+        const auto * w = (const half *) src0->data;
+        switch (ntok) {
+            case 1: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_mul<half, 1>, params, w, (const float *) src1->data, (const float *) src1_mul->data, (float *) dst->data, (int) ncols, (int) nrows, stride_row, stride_x, stride_mul, stride_dst); return true;
+            case 2: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_mul<half, 2>, params, w, (const float *) src1->data, (const float *) src1_mul->data, (float *) dst->data, (int) ncols, (int) nrows, stride_row, stride_x, stride_mul, stride_dst); return true;
+            case 3: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_mul<half, 3>, params, w, (const float *) src1->data, (const float *) src1_mul->data, (float *) dst->data, (int) ncols, (int) nrows, stride_row, stride_x, stride_mul, stride_dst); return true;
+            case 4: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_mul<half, 4>, params, w, (const float *) src1->data, (const float *) src1_mul->data, (float *) dst->data, (int) ncols, (int) nrows, stride_row, stride_x, stride_mul, stride_dst); return true;
+            default: return false;
+        }
+    }
+    return false;
+}
+
 // One warp per output row over the concatenated rows of all matrices; x is read once per warp from L1/L2.
 template <typename T, int n_mats, int n_tokens>
 static __global__ void mul_mat_vec_multi(

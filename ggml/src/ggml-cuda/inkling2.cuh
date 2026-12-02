@@ -88,8 +88,12 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
 
 // relative-position bias: dst[d, h, t] = (d < n_ext ? dot(w[d, :], r[:, h, t]) : 0) - sinks[h, t]
 // fuses PAD(w, 0, 1, 0, 0) -> MUL_MAT(pad, r) -> [RESHAPE(sinks)] -> SUB
+// When has_clip is true (d_rel == 16): fuses leading l2_clip(r, clip_w, clip_eps, clip_scale, clip_bias, clip_f) into r.
 void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * r,
-        const ggml_tensor * sinks, ggml_tensor * dst);
+        const ggml_tensor * sinks, ggml_tensor * dst,
+        bool has_clip = false, const ggml_tensor * clip_w = nullptr,
+        float clip_eps = 0.0f, float clip_scale = 1.0f, float clip_bias = 0.0f,
+        const ggml_tensor * clip_f = nullptr);
 
 // loop controller: gate = w_down . [rms_norm(cur); rms_norm(msg)], dst = cur - tanh(w_forget . gate)*cur + tanh(w_gain . gate)*msg
 void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg, float eps,

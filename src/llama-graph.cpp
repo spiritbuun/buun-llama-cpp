@@ -3038,6 +3038,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 const float beta = hparams.situ_beta;
                 const float lb   = hparams.situ_linear_beta;
 
+                // Keep separate up projection ahead of the SITU chain so backends can fuse SITU cleanly.
+                if (!gate_up_exps) {
+                    ggml_build_forward_expand(gf, up);
+                }
+
                 ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
                 act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
                 if (lb > 0.0f) {

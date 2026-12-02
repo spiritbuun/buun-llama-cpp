@@ -68,6 +68,10 @@ struct ggml_cuda_mmvq_fusion_args_device : ggml_cuda_mm_fusion_args_device {
     int32_t * gate_route_log = nullptr;
     // Routed entries computed on the host instead (moe-cpu-share).
     ggml_moe_cpu_share_args share;
+    // Inkling-2 fused merged gate_up + SITU activation.
+    bool  use_situ = false;
+    float situ_s[4] = {};
+    float situ_b[4] = {};
 };
 
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
@@ -2015,23 +2019,32 @@ static __global__ void mul_mat_vec_q(
                         if constexpr (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_F8_E4M3) {
                             gate_value *= gate_scales;
                         }
-                        gate_value += gate_biases[j];
-                        switch (active_glu) {
-                            case GGML_GLU_OP_SWIGLU:
-                                result *= ggml_cuda_op_silu_single(gate_value);
-                                break;
-                            case GGML_GLU_OP_GEGLU:
-                                result *= ggml_cuda_op_gelu_single(gate_value);
-                                break;
-                            case GGML_GLU_OP_SWIGLU_OAI:
-                                result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
-                                break;
-                            case GGML_GLU_OP_SWIGLU_CLAMP:
-                                result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
-                                break;
-                            default:
-                                result = result * gate_value;
-                                break;
+                        if (use_gate_bias) {
+                            gate_value += gate_biases[j];
+                        }
+                        if (fusion.use_situ) {
+                            const float act = fusion.situ_s[1] * tanhf(fusion.situ_s[0] * gate_value + fusion.situ_b[0]) + fusion.situ_b[1];
+                            const float sig = 1.0f / (1.0f + expf(-gate_value));
+                            const float lin = fusion.situ_s[3] * tanhf(fusion.situ_s[2] * result + fusion.situ_b[2]) + fusion.situ_b[3];
+                            result = __fmul_rn(__fmul_rn(act, sig), lin);
+                        } else {
+                            switch (active_glu) {
+                                case GGML_GLU_OP_SWIGLU:
+                                    result *= ggml_cuda_op_silu_single(gate_value);
+                                    break;
+                                case GGML_GLU_OP_GEGLU:
+                                    result *= ggml_cuda_op_gelu_single(gate_value);
+                                    break;
+                                case GGML_GLU_OP_SWIGLU_OAI:
+                                    result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+                                    break;
+                                case GGML_GLU_OP_SWIGLU_CLAMP:
+                                    result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
+                                    break;
+                                default:
+                                    result = result * gate_value;
+                                    break;
+                            }
                         }
                     }
                 }
@@ -2282,22 +2295,29 @@ static __global__ void mul_mat_vec_q_moe(
                     if (gate_bias) {
                         gate_value += gate_bias[bias_idx];
                     }
-                    switch (active_glu) {
-                        case GGML_GLU_OP_SWIGLU:
-                            result *= ggml_cuda_op_silu_single(gate_value);
-                            break;
-                        case GGML_GLU_OP_GEGLU:
-                            result *= ggml_cuda_op_gelu_single(gate_value);
-                            break;
-                        case GGML_GLU_OP_SWIGLU_OAI:
-                            result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
-                            break;
-                        case GGML_GLU_OP_SWIGLU_CLAMP:
-                            result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
-                            break;
-                        default:
-                            result *= gate_value;
-                            break;
+                    if (fusion.use_situ) {
+                        const float act = fusion.situ_s[1] * tanhf(fusion.situ_s[0] * gate_value + fusion.situ_b[0]) + fusion.situ_b[1];
+                        const float sig = 1.0f / (1.0f + expf(-gate_value));
+                        const float lin = fusion.situ_s[3] * tanhf(fusion.situ_s[2] * result + fusion.situ_b[2]) + fusion.situ_b[3];
+                        result = __fmul_rn(__fmul_rn(act, sig), lin);
+                    } else {
+                        switch (active_glu) {
+                            case GGML_GLU_OP_SWIGLU:
+                                result *= ggml_cuda_op_silu_single(gate_value);
+                                break;
+                            case GGML_GLU_OP_GEGLU:
+                                result *= ggml_cuda_op_gelu_single(gate_value);
+                                break;
+                            case GGML_GLU_OP_SWIGLU_OAI:
+                                result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+                                break;
+                            case GGML_GLU_OP_SWIGLU_CLAMP:
+                                result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
+                                break;
+                            default:
+                                result *= gate_value;
+                                break;
+                        }
                     }
                 }
             }
@@ -3002,7 +3022,9 @@ static void ggml_cuda_mul_mat_vec_q_impl(
         const ggml_cuda_mm_fusion_args_host * fusion, float post_scale, bool post_silu,
         const ggml_tensor * fp8_marker, const ggml_tensor * conv_prefix = nullptr,
         const ggml_tensor * conv_weight = nullptr, ggml_tensor * conv_state = nullptr,
-        const ggml_tensor * fwht_input = nullptr, const ggml_tensor * fwht_signs = nullptr) {
+        const ggml_tensor * fwht_input = nullptr, const ggml_tensor * fwht_signs = nullptr,
+        const float * situ_s = nullptr, const float * situ_b = nullptr,
+        const ggml_tensor * src1_mul = nullptr) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -3023,7 +3045,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
     GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
 
 #if !defined(GGML_USE_HIP)
-    if (!fp8_marker && ggml_cuda_mul_mat_humming_fp8(ctx, src0, src1, ids, dst, fusion)) {
+    if (!fp8_marker && !situ_s && !src1_mul && ggml_cuda_mul_mat_humming_fp8(ctx, src0, src1, ids, dst, fusion)) {
         return;
     }
 #endif
@@ -3118,6 +3140,19 @@ static void ggml_cuda_mul_mat_vec_q_impl(
         fusion_local.glu_op = fusion->glu_op;
         fusion_local.glu_limit = fusion->glu_limit;
     }
+    const void * vx_data = src0->data;
+    int64_t nrows_x = ne01;
+    if (situ_s && situ_b) {
+        GGML_ASSERT(ids != nullptr && ne01 == 2 * ne0);
+        fusion_local.use_situ = true;
+        fusion_local.gate = src0->data;
+        vx_data = (const char *) src0->data + ne0 * nb01;
+        nrows_x = ne0;
+        for (int k = 0; k < 4; ++k) {
+            fusion_local.situ_s[k] = situ_s[k];
+            fusion_local.situ_b[k] = situ_b[k];
+        }
+    }
     fusion_local.post_scale = post_scale;
     fusion_local.post_silu  = post_silu;
     fusion_local.prefetch_weights = ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_BLACKWELL &&
@@ -3164,7 +3199,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
     // The layout depends on src0->type only through the IQ4_XS swizzle. ConvRot, the fp8
     // marker and FWHT paths use different quantizers and stay uncached, as does MUL_MAT_ID.
     const size_t q8_bytes = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
-    const bool q8_cacheable = !conv_prefix && ids == nullptr && !fp8_marker && !fwht_input &&
+    const bool q8_cacheable = !conv_prefix && ids == nullptr && !fp8_marker && !fwht_input && !src1_mul &&
         ggml_cuda_q8_cacheable(ctx, q8_bytes);
     ggml_backend_cuda_context::q8_cache_entry * qe =
         q8_cacheable ? ggml_cuda_q8_cache_find(ctx, src1, src0->type, q8_bytes, ne10_padded) : nullptr;
@@ -3192,6 +3227,14 @@ static void ggml_cuda_mul_mat_vec_q_impl(
     if (fwht_input) {
         GGML_ASSERT(!ids && !fp8_marker && ne10 == ne10_padded);
         ggml_cuda_fwht_q8_1(ctx, fwht_input, fwht_signs, src1_q8_1.get());
+    } else if (src1_mul) {
+        GGML_ASSERT(src1_mul->type == GGML_TYPE_F32 && ggml_are_same_shape(src1, src1_mul) &&
+                    ggml_are_same_stride(src1, src1_mul));
+        const int64_t s11 = src1->nb[1] / ts_src1;
+        const int64_t s12 = src1->nb[2] / ts_src1;
+        const int64_t s13 = src1->nb[3] / ts_src1;
+        quantize_row_q8_1_mul_cuda(src1_d, (const float *) src1_mul->data, src1_q8_1.get(), src0->type,
+            ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
     } else if (!q8_hit) {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
@@ -3249,8 +3292,8 @@ static void ggml_cuda_mul_mat_vec_q_impl(
     }
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, act_q8, ids_d, fusion_local, dst_d, ne00,
-        ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
+        vx_data, src0->type, act_q8, ids_d, fusion_local, dst_d, ne00,
+        nrows_x,           ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
 }
@@ -3260,6 +3303,24 @@ void ggml_cuda_mul_mat_vec_q(
         const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion,
         float post_scale, bool post_silu, const ggml_tensor * fp8_marker) {
     ggml_cuda_mul_mat_vec_q_impl(ctx, src0, src1, ids, dst, fusion, post_scale, post_silu, fp8_marker);
+}
+
+void ggml_cuda_mul_mat_vec_q_situ(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * gate_up, const ggml_tensor * src1,
+        const ggml_tensor * ids, const ggml_tensor * expert_scale,
+        const float * situ_s, const float * situ_b, ggml_tensor * dst) {
+    ggml_cuda_mm_fusion_args_host fusion{};
+    fusion.x_scale    = expert_scale;
+    fusion.gate_scale = expert_scale;
+    ggml_cuda_mul_mat_vec_q_impl(ctx, gate_up, src1, ids, dst, &fusion, 1.0f, false, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, situ_s, situ_b, nullptr);
+}
+
+void ggml_cuda_mul_mat_vec_q_mul_in(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+        const ggml_tensor * src1, const ggml_tensor * src1_mul, ggml_tensor * dst) {
+    ggml_cuda_mul_mat_vec_q_impl(ctx, src0, src1, nullptr, dst, nullptr, 1.0f, false, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, src1_mul);
 }
 
 void ggml_cuda_mul_mat_vec_q_fwht(ggml_backend_cuda_context & ctx,
