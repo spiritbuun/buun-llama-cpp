@@ -4531,6 +4531,39 @@ static constexpr uint64_t ggml_cuda_graph_uncapturable_key = 0;
 
 // prefill (optional): set when the graph is wider than ggml_cuda_graph_max_tokens
 static uint64_t ggml_cuda_graph_get_key(ggml_cgraph * cgraph, bool * prefill = nullptr) {
+    // Reused cgraphs keep an immutable topology and uid (same contract as ggml_cuda_graph_update_required).
+    // Caching by (uid, n_nodes, pipelined) avoids walking all ~7,000 nodes of looped models on every token.
+    if (cgraph->uid != 0) {
+        struct key_cache_entry {
+            uint64_t uid       = 0;
+            int      n_nodes   = 0;
+            bool     pipelined = false;
+            bool     wide      = false;
+            uint64_t key       = 0;
+        };
+        static thread_local key_cache_entry cache[4] = {};
+        static thread_local uint32_t next_slot = 0;
+        for (int k = 0; k < 4; ++k) {
+            if (cache[k].uid == cgraph->uid && cache[k].n_nodes == cgraph->n_nodes &&
+                    cache[k].pipelined == cgraph->pipelined) {
+                if (prefill) {
+                    *prefill = cache[k].wide;
+                }
+                return cache[k].key;
+            }
+        }
+        int64_t n_tokens = 0;
+        const bool compatible = ggml_cuda_graph_check_compability(cgraph, &n_tokens);
+        const bool wide = n_tokens > ggml_cuda_graph_max_tokens;
+        const uint64_t key = compatible && (!wide || cgraph->pipelined) ? ggml_cuda_graph_shape_key(cgraph) : ggml_cuda_graph_uncapturable_key;
+        cache[next_slot & 3] = { cgraph->uid, cgraph->n_nodes, cgraph->pipelined, wide, key };
+        next_slot++;
+        if (prefill) {
+            *prefill = wide;
+        }
+        return key;
+    }
+
     int64_t n_tokens = 0;
     const bool compatible = ggml_cuda_graph_check_compability(cgraph, &n_tokens);
     const bool wide = n_tokens > ggml_cuda_graph_max_tokens;
@@ -7642,6 +7675,82 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
         }
     }
 
+    // Optional trailing 3x (VIEW(mm2, j) -> [CONT] -> RMS_NORM -> MUL(weight[j])) when Q == 3 and dst_ne_major.
+    if (dst_ne_major && Q == 3) {
+        ggml_op ops_ext[20];
+        for (int k = 0; k < n; ++k) {
+            ops_ext[k] = ops[k];
+        }
+        int n_ext = n;
+        int outs_ext[3] = { -1, -1, -1 };
+        ggml_tensor *       post_m[3] = { nullptr, nullptr, nullptr };
+        const ggml_tensor * post_w[3] = { nullptr, nullptr, nullptr };
+        float post_eps = 0.0f;
+        bool ok3 = true;
+        const size_t exp_nb1 = (T == 1) ? mm2->nb[1] : mm2->nb[2];
+        for (int qj = 0; qj < 3 && ok3; ++qj) {
+            const int v_idx = i + n_ext;
+            if (v_idx + 2 >= cgraph->n_nodes || cgraph->nodes[v_idx]->op != GGML_OP_VIEW) {
+                ok3 = false;
+                break;
+            }
+            const ggml_tensor * vw = cgraph->nodes[v_idx];
+            if (vw->view_src != mm2 || vw->view_offs != (size_t) qj * mm2->nb[1] ||
+                    vw->ne[0] != ne || vw->ne[1] != T || vw->ne[2] != 1 || vw->ne[3] != 1 ||
+                    vw->nb[0] != sizeof(float) || (T > 1 && vw->nb[1] != exp_nb1)) {
+                ok3 = false;
+                break;
+            }
+            ops_ext[n_ext++] = GGML_OP_VIEW;
+            const ggml_tensor * rn_in = vw;
+            if (i + n_ext < cgraph->n_nodes && cgraph->nodes[i + n_ext]->op == GGML_OP_CONT) {
+                const ggml_tensor * ct_v = cgraph->nodes[i + n_ext];
+                if (ct_v->src[0] != vw || ct_v->type != GGML_TYPE_F32) {
+                    ok3 = false;
+                    break;
+                }
+                ops_ext[n_ext++] = GGML_OP_CONT;
+                rn_in = ct_v;
+            }
+            if (i + n_ext + 1 >= cgraph->n_nodes ||
+                    cgraph->nodes[i + n_ext]->op != GGML_OP_RMS_NORM ||
+                    cgraph->nodes[i + n_ext + 1]->op != GGML_OP_MUL) {
+                ok3 = false;
+                break;
+            }
+            const ggml_tensor * rn = cgraph->nodes[i + n_ext];
+            ggml_tensor *       ml = cgraph->nodes[i + n_ext + 1];
+            const ggml_tensor * pw = (ml->src[0] == rn) ? ml->src[1] : (ml->src[1] == rn ? ml->src[0] : nullptr);
+            const float eps_j = ggml_get_op_params_f32(rn, 0);
+            if (qj == 0) {
+                post_eps = eps_j;
+            }
+            if (rn->src[0] != rn_in || rn->type != GGML_TYPE_F32 || eps_j != post_eps ||
+                    pw == nullptr || pw->type != GGML_TYPE_F32 || !ggml_is_contiguous(pw) ||
+                    pw->ne[0] != ne || pw->ne[1] != 1 || pw->ne[2] != 1 || pw->ne[3] != 1 ||
+                    ml->type != GGML_TYPE_F32 || !ggml_is_contiguous(ml) ||
+                    ml->ne[0] != ne || ggml_nelements(ml) != ne * T) {
+                ok3 = false;
+                break;
+            }
+            ops_ext[n_ext++] = GGML_OP_RMS_NORM;
+            ops_ext[n_ext++] = GGML_OP_MUL;
+            outs_ext[qj] = i + n_ext - 1;
+            post_m[qj]   = ml;
+            post_w[qj]   = pw;
+        }
+        if (ok3 &&
+                !ggml_cuda_tensors_overlap(post_m[0], post_m[1]) &&
+                !ggml_cuda_tensors_overlap(post_m[0], post_m[2]) &&
+                !ggml_cuda_tensors_overlap(post_m[1], post_m[2]) &&
+                ggml_can_fuse_subgraph(cgraph, i, n_ext, ops_ext, outs_ext, 3) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_ext, outs_ext, 3)) {
+            ggml_cuda_op_depth_mix_post3(*cuda_ctx, stack, cur, has_norm, eps, query,
+                    ggml_get_op_params_f32(sm, 0), post_m, post_w, post_eps);
+            return n_ext - 1;
+        }
+    }
+
     const int out = i + n - 1;
     if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out, 1)) {
         return 0;
@@ -8666,8 +8775,9 @@ static int ggml_cuda_try_fuse_gate_up_situ(ggml_backend_cuda_context * cuda_ctx,
     if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops, &out_idx, 1)) {
         return 0;
     }
-    if (ggml_cuda_tensors_overlap(dst, src0) || ggml_cuda_tensors_overlap(dst, src1) ||
-            ggml_cuda_tensors_overlap(dst, ids) || (scale_table && ggml_cuda_tensors_overlap(dst, scale_table))) {
+    if (ggml_cuda_tensors_overlap(dst, src0) || ggml_cuda_tensors_overlap(dst, ids) ||
+            (scale_table && ggml_cuda_tensors_overlap(dst, scale_table)) ||
+            (ggml_cuda_tensors_overlap(dst, src1) && !ggml_is_contiguous(src1))) {
         return 0;
     }
 

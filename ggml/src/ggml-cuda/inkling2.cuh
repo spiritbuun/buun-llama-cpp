@@ -86,6 +86,11 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
         bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst, bool dst_ne_major = false,
         const ggml_tensor * post_norm_w = nullptr, float post_norm_eps = 0.0f);
 
+// Fused Q == 3 depth_mix + 3x independent trailing rms_norm(out[q], post_norm_eps) * post_norm_w[q] (dst_ne_major).
+void ggml_cuda_op_depth_mix_post3(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
+        bool norm_cur, float eps, const ggml_tensor * query, float scale,
+        ggml_tensor * const dsts[3], const ggml_tensor * const post_norm_w[3], float post_norm_eps);
+
 // relative-position bias: dst[d, h, t] = (d < n_ext ? dot(w[d, :], r[:, h, t]) : 0) - sinks[h, t]
 // fuses PAD(w, 0, 1, 0, 0) -> MUL_MAT(pad, r) -> [RESHAPE(sinks)] -> SUB
 // When has_clip is true (d_rel == 16): fuses leading l2_clip(r, clip_w, clip_eps, clip_scale, clip_bias, clip_f) into r.

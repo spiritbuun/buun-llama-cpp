@@ -3342,14 +3342,27 @@ static void ggml_cuda_mul_mat_vec_q_impl(
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
     // Fast direct F32 x NVFP4 Blackwell MoE path (ncols_dst == 1): skips quantize_q8_1 and eliminates idle warps.
+    const uintptr_t dst_lo  = (uintptr_t) dst->data;
+    const uintptr_t dst_hi  = dst_lo + ggml_nbytes(dst);
+    const uintptr_t src1_lo = (uintptr_t) src1->data;
+    const uintptr_t src1_hi = src1_lo + ggml_nbytes(src1);
+    const bool src1_overlaps_dst = dst_lo < src1_hi && src1_lo < dst_hi;
     if (src0->type == GGML_TYPE_NVFP4 && ids != nullptr && ne2 == 1 && ne03 == 1 && ne13 == 1 &&
             !fusion_local.x_table && !fusion_local.share.skip &&
             !src1_mul && !conv_prefix && !fp8_marker && !fwht_input &&
             (!fusion || (!fusion->x_bias && !fusion->gate_bias && !fusion->residual && !fusion->shared_up &&
                          (!fusion->gate || situ_s != nullptr))) &&
+            (!src1_overlaps_dst || ggml_is_contiguous(src1)) &&
             ne00 % QK_NVFP4 == 0 && ((uintptr_t) src1_d & 15) == 0 && (src1->nb[1] & 15) == 0 &&
             ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_BLACKWELL &&
             ggml_cuda_highest_compiled_arch(ggml_cuda_info().devices[ctx.device].cc) >= GGML_CUDA_CC_BLACKWELL) {
+        ggml_cuda_pool_alloc<float> src1_stage(ctx.pool());
+        const float * src1_f32 = src1_d;
+        if (src1_overlaps_dst) {
+            src1_stage.alloc(ggml_nelements(src1));
+            CUDA_CHECK(cudaMemcpyAsync(src1_stage.get(), src1_d, ggml_nbytes(src1), cudaMemcpyDeviceToDevice, stream));
+            src1_f32 = src1_stage.get();
+        }
         const int64_t s01_blk = src0->nb[1] / ts_src0;
         const int64_t s02_blk = src0->nb[2] / ts_src0;
         const int64_t s11_f32 = src1->nb[1] / ts_src1;
@@ -3364,7 +3377,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
             const dim3 grid((unsigned) ((nrows_x + RPB - 1) / RPB), (unsigned) ne1, 1);
             const ggml_cuda_kernel_launch_params params(grid, dim3(128, 1, 1), 0, stream);
             ggml_cuda_kernel_launch(nvfp4_moe_gemv_f32<SW, HS>, params,
-                vx_data, fusion_local.gate, src1_d, ids_d, xs, gs, dst_d,
+                vx_data, fusion_local.gate, src1_f32, ids_d, xs, gs, dst_d,
                 (int) ne00, (int) nrows_x, (int) ne11,
                 (int) s01_blk, (int) s02_blk, (int) s11_f32, (int) s1_dst,
                 fusion_local.situ_s[0], fusion_local.situ_b[0], fusion_local.situ_s[1], fusion_local.situ_b[1],

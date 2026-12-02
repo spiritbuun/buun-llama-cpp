@@ -428,17 +428,22 @@ void ggml_cuda_op_moe_reduce_short_conv(ggml_backend_cuda_context & ctx, const g
     }
 }
 
+struct depth_mix_post_ptrs {
+    float       * dst[3];
+    const float * w[3];
+};
+
 // Fast vectorized depth_mix for 16-byte aligned float4 rows with contiguous [n, Q, T] output.
 // Specializes on MAX_B so small stacks (B <= 4 in Inkling-2-Mini) avoid 16-way unrolled reductions
 // and cache the 1..2 float4 elements per thread in registers when n4 <= 2*block_size (zero Pass-2 reads!).
-// When HAS_POST_NORM is true (Q == 1), fuses trailing rms_norm(out, post_eps) * post_w directly in registers.
+// When HAS_POST_NORM is true (Q == 1 or Q == 3), fuses trailing rms_norm(out[q], post_eps) * post.w[q] directly in registers.
 template <int block_size, int MAX_B, bool REG_CACHE, bool HAS_POST_NORM>
 static __global__ void depth_mix_f32_vec4(
         const float * __restrict__ stack, const float * __restrict__ cur, const float * __restrict__ query,
         float * __restrict__ dst, const int n4, const int B, const int Q,
         const int64_t stack_s1_4, const int64_t stack_s2_4, const int64_t cur_s1_4, const int64_t query_s1_4,
         const bool norm_cur, const float eps, const float scale,
-        const float * __restrict__ post_w, const float post_eps) {
+        const depth_mix_post_ptrs post, const float post_eps) {
     ggml_cuda_pdl_lc();
     constexpr int NW = block_size / WARP_SIZE;
 
@@ -451,7 +456,9 @@ static __global__ void depth_mix_f32_vec4(
     const float4 * qv = reinterpret_cast<const float4 *>(query) + q * query_s1_4;
     const float4 * st = reinterpret_cast<const float4 *>(stack) + t * stack_s2_4;
     const float4 * xc = reinterpret_cast<const float4 *>(cur)   + t * cur_s1_4;
-    float4       * yd = reinterpret_cast<float4 *>(dst)         + ((int64_t) t * Q + q) * n4;
+    float4       * yd = HAS_POST_NORM
+        ? (reinterpret_cast<float4 *>(post.dst[q]) + (int64_t) t * n4)
+        : (reinterpret_cast<float4 *>(dst)         + ((int64_t) t * Q + q) * n4);
 
     float acc[MAX_B + 2];
 #pragma unroll
@@ -592,7 +599,7 @@ static __global__ void depth_mix_f32_vec4(
                 total_ss += s_post[w];
             }
             const float inv_rms = rsqrtf(total_ss / n + post_eps);
-            const float4 * pw4 = reinterpret_cast<const float4 *>(post_w);
+            const float4 * pw4 = reinterpret_cast<const float4 *>(post.w[q]);
 #pragma unroll
             for (int it = 0; it < 2; ++it) {
                 const int i4 = tid + it * block_size;
@@ -640,7 +647,7 @@ static __global__ void depth_mix_f32_vec4(
                 total_ss += s_post[w];
             }
             const float inv_rms = rsqrtf(total_ss / n + post_eps);
-            const float4 * pw4 = reinterpret_cast<const float4 *>(post_w);
+            const float4 * pw4 = reinterpret_cast<const float4 *>(post.w[q]);
             for (int i4 = tid; i4 < n4; i4 += block_size) {
                 const float4 wi = pw4[i4];
                 const float4 o  = yd[i4];
@@ -661,7 +668,7 @@ static __global__ void depth_mix_f32(
         const float * stack, const float * cur, const float * query, float * dst, const int n, const int B, const int Q,
         const int64_t stack_s1, const int64_t stack_s2, const int64_t cur_s1, const int64_t query_s1,
         const bool norm_cur, const float eps, const float scale,
-        const float * post_w, const float post_eps) {
+        const depth_mix_post_ptrs post, const float post_eps) {
     ggml_cuda_pdl_lc();
     constexpr int MAX = GGML_CUDA_DEPTH_MIX_MAX_ROWS;
     constexpr int NW  = block_size/WARP_SIZE;
@@ -750,6 +757,8 @@ static __global__ void depth_mix_f32(
     }
     p_cur *= inv*sc;
 
+    const bool has_post = dst_ne_major && post.w[0] != nullptr;
+    float * out_row = has_post ? (post.dst[q] + (int64_t) t * n) : (dst + ((int64_t) t * Q + q) * n);
     float ss_out = 0.0f;
     for (int i = tid; i < n; i += block_size) {
         float o = 0.0f;
@@ -761,16 +770,16 @@ static __global__ void depth_mix_f32(
         }
         o += p_cur*xc[i];
         if constexpr (dst_ne_major) {
-            if (post_w) {
+            if (has_post) {
                 ss_out += o * o;
             }
-            dst[((int64_t) t*Q + q)*n + i] = o;
+            out_row[i] = o;
         } else {
             dst[((int64_t) t*n + i)*Q + q] = o;
         }
     }
     if constexpr (dst_ne_major) {
-        if (post_w) {
+        if (has_post) {
             ss_out = warp_reduce_sum(ss_out);
             if (lane == 0) {
                 s_post[warp] = ss_out;
@@ -782,45 +791,30 @@ static __global__ void depth_mix_f32(
                 total_ss += s_post[w];
             }
             const float inv_rms = rsqrtf(total_ss / n + post_eps);
+            const float * pw = post.w[q];
             for (int i = tid; i < n; i += block_size) {
-                const int64_t idx = ((int64_t) t*Q + q)*n + i;
-                dst[idx] = (dst[idx] * inv_rms) * post_w[i];
+                out_row[i] = (out_row[i] * inv_rms) * pw[i];
             }
         }
     }
 }
 
-void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
-        bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst, bool dst_ne_major,
-        const ggml_tensor * post_norm_w, float post_norm_eps) {
+static void ggml_cuda_op_depth_mix_dispatch(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
+        bool norm_cur, float eps, const ggml_tensor * query, float scale, float * dst_ptr, bool dst_ne_major,
+        const depth_mix_post_ptrs & post, bool has_post, float post_norm_eps, uintptr_t align_mask) {
     const int64_t n = cur->ne[0];
     const int64_t B = stack->ne[1];
     const int64_t T = stack->ne[2];
     const int64_t Q = query->ne[1];
-
-    GGML_ASSERT(B >= 1 && B <= GGML_CUDA_DEPTH_MIX_MAX_ROWS);
-    GGML_ASSERT(stack->nb[0] == sizeof(float) && cur->nb[0] == sizeof(float) && query->nb[0] == sizeof(float));
-    GGML_ASSERT(ggml_is_contiguous(dst));
-    if (post_norm_w) {
-        GGML_ASSERT(dst_ne_major && Q == 1 && post_norm_w->type == GGML_TYPE_F32 && ggml_is_contiguous(post_norm_w) &&
-                post_norm_w->ne[0] == n && dst->ne[0] == n && ggml_nelements(dst) == n * T);
-    } else {
-        GGML_ASSERT(dst->ne[2] == T &&
-                (dst_ne_major ? (dst->ne[0] == n && dst->ne[1] == Q) : (dst->ne[0] == Q && dst->ne[1] == n)));
-    }
-    GGML_ASSERT(T <= 65535 && Q <= 65535);
 
     const int64_t stack_s1 = stack->nb[1] / sizeof(float);
     const int64_t stack_s2 = stack->nb[2] / sizeof(float);
     const int64_t cur_s1   = cur->nb[2] / sizeof(float);
     const int64_t query_s1 = query->nb[1] / sizeof(float);
 
-    const float * pw_ptr = post_norm_w ? (const float *) post_norm_w->data : nullptr;
-
     const bool vec4_ok = dst_ne_major && (n % 4 == 0) &&
         (stack_s1 % 4 == 0) && (stack_s2 % 4 == 0) && (cur_s1 % 4 == 0) && (query_s1 % 4 == 0) &&
-        (((uintptr_t) stack->data | (uintptr_t) cur->data | (uintptr_t) query->data | (uintptr_t) dst->data |
-          (uintptr_t) pw_ptr) & 15) == 0;
+        ((align_mask | (uintptr_t) stack->data | (uintptr_t) cur->data | (uintptr_t) query->data) & 15) == 0;
 
     if (vec4_ok) {
         const int n4 = (int) (n / 4);
@@ -829,9 +823,9 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
         const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
         auto launch = [&](auto fn) {
             ggml_cuda_kernel_launch(fn, params,
-                    (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data,
+                    (const float *) stack->data, (const float *) cur->data, (const float *) query->data, dst_ptr,
                     n4, (int) B, (int) Q, stack_s1 / 4, stack_s2 / 4, cur_s1 / 4, query_s1 / 4, norm_cur, eps, scale,
-                    pw_ptr, post_norm_eps);
+                    post, post_norm_eps);
         };
         auto dispatch = [&](auto post_tag) {
             constexpr bool HP = decltype(post_tag)::value;
@@ -857,7 +851,7 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
                 }
             }
         };
-        if (pw_ptr) {
+        if (has_post) {
             dispatch(std::true_type{});
         } else {
             dispatch(std::false_type{});
@@ -871,15 +865,72 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
     const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
     if (dst_ne_major) {
         ggml_cuda_kernel_launch(depth_mix_f32<block_size, true>, params,
-                (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data,
+                (const float *) stack->data, (const float *) cur->data, (const float *) query->data, dst_ptr,
                 (int) n, (int) B, (int) Q, stack_s1, stack_s2, cur_s1, query_s1, norm_cur, eps, scale,
-                pw_ptr, post_norm_eps);
+                post, post_norm_eps);
     } else {
+        depth_mix_post_ptrs no_post = {};
         ggml_cuda_kernel_launch(depth_mix_f32<block_size, false>, params,
-                (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data,
+                (const float *) stack->data, (const float *) cur->data, (const float *) query->data, dst_ptr,
                 (int) n, (int) B, (int) Q, stack_s1, stack_s2, cur_s1, query_s1, norm_cur, eps, scale,
-                nullptr, 0.0f);
+                no_post, 0.0f);
     }
+}
+
+void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
+        bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst, bool dst_ne_major,
+        const ggml_tensor * post_norm_w, float post_norm_eps) {
+    const int64_t n = cur->ne[0];
+    const int64_t B = stack->ne[1];
+    const int64_t T = stack->ne[2];
+    const int64_t Q = query->ne[1];
+
+    GGML_ASSERT(B >= 1 && B <= GGML_CUDA_DEPTH_MIX_MAX_ROWS);
+    GGML_ASSERT(stack->nb[0] == sizeof(float) && cur->nb[0] == sizeof(float) && query->nb[0] == sizeof(float));
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    if (post_norm_w) {
+        GGML_ASSERT(dst_ne_major && Q == 1 && post_norm_w->type == GGML_TYPE_F32 && ggml_is_contiguous(post_norm_w) &&
+                post_norm_w->ne[0] == n && dst->ne[0] == n && ggml_nelements(dst) == n * T);
+    } else {
+        GGML_ASSERT(dst->ne[2] == T &&
+                (dst_ne_major ? (dst->ne[0] == n && dst->ne[1] == Q) : (dst->ne[0] == Q && dst->ne[1] == n)));
+    }
+    GGML_ASSERT(T <= 65535 && Q <= 65535);
+
+    depth_mix_post_ptrs post = {};
+    if (post_norm_w) {
+        post.dst[0] = (float *) dst->data;
+        post.w[0]   = (const float *) post_norm_w->data;
+    }
+    const uintptr_t align_mask = (uintptr_t) dst->data | (uintptr_t) post.w[0];
+    ggml_cuda_op_depth_mix_dispatch(ctx, stack, cur, norm_cur, eps, query, scale,
+            (float *) dst->data, dst_ne_major, post, post_norm_w != nullptr, post_norm_eps, align_mask);
+}
+
+void ggml_cuda_op_depth_mix_post3(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
+        bool norm_cur, float eps, const ggml_tensor * query, float scale,
+        ggml_tensor * const dsts[3], const ggml_tensor * const post_norm_w[3], float post_norm_eps) {
+    const int64_t n = cur->ne[0];
+    const int64_t B = stack->ne[1];
+    const int64_t T = stack->ne[2];
+    const int64_t Q = query->ne[1];
+
+    GGML_ASSERT(B >= 1 && B <= GGML_CUDA_DEPTH_MIX_MAX_ROWS);
+    GGML_ASSERT(Q == 3 && T <= 65535);
+    GGML_ASSERT(stack->nb[0] == sizeof(float) && cur->nb[0] == sizeof(float) && query->nb[0] == sizeof(float));
+
+    depth_mix_post_ptrs post = {};
+    uintptr_t align_mask = 0;
+    for (int j = 0; j < 3; ++j) {
+        GGML_ASSERT(dsts[j] != nullptr && post_norm_w[j] != nullptr);
+        GGML_ASSERT(post_norm_w[j]->type == GGML_TYPE_F32 && ggml_is_contiguous(post_norm_w[j]) && post_norm_w[j]->ne[0] == n);
+        GGML_ASSERT(dsts[j]->type == GGML_TYPE_F32 && ggml_is_contiguous(dsts[j]) && dsts[j]->ne[0] == n && ggml_nelements(dsts[j]) == n * T);
+        post.dst[j] = (float *) dsts[j]->data;
+        post.w[j]   = (const float *) post_norm_w[j]->data;
+        align_mask |= (uintptr_t) post.dst[j] | (uintptr_t) post.w[j];
+    }
+    ggml_cuda_op_depth_mix_dispatch(ctx, stack, cur, norm_cur, eps, query, scale,
+            nullptr, true, post, true, post_norm_eps, align_mask);
 }
 
 // Fused relative-position bias for d_rel == 16 (with optional fused leading l2_clip on R):
