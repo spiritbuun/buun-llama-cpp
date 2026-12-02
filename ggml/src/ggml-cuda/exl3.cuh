@@ -37,6 +37,10 @@ void ggml_cuda_mul_mat_exl3(ggml_backend_cuda_context & ctx, const ggml_tensor *
 bool ggml_cuda_mul_mat_exl3_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, ggml_tensor * dst,
         const ggml_tensor * residual = nullptr, ggml_tensor * sum = nullptr);
 
+// dst = MUL_MAT(exl3, a * b) for single-token int8 decode, fusing elementwise MUL into input load.
+bool ggml_cuda_mul_mat_exl3_mul_in(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * dst);
+
 // Pair independent dense projections sharing an input, preserving both outputs.
 // Caller validates graph dependencies and memory ranges; false retains ordinary execution.
 bool ggml_cuda_exl3_bundle(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b);

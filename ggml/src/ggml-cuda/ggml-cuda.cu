@@ -9739,10 +9739,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     // EXL3 projections retain independent input signs even when sharing a launch.
     if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
             node->src[0] != nullptr && ggml_cuda_is_exl3(node->src[0]->type)) {
+        const int exl3_cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
         if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes &&
                 cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT &&
-                (node->ne[1] <= 8 || node->ne[1] == 13) &&
-                ggml_cuda_info().devices[cuda_ctx->device].cc == 860) {
+                ((exl3_cc == 860 && (node->ne[1] <= 8 || node->ne[1] == 13)) ||
+                 (!GGML_CUDA_CC_IS_AMD(exl3_cc) && exl3_cc >= GGML_CUDA_CC_AMPERE && node->ne[1] == 1))) {
             const ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
             const int outputs[] = { i, i + 1 };
             if (ggml_can_fuse_subgraph(cgraph, i, 2, ops, outputs, 2) &&
@@ -10480,8 +10481,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (node->op == GGML_OP_MUL && i + 1 < cgraph->n_nodes &&
             cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT &&
             cgraph->nodes[i + 1]->src[1] == node &&
-            cgraph->nodes[i + 1]->src[2] == nullptr &&
-            cgraph->nodes[i + 1]->src[3] == nullptr) {
+            ((cgraph->nodes[i + 1]->src[2] == nullptr && cgraph->nodes[i + 1]->src[3] == nullptr) ||
+             ggml_cuda_is_exl3(cgraph->nodes[i + 1]->src[0]->type))) {
         ggml_tensor * mm = cgraph->nodes[i + 1];
         const ggml_tensor * a = node->src[0];
         const ggml_tensor * b = node->src[1];
@@ -10668,12 +10669,18 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const int mul_mm_out = i + 1;
             if (ggml_can_fuse_subgraph(cgraph, i, 2, mul_mm_ops, &mul_mm_out, 1) &&
                     ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, &mul_mm_out, 1)) {
-                if (ggml_cuda_mul_mat_vec_f_mul_in(*cuda_ctx, mm->src[0], a, b, mm)) {
-                    return 1;
-                }
-                if (mm->src[0]->type != GGML_TYPE_F8_E4M3 && ggml_cuda_should_fuse_mul_mat_vec_q(mm)) {
-                    ggml_cuda_mul_mat_vec_q_mul_in(*cuda_ctx, mm->src[0], a, b, mm);
-                    return 1;
+                if (ggml_cuda_is_exl3(mm->src[0]->type)) {
+                    if (ggml_cuda_mul_mat_exl3_mul_in(*cuda_ctx, a, b, mm)) {
+                        return 1;
+                    }
+                } else {
+                    if (ggml_cuda_mul_mat_vec_f_mul_in(*cuda_ctx, mm->src[0], a, b, mm)) {
+                        return 1;
+                    }
+                    if (mm->src[0]->type != GGML_TYPE_F8_E4M3 && ggml_cuda_should_fuse_mul_mat_vec_q(mm)) {
+                        ggml_cuda_mul_mat_vec_q_mul_in(*cuda_ctx, mm->src[0], a, b, mm);
+                        return 1;
+                    }
                 }
             }
         }

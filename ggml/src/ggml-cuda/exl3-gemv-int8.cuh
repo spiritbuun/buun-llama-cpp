@@ -315,6 +315,7 @@ __global__ void __launch_bounds__(THREADS) gemv_int8_kernel(const uint8_t * __re
         float * __restrict__ partials, int * __restrict__ counters, int k, int n, int nrows_max, grouped_args ga, bundle_args bundle = {}, uint8_t * prepared = nullptr,
         glu_args glu = {}) {
     static_assert(!GLU || (INPUT == input_mode::inline_quantize && !GROUPED && !BUNDLE));
+    ggml_cuda_pdl_lc();
     int column_block = blockIdx.x, k_block = blockIdx.y, k_blocks = gridDim.y;
     if constexpr (BUNDLE) {
         static_assert(!GROUPED);
@@ -364,6 +365,7 @@ __global__ void __launch_bounds__(THREADS) gemv_int8_kernel(const uint8_t * __re
     constexpr bool WMMA = false;
 #endif
     if constexpr (GROUPED) {
+        ggml_cuda_pdl_sync();
         // this block's (token, expert slot) pair selects the expert's weights, scales and rows
         const int pair = blockIdx.z;
         const int t = pair / ga.n_expert_used, e = pair - t * ga.n_expert_used;
@@ -412,10 +414,15 @@ __global__ void __launch_bounds__(THREADS) gemv_int8_kernel(const uint8_t * __re
     const uint32_t * B32 = reinterpret_cast<const uint32_t *>(B);
     const int n_tiles = n / 16;
 #if !defined(GGML_USE_HIP)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    constexpr bool PREFETCH_K8 = (bits == 8);
+#else
+    constexpr bool PREFETCH_K8 = false;
+#endif
     // Start the weight stream into L2 before the input transform: each warp owns two
     // tiles whose k range is contiguous (128 B per K4 slice), one line per half-warp lane.
     // Measured on dense single-row decode only; MoE/bundle fills would evict each other.
-    if constexpr (WIDE && !WMMA && M == 1 && !GROUPED && !BUNDLE) {
+    if constexpr ((WIDE || PREFETCH_K8) && !WMMA && M == 1 && !GROUPED && !BUNDLE) {
         const int nt = column_block * 16 + warp * 2 + (lane >> 4);
         if (nt < n_tiles) {
             const uint32_t * tile = B32 + (size_t(nt) * kslices + kb0) * TWORDS;
@@ -425,6 +432,9 @@ __global__ void __launch_bounds__(THREADS) gemv_int8_kernel(const uint8_t * __re
         }
     }
 #endif
+    if constexpr (!GROUPED) {
+        ggml_cuda_pdl_sync();
+    }
 
     // input transform of this block's own k range (128-aligned: nrows % 8 == 0): xh = had128(x * suh) / sqrt(128),
     // F16 in smem, with the per-slice max |xh| per row
@@ -438,10 +448,17 @@ __global__ void __launch_bounds__(THREADS) gemv_int8_kernel(const uint8_t * __re
             float4 xv = *reinterpret_cast<const float4 *>(x + size_t(r) * k + col);
             if constexpr (GLU) {
                 const float4 uv = *reinterpret_cast<const float4 *>(glu.up + size_t(r) * k + col);
-                xv.x = ggml_cuda_op_swiglu_clamp_single(xv.x, uv.x, glu.limit);
-                xv.y = ggml_cuda_op_swiglu_clamp_single(xv.y, uv.y, glu.limit);
-                xv.z = ggml_cuda_op_swiglu_clamp_single(xv.z, uv.z, glu.limit);
-                xv.w = ggml_cuda_op_swiglu_clamp_single(xv.w, uv.w, glu.limit);
+                if (glu.limit < 0.0f) {
+                    xv.x *= uv.x;
+                    xv.y *= uv.y;
+                    xv.z *= uv.z;
+                    xv.w *= uv.w;
+                } else {
+                    xv.x = ggml_cuda_op_swiglu_clamp_single(xv.x, uv.x, glu.limit);
+                    xv.y = ggml_cuda_op_swiglu_clamp_single(xv.y, uv.y, glu.limit);
+                    xv.z = ggml_cuda_op_swiglu_clamp_single(xv.z, uv.z, glu.limit);
+                    xv.w = ggml_cuda_op_swiglu_clamp_single(xv.w, uv.w, glu.limit);
+                }
             }
             const half2 s01 = *reinterpret_cast<const half2 *>(suh + col);
             const half2 s23 = *reinterpret_cast<const half2 *>(suh + col + 2);
