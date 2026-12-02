@@ -4174,7 +4174,6 @@ void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, ggml_tensor 
     bool                uniq_hit[MMVQ_MULTI_MAX] = {};
     int                 mat_to_uniq[MMVQ_MULTI_MAX];
     int                 n_uniq = 0;
-    int                 n_pool_slots = 0;
     for (int k = 0; k < n_mats; ++k) {
         const ggml_tensor * s1 = mms[k]->src[1];
         int u = -1;
@@ -4190,20 +4189,27 @@ void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, ggml_tensor 
         if (u < 0) {
             u = n_uniq++;
             uniq_src1[u] = s1;
-            ggml_backend_cuda_context::q8_cache_entry * qe =
-                q8_cacheable ? ggml_cuda_q8_cache_find(ctx, s1, w_type, q8_bytes, ne10_padded) : nullptr;
-            if (qe != nullptr) {
-                qe->last_use = ++ctx.q8_cache.tick;
-                uniq_q8[u]  = qe->ptr;
-                uniq_hit[u] = true;
-            } else if (q8_cacheable) {
-                uniq_q8[u] = ggml_cuda_q8_cache_claim(ctx, s1, w_type, q8_bytes, ne10_padded);
-            }
-            if (uniq_q8[u] == nullptr) {
-                n_pool_slots++;
-            }
         }
         mat_to_uniq[k] = u;
+    }
+
+    // Check q8_cache for existing hits; only claim a cache slot when n_uniq == 1 so
+    // claiming multiple misses cannot evict an earlier slot still needed by this launch.
+    int n_pool_slots = 0;
+    for (int u = 0; u < n_uniq; ++u) {
+        const ggml_tensor * s1 = uniq_src1[u];
+        ggml_backend_cuda_context::q8_cache_entry * qe =
+            q8_cacheable ? ggml_cuda_q8_cache_find(ctx, s1, w_type, q8_bytes, ne10_padded) : nullptr;
+        if (qe != nullptr) {
+            qe->last_use = ++ctx.q8_cache.tick;
+            uniq_q8[u]  = qe->ptr;
+            uniq_hit[u] = true;
+        } else if (q8_cacheable && n_uniq == 1) {
+            uniq_q8[u] = ggml_cuda_q8_cache_claim(ctx, s1, w_type, q8_bytes, ne10_padded);
+        }
+        if (uniq_q8[u] == nullptr) {
+            n_pool_slots++;
+        }
     }
 
     ggml_cuda_pool_alloc<char> pool_q8(ctx.pool());
