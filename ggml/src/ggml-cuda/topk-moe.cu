@@ -2,6 +2,7 @@
 #include "ggml.h"
 #include "mmvf.cuh"
 #include "topk-moe.cuh"
+#include "inkling2.cuh"
 
 #include <cmath>
 #include <initializer_list>
@@ -313,8 +314,8 @@ __global__ void topk_moe_cuda(const float *         logits,
 // pairs directly with topk_moe_cuda via PDL.
 template <typename T, int NW, bool prefetch_w>
 __launch_bounds__(NW * WARP_SIZE, 1)
-static __global__ void router_gemv_t1(const T * __restrict__ w, const float * __restrict__ x,
-        float * __restrict__ logits, const int k, const int64_t s_w) {
+static __global__ void router_gemv_t1(const T * w, const float * x,
+        float * logits, const int k, const int64_t s_w) {
     ggml_cuda_pdl_lc();
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
@@ -683,7 +684,7 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
         const dim3 grid(n_experts, 1, 1);
         const dim3 block(WARP_SIZE, NW, 1);
         const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
-        const bool static_w = !(w->buffer && ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+        const bool static_w = ggml_cuda_tensor_is_immutable_weights(w);
         if (static_w) {
             ggml_cuda_kernel_launch(router_gemv_t1<T, NW, true>, params,
                 (const T *) w->data, (const float *) x->data, (float *) mm->data, (int) w->ne[0], s_w);

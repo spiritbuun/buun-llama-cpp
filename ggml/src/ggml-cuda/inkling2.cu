@@ -442,8 +442,8 @@ struct depth_mix_post_ptrs {
 // When HAS_POST_NORM is true (Q == 1 or Q == 3), fuses trailing rms_norm(out[q], post_eps) * post.w[q] directly in registers.
 template <int block_size, int MAX_B, int REG_ITERS, bool HAS_POST_NORM>
 static __global__ void depth_mix_f32_vec4(
-        const float * __restrict__ stack, const float * __restrict__ cur, const float * __restrict__ query,
-        float * __restrict__ dst, const int n4, const int B, const int Q,
+        const float * stack, const float * cur, const float * query,
+        float * dst, const int n4, const int B, const int Q,
         const int64_t stack_s1_4, const int64_t stack_s2_4, const int64_t cur_s1_4, const int64_t query_s1_4,
         const bool norm_cur, const float eps, const float scale,
         const depth_mix_post_ptrs post, const float post_eps) {
@@ -806,8 +806,8 @@ static __global__ void depth_mix_f32(
 // (e.g. 8 CTAs x 96 threads = 8x L2 bandwidth, 1 float4/thread, DSMEM reduction via cluster.sync(), zero scratch).
 template <int CLUSTER_SIZE, int BLOCK_SIZE, int MAX_B, bool HAS_POST_NORM>
 static __global__ void depth_mix_f32_cluster_vec4(
-        const float * __restrict__ stack, const float * __restrict__ cur, const float * __restrict__ query,
-        float * __restrict__ dst, const int n4, const int B, const int Q,
+        const float * stack, const float * cur, const float * query,
+        float * dst, const int n4, const int B, const int Q,
         const int64_t stack_s1_4, const int64_t stack_s2_4, const int64_t cur_s1_4, const int64_t query_s1_4,
         const bool norm_cur, const float eps, const float scale,
         const depth_mix_post_ptrs post, const float post_eps) {
@@ -1032,6 +1032,13 @@ static void ggml_cuda_op_depth_mix_dispatch(ggml_backend_cuda_context & ctx, con
                 constexpr int BS   = decltype(bs_tag)::value;
                 constexpr int MB   = decltype(maxb_tag)::value;
                 constexpr bool HP  = decltype(post_tag)::value;
+                static const int max_cluster_env = []() {
+                    const char * e = getenv("GGML_CUDA_DEPTH_MIX_MAX_CLUSTER");
+                    return e ? std::atoi(e) : 0;
+                }();
+                if (max_cluster_env > 0 && CS > max_cluster_env) {
+                    return false;
+                }
                 auto fn = depth_mix_f32_cluster_vec4<CS, BS, MB, HP>;
                 const int dev = ggml_cuda_get_device();
                 static std::atomic<int> cached_ok[GGML_CUDA_MAX_DEVICES] = {}; // 0=unknown, 1=ok, -1=no
@@ -1044,11 +1051,25 @@ static void ggml_cuda_op_depth_mix_dispatch(ggml_backend_cuda_context & ctx, con
                     int max_cs = 0;
                     cudaLaunchConfig_t probe_cfg = {};
                     probe_cfg.blockDim = dim3((unsigned) BS, 1, 1);
-                    const bool ok =
-                        cudaFuncGetAttributes(&attr, fn) == cudaSuccess && attr.ptxVersion >= 90 &&
-                        cudaOccupancyMaxPotentialClusterSize(&max_cs, fn, &probe_cfg) == cudaSuccess && max_cs >= CS;
-                    ok_state = ok ? 1 : -1;
-                    cached_ok[dev].store(ok_state, std::memory_order_release);
+                    const cudaError_t attr_err = cudaFuncGetAttributes(&attr, fn);
+                    if (attr_err == cudaSuccess && attr.ptxVersion >= 90) {
+                        const cudaError_t occ_err = cudaOccupancyMaxPotentialClusterSize(&max_cs, fn, &probe_cfg);
+                        if (occ_err == cudaSuccess) {
+                            ok_state = (max_cs >= CS) ? 1 : -1;
+                            cached_ok[dev].store(ok_state, std::memory_order_release);
+                        } else if (occ_err == cudaErrorNotSupported || occ_err == cudaErrorInvalidDeviceFunction) {
+                            ok_state = -1;
+                            cached_ok[dev].store(ok_state, std::memory_order_release);
+                        } else {
+                            // Do not poison capability cache on unrelated/prior asynchronous runtime errors.
+                            return false;
+                        }
+                    } else if (attr_err == cudaSuccess || attr_err == cudaErrorInvalidDeviceFunction) {
+                        ok_state = -1;
+                        cached_ok[dev].store(ok_state, std::memory_order_release);
+                    } else {
+                        return false;
+                    }
                 }
                 if (ok_state < 0) {
                     return false;
@@ -1233,9 +1254,9 @@ void ggml_cuda_op_depth_mix_post3(ggml_backend_cuda_context & ctx, const ggml_te
 // reads each w[d, 0..15] once via float4, and reuses it across 4 heads.
 template <bool has_clip, bool has_w, bool has_f>
 static __global__ void rel_bias_f32_d16(
-        const float * __restrict__ w, const float * __restrict__ r, const float * __restrict__ sinks,
-        float * __restrict__ dst, const int n_ext, const int n_head,
-        const float * __restrict__ clip_w, const float * __restrict__ clip_f,
+        const float * w, const float * r, const float * sinks,
+        float * dst, const int n_ext, const int n_head,
+        const float * clip_w, const float * clip_f,
         const int64_t clip_w_s1, const int64_t clip_w_s2, const int64_t clip_f_s2,
         const float clip_eps, const float clip_scale, const float clip_bias) {
     ggml_cuda_pdl_lc();
@@ -1333,8 +1354,8 @@ static __global__ void rel_bias_f32_d16(
 }
 
 static __global__ void rel_bias_f32_generic(
-        const float * __restrict__ w, const float * __restrict__ r, const float * __restrict__ sinks,
-        float * __restrict__ dst, const int d_rel, const int n_ext, const int n_head) {
+        const float * w, const float * r, const float * sinks,
+        float * dst, const int d_rel, const int n_ext, const int n_head) {
     ggml_cuda_pdl_lc();
     const int d     = blockIdx.x * blockDim.x + threadIdx.x;
     const int h     = blockIdx.y;
@@ -1414,8 +1435,8 @@ void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 // Vectorized float4 loop_ctrl_down: one block per (rank row, token), 128-bit coalesced loads.
 template <int block_size, bool prefetch_w>
 static __global__ void loop_ctrl_down_f32_vec4(
-        const float * __restrict__ cur, const float * __restrict__ msg, const float * __restrict__ w,
-        float * __restrict__ gate, const int n4,
+        const float * cur, const float * msg, const float * w,
+        float * gate, const int n4,
         const int64_t cur_s1_4, const int64_t msg_s1_4, const int64_t w_s1_4, const int64_t gate_s1, const float eps) {
     ggml_cuda_pdl_lc();
     const int r   = blockIdx.x;
@@ -1477,8 +1498,8 @@ static __global__ void loop_ctrl_down_f32_vec4(
 // with pre-pdl_sync static weight prefetch so wg/wf loads overlap behind loop_ctrl_down.
 template <int SUBWARP, bool prefetch_w>
 static __global__ void loop_ctrl_up_f32_vec4(
-        const float * __restrict__ cur, const float * __restrict__ msg, const float * __restrict__ gate,
-        const float * __restrict__ wg, const float * __restrict__ wf, float * __restrict__ dst,
+        const float * cur, const float * msg, const float * gate,
+        const float * wg, const float * wf, float * dst,
         const int n, const int rank4, const int64_t cur_s1, const int64_t msg_s1, const int64_t gate_s1_4,
         const int64_t wg_s1_4, const int64_t wf_s1_4, const int64_t dst_s1) {
     ggml_cuda_pdl_lc();
@@ -1901,9 +1922,9 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
     const int64_t wf_s1   = w_forget->nb[1] / sizeof(float);
     const int64_t dst_s1  = dst->nb[1] / sizeof(float);
 
-    const bool wd_static = !(w_down->buffer && ggml_backend_buffer_get_usage(w_down->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE);
-    const bool wu_static = !(w_gain->buffer && ggml_backend_buffer_get_usage(w_gain->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) &&
-                           !(w_forget->buffer && ggml_backend_buffer_get_usage(w_forget->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+    const bool wd_static = ggml_cuda_tensor_is_immutable_weights(w_down);
+    const bool wu_static = ggml_cuda_tensor_is_immutable_weights(w_gain) &&
+                           ggml_cuda_tensor_is_immutable_weights(w_forget);
 
     const bool down_vec4 = (n % 4 == 0) && (cur_s1 % 4 == 0) && (msg_s1 % 4 == 0) && (wd_s1 % 4 == 0) &&
         (((uintptr_t) cur->data | (uintptr_t) msg->data | (uintptr_t) w_down->data) & 15) == 0;
@@ -2056,11 +2077,11 @@ void ggml_cuda_op_loop_ctrl_batch3(ggml_backend_cuda_context & ctx,
         bool all_wd_static = true;
         bool all_wu_static = true;
         for (int j = 0; j < 3; ++j) {
-            if (w_down[j]->buffer && ggml_backend_buffer_get_usage(w_down[j]->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            if (!ggml_cuda_tensor_is_immutable_weights(w_down[j])) {
                 all_wd_static = false;
             }
-            if ((w_gain[j]->buffer && ggml_backend_buffer_get_usage(w_gain[j]->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) ||
-                (w_forget[j]->buffer && ggml_backend_buffer_get_usage(w_forget[j]->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE)) {
+            if (!ggml_cuda_tensor_is_immutable_weights(w_gain[j]) ||
+                !ggml_cuda_tensor_is_immutable_weights(w_forget[j])) {
                 all_wu_static = false;
             }
         }

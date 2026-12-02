@@ -307,12 +307,13 @@ struct glu_args {
     const float * up;
     float limit;
     const float * add;
+    bool mul_in;
 };
 
 template <int bits, int cb, int M, bool RESID, bool GROUPED, bool BUNDLE = false, input_mode INPUT = input_mode::inline_quantize, bool GLU = false>
-__global__ void __launch_bounds__(THREADS) gemv_int8_kernel(const uint8_t * __restrict__ B,
-        const float * __restrict__ x, const half * __restrict__ suh, const half * __restrict__ svh, float * __restrict__ y,
-        float * __restrict__ partials, int * __restrict__ counters, int k, int n, int nrows_max, grouped_args ga, bundle_args bundle = {}, uint8_t * prepared = nullptr,
+__global__ void __launch_bounds__(THREADS) gemv_int8_kernel(const uint8_t * B,
+        const float * x, const half * suh, const half * svh, float * y,
+        float * partials, int * counters, int k, int n, int nrows_max, grouped_args ga, bundle_args bundle = {}, uint8_t * prepared = nullptr,
         glu_args glu = {}) {
     static_assert(!GLU || (INPUT == input_mode::inline_quantize && !GROUPED && !BUNDLE));
     ggml_cuda_pdl_lc();
@@ -448,7 +449,7 @@ __global__ void __launch_bounds__(THREADS) gemv_int8_kernel(const uint8_t * __re
             float4 xv = *reinterpret_cast<const float4 *>(x + size_t(r) * k + col);
             if constexpr (GLU) {
                 const float4 uv = *reinterpret_cast<const float4 *>(glu.up + size_t(r) * k + col);
-                if (glu.limit < 0.0f) {
+                if (glu.mul_in) {
                     xv.x *= uv.x;
                     xv.y *= uv.y;
                     xv.z *= uv.z;

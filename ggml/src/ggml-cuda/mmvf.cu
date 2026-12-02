@@ -2,6 +2,7 @@
 #include "common.cuh"
 #include "unary.cuh"
 #include "mmvf.cuh"
+#include "inkling2.cuh"
 #include "mmf.cuh"
 #include "convert.cuh"
 
@@ -96,7 +97,7 @@ static __global__ void mul_mat_vec_f_vec4(
 // so streaming a ~922 MB lm_head does not thrash hot layer weights out of L2 cache.
 template <typename T>
 static __global__ void mul_mat_vec_f_vec4_r4(
-        const T * __restrict__ w_base, const float * __restrict__ x, float * __restrict__ dst,
+        const T * w_base, const float * x, float * dst,
         const int ncols, const int nrows, const int64_t stride_row) {
     ggml_cuda_pdl_lc();
     const int warp_id = blockIdx.x * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE;
@@ -465,7 +466,7 @@ bool ggml_cuda_mul_mat_vec_f_mul_in(ggml_backend_cuda_context & ctx,
     const dim3 grid((nrows + warps - 1) / warps);
     const dim3 block(warps * WARP_SIZE);
     const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
-    const bool static_w = src0->op == GGML_OP_NONE && !(src0->buffer && ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+    const bool static_w = ggml_cuda_tensor_is_immutable_weights(src0);
     const ggml_cuda_mmvf_short_conv_epilogue sc_val = sc ? *sc : ggml_cuda_mmvf_short_conv_epilogue{};
     auto launch_mul = [&](auto type_tag, auto prefetch_tag) {
         using T = decltype(type_tag);
@@ -522,12 +523,15 @@ static __device__ __forceinline__ void mmvf_multi_resolve(
 }
 
 // One warp per output row over the concatenated rows of all matrices; supports per-matrix src1.
-template <typename T, int n_mats, int n_tokens>
+template <typename T, int n_mats, int n_tokens, bool prefetch_w>
 static __global__ void mul_mat_vec_multi(
         const mmvf_multi_args<T> args, const int ncols) {
     ggml_cuda_pdl_lc();
     const int row  = blockIdx.x * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
+    if constexpr (!prefetch_w) {
+        ggml_cuda_pdl_sync();
+    }
     if (row >= args.row_end[n_mats - 1]) {
         return;
     }
@@ -540,13 +544,13 @@ static __global__ void mul_mat_vec_multi(
     bool is_last = false;
     mmvf_multi_resolve<T, n_mats>(args, row, local, w, x, stride_x, dst, stride_dst, is_last);
 
-    // Static weights are non-compute (checked in ggml_cuda_mul_mat_vec_f16_multi_supported):
-    // prefetch the first weight chunk(s) before ggml_cuda_pdl_sync().
+    // When prefetch_w is true (all weights verified immutable WEIGHTS leaves), prefetch the
+    // first weight chunk(s) before ggml_cuda_pdl_sync().
     float sum[n_tokens] = { 0.0f };
     if constexpr (std::is_same_v<T, half>) {
-        mmvf_f16_row_dot<n_tokens, true>(w, x, stride_x, ncols, lane, sum);
+        mmvf_f16_row_dot<n_tokens, prefetch_w>(w, x, stride_x, ncols, lane, sum);
     } else {
-        mmvf_bf16_row_dot<n_tokens, true>(w, x, stride_x, ncols, lane, sum);
+        mmvf_bf16_row_dot<n_tokens, prefetch_w>(w, x, stride_x, ncols, lane, sum);
     }
 #pragma unroll
     for (int t = 0; t < n_tokens; ++t) {
@@ -584,18 +588,26 @@ bool ggml_cuda_mul_mat_vec_f16_multi_supported(const ggml_tensor * mm, const ggm
 
 template <typename T, int n_mats>
 static void mul_mat_vec_multi_launch(const mmvf_multi_args<T> & args,
-        int ncols, int n_tokens, cudaStream_t stream) {
+        int ncols, int n_tokens, bool prefetch_w, cudaStream_t stream) {
     const int total_rows = args.row_end[n_mats - 1];
     const int warps = total_rows <= 4096 ? 1 : 2;
     const dim3 grid((total_rows + warps - 1) / warps);
     const dim3 block(warps * WARP_SIZE);
     const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
-    switch (n_tokens) {
-        case 1: ggml_cuda_kernel_launch(mul_mat_vec_multi<T, n_mats, 1>, params, args, ncols); break;
-        case 2: ggml_cuda_kernel_launch(mul_mat_vec_multi<T, n_mats, 2>, params, args, ncols); break;
-        case 3: ggml_cuda_kernel_launch(mul_mat_vec_multi<T, n_mats, 3>, params, args, ncols); break;
-        case 4: ggml_cuda_kernel_launch(mul_mat_vec_multi<T, n_mats, 4>, params, args, ncols); break;
-        default: GGML_ABORT("fatal error");
+    auto go = [&](auto pw_tag) {
+        constexpr bool PW = decltype(pw_tag)::value;
+        switch (n_tokens) {
+            case 1: ggml_cuda_kernel_launch(mul_mat_vec_multi<T, n_mats, 1, PW>, params, args, ncols); break;
+            case 2: ggml_cuda_kernel_launch(mul_mat_vec_multi<T, n_mats, 2, PW>, params, args, ncols); break;
+            case 3: ggml_cuda_kernel_launch(mul_mat_vec_multi<T, n_mats, 3, PW>, params, args, ncols); break;
+            case 4: ggml_cuda_kernel_launch(mul_mat_vec_multi<T, n_mats, 4, PW>, params, args, ncols); break;
+            default: GGML_ABORT("fatal error");
+        }
+    };
+    if (prefetch_w) {
+        go(std::true_type{});
+    } else {
+        go(std::false_type{});
     }
 }
 
@@ -605,9 +617,13 @@ static void mul_mat_vec_multi_dispatch(ggml_backend_cuda_context & ctx, ggml_ten
     const ggml_tensor * ref_src1 = mms[0]->src[1];
     mmvf_multi_args<T> args = {};
     int rows = 0;
+    bool all_immutable_w = true;
     for (int k = 0; k < n_mats; ++k) {
         const ggml_tensor * src0 = mms[k]->src[0];
         const ggml_tensor * src1 = mms[k]->src[1];
+        if (!ggml_cuda_tensor_is_immutable_weights(src0)) {
+            all_immutable_w = false;
+        }
         rows += src0->ne[1];
         args.w[k]          = static_cast<const T *>(src0->data);
         args.x[k]          = static_cast<const float *>(src1->data);
@@ -623,13 +639,13 @@ static void mul_mat_vec_multi_dispatch(ggml_backend_cuda_context & ctx, ggml_ten
     const int ncols = ref_src1->ne[0];
     const int n_tokens = ref_src1->ne[1];
     switch (n_mats) {
-        case 2: mul_mat_vec_multi_launch<T, 2>(args, ncols, n_tokens, ctx.stream()); break;
-        case 3: mul_mat_vec_multi_launch<T, 3>(args, ncols, n_tokens, ctx.stream()); break;
-        case 4: mul_mat_vec_multi_launch<T, 4>(args, ncols, n_tokens, ctx.stream()); break;
-        case 5: mul_mat_vec_multi_launch<T, 5>(args, ncols, n_tokens, ctx.stream()); break;
-        case 6: mul_mat_vec_multi_launch<T, 6>(args, ncols, n_tokens, ctx.stream()); break;
-        case 7: mul_mat_vec_multi_launch<T, 7>(args, ncols, n_tokens, ctx.stream()); break;
-        case 8: mul_mat_vec_multi_launch<T, 8>(args, ncols, n_tokens, ctx.stream()); break;
+        case 2: mul_mat_vec_multi_launch<T, 2>(args, ncols, n_tokens, all_immutable_w, ctx.stream()); break;
+        case 3: mul_mat_vec_multi_launch<T, 3>(args, ncols, n_tokens, all_immutable_w, ctx.stream()); break;
+        case 4: mul_mat_vec_multi_launch<T, 4>(args, ncols, n_tokens, all_immutable_w, ctx.stream()); break;
+        case 5: mul_mat_vec_multi_launch<T, 5>(args, ncols, n_tokens, all_immutable_w, ctx.stream()); break;
+        case 6: mul_mat_vec_multi_launch<T, 6>(args, ncols, n_tokens, all_immutable_w, ctx.stream()); break;
+        case 7: mul_mat_vec_multi_launch<T, 7>(args, ncols, n_tokens, all_immutable_w, ctx.stream()); break;
+        case 8: mul_mat_vec_multi_launch<T, 8>(args, ncols, n_tokens, all_immutable_w, ctx.stream()); break;
         default: GGML_ABORT("fatal error");
     }
 }

@@ -2,6 +2,19 @@
 
 #include "common.cuh"
 
+// Positive immutable-weight predicate for pre-ggml_cuda_pdl_sync() arithmetic loads:
+// requires a non-view leaf backed by an immutable WEIGHTS buffer (not ANY/COMPUTE, not PARAM/INPUT).
+static inline bool ggml_cuda_tensor_is_immutable_weights(const ggml_tensor * t) {
+    if (!t || t->op != GGML_OP_NONE || t->view_src != nullptr) {
+        return false;
+    }
+    if ((t->flags & GGML_TENSOR_FLAG_PARAM) || (t->flags & GGML_TENSOR_FLAG_INPUT)) {
+        return false;
+    }
+    return t->buffer != nullptr &&
+        ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+}
+
 // fused op chains of the Inkling 2 graph
 
 // largest conv width and stack depth the fused kernels handle

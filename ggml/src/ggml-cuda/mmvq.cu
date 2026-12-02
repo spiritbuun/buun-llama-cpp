@@ -3173,8 +3173,8 @@ static __global__ void nvfp4_moe_gemv_f32(
 // zero __syncwarp() stalls; eliminates [8, C] DRAM round-trip + separate moe_reduce_short_conv launch.
 template <int ROWS_PER_CTA, bool has_scale_table, bool has_scale_flat, bool has_res>
 static __global__ void nvfp4_moe_down_reduce_short_conv_f32(
-        const void * __restrict__ vx_ptr, const float * __restrict__ x_ptr,
-        const int32_t * __restrict__ down_ids_ptr,
+        const void * vx_ptr, const float * x_ptr,
+        const int32_t * down_ids_ptr,
         const int ncols_x, const int nrows_x, const int nchannels_y,
         const int64_t stride_row_x, const int64_t stride_channel_x, const int64_t stride_channel_y,
         const ggml_cuda_moe_reduce_short_conv_args a) {
@@ -3251,9 +3251,9 @@ static __global__ void nvfp4_moe_down_reduce_short_conv_f32(
             const int sw_id   = lane / SW; // 0..3
             const int sw_lane = lane % SW; // 0..7
             const int row_sw  = row0 + sw_id;
+            float acc0 = 0.0f;
             if (row_sw < nrows_x) {
                 const block_nvfp4 * w0 = w_exp + (int64_t) row_sw * stride_row_x;
-                float acc0 = 0.0f;
 #pragma unroll 3
                 for (int isb = sw_lane; isb < n_sub; isb += SW) {
                     const int kb  = isb >> 2;
@@ -3265,15 +3265,14 @@ static __global__ void nvfp4_moe_down_reduce_short_conv_f32(
                     const float4 x3 = xp[3];
                     acc0 += dot_sub16(w0[kb], sub, x0, x1, x2, x3);
                 }
+            }
+            // All 32 lanes unconditionally participate in the warp shuffle even on partial last row groups.
 #pragma unroll
-                for (int off = SW / 2; off >= 1; off >>= 1) {
-                    acc0 += __shfl_xor_sync(0xffffffffu, acc0, off, SW);
-                }
-                if (sw_lane == 0) {
-                    s_acc[sw_id][e] = __fmul_rn(__fmul_rn(acc0, sc_e), w_e);
-                }
-            } else if (sw_lane == 0) {
-                s_acc[sw_id][e] = 0.0f;
+            for (int off = SW / 2; off >= 1; off >>= 1) {
+                acc0 += __shfl_xor_sync(0xffffffffu, acc0, off, SW);
+            }
+            if (sw_lane == 0) {
+                s_acc[sw_id][e] = (row_sw < nrows_x) ? __fmul_rn(__fmul_rn(acc0, sc_e), w_e) : 0.0f;
             }
         }
     }
@@ -3438,7 +3437,7 @@ bool ggml_cuda_mul_mat_vec_q_mul_in_sc_supported(ggml_type type) {
 // eliminating the trailing short_conv_f32 launch on wo (Ts == 1) with zero bandwidth loss.
 template <ggml_type type>
 static __global__ void mul_mat_vec_q_mul_sc(
-        const void * __restrict__ vx_ptr, const block_q8_1 * __restrict__ y_ptr,
+        const void * vx_ptr, const block_q8_1 * y_ptr,
         const int ncols_x, const int nrows_x, const int64_t stride_row_x_bytes,
         const ggml_cuda_mmvf_short_conv_epilogue sc) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

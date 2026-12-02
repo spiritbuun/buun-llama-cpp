@@ -211,7 +211,7 @@ size_t exl3_int8_smem_cap(int device) {
 // at the worst-case per-row cost (M = MAX_M with residual). Dense cb2 calls pass pairs = 1, so fixed
 // K/N and device give the same slices at M = 1..MAX_M. This keeps activation scales and partial-sum
 // order stable within this path; it does not establish whole-model speculative trajectory equality.
-void exl3_int8_geometry(int bits, int nacc, int m, int k, int colblocks, int pairs, size_t cap, int & ksplit, int & nrows, size_t & smem, int nsm = 80) {
+void exl3_int8_geometry(int bits, int nacc, int m, int k, int colblocks, int pairs, size_t cap, int & ksplit, int & nrows, size_t & smem, int nsm) {
     const int target_blocks = std::max(640, 8 * nsm);
     constexpr int worst_row_bytes = 2 * exl3_int8::MAX_M * 64 + exl3_int8::MAX_M * 32;
     const int kslices = k / 16;
@@ -514,8 +514,9 @@ bool ggml_cuda_exl3_bundle(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggm
             (n >= 3 * k) == (n1 >= 3 * k)) {
         // Keep each projection's original quantization slices and input signs.
         int splits, rows, splits1, rows1; size_t smem;
-        exl3_int8_geometry(4, 8, 8, k, (n + 255) / 256, 1, exl3_int8_smem_cap(ctx.device), splits, rows, smem);
-        exl3_int8_geometry(4, 8, 8, k, (n1 + 255) / 256, 1, exl3_int8_smem_cap(ctx.device), splits1, rows1, smem);
+        const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+        exl3_int8_geometry(4, 8, 8, k, (n + 255) / 256, 1, exl3_int8_smem_cap(ctx.device), splits, rows, smem, nsm);
+        exl3_int8_geometry(4, 8, 8, k, (n1 + 255) / 256, 1, exl3_int8_smem_cap(ctx.device), splits1, rows1, smem, nsm);
         if (exl3_warpk_shape(4, false, n, splits) && exl3_warpk_shape(4, false, n1, splits1)) {
             exl3_int8::warpk_pair pair {
                 static_cast<const uint8_t *>(b->src[0]->data), static_cast<const half *>(b->src[3]->data),
@@ -664,10 +665,11 @@ static void exl3_mul_mat_plane(ggml_backend_cuda_context & ctx, const ggml_tenso
         const uint8_t * B = static_cast<const uint8_t *>(src0->data);
         const float * x = static_cast<const float *>(src1->data);
         const bool resid = exl3_int8_resid(bits, strcmp(src0->name, "output.weight") == 0);
+        const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
         if (exl3_sm86_available(ggml_cuda_info().devices[ctx.device].cc) && m == 13 && bits == 6 && resid) {
             int splits, rows; size_t smem;
             exl3_int8_geometry(bits, 16, 8, k, (n + 255) / 256, 1,
-                    exl3_int8_smem_cap(ctx.device), splits, rows, smem);
+                    exl3_int8_smem_cap(ctx.device), splits, rows, smem, nsm);
             if (exl3_warpk_shape(bits, resid, n, splits)) {
                 exl3_warpk_launch<6, true, false, 16>(ctx, B, x, suh, svh, y, k, n, rows, splits, m);
                 return;
@@ -679,7 +681,7 @@ static void exl3_mul_mat_plane(ggml_backend_cuda_context & ctx, const ggml_tenso
                     size_t(ggml_cuda_info().devices[ctx.device].smpbo) - 13 * exl3_int8::COLS * sizeof(float) - 4096);
             int ksplit, nrows; size_t smem;
             exl3_int8_geometry(bits, 13, 13, k, (n + exl3_int8::COLS - 1) / exl3_int8::COLS,
-                    1, exl3_int8_smem_cap(ctx.device), ksplit, nrows, smem);
+                    1, exl3_int8_smem_cap(ctx.device), ksplit, nrows, smem, nsm);
             if (exl3_warpk_shape(bits, resid, n, ksplit)) {
                 exl3_warpk_launch<4, false, false, 16>(ctx, B, x, suh, svh, y, k, n, nrows, ksplit, m);
                 return;
@@ -799,7 +801,7 @@ bool ggml_cuda_mul_mat_exl3_glu(ggml_backend_cuda_context & ctx, const ggml_tens
     const half * svh = static_cast<const half *>(dst->src[2]->data);
     float * y = static_cast<float *>(sum ? sum->data : dst->data);
     const exl3_int8::glu_args args { static_cast<const float *>(up->data), ggml_get_op_params_f32(glu, 3),
-        sum ? static_cast<const float *>(residual->data) : nullptr };
+        sum ? static_cast<const float *>(residual->data) : nullptr, false };
     switch (bits) {
 #define EXL3_GLU_CASE(K) case K: exl3_gemv_int8_launch<K, 2, 1, false, false, true>(ctx, B, x, suh, svh, y, k, n, 1, {}, ctx.stream(), args); return true;
         EXL3_GLU_CASE(2) EXL3_GLU_CASE(3) EXL3_GLU_CASE(4) EXL3_GLU_CASE(5) EXL3_GLU_CASE(6)
@@ -814,6 +816,7 @@ bool ggml_cuda_mul_mat_exl3_mul_in(ggml_backend_cuda_context & ctx,
     if (!ggml_cuda_exl3_supports_mul_mat(dst) || dst->src[2] == nullptr || dst->src[3] == nullptr ||
             a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_are_same_shape(a, b) ||
+            ((uintptr_t) a->data & 15) != 0 || ((uintptr_t) b->data & 15) != 0 ||
             a->ne[1] != 1 || a->ne[2] != 1 || a->ne[3] != 1) {
         return false;
     }
@@ -829,7 +832,7 @@ bool ggml_cuda_mul_mat_exl3_mul_in(ggml_backend_cuda_context & ctx,
     const half    * suh = static_cast<const half *>(dst->src[3]->data);
     const half    * svh = static_cast<const half *>(dst->src[2]->data);
     float         * y   = static_cast<float *>(dst->data);
-    const exl3_int8::glu_args args { static_cast<const float *>(b->data), -1.0f, nullptr };
+    const exl3_int8::glu_args args { static_cast<const float *>(b->data), 0.0f, nullptr, true };
     const bool resid = exl3_int8_resid(bits, false);
     if (resid) {
         switch (bits) {
@@ -987,8 +990,8 @@ static void exl3_moe_fused_launch(ggml_backend_cuda_context & ctx, const exl3_mo
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ[ctx.device], kernel, exl3_moe_fused::THREADS, 0));
     }
     const int grid = occ[ctx.device] * ggml_cuda_info().devices[ctx.device].nsm;
-    const ggml_cuda_kernel_launch_params launch_params(dim3(grid), dim3(exl3_moe_fused::THREADS), 0, ctx.stream());
-    ggml_cuda_kernel_launch(kernel, launch_params, a);
+    // Persistent MoE kernel reads shared per-stream counters/ids immediately without ggml_cuda_pdl_sync().
+    kernel<<<grid, exl3_moe_fused::THREADS, 0, ctx.stream()>>>(a);
     CUDA_CHECK(cudaGetLastError());
 }
 
