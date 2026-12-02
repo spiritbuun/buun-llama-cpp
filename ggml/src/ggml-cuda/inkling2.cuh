@@ -45,10 +45,11 @@ struct ggml_cuda_short_conv_args {
 
 void ggml_cuda_op_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_short_conv_args & args);
 
-// depth mix: states = [stack; rms_norm(cur)], p = softmax(scale*(states . query)), dst = p . states, written as [Q, n, T]
+// depth mix: states = [stack; rms_norm(cur)], p = softmax(scale*(states . query)), dst = p . states,
+// written as [Q, n, T] when !dst_ne_major or [n, Q, T] when dst_ne_major
 // norm_cur false: cur is already normalized
 void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
-        bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst);
+        bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst, bool dst_ne_major = false);
 
 // loop controller: gate = w_down . [rms_norm(cur); rms_norm(msg)], dst = cur - tanh(w_forget . gate)*cur + tanh(w_gain . gate)*msg
 void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg, float eps,
