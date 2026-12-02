@@ -511,9 +511,12 @@ void test_packed_nvfp4_and_mxfp8_experts() {
                     }) },
                 },
                 {
-                    // Unrelated unused component group must be ignored rather than failing load
+                    // Unrelated unused component group (even with duplicate entries) must be ignored rather than failing load
                     { "weight_transform", "vision_only_custom" },
-                    { "tensors", json::array({ "model.vision.layers.0.mlp.experts.w13_weight" }) },
+                    { "tensors", json::array({
+                        "model.vision.layers.0.mlp.experts.w13_weight",
+                        "model.vision.layers.0.mlp.experts.w13_weight",
+                    }) },
                 },
             }) } } }
         };

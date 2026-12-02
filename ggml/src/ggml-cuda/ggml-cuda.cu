@@ -7355,12 +7355,16 @@ static bool ggml_cuda_tensor_produced_in_range(const ggml_cgraph * cgraph, int f
         return false;
     };
     const ggml_tensor * cur = t;
-    for (int hops = 0; cur != nullptr && hops < 16; ++hops) {
+    for (int hops = 0; cur != nullptr; ++hops) {
         if (!ggml_cuda_is_view_or_noop(cur)) {
             if (in_range(cur)) {
                 return true;
             }
             break;
+        }
+        if (hops >= 64) {
+            // Never treat a truncated metadata chain as proof of independence.
+            return true;
         }
         cur = (cur->src[0] != nullptr) ? cur->src[0] : cur->view_src;
     }
@@ -7709,7 +7713,13 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
                 ops_ext[n_ext++] = GGML_OP_RMS_NORM;
                 ops_ext[n_ext++] = GGML_OP_MUL;
                 const int out_ext = i + n_ext - 1;
-                if (!ggml_cuda_tensor_produced_in_range(cgraph, i, n_ext, post_w) &&
+                const bool post_disjoint =
+                    !ggml_cuda_tensors_overlap(post_m, stack) &&
+                    !ggml_cuda_tensors_overlap(post_m, cur) &&
+                    !ggml_cuda_tensors_overlap(post_m, query) &&
+                    !ggml_cuda_tensors_overlap(post_m, post_w);
+                if (post_disjoint &&
+                        !ggml_cuda_tensor_produced_in_range(cgraph, i, n_ext, post_w) &&
                         ggml_can_fuse_subgraph(cgraph, i, n_ext, ops_ext, &out_ext, 1) &&
                         ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_ext, &out_ext, 1)) {
                     const float post_eps = ggml_get_op_params_f32(post_rn, 0);
@@ -7785,7 +7795,20 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
             post_m[qj]   = ml;
             post_w[qj]   = pw;
         }
-        if (ok3 &&
+        bool post3_disjoint = ok3;
+        for (int qj = 0; qj < 3 && post3_disjoint; ++qj) {
+            if (ggml_cuda_tensors_overlap(post_m[qj], stack) ||
+                    ggml_cuda_tensors_overlap(post_m[qj], cur) ||
+                    ggml_cuda_tensors_overlap(post_m[qj], query)) {
+                post3_disjoint = false;
+            }
+            for (int wk = 0; wk < 3 && post3_disjoint; ++wk) {
+                if (ggml_cuda_tensors_overlap(post_m[qj], post_w[wk])) {
+                    post3_disjoint = false;
+                }
+            }
+        }
+        if (post3_disjoint &&
                 !ggml_cuda_tensor_produced_in_range(cgraph, i, n_ext, post_w[0]) &&
                 !ggml_cuda_tensor_produced_in_range(cgraph, i, n_ext, post_w[1]) &&
                 !ggml_cuda_tensor_produced_in_range(cgraph, i, n_ext, post_w[2]) &&
@@ -7801,7 +7824,10 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
     }
 
     const int out = i + n - 1;
-    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out, 1)) {
+    if (ggml_cuda_tensors_overlap(mm2, stack) || ggml_cuda_tensors_overlap(mm2, cur) ||
+            ggml_cuda_tensors_overlap(mm2, query) ||
+            !ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) ||
+            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out, 1)) {
         return 0;
     }
 
