@@ -255,7 +255,9 @@ struct moe_cache_route {
     char * d_scales = nullptr;    // VRAM copy of host src[3] then src[4] (EXL3 expert scales)
     int64_t n_expert = 0;
     int64_t ne0 = 0, ne1 = 0;
-    size_t expert_size = 0;
+    size_t expert_size = 0;       // packed, as the device and RAM tier copies hold it
+    size_t expert_stride = 0;     // between experts in the host bank
+    uint32_t n_seg = 1;           // > 1: each host expert is that many strided runs, read only through the RAM tier
     int wtype = -1;
     uint64_t profile_key = 0;
     int pool_index = -1;
@@ -3616,6 +3618,7 @@ static int moe_cache_prefill_copy(void * opaque, void * backend_opaque,
     auto & device = *local;
     // a tiered route's misses come from the RAM tier and the store, not the mapping
     const moe_cache_route * route = device.tier ? moe_cache_route_get(device, source->data) : nullptr;
+    if (route && route->expert_size != expert_size) return false; // a slice of the source's bank
     ggml_moe_tier_route * tier_route = route ? route->tier : nullptr;
     const int pool_index = moe_cache_find_pool(device, expert_size, source->type);
     const moe_cache_pool * pool = pool_index >= 0 && device.pools[pool_index]->slab ? device.pools[pool_index].get() : nullptr;
@@ -4773,6 +4776,12 @@ static bool moe_cache_enqueue_locked(
         device.insert_skips++;
         return false;
     }
+    // a slice of a wider bank fills only from its packed RAM tier copy
+    const moe_cache_route * route = device.tier ? moe_cache_route_get(device, host_base) : nullptr;
+    if (route && route->n_seg > 1 && !ggml_moe_tier_in_ram(route->tier, expert)) {
+        device.insert_skips++;
+        return false;
+    }
 
     int slot_index = -1;
     cudaEvent_t wait_event = nullptr;
@@ -4797,6 +4806,14 @@ static bool moe_cache_enqueue_locked(
     } else {
         return false;
     }
+    const void * copy = route && route->tier ? ggml_moe_tier_pin(route->tier, expert) : nullptr;
+    if (!copy && route && route->n_seg > 1) {
+        // evicted from RAM since the check: the slot goes back free, behind the same reader wait
+        pool.slots[slot_index].wait_event = wait_event;
+        pool.free_slots.push_back(slot_index);
+        device.insert_skips++;
+        return false;
+    }
 
     moe_cache_slot & slot = pool.slots[slot_index];
     slot.key = key;
@@ -4805,33 +4822,30 @@ static bool moe_cache_enqueue_locked(
     slot.freq = freq;
     slot.state = moe_cache_slot_state::copying;
     moe_cache_regret_swap(device, slot, moe_cache_swap_fill, freq);
-    try {
-        const auto inserted = pool.map.emplace(key, slot_index);
-        if (!inserted.second) {
-            moe_cache_slot_reset(pool, slot_index, true);
-            device.insert_skips++;
-            return false;
+    const auto fail = [&]() {
+        if (copy) {
+            ggml_moe_tier_unpin(route->tier, expert);
         }
-
-        const void * source =
-            (const char *)host_base + (size_t)expert * expert_size;
+        moe_cache_slot_reset(pool, slot_index, true);
+        device.insert_skips++;
+        return false;
+    };
+    try {
+        if (!pool.map.emplace(key, slot_index).second) {
+            return fail();
+        }
+        // a resident RAM tier copy fills without faulting the mapping in
+        const void * source = copy ? copy :
+            (const char *)host_base + (size_t)expert * (route ? route->expert_stride : expert_size);
         device.queue.push_back({
                 pool_index, slot_index, slot.generation,
                 key, source, expert_size, wait_event, seed});
         device.queued_bytes += expert_size;
-        // a resident RAM tier copy fills without faulting the mapping in
-        const moe_cache_route * route = device.tier ? moe_cache_route_get(device, host_base) : nullptr;
-        if (route && route->tier) {
-            if (const void * copy = ggml_moe_tier_pin(route->tier, expert)) {
-                moe_cache_job & job = device.queue.back();
-                job.source = copy;
-                job.tier = route->tier;
-            }
+        if (copy) {
+            device.queue.back().tier = route->tier;
         }
     } catch (...) {
-        moe_cache_slot_reset(pool, slot_index, true);
-        device.insert_skips++;
-        return false;
+        return fail();
     }
     device.inserts++;
     inserts_left--;
@@ -5559,7 +5573,7 @@ static void moe_cache_route_drain_locked(moe_cache_session & session, moe_cache_
 
 static bool moe_cache_route_register(
         moe_cache_session & session, moe_cache_device & device,
-        cudaStream_t stream, const ggml_tensor * op) {
+        cudaStream_t stream, const ggml_tensor * op, const ggml_moe_tier_layout & layout) {
     const ggml_tensor * weights = op->src[0];
     ggml_cuda_set_device(device.logical);
     // a file mapping is not device-accessible: its experts reach kernels through the RAM tier
@@ -5595,7 +5609,9 @@ static bool moe_cache_route_register(
     route->n_expert = weights->ne[2];
     route->ne0 = weights->ne[0];
     route->ne1 = weights->ne[1];
-    route->expert_size = weights->nb[2];
+    route->expert_size = layout.expert_size;
+    route->expert_stride = layout.expert_stride;
+    route->n_seg = layout.n_seg;
     route->wtype = weights->type;
     route->profile_key = moe_cache_tensor_profile_key(session, weights->name, route->expert_size, route->wtype, route->n_expert);
 
@@ -5603,7 +5619,7 @@ static bool moe_cache_route_register(
     cudaError_t error = cudaMalloc((void **)&route->table, route->n_expert * sizeof(void *));
     if (error == cudaSuccess && tiered) {
         route->tier = ggml_moe_tier_route_add(device.tier, route->host_base, route->n_expert,
-                route->expert_size, route->table, layered ? route->layer : -1);
+                layout, route->table, layered ? route->layer : -1);
         error = route->tier ? cudaSuccess : cudaErrorInvalidValue;
         moe_cache_tier_vram_locked(device);
     }
@@ -5626,16 +5642,21 @@ static bool moe_cache_route_register(
         error = cudaHostGetDevicePointer((void **)&route->d_value, route->value, 0);
     }
     // expert scales (src[3]/src[4]) are read once per block: host-resident ones would cross PCIe every launch
+    // (a slice of the bank's scales is packed: the kernel steps them by the slice's own size)
     const ggml_tensor * svh = op->src[3], * suh = op->src[4];
+    const auto packed = [](const ggml_tensor * t) { return ggml_row_size(t->type, t->ne[0]) * ggml_nrows(t); };
+    const auto upload = [](char * dst, const ggml_tensor * t) {
+        const size_t row = ggml_row_size(t->type, t->ne[0]);
+        return cudaMemcpy2D(dst, row, t->data, t->nb[1], row, ggml_nrows(t), cudaMemcpyHostToDevice);
+    };
     if (error == cudaSuccess && svh && suh &&
         ggml_backend_buffer_is_host(svh->buffer) && ggml_backend_buffer_is_host(suh->buffer)) {
-        const size_t svh_bytes = ggml_nbytes(svh);
-        error = cudaMalloc((void **)&route->d_scales, svh_bytes + ggml_nbytes(suh));
+        error = cudaMalloc((void **)&route->d_scales, packed(svh) + packed(suh));
         if (error == cudaSuccess) {
-            error = cudaMemcpy(route->d_scales, svh->data, svh_bytes, cudaMemcpyHostToDevice);
+            error = upload(route->d_scales, svh);
         }
         if (error == cudaSuccess) {
-            error = cudaMemcpy(route->d_scales + svh_bytes, suh->data, ggml_nbytes(suh), cudaMemcpyHostToDevice);
+            error = upload(route->d_scales + packed(svh), suh);
         }
     }
     if (!moe_cache_cuda_ok(device, error, "route setup", false)) {
@@ -5657,7 +5678,7 @@ static bool moe_cache_route_register(
         entry.host_hi = (const char *) moe_cache_route_host_entry(*route, route->n_expert);
         if (route->d_scales) {
             entry.scales[0] = route->d_scales;
-            entry.scales[1] = route->d_scales + ggml_nbytes(op->src[3]);
+            entry.scales[1] = route->d_scales + packed(svh);
         }
         claimed = g_routes[device.physical].emplace(route->host_base, entry).second;
     }
@@ -5679,13 +5700,32 @@ static bool moe_cache_route_register(
     return true;
 }
 
-// Pinned host experts route directly; a file mapping's route through the RAM tier.
-static bool moe_cache_route_source_supported(const ggml_tensor * weights) {
-    if (weights->buffer->buft == ggml_backend_cuda_host_buffer_type()) {
-        return true;
+// Where a routed tensor's experts lie in its host bank. A slice of a wider bank (a tensor-split
+// shard) keeps the bank's strides; every copy of an expert, in VRAM or the RAM tier, is packed.
+static bool moe_cache_route_layout(const ggml_tensor * weights, ggml_moe_tier_layout & layout) {
+    const size_t row = ggml_row_size(weights->type, weights->ne[0]);
+    layout = {row * weights->ne[1], weights->nb[2], row * weights->ne[1], 1};
+    if (weights->nb[1] == row) {
+        return weights->nb[2] >= layout.expert_size;
     }
+    // EXL3 packs 16-row tiles: a slice of its input axis keeps one run per tile row
+    if (!ggml_type_is_exl3(weights->type) || weights->ne[1] % 16 != 0 || weights->nb[1] < row) {
+        return false;
+    }
+    layout.n_seg = (uint32_t) (weights->ne[1] / 16);
+    layout.seg_stride = 16 * weights->nb[1];
+    return weights->nb[2] >= layout.n_seg * layout.seg_stride;
+}
+
+// Pinned host experts route directly; a file mapping's route through the RAM tier, as must a slice.
+static bool moe_cache_route_source_supported(const ggml_tensor * weights, const ggml_moe_tier_layout & layout) {
+    if (weights->buffer->buft == ggml_backend_cuda_host_buffer_type()) {
+        return layout.expert_stride == layout.expert_size;
+    }
+    const size_t extent = (size_t) (weights->ne[2] - 1) * layout.expert_stride +
+        (layout.n_seg - 1) * layout.seg_stride + layout.expert_size / layout.n_seg;
     return ggml_moe_tier_enabled() && ggml_backend_buffer_is_host(weights->buffer) &&
-        moe_cache_source_mapped(weights->data, ggml_nbytes(weights));
+        moe_cache_source_mapped(weights->data, extent);
 }
 
 static int moe_cache_route_mapped_default(int enable) {
@@ -5697,8 +5737,8 @@ static int moe_cache_route_mapped_default(int enable) {
 // experts are resident, so the scheduler's assignment stays valid across graphs.
 static int moe_cache_route_supported_device(void * opaque, void * backend_opaque, const ggml_tensor * op, bool meta);
 
-// Tensor split: every device routes its own range of the host expert bank, as an ordinary windowed
-// op over a shard of the bank. All devices must route, since a device that cannot has no fallback.
+// Tensor split: every device routes its own part of the host expert bank (a range of the experts, as a
+// windowed op, or a slice of each). All devices must route, since a device that cannot has no fallback.
 static int moe_cache_route_supported_meta(moe_cache_session * session, ggml_backend_t backend, const ggml_tensor * op) {
     static const bool enabled = [] {
         const char * value = getenv("GGML_CUDA_MOE_ROUTE_META");
@@ -5723,16 +5763,7 @@ static int moe_cache_route_supported_meta(moe_cache_session * session, ggml_back
     }
     for (size_t j = 0; j < n_devs; j++) {
         ggml_tensor shard_op = *op;
-        int32_t lo = 0;
-        const ggml_tensor * shard = ggml_backend_meta_host_expert_shard(weights, 2, n_devs, j, &lo);
-        shard_op.src[0] = const_cast<ggml_tensor *>(shard);
-        for (int i = 3; i <= 4; i++) {
-            if (op->src[i] && !ggml_backend_buffer_is_meta(op->src[i]->buffer)) {
-                shard_op.src[i] = const_cast<ggml_tensor *>(
-                    ggml_backend_meta_host_expert_shard(op->src[i], 1, n_devs, j, nullptr));
-            }
-        }
-        ggml_mul_mat_id_set_expert_window(&shard_op, lo, (int32_t) shard->ne[2]);
+        ggml_backend_meta_host_expert_op(ggml_backend_get_device(backend), op, n_devs, j, &shard_op);
         if (!moe_cache_route_supported_device(session, ggml_backend_meta_simple_backend(backend, j), &shard_op, true)) {
             if (j > 0) {
                 GGML_LOG_WARN("%s: device %zu refused %s after %zu devices routed it\n", __func__, j, weights->name, j);
@@ -5773,17 +5804,18 @@ static int moe_cache_route_supported_device(void * opaque, void * backend_opaque
     moe_cache_device & device = *owner;
     const ggml_tensor * weights = op->src[0];
     const ggml_tensor * ids = op->src[2];
+    ggml_moe_tier_layout layout = {};
     if (ctx->external_capture || device.dead.load() ||
         !weights || weights->view_src || !weights->data || !weights->buffer ||
         ggml_backend_buffer_get_usage(weights->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
-        !ggml_is_contiguous(weights) || weights->ne[3] != 1 ||
+        weights->nb[0] != ggml_type_size(weights->type) || weights->ne[3] != 1 ||
         !moe_cache_tensor_name_supported(weights->name) ||
         !moe_cache_type_supported(weights->type) ||
-        weights->nb[2] != ggml_row_size(weights->type, weights->ne[0]) * weights->ne[1] ||
-        weights->nb[2] < ggml_moe_cache_effective_min_expert_bytes(weights->type,
+        !moe_cache_route_layout(weights, layout) ||
+        layout.expert_size < ggml_moe_cache_effective_min_expert_bytes(weights->type,
             session->config.min_expert_explicit, session->config.min_expert_bytes) ||
         op->src[1]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
-        !moe_cache_route_source_supported(weights)) {
+        !moe_cache_route_source_supported(weights, layout)) {
         return 0;
     }
     // Only MMVQ and the grouped EXL3 kernel read the table, and both read an expert per (token,
@@ -5810,13 +5842,14 @@ static int moe_cache_route_supported_device(void * opaque, void * backend_opaque
     try {
         // Census before the batch-shape gate: warmup and prompt graphs route only their last
         // layer, so a census taken from routed ids alone would size the pool for one layer.
-        moe_cache_census_tensor(device, moe_cache_find_pool(device, weights->nb[2], weights->type),
-                weights->data, ggml_nbytes(weights), weights->nb[2], weights->type, weights->ne[2],
-                moe_cache_tensor_profile_key(*session, weights->name, weights->nb[2], weights->type, weights->ne[2]));
+        const size_t expert_size = layout.expert_size;
+        moe_cache_census_tensor(device, moe_cache_find_pool(device, expert_size, weights->type),
+                weights->data, expert_size * weights->ne[2], expert_size, weights->type, weights->ne[2],
+                moe_cache_tensor_profile_key(*session, weights->name, expert_size, weights->type, weights->ne[2]));
         if (!routable) {
             return 0;
         }
-        return moe_cache_route_register(*session, device, ctx->stream(), op) ? 1 : 0;
+        return moe_cache_route_register(*session, device, ctx->stream(), op, layout) ? 1 : 0;
     } catch (...) {
         return 0;
     }

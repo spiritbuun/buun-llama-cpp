@@ -94,6 +94,17 @@ struct ggml_backend_meta_device_context {
     }
 };
 
+// The model's name-based split rule for t, as registered on the meta device dev.
+static ggml_backend_meta_split_state ggml_backend_meta_user_split_state(ggml_backend_dev_t dev, const ggml_tensor * t) {
+    GGML_ASSERT(ggml_backend_dev_is_meta(dev));
+    const ggml_backend_meta_device_context * dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+    return dev_ctx->get_split_state(t, dev_ctx->get_split_state_ud);
+}
+
+static ggml_backend_dev_t ggml_backend_meta_buffer_device(ggml_backend_buffer_t buf) {
+    return ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
+}
+
 static const char * ggml_backend_meta_device_get_name(ggml_backend_dev_t dev) {
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
@@ -1114,9 +1125,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_calculate_split_st
 
     // The model's name-based split rules, as registered on the meta device.
     auto user_split_state = [&](const ggml_tensor * t) -> ggml_backend_meta_split_state {
-        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
-        const ggml_backend_meta_device_context * dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
-        return dev_ctx->get_split_state(t, dev_ctx->get_split_state_ud);
+        return ggml_backend_meta_user_split_state(ggml_backend_meta_buffer_device(tensor->buffer), t);
     };
 
     auto calculate_split_state = [&]() -> ggml_backend_meta_split_state {
@@ -1524,32 +1533,86 @@ static int64_t ggml_backend_meta_host_expert_share(int64_t n_expert, size_t n_de
     return base + ((int64_t) j < rem ? 1 : 0);
 }
 
-const struct ggml_tensor * ggml_backend_meta_host_expert_shard(
-        const struct ggml_tensor * tensor, int axis, size_t n_devs, size_t j, int32_t * lo_out) {
+// GGML_META_HOST_EXPERTS=slice: each device routes its tensor-split slice of every expert, as the model
+// splits device-resident experts, instead of a range of whole experts. (Caching expert shards per device
+// follows maya-ds4's tensor-parallel expert cache.)
+static bool ggml_backend_meta_host_expert_slices() {
+    static const bool slices = [] {
+        const char * env = getenv("GGML_META_HOST_EXPERTS");
+        return env != nullptr && strcmp(env, "slice") == 0;
+    }();
+    return slices;
+}
+
+// How a host expert bank's work divides among the meta device dev's n_devs devices.
+static ggml_backend_meta_split_state ggml_backend_meta_host_expert_split_state(
+        ggml_backend_dev_t dev, const ggml_tensor * bank, size_t n_devs) {
+    if (ggml_backend_meta_host_expert_slices()) {
+        const ggml_backend_meta_split_state ss = ggml_backend_meta_user_split_state(dev, bank);
+        if ((ss.axis != GGML_BACKEND_SPLIT_AXIS_0 && ss.axis != GGML_BACKEND_SPLIT_AXIS_1) || ss.n_segments != 1 || ss.nr[0] != 1) {
+            GGML_ABORT("%s: GGML_META_HOST_EXPERTS=slice needs one slice of %s per device", __func__, bank->name);
+        }
+        return ss;
+    }
+    ggml_backend_meta_split_state ss = {GGML_BACKEND_SPLIT_AXIS_2, {0}, {1}, 1};
+    for (size_t j = 0; j < n_devs; j++) {
+        ss.ne[j] = ggml_backend_meta_host_expert_share(bank->ne[2], n_devs, j, nullptr);
+    }
+    return ss;
+}
+
+// Device j's part of a host tensor under ss: a view that keeps the tensor's strides, at an address that
+// stays put while the tensor does, since device graphs hold it.
+static ggml_tensor * ggml_backend_meta_host_part(const ggml_tensor * tensor, const ggml_backend_meta_split_state & ss,
+        size_t n_devs, size_t j) {
     static std::mutex mu;
-    static std::map<std::tuple<const ggml_tensor *, size_t, size_t>, std::unique_ptr<ggml_tensor>> shards;
-    GGML_ASSERT(axis >= 0 && axis < GGML_MAX_DIMS && j < n_devs);
-    int64_t lo;
-    const int64_t n = ggml_backend_meta_host_expert_share(tensor->ne[axis], n_devs, j, &lo);
-    if (lo_out != nullptr) {
-        *lo_out = (int32_t) lo;
+    static std::map<std::tuple<const ggml_tensor *, size_t, size_t>, std::unique_ptr<ggml_tensor>> parts;
+    if (ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+        return const_cast<ggml_tensor *>(tensor);
     }
+    const int axis = int(ss.axis);
+    GGML_ASSERT(axis >= 0 && axis < GGML_MAX_DIMS && ss.n_segments == 1 && j < n_devs);
+    int64_t lo = 0;
+    for (size_t i = 0; i < j; i++) {
+        lo += ss.ne[i];
+    }
+    // an EXL3 row of blocks is 16 rows deep, so a slice of its input axis starts 16 block rows in
+    const size_t offset = axis > 0 ? size_t(lo) * tensor->nb[axis] :
+        ggml_row_size(tensor->type, lo) * (ggml_type_is_exl3(tensor->type) ? 16 : 1);
+    void * data = (char *) tensor->data + offset;
     std::lock_guard<std::mutex> lock(mu);
-    auto & shard = shards[{tensor, n_devs, j}];
-    void * data = (char *) tensor->data + lo * tensor->nb[axis];
-    // the shard's address is what device graphs hold; rewrite it only if the host tensor was reloaded
-    if (!shard || shard->data != data || shard->buffer != tensor->buffer) {
-        if (!shard) {
-            shard = std::make_unique<ggml_tensor>();
+    auto & part = parts[{tensor, n_devs, j}];
+    if (!part || part->data != data || part->buffer != tensor->buffer) {
+        if (!part) {
+            part = std::make_unique<ggml_tensor>();
         }
-        *shard = *tensor;
-        shard->ne[axis] = n;
-        shard->data = data;
-        for (int i = axis + 1; i < GGML_MAX_DIMS; i++) {
-            shard->nb[i] = shard->nb[i - 1] * shard->ne[i - 1];
+        *part = *tensor;
+        part->ne[axis] = ss.ne[j];
+        part->data = data;
+    }
+    return part.get();
+}
+
+void ggml_backend_meta_host_expert_op(ggml_backend_dev_t dev, const struct ggml_tensor * op, size_t n_devs, size_t j,
+        struct ggml_tensor * op_j) {
+    const ggml_backend_meta_split_state ss = ggml_backend_meta_host_expert_split_state(dev, op->src[0], n_devs);
+    op_j->src[0] = ggml_backend_meta_host_part(op->src[0], ss, n_devs, j);
+    // per-expert scales [dim, expert] follow the bank: its expert range, or their own slice rule
+    ggml_backend_meta_split_state scale_ss = ss;
+    scale_ss.axis = GGML_BACKEND_SPLIT_AXIS_1;
+    for (int i = 3; i <= 4; i++) {
+        if (op->src[i] != nullptr && !ggml_backend_buffer_is_meta(op->src[i]->buffer)) {
+            op_j->src[i] = ggml_backend_meta_host_part(op->src[i],
+                ss.axis == GGML_BACKEND_SPLIT_AXIS_2 ? scale_ss : ggml_backend_meta_user_split_state(dev, op->src[i]), n_devs, j);
         }
     }
-    return shard.get();
+    if (ss.axis == GGML_BACKEND_SPLIT_AXIS_2) {
+        int32_t lo = 0;
+        for (size_t i = 0; i < j; i++) {
+            lo += (int32_t) ss.ne[i];
+        }
+        ggml_mul_mat_id_set_expert_window(op_j, lo, (int32_t) ss.ne[j]);
+    }
 }
 
 // Keep whole-cache invalidation: cached dependents may also be stale. A miss
@@ -1604,12 +1667,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
                 auto & ss = current.src_ss[current.next_src];
                 ss = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
                 if (current.tensor->op == GGML_OP_MUL_MAT_ID && current.next_src == 0) {
-                    // routed host experts: each device computes its own range of the expert axis
-                    const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(current.tensor->buffer);
-                    ss.axis = GGML_BACKEND_SPLIT_AXIS_2;
-                    for (size_t j = 0; j < n_bufs; j++) {
-                        ss.ne[j] = ggml_backend_meta_host_expert_share(src->ne[2], n_bufs, j, nullptr);
-                    }
+                    // routed host experts: each device computes its own part of the bank
+                    ss = ggml_backend_meta_host_expert_split_state(ggml_backend_meta_buffer_device(current.tensor->buffer),
+                        src, ggml_backend_meta_buffer_n_bufs(current.tensor->buffer));
                 }
                 ++current.next_src;
             } else if (const auto * cached = ggml_backend_meta_find_split_state(src, true)) {
@@ -1787,18 +1847,8 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
             }
         }
         if (host_experts) {
-            // routed host experts: this device reads its own range of the bank and of the expert scales
-            int32_t lo = 0;
-            const ggml_tensor * shard = ggml_backend_meta_host_expert_shard(tensor->src[0], 2, n_simple_bufs, j, &lo);
-            t_ij->src[0] = const_cast<ggml_tensor *>(shard);
-            for (int i = 3; i <= 4; i++) {
-                if (tensor->src[i] != nullptr && !ggml_backend_buffer_is_meta(tensor->src[i]->buffer)) {
-                    t_ij->src[i] = const_cast<ggml_tensor *>(
-                        ggml_backend_meta_host_expert_shard(tensor->src[i], 1, n_simple_bufs, j, nullptr));
-                }
-            }
-            ggml_set_op_params_i32(t_ij, GGML_MMID_WINDOW_LO, lo);
-            ggml_set_op_params_i32(t_ij, GGML_MMID_WINDOW_N_LOCAL, (int32_t) shard->ne[2]);
+            // routed host experts: this device reads its own part of the bank and of the expert scales
+            ggml_backend_meta_host_expert_op(ggml_backend_meta_buffer_device(tensor->buffer), tensor, n_simple_bufs, j, t_ij);
         }
 
         simple_tensors.push_back(t_ij);

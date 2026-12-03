@@ -447,10 +447,11 @@ extern "C" {
     // relative sizes of the devices' host expert ranges (a device with less expert-cache room takes fewer
     // experts); a non-positive share restores the even split. Call before the model's first graph is built.
     GGML_API void                       ggml_backend_meta_set_host_expert_shares(const float * shares, size_t n_devs);
-    // device j's range of a host expert bank (axis 2) or of its per-expert scales (axis 1) that the
-    // meta backend's n_devs devices route in place; lo receives the first expert of the range
-    GGML_API const struct ggml_tensor * ggml_backend_meta_host_expert_shard(
-        const struct ggml_tensor * tensor, int axis, size_t n_devs, size_t j, int32_t * lo);
+    // points op_j (device j's copy of the mul_mat_id op, of the meta device dev's n_devs) at that device's
+    // part of op's host expert bank and expert scales, which every device routes in place: a range of the
+    // experts (with op_j's expert window set) or, with GGML_META_HOST_EXPERTS=slice, a slice of every expert
+    GGML_API void                       ggml_backend_meta_host_expert_op(ggml_backend_dev_t dev,
+        const struct ggml_tensor * op, size_t n_devs, size_t j, struct ggml_tensor * op_j);
 
     // Like ggml_backend_alloc_ctx_tensors_from_buft on a meta buffer type, but the CALLER allocates each
     // device's memory: for every simple device index the callback receives the ggml context holding that

@@ -29,7 +29,7 @@ void ggml_moe_tier_free(ggml_moe_tier *) {
 void ggml_moe_tier_log_stats(const ggml_moe_tier *, int) {
 }
 
-ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier *, const void *, int64_t, size_t, const void **, int) {
+ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier *, const void *, int64_t, const ggml_moe_tier_layout &, const void **, int) {
     return nullptr;
 }
 
@@ -144,6 +144,9 @@ struct ggml_moe_tier_route {
     const void ** table = nullptr;
     int64_t n_expert = 0;
     size_t expert_size = 0;
+    size_t expert_stride = 0; // between experts in the file
+    size_t seg_stride = 0; // an expert is n_seg runs of expert_size / n_seg bytes, seg_stride apart in the file
+    uint32_t n_seg = 1;
     int file = -1;
     uint64_t offset = 0;
     // mapped: written by the tier, read by resolve kernels through d_ram
@@ -1407,7 +1410,7 @@ static void moe_tier_publish(ggml_moe_tier_route & route, int32_t expert, const 
 }
 
 static uint64_t moe_tier_expert_offset(const ggml_moe_tier_route & route, int32_t expert) {
-    return route.offset + (uint64_t) expert * route.expert_size;
+    return route.offset + (uint64_t) expert * route.expert_stride;
 }
 
 // Called under tier->mu. The slot's expert starts where its direct read places it.
@@ -1476,7 +1479,13 @@ struct moe_tier_read {
     size_t size;
     int slot;
     int priority;
+    size_t seg_stride;
+    uint32_t n_seg;
 };
+
+static moe_tier_read moe_tier_read_of(const ggml_moe_tier_route & route, int32_t expert, int slot, int priority) {
+    return {route.file, moe_tier_expert_offset(route, expert), route.expert_size, slot, priority, route.seg_stride, route.n_seg};
+}
 
 // Starts reads into their slots; outside tier->mu, since a rejected read completes inside the call.
 static void moe_tier_issue(ggml_moe_tier * tier, const std::vector<moe_tier_read> & reads) {
@@ -1484,8 +1493,8 @@ static void moe_tier_issue(ggml_moe_tier * tier, const std::vector<moe_tier_read
     for (const moe_tier_read & read : reads) {
         moe_tier_slot & slot = moe_tier_slot_at(tier, read.slot);
         slot.queued = now;
-        ggml_moe_store_read(tier->store, read.file, read.offset, read.size, moe_tier_slot_base(tier, read.slot),
-                read.priority, moe_tier_loaded, &slot);
+        ggml_moe_store_read_strided(tier->store, read.file, read.offset, read.size / read.n_seg, read.seg_stride, read.n_seg,
+                moe_tier_slot_base(tier, read.slot), read.priority, moe_tier_loaded, &slot);
     }
 }
 
@@ -1512,7 +1521,7 @@ static bool moe_tier_admit(ggml_moe_tier * tier, ggml_moe_tier_route & route, in
     moe_tier_slot_assign(tier, index, route.id, expert, true);
     moe_tier_slot_at(tier, index).ref = false;
     moe_tier_slot_at(tier, index).hinted = false;
-    reads.push_back({route.file, moe_tier_expert_offset(route, expert), route.expert_size, index, GGML_MOE_STORE_PREFILL});
+    reads.push_back(moe_tier_read_of(route, expert, index, GGML_MOE_STORE_PREFILL));
     return true;
 }
 
@@ -1685,8 +1694,7 @@ static void moe_tier_serve(ggml_moe_tier * tier, uint32_t seq, std::vector<uint3
         for (const auto & [index, hint] : loading) {
             const moe_tier_slot & slot = moe_tier_slot_at(tier, index);
             const ggml_moe_tier_route & route = *tier->routes[slot.route];
-            reads.push_back({route.file, moe_tier_expert_offset(route, slot.expert), route.expert_size, index,
-                    hint ? GGML_MOE_STORE_HINT : GGML_MOE_STORE_DEMAND});
+            reads.push_back(moe_tier_read_of(route, slot.expert, index, hint ? GGML_MOE_STORE_HINT : GGML_MOE_STORE_DEMAND));
             hint_reads += hint;
         }
     }
@@ -1781,7 +1789,7 @@ static void moe_tier_backfill(ggml_moe_tier * tier, std::vector<uint32_t> & set,
         slot.hinted = false;
         slot.backfill = true;
         tier->backfill_inflight++;
-        reads.push_back({route->file, moe_tier_expert_offset(*route, expert), route->expert_size, index, GGML_MOE_STORE_SEED});
+        reads.push_back(moe_tier_read_of(*route, expert, index, GGML_MOE_STORE_SEED));
     }
     moe_tier_issue(tier, reads);
 }
@@ -2179,13 +2187,16 @@ void ggml_moe_tier_log_stats(const ggml_moe_tier * tier, int device) {
 }
 
 ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier * tier, const void * host_base,
-        int64_t n_expert, size_t expert_size, const void ** table, int layer) {
+        int64_t n_expert, const ggml_moe_tier_layout & layout, const void ** table, int layer) {
     char path[64];
     uint64_t file_id = 0;
     uint64_t offset = 0;
+    const size_t expert_size = layout.expert_size;
     const size_t slot_bytes = moe_tier_slot_bytes(expert_size);
-    if (n_expert > 0x10000 || moe_tier_capacity(tier) / slot_bytes < (size_t) std::min<int64_t>(moe_tier_box_max, n_expert) + 64 ||
-        !ggml_moe_store_find(host_base, (size_t) n_expert * expert_size, path, sizeof(path), &file_id, &offset)) {
+    const size_t extent = (layout.n_seg - 1) * layout.seg_stride + expert_size / layout.n_seg;
+    if (n_expert <= 0 || n_expert > 0x10000 || layout.n_seg == 0 || expert_size % layout.n_seg != 0 ||
+        moe_tier_capacity(tier) / slot_bytes < (size_t) std::min<int64_t>(moe_tier_box_max, n_expert) + 64 ||
+        !ggml_moe_store_find(host_base, (size_t) (n_expert - 1) * layout.expert_stride + extent, path, sizeof(path), &file_id, &offset)) {
         return nullptr;
     }
     auto route = std::make_unique<ggml_moe_tier_route>();
@@ -2193,6 +2204,9 @@ ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier * tier, const void *
     route->table = table;
     route->n_expert = n_expert;
     route->expert_size = expert_size;
+    route->expert_stride = layout.expert_stride;
+    route->seg_stride = layout.n_seg > 1 ? layout.seg_stride : expert_size;
+    route->n_seg = layout.n_seg;
     route->offset = offset;
     route->slot.assign(n_expert, -1);
     route->vram.reset(new std::atomic<bool>[n_expert]());
@@ -2656,8 +2670,8 @@ void ggml_moe_tier_prefill(ggml_moe_tier_route * route, uint32_t * want, bool ah
             // a rejected read completes inside the call, under ring_mu
             lock.unlock();
             for (const auto & [stage, r] : issue) {
-                stage->data = (const char *) ggml_moe_store_read(tier->store, r->file, moe_tier_expert_offset(*r, stage->key & 0xffff),
-                        r->expert_size, stage->buffer, GGML_MOE_STORE_PREFILL, moe_tier_staged_done, stage);
+                stage->data = (const char *) ggml_moe_store_read_strided(tier->store, r->file, moe_tier_expert_offset(*r, stage->key & 0xffff),
+                        r->expert_size / r->n_seg, r->seg_stride, r->n_seg, stage->buffer, GGML_MOE_STORE_PREFILL, moe_tier_staged_done, stage);
             }
             lock.lock();
         } else if (!misses.empty() || !filling.empty()) {
