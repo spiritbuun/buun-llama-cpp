@@ -865,6 +865,7 @@ public:
 
     // phase-C carry: deferred-inject row storage (drafter-side, like dflash_stage_dft)
     ggml_tensor *              dflash_stage_carry   = nullptr;
+    ggml_backend_event_t       dflash_carry_event   = nullptr;
 
     // Inkling-2 DSpark persistent per-sequence f_rnn state (drafter ctx)
     ggml_context_ptr           dspark_f_rnn_ctx;

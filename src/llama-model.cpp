@@ -4624,7 +4624,8 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
         // of [n_embd, n_vocab_real] (9x faster for Inkling-2-Mini: rank=256 vs n_embd=2304).
         if (!share_out || dst->output == nullptr || dst->dspark_hidden_out == nullptr ||
                 dst->dspark_fold_w != nullptr || dst->hparams.no_alloc ||
-                dst->output_in_s != nullptr || dst->hadamard_rotations.count(dst->output) > 0) {
+                dst->output_s != nullptr || dst->output_in_s != nullptr ||
+                dst->hadamard_rotations.count(dst->output) > 0) {
             return;
         }
         const int64_t n_embd = dst->output->ne[0];

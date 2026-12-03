@@ -914,7 +914,12 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
     const int64_t K_dn_padded = GGML_PAD(K_dn, QK_FP4_MMQ);
 
     const int64_t ncols_expert = (ne_get_rows + E - 1) / E;
-    const int J = T <= 8 ? 8 : (ncols_expert <= 20 ? 32 : (ncols_expert <= 64 ? 64 : 128));
+    // The J=8 active-expert specialization expects active_experts[] in tile_prefix (not cumulative tile
+    // offsets + work_counter) and requires 16-byte aligned weight bases for BOTH gate_up and down.
+    const bool j8_n64_eligible = (T <= 8 && E <= 65535 &&
+        (K_gu % 256) == 0 &&
+        (uintptr_t(gu_w->data) & 15) == 0 && (uintptr_t(down_w->data) & 15) == 0);
+    const int J = j8_n64_eligible ? 8 : (ncols_expert <= 20 ? 32 : (ncols_expert <= 64 ? 64 : 128));
     const int nty_gu = int(N_gu / 128);
     const int nty_dn = int(N_dn / 128);
     const uint3 nty_gu_fd = init_fastdiv_values(nty_gu);
@@ -922,7 +927,7 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
 
     ggml_cuda_pool_alloc<unsigned int> tile_prefix_gu(ctx.pool(), E + 1);
     ggml_cuda_pool_alloc<unsigned int> work_counter(ctx.pool(), 1);
-    const bool j8_n64_active = (J == 8 && E <= 65535);
+    const bool j8_n64_active = (J == 8);
     const bool fused_ids_t8 = j8_n64_active && E >= 1 && E <= 256 && ne_get_rows >= 1 && ne_get_rows <= 64;
 
     // 1. Single routing sort (+ active_experts compaction for small T<=8 batches) shared across gate_up and down.

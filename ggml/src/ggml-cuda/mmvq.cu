@@ -85,7 +85,8 @@ static nv_bfloat16 * ggml_cuda_humming_get_input(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * src,
     size_t count,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    ggml_cuda_pool_alloc<nv_bfloat16> & fallback);
 
 static __global__ void dequantize_fp8_block_bf16_kernel(
         const uint8_t * weight,
@@ -261,7 +262,8 @@ bool ggml_cuda_mul_mat_marlin_q4_a32(
         lock_storage.count = required_locks;
     }
 
-    nv_bfloat16 * input = ggml_cuda_humming_get_input(ctx, src1, size_t(m) * k, stream);
+    ggml_cuda_pool_alloc<nv_bfloat16> input_fallback(ctx.pool());
+    nv_bfloat16 * input = ggml_cuda_humming_get_input(ctx, src1, size_t(m) * k, stream, input_fallback);
     if (input == nullptr) {
         return false;
     }
@@ -428,7 +430,8 @@ bool ggml_cuda_mul_mat_marlin_q8_g128(
         lock_storage.count = required_locks;
     }
 
-    nv_bfloat16 * input = ggml_cuda_humming_get_input(ctx, src1, size_t(m) * k, stream);
+    ggml_cuda_pool_alloc<nv_bfloat16> input_fallback(ctx.pool());
+    nv_bfloat16 * input = ggml_cuda_humming_get_input(ctx, src1, size_t(m) * k, stream, input_fallback);
     if (input == nullptr) {
         return false;
     }
@@ -523,12 +526,21 @@ static nv_bfloat16 * ggml_cuda_humming_get_input(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src,
         size_t count,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        ggml_cuda_pool_alloc<nv_bfloat16> & fallback) {
     const nv_bfloat16 * cached = ggml_cuda_get_cached_bf16_input(ctx, src, count);
     if (cached != nullptr) {
         return const_cast<nv_bfloat16 *>(cached);
     }
-    return ggml_cuda_prepare_bf16_input(ctx, src, count, stream);
+    nv_bfloat16 * ptr = ggml_cuda_prepare_bf16_input(ctx, src, count, stream);
+    if (ptr != nullptr) {
+        return ptr;
+    }
+    // Capture-time growth of persistent humming_inputs is disallowed; fall back to stream-safe pool staging.
+    fallback.alloc(count);
+    const auto to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+    to_bf16(src->data, fallback.get(), count, stream);
+    return fallback.get();
 }
 
 const nv_bfloat16 * ggml_cuda_get_cached_bf16_input(
@@ -693,7 +705,8 @@ bool ggml_cuda_mul_mat_humming_fp8(
     if (gate != nullptr) {
         gate_output.alloc(m * n);
     }
-    nv_bfloat16 * input = ggml_cuda_humming_get_input(ctx, src1, m * k, stream);
+    ggml_cuda_pool_alloc<nv_bfloat16> input_fallback(ctx.pool());
+    nv_bfloat16 * input = ggml_cuda_humming_get_input(ctx, src1, m * k, stream, input_fallback);
     if (input == nullptr) {
         return false;
     }
@@ -783,7 +796,8 @@ static bool ggml_cuda_mul_mat_humming_fp8_block_impl(
     if (gate != nullptr) {
         gate_output.alloc(m * n);
     }
-    nv_bfloat16 * input = ggml_cuda_humming_get_input(ctx, src1, m * k, stream);
+    ggml_cuda_pool_alloc<nv_bfloat16> input_fallback(ctx.pool());
+    nv_bfloat16 * input = ggml_cuda_humming_get_input(ctx, src1, m * k, stream, input_fallback);
     if (input == nullptr) {
         return false;
     }

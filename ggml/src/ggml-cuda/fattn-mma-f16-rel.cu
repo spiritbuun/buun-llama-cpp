@@ -952,26 +952,9 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
                     p_scale[col]   = 0.0f;
                 }
             }
-#pragma unroll
-            for (int col = 0; col < 2; ++col) {
-                const half2 s_h2 = make_half2(vkq_scale[col], vkq_scale[col]);
-#pragma unroll
-                for (int i = 0; i < (REL_DV / 2) / T_C_VKQ::J; ++i) {
-#pragma unroll
-                    for (int l0 = 0; l0 < T_C_VKQ::ne; l0 += 2) {
-                        VKQ_C[i].x[l0 + col] *= s_h2;
-                    }
-                }
-            }
-
-            T_B_VKQ B[REL_NBATCH_FA / (2 * T_B_VKQ::J)]; // 4 tiles
+            T_B_VKQ B[REL_NBATCH_FA / (2 * T_B_VKQ::J)]; // 4 tiles (unnormalized P in [0, 1] -> no small-weight underflow)
 #pragma unroll
             for (int k = 0; k < REL_NBATCH_FA / (2 * T_B_VKQ::J); ++k) {
-#pragma unroll
-                for (int l = 0; l < T_C_KQ::ne; ++l) {
-                    const int KQ_idx = (l / 2) % 2;
-                    KQ_C[k].x[l] *= p_scale[KQ_idx];
-                }
                 B[k] = get_half2(KQ_C[k]);
             }
 
@@ -991,14 +974,27 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
                 __syncthreads();
             }
 
-            // P @ V -> VKQ_C[0..7]
+            // P @ V -> per-tile FP32 accumulation (reuses 8 FP32 regs across all 8 D-tiles, zero spill!),
+            // then merge normalized running mean into VKQ_C[i] (half2) in FP32 with finite FP16 clamping.
+            // Keeps P unnormalized in [0, 1] before half cast (no small-weight underflow) and accumulates
+            // P @ V in FP32 (no intra-tile overflow even for V = 65504 across all 64 keys).
 #pragma unroll
             for (int i_VKQ_0 = 0; i_VKQ_0 < REL_DV; i_VKQ_0 += T_A_VKQ::I) {
+                tile<16, 16, float> tile_acc;
 #pragma unroll
                 for (int k0 = 0; k0 < REL_NBATCH_FA / 2; k0 += T_A_VKQ::J) {
                     T_A_VKQ A;
                     load_ldmatrix_trans_swizzled<REL_STRIDE_KV>(A, tile_V, 2 * k0 * REL_STRIDE_KV + i_VKQ_0 / 2);
-                    mma(VKQ_C[i_VKQ_0 / T_A_VKQ::I], B[k0 / T_A_VKQ::J], A);
+                    mma(tile_acc, B[k0 / T_A_VKQ::J], A);
+                }
+                T_C_VKQ & dst_tile = VKQ_C[i_VKQ_0 / T_A_VKQ::I];
+#pragma unroll
+                for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                    const int col = l & 1;
+                    const float2 prev = __half22float2(dst_tile.x[l]);
+                    const float vx = fminf(fmaxf(prev.x * vkq_scale[col] + tile_acc.x[2 * l + 0] * p_scale[col], -65504.0f), 65504.0f);
+                    const float vy = fminf(fmaxf(prev.y * vkq_scale[col] + tile_acc.x[2 * l + 1] * p_scale[col], -65504.0f), 65504.0f);
+                    dst_tile.x[l] = __floats2half2_rn(vx, vy);
                 }
             }
 
@@ -1467,9 +1463,8 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
         }
         __syncthreads();
 
-        // Streaming P @ V + FP16 writeback (4 live accumulator regs instead of 32!).
+        // Streaming P @ V + FP32 writeback (4 live accumulator regs instead of 32, full FP32 range -> zero partial overflow!).
         const int64_t part_base = meta_base * REL_DV;
-        half * dst_part_h = reinterpret_cast<half *>(dst_part);
         const int d_warp = warp * 32;
 #pragma unroll
         for (int mt = 0; mt < N_MTILES; ++mt) {
@@ -1494,12 +1489,12 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
                 mma_m16n8k16_f32_f16(acc, a, b);
                 const int d0 = d_warp + nt * 8 + 2 * gth;
                 if (row0 < M_total) {
-                    *reinterpret_cast<half2 *>(dst_part_h + part_base + int64_t(row0) * REL_DV + d0) =
-                        __floats2half2_rn(acc[0] * inv0, acc[1] * inv0);
+                    *reinterpret_cast<float2 *>(dst_part + part_base + int64_t(row0) * REL_DV + d0) =
+                        make_float2(acc[0] * inv0, acc[1] * inv0);
                 }
                 if (row1 < M_total) {
-                    *reinterpret_cast<half2 *>(dst_part_h + part_base + int64_t(row1) * REL_DV + d0) =
-                        __floats2half2_rn(acc[2] * inv1, acc[3] * inv1);
+                    *reinterpret_cast<float2 *>(dst_part + part_base + int64_t(row1) * REL_DV + d0) =
+                        make_float2(acc[2] * inv1, acc[3] * inv1);
                 }
             }
         }
@@ -1507,7 +1502,6 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
         return;
     }
 
-    __shared__ int s_wvalid[4];
     {
         int found = 0;
         const int span = k_end - k_beg;
@@ -1519,36 +1513,30 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
                 found = 1;
             }
         }
-        const int wv = __any_sync(0xffffffffu, found);
-        if (lane == 0) {
-            s_wvalid[warp] = wv;
-        }
-    }
-    __syncthreads();
-
-    if ((s_wvalid[0] | s_wvalid[1] | s_wvalid[2] | s_wvalid[3]) == 0) {
-        if (n_splits > 1) {
-            const int64_t meta_base = ((int64_t(seq) * n_splits + split) * n_head_kv + kv_head) * M_total;
-            if (tid < M_total) {
-                meta_part[meta_base + tid] = make_float2(-FLT_MAX / 2.0f, 0.0f);
-            }
-        } else {
-            for (int idx = tid; idx < M_total * REL_DV; idx += 128) {
-                const int m    = idx / REL_DV;
-                const int d    = idx % REL_DV;
-                const int g    = m / T;
-                const int t    = m % T;
-                const int head = kv_head * gqa + g;
-                const int64_t out_off = ((int64_t(seq) * T + t) * n_head + head) * REL_DV + d;
-                if constexpr (BF16_OUT) {
-                    reinterpret_cast<nv_bfloat16 *>(dst_part)[out_off] = __float2bfloat16(0.0f);
-                } else {
-                    dst_part[out_off] = 0.0f;
+        if (!__syncthreads_or(found)) {
+            if (n_splits > 1) {
+                const int64_t meta_base = ((int64_t(seq) * n_splits + split) * n_head_kv + kv_head) * M_total;
+                if (tid < M_total) {
+                    meta_part[meta_base + tid] = make_float2(-FLT_MAX / 2.0f, 0.0f);
+                }
+            } else {
+                for (int idx = tid; idx < M_total * REL_DV; idx += 128) {
+                    const int m    = idx / REL_DV;
+                    const int d    = idx % REL_DV;
+                    const int g    = m / T;
+                    const int t    = m % T;
+                    const int head = kv_head * gqa + g;
+                    const int64_t out_off = ((int64_t(seq) * T + t) * n_head + head) * REL_DV + d;
+                    if constexpr (BF16_OUT) {
+                        reinterpret_cast<nv_bfloat16 *>(dst_part)[out_off] = __float2bfloat16(0.0f);
+                    } else {
+                        dst_part[out_off] = 0.0f;
+                    }
                 }
             }
+            ggml_cuda_pdl_lc();
+            return;
         }
-        ggml_cuda_pdl_lc();
-        return;
     }
 
     __shared__ __align__(16) half  s_Q[M_MAX][GQA_STRIDE_KV];
@@ -1618,7 +1606,7 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
     for (int k0 = k_beg; k0 < k_end; k0 += GQA_TILE_K) {
         const int k_lim = min(GQA_TILE_K, k_end - k0);
 
-        // Quick tile mask check only when a split covers >= 4 tiles (for 1..3 tiles, extra __syncthreads() cost more than computing the tile).
+        // Quick tile mask check only when a split covers >= 4 tiles (for 1..3 tiles, extra __syncthreads_or cost more than computing the tile).
         if (tiles_per_split >= 4) {
             int found = 0;
             for (int idx = tid; idx < T * k_lim && !found; idx += 128) {
@@ -1629,12 +1617,7 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
                     found = 1;
                 }
             }
-            const int wv = __any_sync(0xffffffffu, found);
-            if (lane == 0) {
-                s_wvalid[warp] = wv;
-            }
-            __syncthreads();
-            if ((s_wvalid[0] | s_wvalid[1] | s_wvalid[2] | s_wvalid[3]) == 0) {
+            if (!__syncthreads_or(found)) {
                 continue;
             }
         }
@@ -1789,6 +1772,8 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
 
     // Writeback: if n_splits == 1, finalize (sinks + normalize + optional gate) directly to dst!
     if (n_splits == 1) {
+        // Barrier ensures every warp has finished reading s_rescale from the final tile before reusing it.
+        __syncthreads();
         if (sinks_ptr && tid < M_total) {
             const int g    = tid / T;
             const int head = kv_head * gqa + g;
@@ -1850,13 +1835,12 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
         return;
     }
 
-    // Multi-split writeback: store l-normalized O_acc as FP16 (half DRAM traffic, overflow-proof convex combination of FP16 V) and (m, l).
+    // Multi-split writeback: store l-normalized O_acc in full FP32 (overflow-proof across all finite V/logits) and (m, l).
     const int64_t meta_base = ((int64_t(seq) * n_splits + split) * n_head_kv + kv_head) * M_total;
     if (tid < M_total) {
         meta_part[meta_base + tid] = make_float2(s_m[tid], s_l[tid]);
     }
     const int64_t part_base = meta_base * REL_DV;
-    half * dst_part_h = reinterpret_cast<half *>(dst_part);
     const int d_warp = warp * 32;
 #pragma unroll
     for (int mt = 0; mt < N_MTILES; ++mt) {
@@ -1871,12 +1855,12 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
         for (int nt = 0; nt < 4; ++nt) {
             const int d0 = d_warp + nt * 8 + 2 * gth;
             if (row0 < M_total) {
-                *reinterpret_cast<half2 *>(dst_part_h + part_base + int64_t(row0) * REL_DV + d0) =
-                    __floats2half2_rn(O_acc[mt][nt][0] * inv0, O_acc[mt][nt][1] * inv0);
+                *reinterpret_cast<float2 *>(dst_part + part_base + int64_t(row0) * REL_DV + d0) =
+                    make_float2(O_acc[mt][nt][0] * inv0, O_acc[mt][nt][1] * inv0);
             }
             if (row1 < M_total) {
-                *reinterpret_cast<half2 *>(dst_part_h + part_base + int64_t(row1) * REL_DV + d0) =
-                    __floats2half2_rn(O_acc[mt][nt][2] * inv1, O_acc[mt][nt][3] * inv1);
+                *reinterpret_cast<float2 *>(dst_part + part_base + int64_t(row1) * REL_DV + d0) =
+                    make_float2(O_acc[mt][nt][2] * inv1, O_acc[mt][nt][3] * inv1);
             }
         }
     }
@@ -1952,21 +1936,17 @@ static __global__ void flash_attn_ext_gqa_splitk_combine_f16(
     const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
 
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    const half * dst_part_h = reinterpret_cast<const half *>(dst_part);
     const int64_t d0 = int64_t(lane) * 4;
     const int64_t stride_split = int64_t(n_head_kv) * M_total * REL_DV;
     const int64_t base_off = ((int64_t(seq) * n_splits * n_head_kv + kv_head) * M_total + m) * REL_DV + d0;
     for (int s = warp; s < n_splits; s += 4) {
         const float w = __shfl_sync(0xffffffffu, w_lane, s);
         if (w > 0.0f) {
-            const uint2 pv = *reinterpret_cast<const uint2 *>(dst_part_h + base_off + int64_t(s) * stride_split);
-            const half2 * h2 = reinterpret_cast<const half2 *>(&pv);
-            const float2 f0 = __half22float2(h2[0]);
-            const float2 f1 = __half22float2(h2[1]);
-            acc.x = fmaf(f0.x, w, acc.x);
-            acc.y = fmaf(f0.y, w, acc.y);
-            acc.z = fmaf(f1.x, w, acc.z);
-            acc.w = fmaf(f1.y, w, acc.w);
+            const float4 pv = *reinterpret_cast<const float4 *>(dst_part + base_off + int64_t(s) * stride_split);
+            acc.x = fmaf(pv.x, w, acc.x);
+            acc.y = fmaf(pv.y, w, acc.y);
+            acc.z = fmaf(pv.z, w, acc.z);
+            acc.w = fmaf(pv.w, w, acc.w);
         }
     }
     s_acc[warp][lane] = acc;
@@ -2027,6 +2007,7 @@ static bool launch_gqa_splitk_rel_f16(
     if (cc < GGML_CUDA_CC_AMPERE || T < 2 || T > 8 || M_total > 32 ||
             Q->ne[0] != REL_DKQ || V->ne[0] != REL_DV ||
             (uintptr_t(Q->data) & 15) != 0 || (Q->nb[1] & 15) != 0 || (Q->nb[2] & 15) != 0 ||
+            (n_seq > 1 && (Q->nb[3] & 15) != 0) ||
             (uintptr_t(K->data) & 15) != 0 || (uintptr_t(V->data) & 15) != 0 ||
             (uintptr_t(dst->data) & 15) != 0 || (gate_mul && (uintptr_t(gate_mul->data) & 15) != 0)) {
         return false;
@@ -2036,7 +2017,7 @@ static bool launch_gqa_splitk_rel_f16(
     const int n_k_tiles = int((n_kv + GQA_TILE_K - 1) / GQA_TILE_K);
     // __launch_bounds__(128, 4) fits up to 4 CTAs/SM (~22 KB smem).
     // For n_kv <= 512 (n_k_tiles <= 32), capping splits at 16 keeps grid=(8,16)=128 CTAs in 1 wave
-    // on 188 SMs while halving partial writeback/combine traffic and FP16 partial roundings;
+    // on 188 SMs while halving partial writeback/combine traffic;
     // for longer contexts (n_kv > 512), allow up to 32 splits to saturate all SMs.
     const int max_splits_cap = (n_k_tiles <= 32) ? 16 : 32;
     const int max_splits = std::min(max_splits_cap, std::max(1, (nsm * 2) / std::max(1, int(n_head_kv * n_seq))));
@@ -2054,7 +2035,7 @@ static bool launch_gqa_splitk_rel_f16(
     }
 
     cudaStream_t stream = ctx.stream();
-    ggml_cuda_pool_alloc<half>   part_alloc(ctx.pool());
+    ggml_cuda_pool_alloc<float>  part_alloc(ctx.pool());
     ggml_cuda_pool_alloc<float2> meta_alloc(ctx.pool());
     float  * part_ptr = (float *) dst->data;
     float2 * meta_ptr = nullptr;
@@ -2062,7 +2043,7 @@ static bool launch_gqa_splitk_rel_f16(
         const size_t n_meta = size_t(n_seq) * size_t(actual_splits) * size_t(n_head_kv) * size_t(M_total);
         part_alloc.alloc(n_meta * REL_DV);
         meta_alloc.alloc(n_meta);
-        part_ptr = reinterpret_cast<float *>(part_alloc.ptr);
+        part_ptr = part_alloc.ptr;
         meta_ptr = meta_alloc.ptr;
     }
 
@@ -2213,6 +2194,7 @@ bool ggml_cuda_flash_attn_ext_mma_f16_rel_supported(
         const bool gqa_splitk_ok = !onfly && cc >= GGML_CUDA_CC_AMPERE &&
             gqa * Q->ne[1] <= 32 &&
             (uintptr_t(Q->data) & 15) == 0 && (Q->nb[1] & 15) == 0 && (Q->nb[2] & 15) == 0 &&
+            (Q->ne[3] <= 1 || (Q->nb[3] & 15) == 0) &&
             (uintptr_t(K->data) & 15) == 0 && (uintptr_t(V->data) & 15) == 0;
         if (!gqa_splitk_ok && K->ne[1] % FATTN_KQ_STRIDE == 0) {
             return false;
@@ -2279,6 +2261,32 @@ bool ggml_cuda_flash_attn_ext_mma_f16_rel_supported(
     }
 
     return true;
+#endif
+}
+
+bool ggml_cuda_flash_attn_ext_gqa_splitk_rel_supported(
+        int device,
+        const ggml_tensor * dst) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || !defined(FLASH_ATTN_AVAILABLE)
+    GGML_UNUSED_VARS(device, dst);
+    return false;
+#else
+    if (!ggml_cuda_flash_attn_ext_mma_f16_rel_supported(device, dst, nullptr)) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const int64_t T       = Q->ne[1];
+    const int64_t gqa     = Q->ne[2] / K->ne[2];
+    const int64_t M_total = gqa * T;
+    return cc >= GGML_CUDA_CC_AMPERE &&
+        T >= 2 && T <= 8 && M_total <= 32 &&
+        Q->ne[0] == REL_DKQ && V->ne[0] == REL_DV &&
+        (uintptr_t(Q->data) & 15) == 0 && (Q->nb[1] & 15) == 0 && (Q->nb[2] & 15) == 0 &&
+        (Q->ne[3] <= 1 || (Q->nb[3] & 15) == 0) &&
+        (uintptr_t(K->data) & 15) == 0 && (uintptr_t(V->data) & 15) == 0;
 #endif
 }
 

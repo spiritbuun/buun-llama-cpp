@@ -551,47 +551,43 @@ static __global__ void router_gemv_multi_topk(
             accum_h8(*reinterpret_cast<const int4 *>(wr + c), c);
         }
     } else {
-        constexpr int STEP = NW * WARP_SIZE * 8;
-        const int c0 = tid * 8;
+        // Match F32's 4-elements-per-lane reduction grouping (uint2 = 4 BF16s) so exact-BF16 F32 router
+        // substitution produces bit-identical lane accumulation order while halving DRAM bandwidth.
+        constexpr int STEP = NW * WARP_SIZE * 4;
+        const int c0 = tid * 4;
         const int c1 = c0 + STEP;
-        int4 raw0 = {}, raw1 = {};
+        uint2 raw0 = {}, raw1 = {};
         if constexpr (static_w) {
-            if (c0 < k) { raw0 = *reinterpret_cast<const int4 *>(wr + c0); }
-            if (c1 < k) { raw1 = *reinterpret_cast<const int4 *>(wr + c1); }
+            if (c0 < k) { raw0 = *reinterpret_cast<const uint2 *>(wr + c0); }
+            if (c1 < k) { raw1 = *reinterpret_cast<const uint2 *>(wr + c1); }
         }
         ggml_cuda_pdl_sync();
-        auto accum_bf8 = [&](const int4 raw, const int cc) {
+        auto accum_bf4 = [&](const uint2 raw, const int cc) {
             const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&raw);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             const float2 w0 = __bfloat1622float2(h[0]);
             const float2 w1 = __bfloat1622float2(h[1]);
-            const float2 w2 = __bfloat1622float2(h[2]);
-            const float2 w3 = __bfloat1622float2(h[3]);
 #else
             const float2 w0 = make_float2(__bfloat162float(h[0].x), __bfloat162float(h[0].y));
             const float2 w1 = make_float2(__bfloat162float(h[1].x), __bfloat162float(h[1].y));
-            const float2 w2 = make_float2(__bfloat162float(h[2].x), __bfloat162float(h[2].y));
-            const float2 w3 = make_float2(__bfloat162float(h[3].x), __bfloat162float(h[3].y));
 #endif
 #pragma unroll
             for (int t = 0; t < ncols; ++t) {
-                const float * xt = x + (int64_t) t * s_x + cc;
-                const float4 x0 = *reinterpret_cast<const float4 *>(xt);
-                const float4 x1 = *reinterpret_cast<const float4 *>(xt + 4);
-                acc[t] = fmaf(w0.x, x0.x, acc[t]); acc[t] = fmaf(w0.y, x0.y, acc[t]);
-                acc[t] = fmaf(w1.x, x0.z, acc[t]); acc[t] = fmaf(w1.y, x0.w, acc[t]);
-                acc[t] = fmaf(w2.x, x1.x, acc[t]); acc[t] = fmaf(w2.y, x1.y, acc[t]);
-                acc[t] = fmaf(w3.x, x1.z, acc[t]); acc[t] = fmaf(w3.y, x1.w, acc[t]);
+                const float4 xv = *reinterpret_cast<const float4 *>(x + (int64_t) t * s_x + cc);
+                acc[t] = fmaf(w0.x, xv.x, acc[t]);
+                acc[t] = fmaf(w0.y, xv.y, acc[t]);
+                acc[t] = fmaf(w1.x, xv.z, acc[t]);
+                acc[t] = fmaf(w1.y, xv.w, acc[t]);
             }
         };
         int c = c0;
         if constexpr (static_w) {
-            if (c0 < k) { accum_bf8(raw0, c0); }
-            if (c1 < k) { accum_bf8(raw1, c1); }
+            if (c0 < k) { accum_bf4(raw0, c0); }
+            if (c1 < k) { accum_bf4(raw1, c1); }
             c = c1 + STEP;
         }
         for (; c < k; c += STEP) {
-            accum_bf8(*reinterpret_cast<const int4 *>(wr + c), c);
+            accum_bf4(*reinterpret_cast<const uint2 *>(wr + c), c);
         }
     }
 
@@ -886,10 +882,8 @@ static const nv_bfloat16 * ggml_cuda_router_get_exact_bf16_weight(
             (w->ne[0] % 8) != 0 || w->nb[1] != (size_t) w->ne[0] * sizeof(float)) {
         return nullptr;
     }
-    const uint64_t cur_epoch = ggml_cuda_weight_buffer_epoch().load(std::memory_order_relaxed);
-    if (ctx.cached_weight_epoch != cur_epoch) {
-        ctx.clear_weight_caches();
-        ctx.cached_weight_epoch = cur_epoch;
+    if (ctx.cached_weight_epoch != ggml_cuda_weight_buffer_epoch().load(std::memory_order_relaxed)) {
+        return nullptr;
     }
     const int64_t ne = w->ne[0] * w->ne[1];
     const ggml_backend_cuda_context::cached_weight_key key{w->data, nullptr, nullptr, ne, 3};

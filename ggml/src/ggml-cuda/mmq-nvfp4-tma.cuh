@@ -1393,6 +1393,9 @@ static bool ggml_cuda_mmq_nvfp4_tma_sparse_impl(
                 }
             }
         }
+        // J == 8 receives active_experts[] in tile_prefix (not cumulative tile offsets + work_counter):
+        // never fall through to the persistent tile_prefix kernels.
+        return false;
     }
     const int blocks = device.nsm * (J <= 32 ? 2 : 1);
     const dim3 grid(blocks);

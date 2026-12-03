@@ -2506,13 +2506,15 @@ static nv_bfloat16 * ggml_cuda_loop_ctrl_get_bf16_weight(
         const ggml_tensor * w,
         const int64_t ne,
         cudaStream_t stream) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(ctx, w, ne, stream);
+    return nullptr;
+#else
     if (!w || w->type != GGML_TYPE_F32 || !ggml_cuda_tensor_is_immutable_weights(w)) {
         return nullptr;
     }
-    const uint64_t cur_epoch = ggml_cuda_weight_buffer_epoch().load(std::memory_order_relaxed);
-    if (ctx.cached_weight_epoch != cur_epoch) {
-        ctx.clear_weight_caches();
-        ctx.cached_weight_epoch = cur_epoch;
+    if (ctx.cached_weight_epoch != ggml_cuda_weight_buffer_epoch().load(std::memory_order_relaxed)) {
+        return nullptr;
     }
     const ggml_backend_cuda_context::cached_weight_key key{w->data, nullptr, nullptr, ne, 2};
     auto it = ctx.loop_ctrl_wd_f16_cache.find(key);
@@ -2549,6 +2551,7 @@ static nv_bfloat16 * ggml_cuda_loop_ctrl_get_bf16_weight(
         if (d_flag) { (void) cudaFree(d_flag); }
     }
     return nullptr;
+#endif
 }
 
 // Multi-row (R_TILE=4) BF16-weight loop_ctrl_down for T >= 2: 2x less weight bandwidth + 4x fewer cur/msg loads & reductions.
@@ -4346,11 +4349,12 @@ static __global__ void loop_ctrl_wd_f32_to_f16_check_kernel(
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < ne) {
         const float v = src[i];
-        // Reject values outside finite FP16 range (or NaN/Inf) so packing never introduces infinities.
-        if (!(fabsf(v) <= 65504.0f)) {
+        const half h = __float2half_rn(v);
+        // Reject overflow/NaN/Inf AND nonzero values that underflow to zero in FP16.
+        if (!(fabsf(v) <= 65504.0f) || (v != 0.0f && __half2float(h) == 0.0f)) {
             *out_of_range = 1u;
         }
-        dst[i] = __float2half_rn(v);
+        dst[i] = h;
     }
 }
 
@@ -4922,12 +4926,8 @@ void ggml_cuda_op_loop_ctrl_prefill(ggml_backend_cuda_context & ctx, const ggml_
     // Fast FP16 down path (same 10-bit mantissa as TF32, 2x less normed/weight traffic & 2x Tensor Core peak):
     half * wd_f16 = nullptr;
     if (cc >= GGML_CUDA_CC_AMPERE && vec4_ok && n / 4 <= 768 && wd_s1 == 2 * n &&
-            ggml_cuda_tensor_is_immutable_weights(w_down)) {
-        const uint64_t cur_epoch = ggml_cuda_weight_buffer_epoch().load(std::memory_order_relaxed);
-        if (ctx.cached_weight_epoch != cur_epoch) {
-            ctx.clear_weight_caches();
-            ctx.cached_weight_epoch = cur_epoch;
-        }
+            ggml_cuda_tensor_is_immutable_weights(w_down) &&
+            ctx.cached_weight_epoch == ggml_cuda_weight_buffer_epoch().load(std::memory_order_relaxed)) {
         const int64_t ne_wd = 2 * n * rank;
         const ggml_backend_cuda_context::cached_weight_key key{w_down->data, nullptr, nullptr, ne_wd, 0};
         auto it = ctx.loop_ctrl_wd_f16_cache.find(key);
@@ -5075,12 +5075,7 @@ void ggml_cuda_op_loop_ctrl_prefill_batch3(ggml_backend_cuda_context & ctx,
                     a.cur_s1[0] == a.cur_s1[1] && a.cur_s1[0] == a.cur_s1[2]);
 
     half * wd3_f16 = nullptr;
-    if (ok) {
-        const uint64_t cur_epoch = ggml_cuda_weight_buffer_epoch().load(std::memory_order_relaxed);
-        if (ctx.cached_weight_epoch != cur_epoch) {
-            ctx.clear_weight_caches();
-            ctx.cached_weight_epoch = cur_epoch;
-        }
+    if (ok && ctx.cached_weight_epoch == ggml_cuda_weight_buffer_epoch().load(std::memory_order_relaxed)) {
         const int64_t ne_one = 2 * n * rank;
         const ggml_backend_cuda_context::cached_weight_key key{
             w_down[0]->data, w_down[1]->data, w_down[2]->data, ne_one, 1};
@@ -6244,6 +6239,7 @@ struct bf16_t8_out_desc {
     int          row_ends[8];
     int          n_outs;
     int          multi_x;
+    int          w_immutable;
 };
 
 // V3: Cold-DRAM-verified m16n8k16 (A = W[16,16], B = X[T<=8*N_TILES,16]^T), M_TILE=16, K_STAGE=64, 2-stage cp.async.cg.
@@ -6322,11 +6318,17 @@ static __global__ __launch_bounds__(NWARPS * 32, NWARPS == 4 ? 4 : 2) void mul_m
     const int64_t k_stride = (int64_t) NWARPS * K_STAGE;
     const int64_t k_init   = (int64_t) warp * K_STAGE;
 
-    // Prefetch static weight stage 0 BEFORE pdl_sync so cold DRAM latency overlaps the preceding kernel's tail!
+    // Prefetch immutable weight stage 0 BEFORE pdl_sync to overlap cold DRAM latency with the
+    // preceding kernel's tail; for mutable leaf weights, synchronize PDL first so prior writes land.
+    if (!out.w_immutable) {
+        ggml_cuda_pdl_sync();
+    }
     if (k_init < K) {
         issue_stage(0, k_init);
     }
-    ggml_cuda_pdl_sync();
+    if (out.w_immutable) {
+        ggml_cuda_pdl_sync();
+    }
 
     if (k_init < K) {
         int stage = 0;
@@ -6427,7 +6429,8 @@ bool ggml_cuda_op_mul_mat_bf16_t8_mma(
         const nv_bfloat16 * W, const void * X, bool x_is_bf16,
         int64_t M, int64_t K, int64_t T, int64_t stride_x,
         int n_outs, float * const * dsts, const int * row_ends,
-        const void * const * xs) {
+        const void * const * xs,
+        bool w_immutable) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (cc < GGML_CUDA_CC_AMPERE || !W || (!X && !xs) || n_outs < 1 || n_outs > 8 ||
@@ -6438,8 +6441,9 @@ bool ggml_cuda_op_mul_mat_bf16_t8_mma(
     }
 
     bf16_t8_out_desc out = {};
-    out.n_outs  = n_outs;
-    out.multi_x = 0;
+    out.n_outs      = n_outs;
+    out.multi_x     = 0;
+    out.w_immutable = w_immutable ? 1 : 0;
     for (int i = 0; i < n_outs; ++i) {
         out.dsts[i]     = dsts[i];
         out.row_ends[i] = row_ends[i];
@@ -6496,7 +6500,7 @@ bool ggml_cuda_op_mul_mat_bf16_t8_mma(
     }
     return true;
 #else
-    GGML_UNUSED_VARS(ctx, W, X, x_is_bf16, M, K, T, stride_x, n_outs, dsts, row_ends, xs);
+    GGML_UNUSED_VARS(ctx, W, X, x_is_bf16, M, K, T, stride_x, n_outs, dsts, row_ends, xs, w_immutable);
     return false;
 #endif
 }

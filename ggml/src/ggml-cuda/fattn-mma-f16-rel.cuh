@@ -62,6 +62,10 @@ bool ggml_cuda_flash_attn_ext_mma_f16_rel_supported(
         const ggml_tensor * dst,
         const ggml_cuda_fattn_rel_bias_onfly * onfly = nullptr);
 
+bool ggml_cuda_flash_attn_ext_gqa_splitk_rel_supported(
+        int device,
+        const ggml_tensor * dst);
+
 void ggml_cuda_flash_attn_ext_mma_f16_rel(
         ggml_backend_cuda_context & ctx,
         ggml_tensor * dst,

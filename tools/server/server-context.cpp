@@ -20203,9 +20203,16 @@ private:
                 ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
                 recurrent_expansion.retry_deferred);
         };
+        // Keep fixed-block drafting across n_predict tail only when rollback cannot overwrite
+        // co-batched logit mappings (no recurrent backup re-decode), no terminal frontier capture
+        // is requested, and dynamic VBR cannot demote committed KV across a watermark boundary.
         const bool keep_fixed_draft_block =
-            params_base.speculative.type() == COMMON_SPECULATIVE_TYPE_DFLASH ||
-            has_shared_block_diffusion_draft(params_base.speculative);
+            (params_base.speculative.type() == COMMON_SPECULATIVE_TYPE_DFLASH ||
+             has_shared_block_diffusion_draft(params_base.speculative)) &&
+            !(needs_reeval && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS) &&
+            !params_base.vbr_dynamic() &&
+            !params_base.vbr_prompt_cache &&
+            params_base.slot_save_path.empty();
 
         if (ctx_dft_shared) {
             int n_drafting = 0;

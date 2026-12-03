@@ -232,4 +232,5 @@ bool ggml_cuda_op_mul_mat_bf16_t8_mma(
         const nv_bfloat16 * W, const void * X, bool x_is_bf16,
         int64_t M, int64_t K, int64_t T, int64_t stride_x,
         int n_outs, float * const * dsts, const int * row_ends,
-        const void * const * xs = nullptr);
+        const void * const * xs = nullptr,
+        bool w_immutable = true);

@@ -1218,9 +1218,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         llama_pos pos0    = 0;
         int32_t   n_rows  = 0;
     };
-    std::vector<oneg_stash> stash;      // [n_seq] deferred injection per seq
-    std::vector<bool>       spool;      // [n_seq] last draft call proposed nothing: append to the stash
-    std::vector<bool>       seq_in_gen; // [n_seq] generation phase (first draft seen)
+    struct dspark_standalone_hist {
+        llama_pos            pos0       = -1;
+        int32_t              n_rows     = 0;
+        bool                 use_stage  = false;
+        std::vector<int32_t> stage_rows;
+        std::vector<float>   raw;
+    };
+    std::vector<oneg_stash>             stash;      // [n_seq] deferred injection per seq
+    std::vector<dspark_standalone_hist> dspark_inj; // [n_seq] standalone DSpark multi-row history for partial-accept f_rnn rollback
+    std::vector<bool>                   spool;      // [n_seq] last draft call proposed nothing: append to the stash
+    std::vector<bool>                   seq_in_gen; // [n_seq] generation phase (first draft seen)
 
     // The target may use multimodal M-RoPE positions, while the text-only drafter owns
     // an ordinary one-dimensional cache. Image rows therefore cannot be inserted using
@@ -1522,6 +1530,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
         adpt.resize(n_seq);
+        dspark_inj.resize(n_seq);
         dflash2_timings.resize(n_seq);
         dflash2_timing_bucket.resize(n_seq, -1);
         proposal_rngs.resize(n_seq);
@@ -1631,6 +1640,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     void discard_branch_state(llama_seq_id seq_id) {
         stash[seq_id] = {};
+        dspark_inj[seq_id] = {};
         seq_in_gen[seq_id] = false;
         proposals[seq_id] = {};
         adpt[seq_id] = {};
@@ -1700,9 +1710,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // standalone injection of a deferred stash out of the carry tensor — the old
     // immediate injection, one cycle late. Used when the fused draft decode did not
     // consume the stash (skipped-draft cycles, request tails, fallback shapes).
-    bool flush_stash(llama_seq_id seq_id) {
+    bool flush_stash(llama_seq_id seq_id, int32_t max_rows = -1) {
         auto & st = stash[seq_id];
         st.pending = false;
+
+        const int32_t n_rows = (max_rows >= 0) ? std::min(st.n_rows, max_rows) : st.n_rows;
+        if (n_rows <= 0) {
+            return true;
+        }
 
         auto * ctx_dft = params.ctx_dft;
         llama_memory_t mem = llama_get_memory(ctx_dft);
@@ -1729,15 +1744,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         llama_memory_seq_rm(mem, seq_id, st.pos0, -1);
 
-        stage_rows.resize(st.n_rows);
-        for (int32_t i = 0; i < st.n_rows; ++i) {
+        stage_rows.resize(n_rows);
+        for (int32_t i = 0; i < n_rows; ++i) {
             stage_rows[i] = seq_id * carry_rows_per_seq + i;
         }
         llama_set_dflash_inject_stage(ctx_dft, carry_handle);
-        llama_set_dflash_inject_rows(ctx_dft, stage_rows.data(), st.n_rows);
+        llama_set_dflash_inject_rows(ctx_dft, stage_rows.data(), n_rows);
 
-        batch_inject.n_tokens = st.n_rows;
-        for (int32_t i = 0; i < st.n_rows; ++i) {
+        batch_inject.n_tokens = n_rows;
+        for (int32_t i = 0; i < n_rows; ++i) {
             batch_inject.pos[i]       = st.pos0 + i;
             batch_inject.n_seq_id[i]  = 1;
             batch_inject.seq_id[i][0] = seq_id;
@@ -1747,7 +1762,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         llama_set_dflash_inject_stage(ctx_dft, stage_handle);
         if (rc != 0) {
             LOG_ERR("%s: deferred inject flush failed rc=%d (seq=%d, n=%d)\n",
-                    __func__, rc, (int) seq_id, (int) st.n_rows);
+                    __func__, rc, (int) seq_id, (int) n_rows);
             return false;
         }
         return true;
@@ -2098,6 +2113,23 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id,
                     dft_pos0, -1);
 
+            dspark_inj[seq_id] = {};
+            const bool record_dspark_hist = is_dspark && fused_inject && seq_in_gen[seq_id] &&
+                n_rows > 1 && n_rows <= block_size;
+            if (record_dspark_hist) {
+                dspark_inj[seq_id].pos0      = dft_pos0;
+                dspark_inj[seq_id].n_rows    = n_rows;
+                dspark_inj[seq_id].use_stage = use_stage;
+                if (use_stage) {
+                    dspark_inj[seq_id].stage_rows.resize(n_rows);
+                    for (int32_t i = 0; i < n_rows; ++i) {
+                        dspark_inj[seq_id].stage_rows[i] = i_batch_beg[seq_id] + i;
+                    }
+                } else {
+                    dspark_inj[seq_id].raw.resize((size_t) n_rows * n_embd_enc);
+                }
+            }
+
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
@@ -2127,6 +2159,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                             const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
                             std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
                         }
+                    }
+                    if (record_dspark_hist) {
+                        std::memcpy(dspark_inj[seq_id].raw.data() + (size_t) offset * n_embd_enc,
+                                gather_dst, (size_t) n_chunk * n_embd_enc * sizeof(float));
                     }
                 }
 
@@ -2219,9 +2255,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             if (seq_fused < 0) {
                 for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
-                    // the noise decode below reads the drafter cache — flush first
-                    if (stash[s].pending && dparams[s].drafting && !flush_stash(s)) {
-                        return;
+                    // the noise decode below reads the drafter cache — flush only accepted rows first
+                    if (stash[s].pending && dparams[s].drafting) {
+                        const llama_pos n_local = dparams[s].pos0 - positions[s].target_base;
+                        const int32_t n_acc = (n_local > stash[s].pos0)
+                            ? (int32_t) std::min<llama_pos>(stash[s].n_rows, n_local - stash[s].pos0)
+                            : 0;
+                        if (!flush_stash(s, n_acc)) {
+                            return;
+                        }
                     }
                 }
             }
@@ -2297,7 +2339,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     // rollback or frontier drift — not the steady-state shape
                     if (n_acc <= 0) {
                         st.pending = false; // every deferred row was rejected: drop
-                    } else if (!flush_stash(seq_id)) {
+                    } else if (!flush_stash(seq_id, n_acc)) {
                         return;
                     }
                     seq_fused = -1;
@@ -2322,6 +2364,38 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     out_off    = n_inject;
                     trim_pos   = st.pos0;
                 }
+            }
+
+            // On standalone DSpark injection (GGML_DFLASH_ONEGRAPH=0), partial acceptance trims
+            // rejected KV rows below, which would leave dspark_f_rnn[seq_id] holding a rejected row's
+            // feature. Re-inject the single accepted boundary row (n - 1) to roll back dspark_f_rnn.
+            if (is_dspark && seq_id != seq_fused && dspark_inj[seq_id].n_rows > 1) {
+                const auto & h = dspark_inj[seq_id];
+                const llama_pos last_acc_pos = n - 1;
+                if (last_acc_pos >= h.pos0 && last_acc_pos < h.pos0 + h.n_rows - 1) {
+                    const int32_t row_idx = (int32_t) (last_acc_pos - h.pos0);
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, last_acc_pos, -1);
+                    if (h.use_stage) {
+                        const int32_t r = h.stage_rows[row_idx];
+                        llama_set_dflash_inject_rows(ctx_dft, &r, 1);
+                    } else {
+                        if (staged) {
+                            llama_set_dflash_inject_stage(ctx_dft, nullptr);
+                        }
+                        std::memcpy(batch_inject.embd, h.raw.data() + (size_t) row_idx * n_embd_enc,
+                                (size_t) n_embd_enc * sizeof(float));
+                    }
+                    batch_inject.n_tokens     = 1;
+                    batch_inject.pos[0]       = last_acc_pos;
+                    batch_inject.n_seq_id[0]  = 1;
+                    batch_inject.seq_id[0][0] = seq_id;
+                    batch_inject.logits[0]    = false;
+                    (void) llama_decode(ctx_dft, batch_inject);
+                    if (staged && !h.use_stage) {
+                        llama_set_dflash_inject_stage(ctx_dft, stage_handle);
+                    }
+                }
+                dspark_inj[seq_id] = {};
             }
 
             // trim stale drafter cells at/after the anchor position (rejected verify

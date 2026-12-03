@@ -75,6 +75,44 @@ private:
     std::vector<float> values;
 };
 
+// Graph-reusable per-block sequence-ID index input for DSpark persistent f_rnn
+// gather (IS_I64=false -> i32 for ggml_get_rows) or scatter (IS_I64=true -> i64 for ggml_set_rows).
+template <bool IS_I64>
+class llm_graph_input_dspark_seq_ids final : public llm_graph_input_i {
+public:
+    llm_graph_input_dspark_seq_ids(int64_t n_blocks, int64_t tok_off, int64_t tok_stride, int64_t max_seq) :
+        n_blocks(n_blocks), tok_off(tok_off), tok_stride(tok_stride), max_seq(max_seq) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        using idx_t = typename std::conditional<IS_I64, int64_t, int32_t>::type;
+        std::vector<idx_t> vals((size_t) n_blocks, 0);
+        if (ubatch && ubatch->seq_id && ubatch->n_seq_id) {
+            for (int64_t b = 0; b < n_blocks; ++b) {
+                const int64_t tok = tok_off + b * tok_stride;
+                if (tok >= 0 && tok < (int64_t) ubatch->n_tokens && ubatch->n_seq_id[tok] > 0) {
+                    const llama_seq_id s = ubatch->seq_id[tok][0];
+                    if (s >= 0 && s < max_seq) {
+                        vals[(size_t) b] = (idx_t) s;
+                    }
+                }
+            }
+        }
+        ggml_backend_tensor_set(seq_ids, vals.data(), 0, vals.size() * sizeof(idx_t));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return params.ubatch.n_tokens >= (uint32_t) (tok_off + std::max<int64_t>(0, n_blocks - 1) * tok_stride + 1);
+    }
+
+    ggml_tensor * seq_ids = nullptr;
+
+private:
+    int64_t n_blocks;
+    int64_t tok_off;
+    int64_t tok_stride;
+    int64_t max_seq;
+};
+
 // DFlash2 predicts every block position in parallel. The selector does the same
 // for its expensive work: it materializes the complete [successor, predecessor]
 // score lattice for every draft position before walking the selected edges.
@@ -1069,11 +1107,16 @@ static void build_dspark_rnn_markov_head(
     }
     const int64_t n_steps = block_drafts - 1;
 
-    // Resolve per-block f_rnn [n_embd, n_blocks]
+    // Resolve per-block f_rnn [n_embd, n_blocks] gathered by each block's actual seq_id (graph-reusable)
     if (f_rnn == nullptr) {
-        if (g.cparams.dspark_f_rnn != nullptr && n_blocks <= g.cparams.dspark_f_rnn->ne[1]) {
-            f_rnn = ggml_view_2d(ctx0, g.cparams.dspark_f_rnn, n_embd, n_blocks,
-                    g.cparams.dspark_f_rnn->nb[1], 0);
+        if (g.cparams.dspark_f_rnn != nullptr && g.cparams.dspark_f_rnn->ne[1] > 0) {
+            const int64_t tok_off = g.cparams.dflash_oneg_stage ? g.cparams.dflash_oneg_n_inject : 0;
+            auto inp_seq = std::make_unique<llm_graph_input_dspark_seq_ids<false>>(
+                    n_blocks, tok_off, block_drafts, g.cparams.dspark_f_rnn->ne[1]);
+            inp_seq->seq_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_blocks);
+            ggml_set_input(inp_seq->seq_ids);
+            f_rnn = ggml_get_rows(ctx0, g.cparams.dspark_f_rnn, inp_seq->seq_ids);
+            g.res->add_input(std::move(inp_seq));
         } else {
             f_rnn = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_blocks), 0.0f);
         }
@@ -1309,16 +1352,12 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             ggml_tensor * last_raw = ggml_view_2d(ctx0, inp_raw, inp_raw->ne[0], 1,
                     inp_raw->nb[1], (size_t) (n_tokens - 1) * inp_raw->nb[1]);
             ggml_tensor * f_rnn_new = build_dflare_mix(*this, model, last_raw, n_layer, model.dspark_markov_dflare_norm, -1);
-            int64_t seq_col = 0;
-            if (ubatch.seq_id && ubatch.n_seq_id && ubatch.n_seq_id[n_tokens - 1] > 0) {
-                const llama_seq_id s = ubatch.seq_id[n_tokens - 1][0];
-                if (s >= 0 && s < cparams.dspark_f_rnn->ne[1]) {
-                    seq_col = s;
-                }
-            }
-            ggml_tensor * dst_col = ggml_view_2d(ctx0, cparams.dspark_f_rnn, n_embd, 1,
-                    cparams.dspark_f_rnn->nb[1], (size_t) seq_col * cparams.dspark_f_rnn->nb[1]);
-            ggml_build_forward_expand(gf, ggml_cpy(ctx0, f_rnn_new, dst_col));
+            auto inp_seq = std::make_unique<llm_graph_input_dspark_seq_ids<true>>(
+                    1, n_tokens - 1, 1, cparams.dspark_f_rnn->ne[1]);
+            inp_seq->seq_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, 1);
+            ggml_set_input(inp_seq->seq_ids);
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, cparams.dspark_f_rnn, f_rnn_new, inp_seq->seq_ids));
+            res->add_input(std::move(inp_seq));
         }
 
         ggml_tensor * out_emb = last_ctx;
@@ -1364,9 +1403,12 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
                         inp_raw->nb[1], (size_t) (n_inj - 1) * inp_raw->nb[1]);
                 f_rnn_cur = build_dflare_mix(*this, model, last_raw, n_layer, model.dspark_markov_dflare_norm, -1);
                 if (cparams.dspark_f_rnn != nullptr) {
-                    ggml_tensor * dst_col = ggml_view_2d(ctx0, cparams.dspark_f_rnn, n_embd, 1,
-                            cparams.dspark_f_rnn->nb[1], 0);
-                    ggml_build_forward_expand(gf, ggml_cpy(ctx0, f_rnn_cur, dst_col));
+                    auto inp_seq = std::make_unique<llm_graph_input_dspark_seq_ids<true>>(
+                            1, n_inj, 1, cparams.dspark_f_rnn->ne[1]);
+                    inp_seq->seq_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, 1);
+                    ggml_set_input(inp_seq->seq_ids);
+                    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, cparams.dspark_f_rnn, f_rnn_cur, inp_seq->seq_ids));
+                    res->add_input(std::move(inp_seq));
                 }
             }
         } else {

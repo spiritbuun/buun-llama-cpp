@@ -927,6 +927,11 @@ llama_context::~llama_context() {
     // pending asynchronous copies into the output buffers finish before those buffers are freed.
     synchronize();
 
+    if (dflash_carry_event != nullptr) {
+        ggml_backend_event_free(dflash_carry_event);
+        dflash_carry_event = nullptr;
+    }
+
     delete crosskv_proj;
 
     // Training allocates additional graphs through the scheduler.
@@ -2460,6 +2465,26 @@ bool llama_context::dflash_draft_stage_carry(int32_t src_row0, int32_t n_rows, i
                 if (ggml_backend_get_device(b.get()) == dev_dst) {
                     ggml_backend_tensor_copy_async(b.get(), b.get(), &cp_src, &cp_dst);
                     ctx_dft->is_synchronized = false;
+                    // Order subsequent target-stream writes to `stage` behind this drafter-stream copy
+                    // via a GPU-side event so spooling/reuse cannot overwrite the source before copy completes.
+                    ggml_backend_t b_tgt = nullptr;
+                    for (const auto & bt : backends) {
+                        if (ggml_backend_get_device(bt.get()) == dev_src) {
+                            b_tgt = bt.get();
+                            break;
+                        }
+                    }
+                    if (b_tgt != nullptr && b_tgt != b.get()) {
+                        if (dflash_carry_event == nullptr) {
+                            dflash_carry_event = ggml_backend_event_new(dev_dst);
+                        }
+                        if (dflash_carry_event != nullptr) {
+                            ggml_backend_event_record(dflash_carry_event, b.get());
+                            ggml_backend_event_wait(b_tgt, dflash_carry_event);
+                        } else {
+                            ggml_backend_synchronize(b.get());
+                        }
+                    }
                     copied_async = true;
                     break;
                 }
@@ -4529,6 +4554,7 @@ void llama_context::mtp_draft_chain_record(int32_t i) {
     auto * probs = (float *) (toks + mtp_chain_hist_max);
     ggml_backend_tensor_get_async(mtp_chain_backend, mtp_chain_tok, toks  + i, 0, sizeof(llama_token));
     ggml_backend_tensor_get_async(mtp_chain_backend, mtp_chain_p,   probs + i, 0, sizeof(float));
+    is_synchronized = false;
 }
 
 const llama_token * llama_context::mtp_draft_chain_tokens(const float ** probs) {
@@ -7572,6 +7598,9 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
         LLAMA_LOG_DEBUG("%s: - writing memory module\n", __func__);
         memory->state_write(io);
     }
+    if (cparams.dspark_f_rnn != nullptr) {
+        io.write_tensor(cparams.dspark_f_rnn, 0, ggml_nbytes(cparams.dspark_f_rnn));
+    }
 
     return io.n_bytes();
 }
@@ -7598,6 +7627,9 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 
         memory->state_read(io);
     }
+    if (cparams.dspark_f_rnn != nullptr) {
+        io.read_tensor(cparams.dspark_f_rnn, 0, ggml_nbytes(cparams.dspark_f_rnn));
+    }
 
     return io.n_bytes();
 }
@@ -7606,6 +7638,10 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
     if (memory) {
         memory->state_write(io, seq_id, flags);
     }
+    if (cparams.dspark_f_rnn != nullptr && seq_id >= 0 && seq_id < cparams.dspark_f_rnn->ne[1]) {
+        const size_t col_bytes = cparams.dspark_f_rnn->nb[1];
+        io.write_tensor(cparams.dspark_f_rnn, (size_t) seq_id * col_bytes, col_bytes);
+    }
 
     return io.n_bytes();
 }
@@ -7613,6 +7649,10 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
         memory->state_read(io, seq_id, flags);
+    }
+    if (cparams.dspark_f_rnn != nullptr && seq_id >= 0 && seq_id < cparams.dspark_f_rnn->ne[1]) {
+        const size_t col_bytes = cparams.dspark_f_rnn->nb[1];
+        io.read_tensor(cparams.dspark_f_rnn, (size_t) seq_id * col_bytes, col_bytes);
     }
 
     return io.n_bytes();

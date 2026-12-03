@@ -2037,9 +2037,13 @@ struct ggml_backend_cuda_context {
     std::vector<bf16_packed_weight_entry>                                              bf16_packed_weights;
     size_t                                                                             bf16_packed_weights_bytes = 0;
     std::unordered_map<cached_weight_key, cached_weight_entry, cached_weight_key_hash> loop_ctrl_wd_f16_cache;
+    std::vector<void *>                                                                retired_weight_ptrs;
+    std::vector<cudaEvent_t>                                                           retired_weight_events;
     uint64_t                                                                           cached_weight_epoch = 0;
+    int                                                                                active_step_graphs  = 0;
 
     void clear_weight_caches();
+    void reclaim_retired_weight_caches();
 
     static inline void wait_cached_weight_ready(
             cudaStream_t & producer_stream, cudaEvent_t ready_event, cudaStream_t consumer_stream) {
