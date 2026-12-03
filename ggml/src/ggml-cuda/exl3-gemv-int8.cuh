@@ -279,7 +279,7 @@ __device__ __forceinline__ void regsw_windows(uint2 r, int t0, uint32_t * w) {
 // partials: [ksplit][M][n] F32 (fully overwritten); counters: n/256 ints, zero at rest.
 // Routing descriptor for the grouped (MoE) launch: block z = (token, expert slot) pair.
 struct grouped_args {
-    const int32_t * ids;        // [n_expert_used, n_tokens], row stride ids_nb1 (elements)
+    const int32_t * ids = nullptr; // [n_expert_used, n_tokens], row stride ids_nb1 (elements)
     int    ids_nb1;
     int    n_expert_used;
     int    ne11;                // activation rows per token (1 = broadcast, or n_expert_used)
@@ -287,6 +287,8 @@ struct grouped_args {
     size_t expert_stride;       // bytes between expert weight blocks
     const void * const * table = nullptr; // moe-cache route: per-expert weight base (VRAM slot or mapped host)
     int32_t * route_log = nullptr;        // moe-cache route log: [0] = pairs, [1 + pair] = expert
+    int id_lo   = 0;            // expert window: the bank holds experts [id_lo, id_lo + n_local) of the ids' space
+    int n_local = 0;            // 0 = no window
 };
 
 // cb == 2 (mul1): int8 activations, dp4a; other codebooks: F16 activations, decoded weights, fp32 FMA.
@@ -437,7 +439,9 @@ __global__ void __launch_bounds__(THREADS) gemv_int8_kernel(const uint8_t * B,
         // this block's (token, expert slot) pair selects the expert's weights, scales and rows
         const int pair = blockIdx.z;
         const int t = pair / ga.n_expert_used, e = pair - t * ga.n_expert_used;
-        const int expert = ga.ids[size_t(t) * ga.ids_nb1 + e];
+        // without an id list, slot e is plane e
+        int expert = ga.ids ? ga.ids[size_t(t) * ga.ids_nb1 + e] - ga.id_lo : e;
+        if (ga.n_local != 0 && expert >= ga.n_local) expert = -1;
         if (ga.route_log && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
             ga.route_log[1 + pair] = expert;
             if (pair == 0) ga.route_log[0] = gridDim.z;
@@ -457,6 +461,8 @@ __global__ void __launch_bounds__(THREADS) gemv_int8_kernel(const uint8_t * B,
             return;
         }
         B = ga.table ? static_cast<const uint8_t *>(ga.table[expert]) : B + size_t(expert) * ga.expert_stride;
+        // a host-computed expert (moe-cpu-share): the weighted reduction reads its rows from the host
+        if (!B) return;
         svh += size_t(expert) * n;
         suh += size_t(expert) * k;
         x   += size_t(t) * ga.x_nb2 + (ga.ne11 == 1 ? 0 : size_t(e % ga.ne11) * ga.x_nb1);

@@ -259,7 +259,7 @@ static ar1_prefetch ar1_prefetch_plan(const ggml_cgraph * next, size_t budget) {
 // without any barrier
 static __global__ void __launch_bounds__(AR1_LL_THREADS)
 k_ar1_ll(float * __restrict__ dst, int * state, const ar1_bases bases, const size_t max_bytes,
-        const int n_ranks, const int rank, const int n, const int active, const ar1_prefetch pf) {
+        const int n_ranks, const int rank, const int n, const int active, const ar1_prefetch pf, const int lean) {
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
     __shared__ int s_token;
     if (threadIdx.x == 0) {
@@ -290,11 +290,15 @@ k_ar1_ll(float * __restrict__ dst, int * state, const ar1_bases bases, const siz
     for (int j = 0; j < AR1_PF_MAX; j++) {
         ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
     }
-    for (int l = t0; l < nl; l += nt) {
+    // warp-uniform trip count, so the lean wait below can use warp votes
+    const int lane = threadIdx.x % WARP_SIZE;
+    for (int b = t0 - lane; b < nl; b += nt) {
+        const int  l     = b + lane;
+        const bool valid = l < nl;
         float4 o[AR1_LL_MAX_RANKS];
 #pragma unroll
         for (int r = 0; r < AR1_LL_MAX_RANKS; r++) {
-            if (r < n_ranks && r != rank) {
+            if (valid && r < n_ranks && r != rank) {
                 o[r] = ar1_ld_line(ar1_slice(bases, max_bytes, slot, r) + l);
             }
         }
@@ -304,22 +308,47 @@ k_ar1_ll(float * __restrict__ dst, int * state, const ar1_bases bases, const siz
         for (int r = 0; r < AR1_LL_MAX_RANKS; r++) {
             if (r == rank) {
                 for (int k = 0; k < 3; k++) {
-                    acc[k] += active && 3 * l + k < n ? dst[3 * l + k] : 0.0f;
+                    acc[k] += active && valid && 3 * l + k < n ? dst[3 * l + k] : 0.0f;
                 }
             } else if (r < n_ranks) {
-                while (__float_as_int(o[r].w) != __float_as_int(tag)) {
-                    __nanosleep(20);
-                    o[r] = ar1_ld_line(ar1_slice(bases, max_bytes, slot, r) + l);
+                const float4 * src = ar1_slice(bases, max_bytes, slot, r) + l;
+                if (lean) {
+                    // EXP: one waiting lane per warp polls and the rest reload once its line is in. A peer's warp
+                    // publishes these 32 lines with one coalesced store, so they land together; every lane polling
+                    // instead keeps ~12 GB/s of host reads in flight per waiting device, which starves the host
+                    // reads of a device staging expert copies (2 pollers: 62 -> 92 us per 1.4 MiB matrix).
+                    bool ready = !valid || __float_as_int(o[r].w) == __float_as_int(tag);
+                    for (unsigned pending; (pending = __ballot_sync(0xffffffff, !ready)) != 0; ) {
+                        const int leader = __ffs(pending) - 1;
+                        if (lane == leader) {
+                            do {
+                                __nanosleep(20);
+                                o[r] = ar1_ld_line(src);
+                            } while (__float_as_int(o[r].w) != __float_as_int(tag));
+                        }
+                        __syncwarp();
+                        if (!ready && lane != leader) {
+                            o[r] = ar1_ld_line(src);
+                        }
+                        ready = !valid || __float_as_int(o[r].w) == __float_as_int(tag);
+                    }
+                } else if (valid) {
+                    while (__float_as_int(o[r].w) != __float_as_int(tag)) {
+                        __nanosleep(20);
+                        o[r] = ar1_ld_line(src);
+                    }
                 }
-                acc[0] += o[r].x; acc[1] += o[r].y; acc[2] += o[r].z;
+                if (valid) {
+                    acc[0] += o[r].x; acc[1] += o[r].y; acc[2] += o[r].z;
+                }
             }
         }
-        for (int k = 0; k < 3 && 3 * l + k < n; k++) {
+        for (int k = 0; valid && k < 3 && 3 * l + k < n; k++) {
             dst[3 * l + k] = acc[k];
         }
     }
 #else
-    GGML_UNUSED_VARS(dst, state, bases, max_bytes, n_ranks, rank, n, active, pf);
+    GGML_UNUSED_VARS(dst, state, bases, max_bytes, n_ranks, rank, n, active, pf, lean);
     NO_DEVICE_CODE;
 #endif
 }
@@ -785,9 +814,11 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
         } else if (ll) {
             // half of L2 for the prefetch (GGML_CUDA_AR1_PREFETCH=0 disables it)
             static const bool prefetch = getenv("GGML_CUDA_AR1_PREFETCH") == nullptr || atoi(getenv("GGML_CUDA_AR1_PREFETCH")) != 0;
+            // EXP GGML_CUDA_AR1_LEAN_POLL=1: one polling lane per warp while waiting for a peer
+            static const int lean = getenv("GGML_CUDA_AR1_LEAN_POLL") != nullptr && atoi(getenv("GGML_CUDA_AR1_LEAN_POLL")) != 0;
             k_ar1_ll<<<AR1_LL_BLOCKS, AR1_LL_THREADS, 0, stream>>>(
                 (float *) tensors[i]->data, st->dev_state[i], bases, st->max_bytes, st->n_ranks, i, n, active,
-                ar1_prefetch_plan(prefetch ? next : nullptr, ggml_cuda_info().devices[st->devices[i]].l2_size / 2));
+                ar1_prefetch_plan(prefetch ? next : nullptr, ggml_cuda_info().devices[st->devices[i]].l2_size / 2), lean);
         } else {
             k_ar1_allreduce<<<1, AR1_THREADS, 0, stream>>>(
                 (float4 *) tensors[i]->data, st->dev_base[i], bases, st->dev_state[i],

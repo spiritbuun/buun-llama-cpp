@@ -9,9 +9,16 @@
 #include <cinttypes>
 #include <climits>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_set>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <sstream>
 
 struct llama_logger_state {
@@ -21,10 +28,50 @@ struct llama_logger_state {
 
 static llama_logger_state g_logger_state;
 
-void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows) {
+static thread_local int64_t g_prefetch_rows_us = 0;
+static thread_local int64_t g_prefetch_rows_stats[3] = {}; // rows, rows on a page not in the page cache, rows requested before
+
+int64_t llama_prefetch_rows_take_us(int64_t * stats) {
+    const int64_t us = g_prefetch_rows_us;
+    g_prefetch_rows_us = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (stats) {
+            stats[i] = g_prefetch_rows_stats[i];
+        }
+        g_prefetch_rows_stats[i] = 0;
+    }
+    return us;
+}
+
+// EXP LLAMA_PREFETCH_STATS=1: count the synchronous prefetch rows that are cold and that were requested before
+static void llama_prefetch_rows_count(const std::vector<llama_memory_range> & mr) {
+#if defined(__linux__)
+    static const bool enabled = getenv("LLAMA_PREFETCH_STATS") && atoi(getenv("LLAMA_PREFETCH_STATS")) > 0;
+    if (!enabled) {
+        return;
+    }
+    static thread_local std::unordered_set<uintptr_t> seen;
+    if (seen.size() > (1u << 22)) {
+        seen.clear();
+    }
+    static const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+    for (const auto & r : mr) {
+        unsigned char v = 0;
+        const uintptr_t a = (uintptr_t) r.addr;
+        g_prefetch_rows_stats[0]++;
+        g_prefetch_rows_stats[1] += mincore((void *) (a / page * page), 1, &v) == 0 && !(v & 1);
+        g_prefetch_rows_stats[2] += !seen.insert(a).second;
+    }
+#else
+    GGML_UNUSED(mr);
+#endif
+}
+
+void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows, bool async) {
     if (!tensor || !tensor->data || !tensor->buffer || !ggml_backend_buffer_is_host(tensor->buffer) || n_rows == 0) {
         return;
     }
+    time_meas tm(g_prefetch_rows_us, async);
 
     GGML_ASSERT(ggml_is_matrix(tensor));
 
@@ -38,7 +85,12 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
         mr.push_back({ base + (size_t) rows[i] * tensor->nb[1], row_bytes });
     }
 
-    llama_prefetch(std::move(mr));
+    if (async) {
+        llama_prefetch_async(std::move(mr));
+    } else {
+        llama_prefetch_rows_count(mr);
+        llama_prefetch(std::move(mr));
+    }
 }
 
 time_meas::time_meas(int64_t & t_acc, bool disable) : t_start_us(disable ? -1 : ggml_time_us()), t_acc(t_acc) {}

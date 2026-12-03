@@ -38,6 +38,16 @@ LLAMA_API void llama_set_dflash_proposal_uniforms(
         const float * values,
         int32_t n);
 
+// Hint: these tokens will be decoded next in seq_id from pos on. Starts reading, in the background, the
+// host lookup-table rows they will gather, so a speculative caller can overlap the reads with its drafter.
+// EXP: LLAMA_PREFETCH_HINT=0 disables it.
+LLAMA_API void llama_prefetch_tokens(
+        struct llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_pos pos,
+        const llama_token * tokens,
+        int32_t n_tokens);
+
 // Internal speculative memory operations: real mutations with ordinary accounting, but no global
 // checkpoint-lineage publication for a caller-proven disposable backup or rejected suffix.
 LLAMA_API bool llama_memory_seq_rm_transient(
@@ -186,6 +196,10 @@ LLAMA_API bool llama_model_supports_split_tensor(const struct llama_model * mode
 LLAMA_API int32_t llama_model_n_attn_ownable(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
+
+// Host memory a load can still claim, capped by any container memory limit.
+// Returns false where the platform does not report it.
+LLAMA_API bool llama_host_memory_available(uint64_t * bytes);
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 

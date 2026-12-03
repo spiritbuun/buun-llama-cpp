@@ -8,17 +8,43 @@
 #include <mutex>
 #include <vector>
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#else
+#  include <unistd.h>
+#endif
+
 struct moe_zc_state {
     bool init = false;
     size_t budget = 0;
     size_t registered = 0;
     std::map<uintptr_t, uintptr_t> ranges;
+    std::map<uintptr_t, uintptr_t> skipped;  // fill sources not to register: already pinned, or failed to
     std::mutex ranges_mu;
     std::mutex register_mu;
     std::atomic<bool> any_registered{false};
 };
 
 static moe_zc_state g_zc;
+
+// Physical RAM, queried directly: libggml-cuda links only ggml-base, not the backend registry.
+static size_t moe_zc_host_ram() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    return GlobalMemoryStatusEx(&status) ? (size_t) status.ullTotalPhys : 0;
+#else
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGE_SIZE);
+    return pages > 0 && page_size > 0 ? (size_t) pages * (size_t) page_size : 0;
+#endif
+}
 
 static void moe_zc_init() {
     if (g_zc.init) {
@@ -29,22 +55,17 @@ static void moe_zc_init() {
     g_zc.budget = (size_t) ((gb ? atof(gb) : 64.0) * (1ull << 30));
     if (!gb) {
         // registered pages stay locked in RAM: default to half of it, so fill registration covers big MoEs
-        ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-        size_t free = 0, total = 0;
-        if (cpu) {
-            ggml_backend_dev_memory(cpu, &free, &total);
-        }
-        g_zc.budget = std::max(g_zc.budget, total / 2);
+        g_zc.budget = std::max(g_zc.budget, moe_zc_host_ram() / 2);
     }
 }
 
 // Registers the whole pages inside the tensor, in place: no copy, the page cache stays the only one.
-static void moe_zc_register(const void * data, size_t bytes) {
+static bool moe_zc_register(const void * data, size_t bytes) {
     const uintptr_t page = 4096;
     const uintptr_t begin = ((uintptr_t) data + page - 1) & ~(page - 1);
     const uintptr_t end = ((uintptr_t) data + bytes) & ~(page - 1);
     if (end <= begin || g_zc.registered + (end - begin) > g_zc.budget) {
-        return;
+        return false;
     }
     cudaError_t err = cudaHostRegister((void *) begin, end - begin,
             cudaHostRegisterPortable | cudaHostRegisterMapped | cudaHostRegisterReadOnly);
@@ -59,7 +80,7 @@ static void moe_zc_register(const void * data, size_t bytes) {
     if (err != cudaSuccess) {
         (void) cudaGetLastError();
         GGML_LOG_WARN("moe zc share: registering %.1f MiB failed: %s\n", (end - begin) / 1048576.0, cudaGetErrorString(err));
-        return;
+        return false;
     }
     {
         std::lock_guard<std::mutex> lock(g_zc.ranges_mu);
@@ -67,12 +88,14 @@ static void moe_zc_register(const void * data, size_t bytes) {
     }
     g_zc.any_registered = true;
     g_zc.registered += end - begin;
+    return true;
 }
 
-static bool moe_zc_registered(const char * begin, const char * end) {
+// Whether one range of ranges holds [begin, end).
+static bool moe_zc_covered(const std::map<uintptr_t, uintptr_t> & ranges, const char * begin, const char * end) {
     std::lock_guard<std::mutex> lock(g_zc.ranges_mu);
-    auto it = g_zc.ranges.upper_bound((uintptr_t) begin);
-    if (it == g_zc.ranges.begin()) {
+    auto it = ranges.upper_bound((uintptr_t) begin);
+    if (it == ranges.begin()) {
         return false;
     }
     --it;
@@ -118,8 +141,14 @@ void moe_zc_register_fill_source(const void * src, size_t bytes) {
     const uintptr_t page = 4096;
     const char * begin = (const char *) (((uintptr_t) src + page - 1) & ~(page - 1));
     const char * end = (const char *) (((uintptr_t) src + bytes) & ~(page - 1));
-    if (end <= begin || moe_zc_registered(begin, end)) {
+    if (end <= begin || moe_zc_covered(g_zc.ranges, begin, end) || moe_zc_covered(g_zc.skipped, begin, end)) {
         return;
     }
-    moe_zc_register(src, bytes);
+    cudaPointerAttributes attributes{};
+    const bool pinned = cudaPointerGetAttributes(&attributes, begin) == cudaSuccess && attributes.type == cudaMemoryTypeHost;
+    (void) cudaGetLastError();
+    if (pinned || !moe_zc_register(src, bytes)) {
+        std::lock_guard<std::mutex> lock(g_zc.ranges_mu);
+        g_zc.skipped[(uintptr_t) begin] = (uintptr_t) end;
+    }
 }

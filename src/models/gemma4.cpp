@@ -440,6 +440,13 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
     ggml_build_forward_expand(gf, cur);
 }
 
+void llama_model_gemma4::prefetch_tokens(const llama_ubatch & ubatch, const llama_memory_i * mem) const {
+    GGML_UNUSED(mem);
+    if (ubatch.token && can_prefetch.count(per_layer_tok_embd)) {
+        llama_prefetch_rows(per_layer_tok_embd, ubatch.token, ubatch.n_tokens, true);
+    }
+}
+
 class llm_graph_input_gemma4_ple : public llm_graph_input_i {
 public:
     llm_graph_input_gemma4_ple(const llama_model & model) : model(model) {}

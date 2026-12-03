@@ -27,6 +27,7 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-moe-store.h"
 
 #include <algorithm>
 #include <cctype>
@@ -775,10 +776,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
 
         // output
+        // DSv4 included: a draft model sharing this head gets its own contiguous copy (llama_model_share_tensors)
         if (std::regex_match(tensor_name, pattern_output_weight)) {
-            if (is_dsv4) {
-                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
-            }
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
         }
         if (tensor->ne[0] > 1 && std::regex_match(tensor_name, pattern_output_scale)) {
@@ -2616,19 +2615,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.done_getting_tensors();
 
-    std::vector<ggml_tensor *> lookup_tables = { per_layer_tok_embd };
-    for (const auto & layer : layers) {
-        lookup_tables.push_back(layer.engram_embd);
-        lookup_tables.push_back(layer.engram_embd_s);
-    }
-    for (ggml_tensor * t : lookup_tables) {
-        if (t && ml.lazy.has(t)) {
-            LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, t->name);
-
-            can_prefetch.insert(t);
-        }
-    }
-
     // Tied NVFP4 output is valid when no separate LM-head scale tensors are present.
     // If sidecar scales exist, the output weight must be an actual output tensor.
     GGML_ASSERT(!(output && tok_embd &&
@@ -2647,6 +2633,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     ml.init_mappings(params.mmap_prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr,
                      params.progress_callback, params.progress_callback_user_data);
     pimpl->mappings.reserve(ml.mappings.size());
+
+    // lookup tables read from file pages get a per-ubatch readahead of their gathered rows
+    std::vector<ggml_tensor *> lookup_tables = { per_layer_tok_embd };
+    for (const auto & layer : layers) {
+        lookup_tables.push_back(layer.engram_embd);
+        lookup_tables.push_back(layer.engram_embd_s);
+    }
 
     // create the backend buffers
     std::vector<std::pair<ggml_context *, llama_buf_map>> ctx_buf_maps;
@@ -2700,6 +2693,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
                 bufs.emplace_back(buf);
                 buf_map.emplace(idx, buf);
+            }
+            for (ggml_tensor * t : lookup_tables) {
+                if (t && ggml_get_tensor(ctx, t->name) == t) {
+                    LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, t->name);
+
+                    can_prefetch.insert(t);
+                }
             }
         } else {
             ggml_backend_buffer_t buf;
@@ -2779,6 +2779,36 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
         ml.validate_source_complete();
+
+        // A lookup table gathers a few random rows per token. When it is small, copy it to anonymous memory,
+        // where page-cache reclaim cannot evict it, instead of reading rows back from the file every ubatch.
+        static const bool resident = !getenv("LLAMA_RESIDENT_TABLES") || atoi(getenv("LLAMA_RESIDENT_TABLES")) != 0;
+        const size_t room = ggml_moe_store_host_room();
+        if (resident && !use_mlock && room != SIZE_MAX) {
+            const int64_t t_start = ggml_time_us();
+            size_t total = 0;
+            for (ggml_tensor * t : lookup_tables) {
+                const size_t n = t ? ggml_nbytes(t) : 0;
+                if (!t || !can_prefetch.count(t) || n > room/32 || total + n > room/16) {
+                    continue;
+                }
+                for (size_t idx = 0; idx < ml.mappings.size(); ++idx) {
+                    const auto & m = ml.mappings[idx];
+                    const size_t off = (const char *) t->data - (const char *) m->addr();
+                    if ((const char *) t->data >= (const char *) m->addr() && off + n <= m->size()) {
+                        if (m->make_resident(ml.files[idx].get(), off, off + n)) {
+                            can_prefetch.erase(t);
+                            total += n;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (total > 0) {
+                LLAMA_LOG_INFO("%s: %.2f GiB of lookup tables copied to resident memory in %.2f s\n",
+                        __func__, total / 1073741824.0, (ggml_time_us() - t_start) / 1e6);
+            }
+        }
 
         if (use_mmap_buffer) {
             for (auto & mapping : ml.mappings) {

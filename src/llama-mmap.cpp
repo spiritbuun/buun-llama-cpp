@@ -11,6 +11,11 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -748,7 +753,10 @@ struct llama_mmap::impl {
 
 llama_mmap::llama_mmap(struct llama_file * file, size_t prefetch, bool numa,
         const ranges & lazy_ranges) : pimpl(std::make_unique<impl>(file, prefetch, numa, lazy_ranges)) {}
-llama_mmap::~llama_mmap() = default;
+llama_mmap::~llama_mmap() {
+    // a queued background prefetch may still name this mapping
+    llama_prefetch_wait();
+}
 
 size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
@@ -789,6 +797,54 @@ bool llama_mmap::populate(size_t first, size_t last) const {
     if (n_cached * 10 < vec.size() * 9) return false;
     return madvise(beg, last - first, MADV_POPULATE_READ) == 0;
 #else
+    GGML_UNUSED(first);
+    GGML_UNUSED(last);
+    return false;
+#endif
+}
+
+bool llama_mmap::make_resident(const llama_file * file, size_t first, size_t last) {
+#ifdef __linux__
+    const size_t page = sysconf(_SC_PAGESIZE);
+    first -= first % page;
+    // whole pages, so the bytes of neighbouring tensors sharing an edge page are copied too
+    last = std::min((last + page - 1) / page * page, size());
+    if (first >= last) return false;
+    const size_t n = (last - first + page - 1) / page * page;
+    void * buf = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) return false;
+
+    const int fd = file->file_id();
+    const size_t chunk = (size_t) 16 << 20;
+    const size_t n_chunks = (last - first + chunk - 1) / chunk;
+    std::atomic<size_t> next{0};
+    std::atomic<bool> ok{true};
+    auto read_chunks = [&] {
+        for (size_t c; ok && (c = next++) < n_chunks; ) {
+            const size_t end = std::min((c + 1)*chunk, last - first);
+            for (size_t off = c*chunk; off < end; ) {
+                const ssize_t got = pread(fd, (char *) buf + off, end - off, first + off);
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0) { ok = false; break; }
+                off += got;
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    for (size_t i = 1; i < std::min<size_t>(n_chunks, 8); ++i) threads.emplace_back(read_chunks);
+    read_chunks();
+    for (auto & t : threads) t.join();
+
+    // mremap swaps the copy in atomically: the range never reads as unmapped
+    if (!ok || mprotect(buf, n, PROT_READ) != 0 ||
+            mremap(buf, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, (char *) addr() + first) == MAP_FAILED) {
+        munmap(buf, n);
+        return false;
+    }
+    posix_fadvise(fd, first, last - first, POSIX_FADV_DONTNEED);
+    return true;
+#else
+    GGML_UNUSED(file);
     GGML_UNUSED(first);
     GGML_UNUSED(last);
     return false;
@@ -1021,6 +1077,63 @@ void llama_prefetch(llama_memory_ranges mr) {
 #else
     GGML_UNUSED(mr);
 #endif
+}
+
+namespace {
+// one worker started on first use; the queue is never freed and the worker never joined, so neither depends on exit order
+struct llama_prefetch_queue {
+    std::mutex mtx;
+    std::condition_variable cv_job;
+    std::condition_variable cv_idle;
+    std::deque<llama_memory_ranges> jobs;
+    bool busy = false;
+
+    llama_prefetch_queue() {
+        std::thread([this] {
+            std::unique_lock<std::mutex> lock(mtx);
+            for (;;) {
+                cv_job.wait(lock, [this] { return !jobs.empty(); });
+                llama_memory_ranges mr = std::move(jobs.front());
+                jobs.pop_front();
+                busy = true;
+                lock.unlock();
+                llama_prefetch(std::move(mr));
+                lock.lock();
+                busy = false;
+                cv_idle.notify_all();
+            }
+        }).detach();
+    }
+};
+
+std::atomic<bool> g_prefetch_queue_used{false};
+
+llama_prefetch_queue & llama_prefetch_queue_get() {
+    static llama_prefetch_queue * q = new llama_prefetch_queue();
+    g_prefetch_queue_used = true;
+    return *q;
+}
+}
+
+void llama_prefetch_async(llama_memory_ranges mr) {
+    if (mr.empty()) {
+        return;
+    }
+    auto & q = llama_prefetch_queue_get();
+    {
+        std::lock_guard<std::mutex> lock(q.mtx);
+        q.jobs.push_back(std::move(mr));
+    }
+    q.cv_job.notify_one();
+}
+
+void llama_prefetch_wait() {
+    if (!g_prefetch_queue_used) {
+        return;
+    }
+    auto & q = llama_prefetch_queue_get();
+    std::unique_lock<std::mutex> lock(q.mtx);
+    q.cv_idle.wait(lock, [&q] { return q.jobs.empty() && !q.busy; });
 }
 
 size_t llama_path_max() {

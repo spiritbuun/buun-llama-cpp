@@ -1630,10 +1630,17 @@ static void common_params_fit_impl(
                     LOG_WRN("%s: tensor-sharded dense weights fit with CPU experts, but a complete MoE cache layout is unavailable (%s); uncached experts stay on CPU\n",
                             __func__, cache_fit.reason.c_str());
                 }
-                // The MoE cache route needs a CUDA backend, not the meta device, so cache misses run on
-                // the CPU here; EXL3 has no fast CPU path, which makes this several times slower.
-                LOG_WRN("%s: -sm tensor with offloaded experts serves cache misses on the CPU%s; omit -sm (or use -sm layer) for the MoE cache route\n",
-                        __func__, exl3_experts ? ", which is very slow for EXL3" : "");
+                // EXL3 banks stay mapped behind the provider's RAM tier: every device of the meta device
+                // routes its own range of each bank. Other formats serve cache misses on the CPU here.
+                const char * route_env = getenv("GGML_CUDA_MOE_ROUTE_META");
+                if (exl3_experts && (!route_env || atoi(route_env) != 0) && !mparams->no_host &&
+                        mparams->load_mode == LLAMA_LOAD_MODE_AUTO &&
+                        ggml_moe_cache.route_mapped_default && ggml_moe_cache.route_mapped_default(1)) {
+                    LOG_INF("%s: the EXL3 experts stay mapped; each device routes its range of every bank through the RAM tier\n", __func__);
+                } else {
+                    LOG_WRN("%s: -sm tensor with offloaded experts serves cache misses on the CPU%s; omit -sm (or use -sm layer) for the MoE cache route\n",
+                            __func__, exl3_experts ? ", which is very slow for EXL3" : "");
+                }
                 return;
             }
         }
@@ -1978,24 +1985,37 @@ static void common_params_fit_impl(
         // Mapped experts take the route too when the provider's RAM tier serves them.
         // Expert-parallel sessions, --no-host and GGML_CUDA_MOE_ROUTE=0 keep the CPU-side path.
         ggml_moe_cache_config cache_config = {};
-        const bool route_mapped = ggml_moe_cache.query_config &&
+        bool route_mapped = ggml_moe_cache.query_config &&
             ggml_moe_cache.query_config(1, 0, &cache_config) && cache_config.route_mapped;
         const char * route_env = getenv("GGML_CUDA_MOE_ROUTE");
+        // EXL3 experts have no expert-parallel kernel: the automatic setting resolves to none.
+        const bool expert_parallel = cparams->moe_cache_expert_parallel > 0 ||
+            (cparams->moe_cache_expert_parallel < 0 && !exl3_experts);
         const bool route_enabled = (!route_env || atoi(route_env) != 0) && !mparams->no_host &&
-            cparams->moe_cache_expert_parallel == 0;
-        // The default load mode maps EXL3 experts only when the route cannot serve them unmapped:
-        // the CPU-side path decodes mapped EXL3 banks several times slower than the route.
+            !expert_parallel;
+        // The CPU-side path decodes mapped EXL3 banks several times slower than the route, so the
+        // default load mode keeps EXL3 experts on the route: unmapped where host memory holds
+        // them, else mapped behind the provider's RAM tier.
         // GGUF banks keep mmap, which their CPU-side path decodes well.
         if (mparams->load_mode == LLAMA_LOAD_MODE_AUTO && exl3_experts && route_enabled && !route_mapped) {
             uint64_t expert_bytes = 0;
             for (const llama_moe_tensor_info & t : moe_tensors) {
                 expert_bytes += (uint64_t) t.expert_size * t.n_expert;
             }
-            const int64_t host_free = dmds_full.back().free;
-            if (host_free > 0 && expert_bytes + expert_bytes/16 <= (uint64_t) host_free) {
+            // A container memory limit can sit far below the machine's free memory.
+            uint64_t host_free = (uint64_t) std::max<int64_t>(dmds_full.back().free, 0);
+            uint64_t host_limit = 0;
+            if (llama_host_memory_available(&host_limit)) {
+                host_free = std::min(host_free, host_limit);
+            }
+            if (host_free > 0 && expert_bytes + expert_bytes/16 <= host_free) {
                 LOG_INF("%s: loading the EXL3 experts (%" PRIu64 " MiB) without mmap so the MoE cache route serves them\n",
                     __func__, expert_bytes/MiB);
                 mparams->load_mode = LLAMA_LOAD_MODE_NONE;
+            } else if (ggml_moe_cache.route_mapped_default && ggml_moe_cache.route_mapped_default(1)) {
+                LOG_INF("%s: the EXL3 experts (%" PRIu64 " MiB) stay mapped; the MoE cache route serves them through its RAM tier\n",
+                    __func__, expert_bytes/MiB);
+                route_mapped = true;
             }
         }
         const bool use_mmap = mparams->load_mode == LLAMA_LOAD_MODE_AUTO ||

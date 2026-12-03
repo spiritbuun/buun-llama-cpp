@@ -1447,6 +1447,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SSM_CONV_TREE",
     "TURBO_WHT",
     "KQ_MASK_POS",
+    "HOST_FEED",
 
     "UNARY",
 
@@ -1464,7 +1465,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1569,6 +1570,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "ssm_conv_tree(x)",
     "turbo_wht(a)",
     "kq_mask_pos(k_pos, q_pos)",
+    "host_feed(seq)",
 
     "unary(x)",
 
@@ -1586,7 +1588,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -7123,6 +7125,26 @@ struct ggml_tensor * ggml_rel_pos_matrix(
     result->op     = GGML_OP_KQ_MASK_POS;
     result->src[0] = k_pos;
     result->src[1] = q_pos;
+
+    return result;
+}
+
+// ggml_host_feed
+
+struct ggml_tensor * ggml_host_feed(
+        struct ggml_context   * ctx,
+        struct ggml_host_feed_ring * feed,
+        struct ggml_tensor    * seq,
+        int64_t                 ne0,
+        int64_t                 ne1) {
+    GGML_ASSERT(seq->type == GGML_TYPE_I32 && ggml_nelements(seq) == 1);
+    GGML_ASSERT((size_t) (ne0*ne1)*sizeof(float) <= feed->slot_size);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+
+    result->op     = GGML_OP_HOST_FEED;
+    result->src[0] = seq;
+    ggml_set_op_params(result, &feed, sizeof(feed));
 
     return result;
 }

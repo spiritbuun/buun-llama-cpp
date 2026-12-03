@@ -1835,27 +1835,45 @@ struct ggml_backend_cuda_context {
     std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
     // Offloaded MoE models can have nearly 100 splits before accounting for
     // speculative widths. A 64-entry LRU churns even across consecutive steps.
-    static constexpr size_t max_cuda_graphs = 256;
+    // EXP GGML_CUDA_GRAPH_MAX / GGML_CUDA_GRAPH_TTL_MS: capacity and idle age before the sweep evicts (256, 10 s)
+    static int64_t graph_env(const char * name, int64_t def) {
+        const char * v = getenv(name);
+        return v ? std::max<int64_t>(16, atoll(v)) : def;
+    }
+    const size_t  max_cuda_graphs  = (size_t) graph_env("GGML_CUDA_GRAPH_MAX", 256);
+    const int64_t cuda_graph_ttl_us = graph_env("GGML_CUDA_GRAPH_TTL_MS", 10'000) * 1000;
 
     int64_t last_graph_eviction_sweep = 0;
+
+    // EXP GGML_CUDA_GRAPH_STATS: per-device graph cache churn and host time per outcome
+    struct graph_stats_t {
+        uint64_t calls = 0, n_new = 0, n_evict_lru = 0, n_evict_sweep = 0, n_evict_inst = 0, n_resets = 0;
+        uint64_t n[6] = {}; // replay, capture, warmup/changed, uncapturable, disabled, external
+        int64_t  us[6] = {};
+        int64_t  us_evict = 0;
+    } graph_stats;
 
     ggml_cuda_graph * cuda_graph(uint64_t graph_key) {
         const int64_t time_now = ggml_time_us();
 
-        // sweep every 5s, evicting cuda graphs unused for >=10s (never evict the active graph_key)
+        // sweep every 5s, evicting cuda graphs unused for >= cuda_graph_ttl_us (never the active graph_key)
         if (time_now - last_graph_eviction_sweep >= 5'000'000) {
             last_graph_eviction_sweep = time_now;
             for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
-                if (it->first != graph_key && time_now - it->second->last_used_time >= 10'000'000) {
+                if (it->first != graph_key && time_now - it->second->last_used_time >= cuda_graph_ttl_us) {
+                    graph_stats.n_evict_sweep++;
+                    graph_stats.n_evict_inst += it->second->instance != nullptr;
                     it = cuda_graphs.erase(it);
                 } else {
                     ++it;
                 }
             }
+            graph_stats.us_evict += ggml_time_us() - time_now;
         }
 
         auto it = cuda_graphs.find(graph_key);
         if (it == cuda_graphs.end()) {
+            const int64_t t_evict = ggml_time_us();
             while (cuda_graphs.size() >= max_cuda_graphs) {
                 auto lru = cuda_graphs.begin();
                 for (auto current = cuda_graphs.begin(); current != cuda_graphs.end(); ++current) {
@@ -1863,8 +1881,12 @@ struct ggml_backend_cuda_context {
                         lru = current;
                     }
                 }
+                graph_stats.n_evict_lru++;
+                graph_stats.n_evict_inst += lru->second->instance != nullptr;
                 cuda_graphs.erase(lru);
             }
+            graph_stats.us_evict += ggml_time_us() - t_evict;
+            graph_stats.n_new++;
             it = cuda_graphs.emplace(graph_key, std::make_unique<ggml_cuda_graph>()).first;
         }
         it->second->last_used_time = time_now;

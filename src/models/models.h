@@ -911,6 +911,7 @@ struct llama_model_gemma4 : public llama_model_base {
     llama_model_gemma4(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void prefetch_tokens(const llama_ubatch & ubatch, const llama_memory_i * mem) const override;
 
     struct graph : public llm_graph_context {
         const llama_model & model;
@@ -1424,6 +1425,11 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
     int engram_index(int il) const;
 
     void engram_hash(int e, const llama_ubatch & ubatch, const std::vector<llama_token> & prev, std::vector<int32_t> & out) const;
+
+    // hashes the rows of every Engram layer into ids[e] and prefetches them from the lazily read tables
+    void engram_prefetch(const llama_ubatch & ubatch, const std::vector<llama_token> & prev, std::vector<std::vector<int32_t>> & ids, bool async) const;
+
+    void prefetch_tokens(const llama_ubatch & ubatch, const llama_memory_i * mem) const override;
 
     struct graph : public llama_model_deepseek4::graph {
         graph(const llama_model & model, const llm_graph_params & params);
