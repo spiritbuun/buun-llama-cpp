@@ -2,6 +2,24 @@
 
 #include "common.cuh"
 
+struct ggml_cuda_fattn_kv_minmax_cache {
+    static constexpr int MAX_SLOTS = 4;
+    struct entry {
+        const void * mask_data = nullptr;
+        int64_t      ne01      = 0;
+        int64_t      ne11      = 0;
+        int64_t      ne33      = 0;
+        size_t       nb1       = 0;
+        size_t       nb3       = 0;
+        int          ncols1    = 0;
+        int2       * ptr       = nullptr;
+    };
+    entry   entries[MAX_SLOTS];
+    int     n_entries = 0;
+    int2  * slot_ptrs[MAX_SLOTS] = {};
+    int     slot_cap_elems = 0;
+};
+
 struct ggml_cuda_fattn_rel_bias_onfly {
     const ggml_tensor * w          = nullptr; // [16, n_ext] F32
     const ggml_tensor * r          = nullptr; // [16, n_head, T_total] F32
@@ -24,4 +42,7 @@ bool ggml_cuda_flash_attn_ext_mma_f16_rel_supported(
 void ggml_cuda_flash_attn_ext_mma_f16_rel(
         ggml_backend_cuda_context & ctx,
         ggml_tensor * dst,
-        const ggml_cuda_fattn_rel_bias_onfly * onfly = nullptr);
+        const ggml_cuda_fattn_rel_bias_onfly * onfly = nullptr,
+        const ggml_tensor * gate_mul = nullptr,
+        ggml_tensor * out_dst = nullptr,
+        ggml_cuda_fattn_kv_minmax_cache * kv_cache = nullptr);

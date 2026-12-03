@@ -4094,6 +4094,8 @@ struct ggml_cuda_deferred_rel_bias_staging {
     size_t r_cap = 0;
     void * s_ptr = nullptr;
     size_t s_cap = 0;
+    void * kv_mm_ptr = nullptr;
+    size_t kv_mm_cap = 0;
     int    device = -1;
 };
 
@@ -4104,7 +4106,7 @@ static void ggml_cuda_rel_bias_staging_release(ggml_backend_cuda_context * ctx) 
     std::lock_guard<std::mutex> lock(g_rel_bias_staging_mutex);
     auto it = g_rel_bias_staging.find(ctx);
     if (it != g_rel_bias_staging.end()) {
-        if (it->second.r_ptr || it->second.s_ptr) {
+        if (it->second.r_ptr || it->second.s_ptr || it->second.kv_mm_ptr) {
             ggml_cuda_set_device(it->second.device);
             if (it->second.r_ptr) {
                 CUDA_CHECK(cudaFree(it->second.r_ptr));
@@ -4112,8 +4114,34 @@ static void ggml_cuda_rel_bias_staging_release(ggml_backend_cuda_context * ctx) 
             if (it->second.s_ptr) {
                 CUDA_CHECK(cudaFree(it->second.s_ptr));
             }
+            if (it->second.kv_mm_ptr) {
+                CUDA_CHECK(cudaFree(it->second.kv_mm_ptr));
+            }
         }
         g_rel_bias_staging.erase(it);
+    }
+}
+
+static void ggml_cuda_rel_bias_init_kv_cache(ggml_backend_cuda_context * ctx, ggml_cuda_fattn_kv_minmax_cache & cache) {
+    constexpr int SLOT_ELEMS = 4096; // 4096 int2 = 32 KiB per slot, 4 slots = 128 KiB total (supports up to 262k seq len)
+    constexpr size_t TOTAL_BYTES = size_t(ggml_cuda_fattn_kv_minmax_cache::MAX_SLOTS) * SLOT_ELEMS * sizeof(int2);
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(ctx->stream(), &cap_status) == cudaSuccess &&
+                            cap_status != cudaStreamCaptureStatusNone);
+    std::lock_guard<std::mutex> lock(g_rel_bias_staging_mutex);
+    auto & st = g_rel_bias_staging[ctx];
+    st.device = ctx->device;
+    if (!st.kv_mm_ptr && !capturing) {
+        if (ggml_cuda_device_malloc(&st.kv_mm_ptr, TOTAL_BYTES, ctx->device) == cudaSuccess) {
+            st.kv_mm_cap = TOTAL_BYTES;
+        }
+    }
+    if (st.kv_mm_ptr && st.kv_mm_cap >= TOTAL_BYTES) {
+        int2 * base = (int2 *) st.kv_mm_ptr;
+        for (int k = 0; k < ggml_cuda_fattn_kv_minmax_cache::MAX_SLOTS; ++k) {
+            cache.slot_ptrs[k] = base + k * SLOT_ELEMS;
+        }
+        cache.slot_cap_elems = SLOT_ELEMS;
     }
 }
 
@@ -4147,6 +4175,7 @@ static void * ggml_cuda_rel_bias_staging_ensure(
 struct ggml_cuda_deferred_rel_bias_scope {
     ggml_backend_cuda_context * ctx = nullptr;
     std::unordered_map<const ggml_tensor *, ggml_cuda_fattn_rel_bias_onfly> entries;
+    ggml_cuda_fattn_kv_minmax_cache kv_cache;
     ggml_cuda_deferred_rel_bias_scope * prev = nullptr;
 
     explicit ggml_cuda_deferred_rel_bias_scope(ggml_backend_cuda_context * c);
@@ -4158,6 +4187,7 @@ static thread_local ggml_cuda_deferred_rel_bias_scope * tl_rel_bias_scope = null
 ggml_cuda_deferred_rel_bias_scope::ggml_cuda_deferred_rel_bias_scope(ggml_backend_cuda_context * c) : ctx(c) {
     prev = tl_rel_bias_scope;
     tl_rel_bias_scope = this;
+    ggml_cuda_rel_bias_init_kv_cache(c, kv_cache);
 }
 
 ggml_cuda_deferred_rel_bias_scope::~ggml_cuda_deferred_rel_bias_scope() {
@@ -4471,23 +4501,26 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_ARGSORT:
             ggml_cuda_op_argsort(ctx, dst);
             break;
-        case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_EXT: {
+            ggml_cuda_fattn_kv_minmax_cache * kv_cache =
+                (tl_rel_bias_scope && tl_rel_bias_scope->ctx == &ctx) ? &tl_rel_bias_scope->kv_cache : nullptr;
             if (tl_rel_bias_scope && tl_rel_bias_scope->ctx == &ctx && dst->src[6] != nullptr) {
                 auto it = tl_rel_bias_scope->entries.find(dst->src[6]);
                 if (it != tl_rel_bias_scope->entries.end()) {
                     const ggml_cuda_fattn_rel_bias_onfly onfly = it->second;
                     tl_rel_bias_scope->entries.erase(it);
-                    ggml_cuda_flash_attn_ext_mma_f16_rel(ctx, dst, &onfly);
+                    ggml_cuda_flash_attn_ext_mma_f16_rel(ctx, dst, &onfly, nullptr, nullptr, kv_cache);
                     break;
                 }
             }
             if (ggml_flash_attn_ext_bias_is_indexed(dst) &&
                     ggml_cuda_flash_attn_ext_mma_f16_rel_supported(ctx.device, dst, nullptr)) {
-                ggml_cuda_flash_attn_ext_mma_f16_rel(ctx, dst, nullptr);
+                ggml_cuda_flash_attn_ext_mma_f16_rel(ctx, dst, nullptr, nullptr, nullptr, kv_cache);
                 break;
             }
             ggml_cuda_flash_attn_ext(ctx, dst);
             break;
+        }
         case GGML_OP_CROSS_ENTROPY_LOSS:
             ggml_cuda_cross_entropy_loss(ctx, dst);
             break;
@@ -10448,10 +10481,89 @@ static int ggml_cuda_try_fuse_pre_attn(ggml_backend_cuda_context * cuda_ctx, ggm
     return 0;
 }
 
+static int ggml_cuda_try_fuse_fattn_rel_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, int fuse_end) {
+    if (i + 3 > fuse_end) {
+        return 0;
+    }
+    ggml_tensor * fa  = cgraph->nodes[i];
+    ggml_tensor * rsh = cgraph->nodes[i + 1];
+    ggml_tensor * mul = cgraph->nodes[i + 2];
+    if (fa->op != GGML_OP_FLASH_ATTN_EXT || rsh->op != GGML_OP_RESHAPE || mul->op != GGML_OP_MUL) {
+        return 0;
+    }
+    if (rsh->src[0] != fa || !ggml_is_contiguous(fa) || !ggml_is_contiguous(mul) ||
+            fa->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    const ggml_tensor * gate_mul = (mul->src[0] == rsh) ? mul->src[1] : ((mul->src[1] == rsh) ? mul->src[0] : nullptr);
+    if (!gate_mul || gate_mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate_mul) ||
+            !ggml_are_same_shape(gate_mul, mul) || ggml_nelements(gate_mul) != ggml_nelements(fa) ||
+            ggml_cuda_tensor_produced_in_range(cgraph, i, 3, gate_mul)) {
+        return 0;
+    }
+
+    static constexpr ggml_op ops[3] = { GGML_OP_FLASH_ATTN_EXT, GGML_OP_RESHAPE, GGML_OP_MUL };
+    const int out = i + 2;
+    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops, &out, 1)) {
+        return 0;
+    }
+
+    bool has_onfly = false;
+    ggml_cuda_fattn_rel_bias_onfly onfly = {};
+    if (tl_rel_bias_scope && tl_rel_bias_scope->ctx == cuda_ctx && fa->src[6] != nullptr) {
+        auto it = tl_rel_bias_scope->entries.find(fa->src[6]);
+        if (it != tl_rel_bias_scope->entries.end()) {
+            has_onfly = true;
+            onfly = it->second;
+        }
+    }
+    if (!has_onfly) {
+        if (!ggml_flash_attn_ext_bias_is_indexed(fa) ||
+                !ggml_cuda_flash_attn_ext_mma_f16_rel_supported(cuda_ctx->device, fa, nullptr)) {
+            return 0;
+        }
+    }
+
+    // Check output overlap against all inputs (mul == gate_mul in-place is safe since each thread reads before writing).
+    if (mul->data != gate_mul->data && ggml_cuda_tensors_overlap(mul, gate_mul)) {
+        return 0;
+    }
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        const ggml_tensor * src = fa->src[s];
+        if (!src) {
+            continue;
+        }
+        // Deferred bias buffer is never read when has_onfly is true.
+        if (has_onfly && s == 6) {
+            continue;
+        }
+        if (ggml_cuda_tensors_overlap(mul, src)) {
+            return 0;
+        }
+    }
+    if (has_onfly) {
+        if (ggml_cuda_tensors_overlap(mul, onfly.w) ||
+                (!onfly.r_data && ggml_cuda_tensors_overlap(mul, onfly.r)) ||
+                (!onfly.sinks_data && ggml_cuda_tensors_overlap(mul, onfly.sinks)) ||
+                (onfly.clip_w && ggml_cuda_tensors_overlap(mul, onfly.clip_w)) ||
+                (onfly.clip_f && ggml_cuda_tensors_overlap(mul, onfly.clip_f))) {
+            return 0;
+        }
+        tl_rel_bias_scope->entries.erase(fa->src[6]);
+    }
+
+    ggml_cuda_fattn_kv_minmax_cache * kv_cache =
+        (tl_rel_bias_scope && tl_rel_bias_scope->ctx == cuda_ctx) ? &tl_rel_bias_scope->kv_cache : nullptr;
+    ggml_cuda_flash_attn_ext_mma_f16_rel(*cuda_ctx, fa, has_onfly ? &onfly : nullptr, gate_mul, mul, kv_cache);
+    return 2;
+}
+
 static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, int fuse_end) {
     switch (cgraph->nodes[i]->op) {
         case GGML_OP_MUL_MAT_ID:
             return ggml_cuda_try_fuse_gate_up_situ(cuda_ctx, cgraph, i, fuse_end);
+        case GGML_OP_FLASH_ATTN_EXT:
+            return ggml_cuda_try_fuse_fattn_rel_gate(cuda_ctx, cgraph, i, fuse_end);
         case GGML_OP_CONCAT:
             if (int n = ggml_cuda_try_fuse_short_conv(cuda_ctx, cgraph, i, fuse_end)) {
                 return n;
