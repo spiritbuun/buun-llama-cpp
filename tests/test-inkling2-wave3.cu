@@ -4859,6 +4859,291 @@ static bool test_r6_regressions(ggml_backend_t cuda, ggml_backend_t cpu) {
     return ok;
 }
 
+// ----------------------------------------------------------------------------
+// 20. R7 Regressions (Findings #1-#4 + Nonblocking tiled MMQ overflow control):
+//   20a. Scaled raw F8_E4M3 GLU (aligned up + +1B-shifted gate, with/without bias) vs fusion-off & aligned control
+//   20b. Ordinary BF16 MUL_MAT with odd-float channel pitch (nb[2]=257*4) & sample pitch (nb[3]=257*4)
+//   20c. Singleton-token F16 MUL_MAT_ID with odd-float nb[2]=257*4 (bare + ADD_ID bias tail)
+//   20d. Second-backend masked-ID verification (CPU mixed/all-masked exact zeros + non-CUDA/non-CPU refusal)
+//   20e. Concentrated duplicate IQ3_XXS at K=1024, T=256 (SM120 non-Stream-K mmq_stream_mode::tiled control)
+// ----------------------------------------------------------------------------
+static bool test_r7_regressions(ggml_backend_t cuda, ggml_backend_t cpu) {
+    printf("[r7_regressions]\n");
+    bool ok = true;
+
+    // 20a. Finding #1: Scaled raw F8_E4M3 single-token GLU (BF16 per-output scales), aligned up + +1B-shifted gate
+    {
+        const int64_t K = 256, N = 128;
+        std::vector<float> h_wu(K * N), h_wg(K * N), h_su(N), h_sg(N), h_bu(N), h_bg(N), h_x(K);
+        fill_f32(h_wu, 9951, 0.4f); fill_f32(h_wg, 9952, 0.4f);
+        fill_f32(h_su, 9953, 0.5f); fill_f32(h_sg, 9954, 0.5f);
+        fill_f32(h_bu, 9955, 0.2f); fill_f32(h_bg, 9956, 0.2f);
+        fill_f32(h_x,  9957, 0.6f);
+
+        std::vector<uint8_t> h_fp8_u(size_t(K * N)), h_fp8_g(size_t(K * N));
+        {
+            ggml_context * qctx = ggml_init({ 4 * 1024 * 1024, nullptr, true });
+            ggml_tensor * qu = ggml_new_tensor_2d(qctx, GGML_TYPE_F8_E4M3, K, N);
+            ggml_tensor * qg = ggml_new_tensor_2d(qctx, GGML_TYPE_F8_E4M3, K, N);
+            ggml_backend_buffer_t qbuf = ggml_backend_alloc_ctx_tensors(qctx, cpu);
+            set_tensor_f32(qu, h_wu); set_tensor_f32(qg, h_wg);
+            memcpy(h_fp8_u.data(), qu->data, h_fp8_u.size());
+            memcpy(h_fp8_g.data(), qg->data, h_fp8_g.size());
+            ggml_backend_buffer_free(qbuf);
+            ggml_free(qctx);
+        }
+
+        for (bool with_bias : { false, true }) {
+            auto run_fp8_glu = [&](int64_t gate_off_bytes, bool block_fusion) {
+                ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+                ggml_tensor * wu = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, K, N);
+                ggml_tensor * gb = ggml_new_tensor_1d(ctx, GGML_TYPE_F8_E4M3, K * N + gate_off_bytes + 16);
+                ggml_tensor * wg = ggml_view_2d(ctx, gb, K, N, size_t(K), size_t(gate_off_bytes));
+                ggml_tensor * su = ggml_new_tensor_1d(ctx, GGML_TYPE_BF16, N);
+                ggml_tensor * sg = ggml_new_tensor_1d(ctx, GGML_TYPE_BF16, N);
+                ggml_tensor * bu = with_bias ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N) : nullptr;
+                ggml_tensor * bg = with_bias ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N) : nullptr;
+                ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
+
+                ggml_tensor * up_mm = ggml_mul_mat(ctx, wu, x);
+                ggml_tensor * gt_mm = ggml_mul_mat(ctx, wg, x);
+                if (block_fusion) { ggml_set_output(up_mm); ggml_set_output(gt_mm); }
+                ggml_tensor * up_sc = ggml_mul(ctx, up_mm, su);
+                ggml_tensor * gt_sc = ggml_mul(ctx, gt_mm, sg);
+                ggml_tensor * up_o  = with_bias ? ggml_add(ctx, up_sc, bu) : up_sc;
+                ggml_tensor * gt_o  = with_bias ? ggml_add(ctx, gt_sc, bg) : gt_sc;
+                ggml_tensor * out   = ggml_swiglu_split(ctx, gt_o, up_o);
+
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+                ggml_backend_tensor_set(wu, h_fp8_u.data(), 0, h_fp8_u.size());
+                std::vector<uint8_t> raw_g(size_t(K * N + gate_off_bytes + 16), 0x7eu);
+                memcpy(&raw_g[gate_off_bytes], h_fp8_g.data(), h_fp8_g.size());
+                ggml_backend_tensor_set(gb, raw_g.data(), 0, raw_g.size());
+                set_tensor_f32(su, h_su); set_tensor_f32(sg, h_sg);
+                if (with_bias) { set_tensor_f32(bu, h_bu); set_tensor_f32(bg, h_bg); }
+                set_tensor_f32(x, h_x);
+                GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(cuda);
+                auto res = get_tensor_f32(out);
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                return res;
+            };
+            auto aligned_on  = run_fp8_glu(0, false);
+            auto aligned_off = run_fp8_glu(0, true);
+            auto shifted_on  = run_fp8_glu(1, false);
+            auto shifted_off = run_fp8_glu(1, true);
+            char l1[80], l2[80], l3[80];
+            snprintf(l1, sizeof(l1), "r7_fp8_scaled_glu_b%d_aligned_ctrl", int(with_bias));
+            snprintf(l2, sizeof(l2), "r7_fp8_scaled_glu_b%d_shift1B_on_vs_off", int(with_bias));
+            snprintf(l3, sizeof(l3), "r7_fp8_scaled_glu_b%d_shift1B_vs_aligned", int(with_bias));
+            ok &= check_close(l1, aligned_on, aligned_off, 1e-4f, 1e-4f);
+            ok &= check_bit_exact(l2, shifted_on, shifted_off);
+            ok &= check_close(l3, shifted_on, aligned_off, 1e-1f, 5e-2f);
+        }
+    }
+
+    // 20b. Finding #2: Ordinary BF16 MUL_MAT with odd-float channel pitch (nb[2]=257*4) & sample pitch (nb[3]=257*4)
+    {
+        const int64_t K = 256, N = 128;
+        std::vector<float> h_w(K * N), h_x(K * 2);
+        fill_f32(h_w, 9961, 0.3f);
+        fill_f32(h_x, 9962, 0.6f);
+        for (int64_t i = K; i < 2 * K; ++i) h_x[i] += 1.5f; // strongly distinct second slab
+
+        for (bool is_sample : { false, true }) {
+            const int64_t ne2 = is_sample ? 1 : 2;
+            const int64_t ne3 = is_sample ? 2 : 1;
+            auto run_slab = [&](int64_t pad_floats) {
+                const int64_t slab_stride = K + pad_floats;
+                std::vector<float> raw(size_t(2 * slab_stride + 8), 999.0f); // poisoned pad!
+                memcpy(&raw[0],           &h_x[0], size_t(K) * sizeof(float));
+                memcpy(&raw[slab_stride], &h_x[K], size_t(K) * sizeof(float));
+                ggml_context * ctx = ggml_init({ 8 * 1024 * 1024, nullptr, true });
+                ggml_tensor * w  = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, K, N);
+                ggml_tensor * xb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, int64_t(raw.size()));
+                const size_t nb1 = size_t(K) * sizeof(float);
+                const size_t nb2 = is_sample ? nb1 : size_t(slab_stride) * sizeof(float);
+                const size_t nb3 = is_sample ? size_t(slab_stride) * sizeof(float) : nb2 * 2;
+                ggml_tensor * x  = ggml_view_4d(ctx, xb, K, 1, ne2, ne3, nb1, nb2, nb3, 0);
+                ggml_tensor * y  = ggml_mul_mat(ctx, w, x);
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, y);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+                set_tensor_f32(w, h_w);
+                set_tensor_f32(xb, raw);
+                GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(cuda);
+                auto res = get_tensor_f32(y);
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                return res;
+            };
+            const char * tag = is_sample ? "r7_mmf_bf16_odd_sample_nb3" : "r7_mmf_bf16_odd_channel_nb2";
+            ok &= check_close(tag, run_slab(1), run_slab(0), 2e-3f, 1e-3f);
+        }
+    }
+
+    // 20c. Finding #3: Singleton-token F16 MUL_MAT_ID with aligned even-K weight and odd-float src1->nb[2]=257*4
+    //      Tested both bare and with fused ADD_ID bias tail (must not hit mmvf.cu:1453 assert!)
+    {
+        const int64_t K = 256, N = 128, n_exp = 4, n_used = 2;
+        std::vector<float> h_w(K * N * n_exp), h_b(N * n_exp), h_x(K);
+        fill_f32(h_w, 9971, 0.3f); fill_f32(h_b, 9972, 0.2f); fill_f32(h_x, 9973, 0.6f);
+        std::vector<int32_t> h_ids = { 1, 3 };
+
+        for (bool with_bias : { false, true }) {
+            auto run_nb2_odd = [&](int64_t nb2_pad_floats, bool block_fusion) {
+                ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+                ggml_tensor * w    = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, K, N, n_exp);
+                ggml_tensor * xb   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K + nb2_pad_floats + 8);
+                ggml_tensor * x    = ggml_view_3d(ctx, xb, K, 1, 1,
+                    size_t(K) * sizeof(float), size_t(K + nb2_pad_floats) * sizeof(float), 0);
+                ggml_tensor * bias = with_bias ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, n_exp) : nullptr;
+                ggml_tensor * ids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, 1);
+                ggml_tensor * mm   = ggml_mul_mat_id(ctx, w, x, ids);
+                if (block_fusion) ggml_set_output(mm);
+                ggml_tensor * out  = with_bias ? ggml_add_id(ctx, mm, bias, ids) : mm;
+                ggml_cgraph * gf   = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+                set_tensor_f32(w, h_w);
+                std::vector<float> hxb(size_t(K + nb2_pad_floats + 8), 88.0f);
+                memcpy(hxb.data(), h_x.data(), h_x.size() * sizeof(float));
+                set_tensor_f32(xb, hxb);
+                if (with_bias) set_tensor_f32(bias, h_b);
+                ggml_backend_tensor_set(ids, h_ids.data(), 0, ggml_nbytes(ids));
+                GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(cuda);
+                auto res = get_tensor_f32(out);
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                return res;
+            };
+            auto ref_even = run_nb2_odd(0, true);
+            auto odd_on   = run_nb2_odd(1, false);
+            auto odd_off  = run_nb2_odd(1, true);
+            char l1[80], l2[80];
+            snprintf(l1, sizeof(l1), "r7_mmvf_f16_singleton_odd_nb2_b%d.on_vs_off", int(with_bias));
+            snprintf(l2, sizeof(l2), "r7_mmvf_f16_singleton_odd_nb2_b%d.vs_ref",    int(with_bias));
+            ok &= check_bit_exact(l1, odd_on, odd_off);
+            ok &= check_close(l2, odd_on, ref_even, 2e-3f, 1e-3f);
+        }
+    }
+
+    // 20d. Finding #4: Second-backend masked non-windowed ID verification (CPU mixed + all-masked exact zeros)
+    {
+        const int64_t K = 256, N = 64, n_exp = 4, n_used = 2, n_tok = 2;
+        std::vector<float> h_w(K * N * n_exp), h_x(K * n_tok);
+        fill_f32(h_w, 9981, 0.25f); fill_f32(h_x, 9982, 0.6f);
+        const std::vector<std::pair<std::vector<int32_t>, const char *>> cases = {
+            { { 1, -1, 2, -1 },   "mixed_masked" },
+            { { -1, -1, -1, -1 }, "all_masked" },
+        };
+        for (const auto & tc : cases) {
+            auto run_be = [&](ggml_backend_t be) {
+                ggml_context * ctx = ggml_init({ 8 * 1024 * 1024, nullptr, true });
+                ggml_tensor * w   = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, K, N, n_exp);
+                ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, n_tok);
+                ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+                ggml_tensor * y   = ggml_mul_mat_id(ctx, w, x, ids);
+                ggml_cgraph * gf  = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, y);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+                set_tensor_f32(w, h_w); set_tensor_f32(x, h_x);
+                ggml_backend_tensor_set(ids, tc.first.data(), 0, ggml_nbytes(ids));
+                std::vector<float> py(ggml_nelements(y), -777.0f);
+                set_tensor_f32(y, py);
+                GGML_ASSERT(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(be);
+                auto res = get_tensor_f32(y);
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                return res;
+            };
+            auto cpu_out  = run_be(cpu);
+            auto cuda_out = run_be(cuda);
+            for (int64_t idx = 0; idx < n_used * n_tok; ++idx) {
+                if (tc.first[idx] < 0) {
+                    for (int64_t r = 0; r < N; ++r) {
+                        GGML_ASSERT(cpu_out[idx * N + r] == 0.0f);
+                        GGML_ASSERT(cuda_out[idx * N + r] == 0.0f);
+                    }
+                }
+            }
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "r7_cpu_masked_mmid_%s", tc.second);
+            ok &= check_close(lbl, cuda_out, cpu_out, 6e-2f, 3e-2f);
+        }
+    }
+
+    // 20e. Nonblocking: Concentrated duplicate IQ3_XXS at K=1024, T=256 (SM120 non-Stream-K mmq_stream_mode::tiled!)
+    {
+        const int64_t K = 1024, N = 64, n_exp = 8, n_used = 4, n_tok = 256;
+        std::vector<int32_t> h_ids(n_used * n_tok, 1); // all 1024 slots -> non-final expert 1
+        std::vector<float> h_w(K * N * n_exp);
+        fill_f32(h_w, 9991, 0.25f);
+
+        ggml_context * wctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+        ggml_tensor * w = ggml_new_tensor_3d(wctx, GGML_TYPE_IQ3_XXS, K, N, n_exp);
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, cuda);
+        set_tensor_f32(w, h_w);
+
+        for (int64_t ne11 : { int64_t(1), n_used }) {
+            std::vector<float> h_x(K * ne11 * n_tok);
+            fill_f32(h_x, 9995 + uint32_t(ne11), 0.7f);
+
+            ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+            ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, ne11, n_tok);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+            ggml_tensor * y   = ggml_mul_mat_id(ctx, w, x, ids);
+            ggml_cgraph * gf  = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, y);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+            set_tensor_f32(x, h_x);
+            ggml_backend_tensor_set(ids, h_ids.data(), 0, ggml_nbytes(ids));
+            std::vector<float> poison(ggml_nelements(y), -777.0f);
+            set_tensor_f32(y, poison);
+            GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(cuda);
+            auto got = get_tensor_f32(y);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+
+            ggml_context * rctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+            ggml_tensor * w1  = ggml_view_2d(rctx, w, K, N, w->nb[1], size_t(1) * w->nb[2]);
+            ggml_tensor * rx  = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, K, ne11 * n_tok);
+            ggml_tensor * ry  = ggml_mul_mat(rctx, w1, rx);
+            ggml_cgraph * rgf = ggml_new_graph(rctx);
+            ggml_build_forward_expand(rgf, ry);
+            ggml_backend_buffer_t rbuf = ggml_backend_alloc_ctx_tensors(rctx, cuda);
+            set_tensor_f32(rx, h_x);
+            GGML_ASSERT(ggml_backend_graph_compute(cuda, rgf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(cuda);
+            auto raw_ref = get_tensor_f32(ry);
+            ggml_backend_buffer_free(rbuf);
+            ggml_free(rctx);
+
+            std::vector<float> ref(size_t(N * n_used * n_tok), 0.0f);
+            for (int64_t t = 0; t < n_tok; ++t) {
+                for (int64_t s = 0; s < n_used; ++s) {
+                    const int64_t r = t * ne11 + (s % ne11);
+                    memcpy(&ref[(t * n_used + s) * N], &raw_ref[r * N], size_t(N) * sizeof(float));
+                }
+            }
+            char lbl[80];
+            snprintf(lbl, sizeof(lbl), "r7_conc_dup_iq3_xxs_k1024_tiled_%s", ne11 == 1 ? "bcast" : "distinct");
+            ok &= check_close(lbl, got, ref, 1e-4f, 1e-4f);
+        }
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(wctx);
+    }
+
+    return ok;
+}
+
 int main(int argc, char ** argv) {
 #if defined(__linux__)
     // Enable the file-backed MoE RAM tier (>= moe_tier_slots_min=1088 * 576 KiB ~= 627 MiB) so 18c tests it.
@@ -4912,6 +5197,7 @@ int main(int argc, char ** argv) {
     if (want("exl3_fit_estimate"))         ok &= test_exl3_fit_estimate(gpu_dev);
     if (want("r5_regressions"))            ok &= test_r5_regressions(cuda, cpu, gpu_dev);
     if (want("r6_regressions"))            ok &= test_r6_regressions(cuda, cpu);
+    if (want("r7_regressions"))            ok &= test_r7_regressions(cuda, cpu);
 
     ggml_backend_free(cpu);
     ggml_backend_free(cuda);
