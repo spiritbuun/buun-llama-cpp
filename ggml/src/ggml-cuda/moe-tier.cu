@@ -2377,11 +2377,10 @@ int ggml_moe_tier_save(ggml_moe_tier_route * route, int32_t expert, const void *
             static thread_local std::vector<uint32_t> hints;
             uint32_t seq;
             index = donor->slot[donor_expert];
-            // a kept donor would trade one expert leaving VRAM for another; one of another class has
-            // slots of another size
+            // one of another class has slots of another size. A kept copy can still be given: donors are
+            // recent landings and MRU residents, none of them about to leave VRAM.
             if (index < 0 || donor->cls != route->cls || !donor->vram[donor_expert].load(std::memory_order_relaxed) ||
-                    moe_tier_slot_at(tier, index).keep || !moe_tier_read_set(tier, seq, set, hints) ||
-                    moe_tier_held(moe_tier_slot_at(tier, index), set)) {
+                    !moe_tier_read_set(tier, seq, set, hints) || moe_tier_held(moe_tier_slot_at(tier, index), set)) {
                 return -1;
             }
             moe_tier_publish(*donor, donor_expert, nullptr);
