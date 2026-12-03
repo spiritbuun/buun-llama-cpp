@@ -2081,7 +2081,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 auto & st = stash[seq_id];
                 const int32_t row0 = st.pending ? st.n_rows : 0;
                 if (row0 + n_rows <= carry_rows_per_seq &&
-                    llama_dflash_draft_stage_carry(ctx_tgt, i_batch_beg[seq_id], n_rows,
+                    llama_dflash_draft_stage_carry_on(ctx_tgt, ctx_dft, i_batch_beg[seq_id], n_rows,
                             (int32_t) seq_id * carry_rows_per_seq + row0)) {
                     st = { true, st.pending ? st.pos0 : dft_pos0, row0 + n_rows };
                     continue;
@@ -2395,7 +2395,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         if (gpu_sample) {
             g_ids = llama_get_logits_argmax(ctx_dft);
-            g_lps = llama_get_logits_argmax_probs(ctx_dft);
+            g_lps = is_dspark ? nullptr : llama_get_logits_argmax_probs(ctx_dft);
             g_K   = llama_get_logits_argmax_k(ctx_dft);
             if (!g_ids || (!is_dflash2 && !is_dspark && !g_lps) || g_K <= 0 ||
                     llama_get_logits_argmax_n(ctx_dft) != batch.n_tokens - out_off) {

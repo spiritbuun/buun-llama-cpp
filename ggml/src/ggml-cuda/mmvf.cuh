@@ -109,7 +109,14 @@ static __device__ __forceinline__ void mmvf_bf16_row_dot(const nv_bfloat16 * w, 
     int c = lane * 8;
     if constexpr (n_tokens > 4) {
         auto load_w = [](const nv_bfloat16 * p) -> int4 {
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            uint64_t policy;
+            asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+            int4 v;
+            asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(policy));
+            return v;
+#elif !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             return __ldcs(reinterpret_cast<const int4 *>(p));
 #else
             return *reinterpret_cast<const int4 *>(p);

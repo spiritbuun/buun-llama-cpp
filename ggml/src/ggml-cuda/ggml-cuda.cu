@@ -11730,30 +11730,49 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
         const bool ref_in_bf16_multi  = ref_bf16_uses_it != cuda_ctx->humming_bf16_activation_uses.end();
         if (cc >= GGML_CUDA_CC_AMPERE && ref_src1 != nullptr && !ref_in_bf16_single &&
                 ref_src1->type == GGML_TYPE_F32 && ggml_is_contiguous(ref_src1) &&
-                ref_src1->ne[1] >= 4 && ref_src1->ne[2] == 1 && ref_src1->ne[3] == 1) {
+                ref_src1->ne[1] >= 2 && ref_src1->ne[2] == 1 && ref_src1->ne[3] == 1) {
             ggml_tensor * mms[8];
             int n_mats = 0;
+            int n_same = 0;
             int64_t M_total = 0;
+            int64_t M_same  = 0;
+            bool multi_x = false;
             const int64_t K_in = ref_src1->ne[0];
             const int64_t T    = ref_src1->ne[1];
+            const bool allow_multi_x = (cc == GGML_CUDA_CC_BLACKWELL && !ref_in_bf16_multi &&
+                T >= 2 && T <= 16 && (K_in % 64) == 0 && K_in >= 256);
             const int max_mats = ref_in_bf16_multi ? std::min(8, ref_bf16_uses_it->second) : 8;
+            const ggml_tensor * prev_src1 = ref_src1;
             while (n_mats < max_mats && i + n_mats < fuse_end) {
                 ggml_tensor * mm = cgraph->nodes[i + n_mats];
                 const ggml_tensor * w = mm->src[0];
+                const ggml_tensor * s1 = mm->src[1];
                 if (mm->op != GGML_OP_MUL_MAT || (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
-                        mm->src[1] != ref_src1 || mm->src[2] != nullptr || mm->src[3] != nullptr ||
+                        s1 == nullptr || mm->src[2] != nullptr || mm->src[3] != nullptr ||
                         mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) ||
                         w == nullptr || w->type != GGML_TYPE_BF16 || !ggml_is_contiguous(w) ||
                         !ggml_cuda_tensor_is_immutable_weights(w) ||
                         w->ne[0] != K_in || w->ne[2] != 1 || w->ne[3] != 1 ||
                         mm->ne[0] != w->ne[1] || mm->ne[1] != T || mm->ne[2] != 1 || mm->ne[3] != 1 ||
                         (mm->ne[0] % 8) != 0 ||
-                        ggml_cuda_tensors_overlap(mm, ref_src1) || ggml_cuda_tensors_overlap(mm, w)) {
+                        ggml_cuda_tensors_overlap(mm, s1) || ggml_cuda_tensors_overlap(mm, w)) {
                     break;
+                }
+                if (s1 != prev_src1) {
+                    if (!allow_multi_x || (M_total & 15) != 0 ||
+                            s1->type != GGML_TYPE_F32 || !ggml_is_contiguous(s1) ||
+                            s1->ne[0] != K_in || s1->ne[1] != T || s1->ne[2] != 1 || s1->ne[3] != 1 ||
+                            cuda_ctx->humming_bf16_activations.count(s1) != 0 ||
+                            cuda_ctx->humming_bf16_activation_uses.count(s1) != 0) {
+                        break;
+                    }
+                    multi_x = true;
                 }
                 bool overlap_prev = false;
                 for (int k = 0; k < n_mats; ++k) {
-                    if (ggml_cuda_tensors_overlap(mm, mms[k])) {
+                    if (ggml_cuda_tensors_overlap(mm, mms[k]) ||
+                            ggml_cuda_tensors_overlap(mm, mms[k]->src[1]) ||
+                            ggml_cuda_tensors_overlap(s1, mms[k])) {
                         overlap_prev = true;
                         break;
                     }
@@ -11763,6 +11782,21 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
                 }
                 mms[n_mats++] = mm;
                 M_total += w->ne[1];
+                prev_src1 = s1;
+                if (!multi_x) {
+                    n_same = n_mats;
+                    M_same = M_total;
+                }
+            }
+            // cuBLAS fallback only supports T >= 4 and single src[1]; if multi_x exceeds the
+            // Blackwell MMA M_total limit, trim back to the same-src[1] prefix.
+            if (multi_x && M_total >= 32768) {
+                n_mats  = n_same;
+                M_total = M_same;
+                multi_x = false;
+            }
+            if (!multi_x && T < 4 && !(cc == GGML_CUDA_CC_BLACKWELL && M_total >= 256 && M_total < 32768 && (K_in % 64) == 0 && K_in >= 256)) {
+                n_mats = 0;
             }
             if (n_mats >= 2 && M_total <= INT_MAX) {
                 cudaStream_t stream = cuda_ctx->stream();
@@ -11838,16 +11872,19 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
                     if (cc == GGML_CUDA_CC_BLACKWELL && T >= 2 && T <= 16 &&
                             M_total >= 256 && M_total < 32768 && (K_in % 64) == 0 && K_in >= 256) {
                         float * dsts[8];
+                        const void * xs[8];
                         int row_ends[8];
                         int acc = 0;
                         for (int k = 0; k < n_mats; ++k) {
                             dsts[k] = (float *) mms[k]->data;
+                            xs[k]   = mms[k]->src[1]->data;
                             acc += (int) mms[k]->ne[0];
                             row_ends[k] = acc;
                         }
                         if (ggml_cuda_op_mul_mat_bf16_t8_mma(
                                 *cuda_ctx, packed_w, ref_src1->data, ref_in_bf16_multi,
-                                M_total, K_in, T, K_in, n_mats, dsts, row_ends)) {
+                                M_total, K_in, T, K_in, n_mats, dsts, row_ends,
+                                multi_x ? xs : nullptr)) {
                             if (ref_in_bf16_multi) {
                                 for (int k = 0; k < n_mats; ++k) {
                                     const bool consumed = cuda_ctx->consume_bf16_activation(ref_src1);
@@ -11856,6 +11893,9 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
                             }
                             return n_mats - 1;
                         }
+                    }
+                    if (multi_x || T < 4) {
+                        return 0;
                     }
                     const nv_bfloat16 * src1_bf16 = nullptr;
                     ggml_cuda_pool_alloc<nv_bfloat16> src1_tmp(cuda_ctx->pool());

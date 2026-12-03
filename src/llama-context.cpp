@@ -1602,10 +1602,13 @@ void llama_context::synchronize() {
         return;
     }
 
-    const int64_t t_sync_us = dtr_every > 0 ? ggml_time_us() : 0;
-    ggml_backend_sched_synchronize(sched.get());
-    if (dtr_every > 0) {
-        g_dtr_sync_us += ggml_time_us() - t_sync_us;
+    if (!is_synchronized) {
+        const int64_t t_sync_us = dtr_every > 0 ? ggml_time_us() : 0;
+        ggml_backend_sched_synchronize(sched.get());
+        is_synchronized = true;
+        if (dtr_every > 0) {
+            g_dtr_sync_us += ggml_time_us() - t_sync_us;
+        }
     }
 
     // The scheduler fence above is the per-family success boundary for the
@@ -2416,7 +2419,7 @@ void llama_context::set_dflash_inject_rows(const int32_t * rows, int32_t n) {
 
 // caller must have fenced this context's in-flight compute after the capture decode
 // (common_speculative's process() synchronizes before its per-seq loop)
-bool llama_context::dflash_draft_stage_carry(int32_t src_row0, int32_t n_rows, int32_t dst_row0) {
+bool llama_context::dflash_draft_stage_carry(int32_t src_row0, int32_t n_rows, int32_t dst_row0, llama_context * ctx_dft) {
     ggml_tensor * stage = dflash_stage_dft;
     ggml_tensor * carry = dflash_stage_carry;
     if (!stage || !carry || n_rows <= 0) {
@@ -2444,7 +2447,28 @@ bool llama_context::dflash_draft_stage_carry(int32_t src_row0, int32_t n_rows, i
     cp_dst.data   = (char *) carry->data + (size_t) dst_row0 * carry->nb[1];
     cp_dst.buffer = carry->buffer;
 
-    ggml_backend_tensor_copy(&cp_src, &cp_dst);
+    // Prefer an async D2D copy on the DRAFTER's own GPU backend stream (not target's!) when both
+    // stage and carry live on the same device: the target context has already synchronized, and
+    // enqueuing on ctx_dft's stream guarantees stream-ordered visibility for the subsequent draft
+    // graph with zero host cudaStreamSynchronize stall.
+    bool copied_async = false;
+    if (ctx_dft != nullptr) {
+        ggml_backend_dev_t dev_src = stage->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(stage->buffer)) : nullptr;
+        ggml_backend_dev_t dev_dst = carry->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(carry->buffer)) : nullptr;
+        if (dev_src != nullptr && dev_src == dev_dst) {
+            for (const auto & b : ctx_dft->backends) {
+                if (ggml_backend_get_device(b.get()) == dev_dst) {
+                    ggml_backend_tensor_copy_async(b.get(), b.get(), &cp_src, &cp_dst);
+                    ctx_dft->is_synchronized = false;
+                    copied_async = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!copied_async) {
+        ggml_backend_tensor_copy(&cp_src, &cp_dst);
+    }
 
     return true;
 }
@@ -6405,6 +6429,7 @@ ggml_status llama_context::graph_compute(
     }
 
 
+    is_synchronized = false;
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
@@ -8539,6 +8564,10 @@ void * llama_dflash_draft_stage_carry_tensor(llama_context * ctx) {
 
 bool llama_dflash_draft_stage_carry(llama_context * ctx, int32_t src_row0, int32_t n_rows, int32_t dst_row0) {
     return ctx->dflash_draft_stage_carry(src_row0, n_rows, dst_row0);
+}
+
+bool llama_dflash_draft_stage_carry_on(llama_context * ctx, llama_context * ctx_dft, int32_t src_row0, int32_t n_rows, int32_t dst_row0) {
+    return ctx->dflash_draft_stage_carry(src_row0, n_rows, dst_row0, ctx_dft);
 }
 
 void llama_set_dflash_oneg_inject(llama_context * ctx, void * carry, int32_t n_inject) {

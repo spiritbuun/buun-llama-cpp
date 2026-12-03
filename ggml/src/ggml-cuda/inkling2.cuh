@@ -224,10 +224,12 @@ bool ggml_cuda_op_dspark_rnn_step(
         const ggml_tensor * ctx_s,
         ggml_tensor * latent_out, ggml_tensor * state_out);
 
-// 1-kernel BF16 m16n8k16 MMA GEMM for small multi-token batches (2 <= T <= 8):
+// 1-kernel BF16 m16n8k16 MMA GEMM for small multi-token batches (2 <= T <= 16):
 // reads F32 or retained BF16 activations directly, eliminates convert_unary + splitKreduce + split_bf16_to_f32.
+// Optional xs[n_outs] enables multi-input fusion when each src[1] transition occurs at a 16-row boundary.
 bool ggml_cuda_op_mul_mat_bf16_t8_mma(
         ggml_backend_cuda_context & ctx,
         const nv_bfloat16 * W, const void * X, bool x_is_bf16,
         int64_t M, int64_t K, int64_t T, int64_t stride_x,
-        int n_outs, float * const * dsts, const int * row_ends);
+        int n_outs, float * const * dsts, const int * row_ends,
+        const void * const * xs = nullptr);

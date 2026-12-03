@@ -454,7 +454,7 @@ static __global__ void router_gemv_t1(const T * w, const float * x,
 // Fused multi-token router GEMV + top-k (5 <= ncols <= 8): 1 CTA per expert (8 warps split K),
 // reads each expert's router weight row ONCE across all ncols tokens in registers, then the last
 // block to finish runs topk_moe_select (1 warp per token), eliminating a separate topk_moe_cuda launch.
-template <typename T, int n_experts, bool has_bias, int ncols>
+template <typename T, int n_experts, bool has_bias, int ncols, bool static_w = false>
 __launch_bounds__(8 * WARP_SIZE, 1)
 static __global__ void router_gemv_multi_topk(
         const T * __restrict__ w, const float * __restrict__ x,
@@ -468,12 +468,42 @@ static __global__ void router_gemv_multi_topk(
     const int tid  = warp * WARP_SIZE + lane;
     const T * wr   = w + (int64_t) row * s_w;
 
-    ggml_cuda_pdl_sync();
-
     float acc[ncols] = { 0.0f };
     if constexpr (std::is_same_v<T, float>) {
         constexpr int STEP = NW * WARP_SIZE * 4;
-        for (int c = tid * 4; c < k; c += STEP) {
+        const int c0 = tid * 4;
+        const int c1 = c0 + STEP;
+        float4 wv0 = {}, wv1 = {};
+        if constexpr (static_w) {
+            if (c0 < k) { wv0 = *reinterpret_cast<const float4 *>(wr + c0); }
+            if (c1 < k) { wv1 = *reinterpret_cast<const float4 *>(wr + c1); }
+        }
+        ggml_cuda_pdl_sync();
+        int c = c0;
+        if constexpr (static_w) {
+            if (c0 < k) {
+#pragma unroll
+                for (int t = 0; t < ncols; ++t) {
+                    const float4 xv = *reinterpret_cast<const float4 *>(x + (int64_t) t * s_x + c0);
+                    acc[t] = fmaf(wv0.x, xv.x, acc[t]);
+                    acc[t] = fmaf(wv0.y, xv.y, acc[t]);
+                    acc[t] = fmaf(wv0.z, xv.z, acc[t]);
+                    acc[t] = fmaf(wv0.w, xv.w, acc[t]);
+                }
+            }
+            if (c1 < k) {
+#pragma unroll
+                for (int t = 0; t < ncols; ++t) {
+                    const float4 xv = *reinterpret_cast<const float4 *>(x + (int64_t) t * s_x + c1);
+                    acc[t] = fmaf(wv1.x, xv.x, acc[t]);
+                    acc[t] = fmaf(wv1.y, xv.y, acc[t]);
+                    acc[t] = fmaf(wv1.z, xv.z, acc[t]);
+                    acc[t] = fmaf(wv1.w, xv.w, acc[t]);
+                }
+            }
+            c = c1 + STEP;
+        }
+        for (; c < k; c += STEP) {
             const float4 wv = *reinterpret_cast<const float4 *>(wr + c);
 #pragma unroll
             for (int t = 0; t < ncols; ++t) {
@@ -486,8 +516,15 @@ static __global__ void router_gemv_multi_topk(
         }
     } else if constexpr (std::is_same_v<T, half>) {
         constexpr int STEP = NW * WARP_SIZE * 8;
-        for (int c = tid * 8; c < k; c += STEP) {
-            const int4 raw = *reinterpret_cast<const int4 *>(wr + c);
+        const int c0 = tid * 8;
+        const int c1 = c0 + STEP;
+        int4 raw0 = {}, raw1 = {};
+        if constexpr (static_w) {
+            if (c0 < k) { raw0 = *reinterpret_cast<const int4 *>(wr + c0); }
+            if (c1 < k) { raw1 = *reinterpret_cast<const int4 *>(wr + c1); }
+        }
+        ggml_cuda_pdl_sync();
+        auto accum_h8 = [&](const int4 raw, const int cc) {
             const half2 * h = reinterpret_cast<const half2 *>(&raw);
             const float2 w0 = __half22float2(h[0]);
             const float2 w1 = __half22float2(h[1]);
@@ -495,7 +532,7 @@ static __global__ void router_gemv_multi_topk(
             const float2 w3 = __half22float2(h[3]);
 #pragma unroll
             for (int t = 0; t < ncols; ++t) {
-                const float * xt = x + (int64_t) t * s_x + c;
+                const float * xt = x + (int64_t) t * s_x + cc;
                 const float4 x0 = *reinterpret_cast<const float4 *>(xt);
                 const float4 x1 = *reinterpret_cast<const float4 *>(xt + 4);
                 acc[t] = fmaf(w0.x, x0.x, acc[t]); acc[t] = fmaf(w0.y, x0.y, acc[t]);
@@ -503,11 +540,27 @@ static __global__ void router_gemv_multi_topk(
                 acc[t] = fmaf(w2.x, x1.x, acc[t]); acc[t] = fmaf(w2.y, x1.y, acc[t]);
                 acc[t] = fmaf(w3.x, x1.z, acc[t]); acc[t] = fmaf(w3.y, x1.w, acc[t]);
             }
+        };
+        int c = c0;
+        if constexpr (static_w) {
+            if (c0 < k) { accum_h8(raw0, c0); }
+            if (c1 < k) { accum_h8(raw1, c1); }
+            c = c1 + STEP;
+        }
+        for (; c < k; c += STEP) {
+            accum_h8(*reinterpret_cast<const int4 *>(wr + c), c);
         }
     } else {
         constexpr int STEP = NW * WARP_SIZE * 8;
-        for (int c = tid * 8; c < k; c += STEP) {
-            const int4 raw = *reinterpret_cast<const int4 *>(wr + c);
+        const int c0 = tid * 8;
+        const int c1 = c0 + STEP;
+        int4 raw0 = {}, raw1 = {};
+        if constexpr (static_w) {
+            if (c0 < k) { raw0 = *reinterpret_cast<const int4 *>(wr + c0); }
+            if (c1 < k) { raw1 = *reinterpret_cast<const int4 *>(wr + c1); }
+        }
+        ggml_cuda_pdl_sync();
+        auto accum_bf8 = [&](const int4 raw, const int cc) {
             const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&raw);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             const float2 w0 = __bfloat1622float2(h[0]);
@@ -522,7 +575,7 @@ static __global__ void router_gemv_multi_topk(
 #endif
 #pragma unroll
             for (int t = 0; t < ncols; ++t) {
-                const float * xt = x + (int64_t) t * s_x + c;
+                const float * xt = x + (int64_t) t * s_x + cc;
                 const float4 x0 = *reinterpret_cast<const float4 *>(xt);
                 const float4 x1 = *reinterpret_cast<const float4 *>(xt + 4);
                 acc[t] = fmaf(w0.x, x0.x, acc[t]); acc[t] = fmaf(w0.y, x0.y, acc[t]);
@@ -530,6 +583,15 @@ static __global__ void router_gemv_multi_topk(
                 acc[t] = fmaf(w2.x, x1.x, acc[t]); acc[t] = fmaf(w2.y, x1.y, acc[t]);
                 acc[t] = fmaf(w3.x, x1.z, acc[t]); acc[t] = fmaf(w3.y, x1.w, acc[t]);
             }
+        };
+        int c = c0;
+        if constexpr (static_w) {
+            if (c0 < k) { accum_bf8(raw0, c0); }
+            if (c1 < k) { accum_bf8(raw1, c1); }
+            c = c1 + STEP;
+        }
+        for (; c < k; c += STEP) {
+            accum_bf8(*reinterpret_cast<const int4 *>(wr + c), c);
         }
     }
 
@@ -799,27 +861,97 @@ bool ggml_cuda_router_topk_moe_supported(const ggml_tensor * mm) {
         (n_expert == 128 || n_expert == 256 || n_expert == 288 || n_expert == 512);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __global__ void router_w_f32_to_bf16_check_kernel(
+        const float * __restrict__ src, nv_bfloat16 * __restrict__ dst,
+        const int64_t ne, uint32_t * __restrict__ non_exact) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < ne) {
+        const float v = src[i];
+        if ((__float_as_uint(v) & 0xFFFFu) != 0u) {
+            atomicOr(non_exact, 1u);
+        }
+        dst[i] = __float2bfloat16(v);
+    }
+}
+
+// Cache immutable F32 router weights as BF16 ONLY when every element is bit-exact BF16 (0 ULP),
+// cutting router DRAM bandwidth 2x on native-BF16 checkpoints (e.g. Inkling-2) with zero precision loss.
+static const nv_bfloat16 * ggml_cuda_router_get_exact_bf16_weight(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (cc < GGML_CUDA_CC_AMPERE || !w || w->type != GGML_TYPE_F32 ||
+            !ggml_cuda_tensor_is_immutable_weights(w) ||
+            (w->ne[0] % 8) != 0 || w->nb[1] != (size_t) w->ne[0] * sizeof(float)) {
+        return nullptr;
+    }
+    const uint64_t cur_epoch = ggml_cuda_weight_buffer_epoch().load(std::memory_order_relaxed);
+    if (ctx.cached_weight_epoch != cur_epoch) {
+        ctx.clear_weight_caches();
+        ctx.cached_weight_epoch = cur_epoch;
+    }
+    const void * key = reinterpret_cast<const void *>(uintptr_t(w->data) | 2ULL);
+    auto it = ctx.loop_ctrl_wd_f16_cache.find(key);
+    if (it != ctx.loop_ctrl_wd_f16_cache.end()) {
+        return reinterpret_cast<const nv_bfloat16 *>(it->second);
+    }
+    cudaStream_t stream = ctx.stream();
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+            cap_status == cudaStreamCaptureStatusNone) {
+        const int64_t ne = w->ne[0] * w->ne[1];
+        nv_bfloat16 * dev_w = nullptr;
+        uint32_t * d_flag = nullptr;
+        if (cudaMalloc(&dev_w, size_t(ne) * sizeof(nv_bfloat16)) == cudaSuccess &&
+                cudaMalloc(&d_flag, sizeof(uint32_t)) == cudaSuccess) {
+            CUDA_CHECK(cudaMemsetAsync(d_flag, 0, sizeof(uint32_t), stream));
+            const int threads = 256;
+            const int blocks  = int((ne + threads - 1) / threads);
+            router_w_f32_to_bf16_check_kernel<<<blocks, threads, 0, stream>>>(
+                (const float *) w->data, dev_w, ne, d_flag);
+            CUDA_CHECK(cudaGetLastError());
+            uint32_t h_flag = 1u;
+            CUDA_CHECK(cudaMemcpyAsync(&h_flag, d_flag, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaFree(d_flag));
+            if (h_flag == 0u) {
+                ctx.loop_ctrl_wd_f16_cache.emplace(key, reinterpret_cast<half *>(dev_w));
+                return dev_w;
+            }
+            CUDA_CHECK(cudaFree(dev_w));
+            ctx.loop_ctrl_wd_f16_cache.emplace(key, nullptr);
+            return nullptr;
+        }
+        if (dev_w) { (void) cudaFree(dev_w); }
+        if (d_flag) { (void) cudaFree(d_flag); }
+    }
+    return nullptr;
+}
+#endif
+
 template <typename T, int n_experts>
 static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, float * weights,
         int32_t * ids, const float * bias, int n_expert_used, float clamp_val, float scale_val,
-        const topk_moe_config & config) {
+        const topk_moe_config & config, const T * w_override = nullptr) {
     static_assert(MMVF_F16_MULTI_MAX_TOKENS == 4, "update the token count switch");
-    const ggml_tensor * w   = mm->src[0];
-    const ggml_tensor * x   = mm->src[1];
-    const int64_t       s_w = w->nb[1] / sizeof(T);
-    const int64_t       s_x = x->nb[1] / sizeof(float);
+    const ggml_tensor * w      = mm->src[0];
+    const ggml_tensor * x      = mm->src[1];
+    const T *           w_data = w_override ? w_override : (const T *) w->data;
+    const int64_t       s_w    = w_override ? w->ne[0] : (w->nb[1] / sizeof(T));
+    const int64_t       s_x    = x->nb[1] / sizeof(float);
+    const bool          static_w = (w_override != nullptr) || ggml_cuda_tensor_is_immutable_weights(w);
     if (x->ne[1] == 1) {
         constexpr int NW = 4;
         const dim3 grid(n_experts, 1, 1);
         const dim3 block(WARP_SIZE, NW, 1);
         const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
-        const bool static_w = ggml_cuda_tensor_is_immutable_weights(w);
         if (static_w) {
             ggml_cuda_kernel_launch(router_gemv_t1<T, NW, true>, params,
-                (const T *) w->data, (const float *) x->data, (float *) mm->data, (int) w->ne[0], s_w);
+                w_data, (const float *) x->data, (float *) mm->data, (int) w->ne[0], s_w);
         } else {
             ggml_cuda_kernel_launch(router_gemv_t1<T, NW, false>, params,
-                (const T *) w->data, (const float *) x->data, (float *) mm->data, (int) w->ne[0], s_w);
+                w_data, (const float *) x->data, (float *) mm->data, (int) w->ne[0], s_w);
         }
         if (bias) {
             launch_topk_moe_cuda<true>(ctx, (const float *) mm->data, weights, ids, const_cast<float *>(bias),
@@ -836,24 +968,27 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
         const dim3 block(WARP_SIZE, 8, 1);
         const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
         const auto launch_m = [&](auto kernel) {
-            ggml_cuda_kernel_launch(kernel, params, (const T *) w->data, (const float *) x->data, (float *) mm->data,
+            ggml_cuda_kernel_launch(kernel, params, w_data, (const float *) x->data, (float *) mm->data,
                 weights, ids, bias, ticket_counter, (int) w->ne[0], s_w, s_x, n_expert_used, clamp_val, scale_val,
                 config);
         };
-        const auto launch_m_ncols = [&](auto has_bias_tag) {
+        const auto launch_m_ncols = [&](auto has_bias_tag, auto static_w_tag) {
             constexpr bool has_bias = decltype(has_bias_tag)::value;
+            constexpr bool sw       = decltype(static_w_tag)::value;
             switch (x->ne[1]) {
-                case 5: launch_m(router_gemv_multi_topk<T, n_experts, has_bias, 5>); break;
-                case 6: launch_m(router_gemv_multi_topk<T, n_experts, has_bias, 6>); break;
-                case 7: launch_m(router_gemv_multi_topk<T, n_experts, has_bias, 7>); break;
-                case 8: launch_m(router_gemv_multi_topk<T, n_experts, has_bias, 8>); break;
+                case 5: launch_m(router_gemv_multi_topk<T, n_experts, has_bias, 5, sw>); break;
+                case 6: launch_m(router_gemv_multi_topk<T, n_experts, has_bias, 6, sw>); break;
+                case 7: launch_m(router_gemv_multi_topk<T, n_experts, has_bias, 7, sw>); break;
+                case 8: launch_m(router_gemv_multi_topk<T, n_experts, has_bias, 8, sw>); break;
                 default: GGML_ABORT("unsupported token count");
             }
         };
         if (bias) {
-            launch_m_ncols(std::true_type{});
+            if (static_w) { launch_m_ncols(std::true_type{}, std::true_type{}); }
+            else          { launch_m_ncols(std::true_type{}, std::false_type{}); }
         } else {
-            launch_m_ncols(std::false_type{});
+            if (static_w) { launch_m_ncols(std::false_type{}, std::true_type{}); }
+            else          { launch_m_ncols(std::false_type{}, std::false_type{}); }
         }
         return;
     }
@@ -863,7 +998,7 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
     const dim3 block(WARP_SIZE, nwarps, 1);
     const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
     const auto launch = [&](auto kernel) {
-        ggml_cuda_kernel_launch(kernel, params, (const T *) w->data, (const float *) x->data, (float *) mm->data,
+        ggml_cuda_kernel_launch(kernel, params, w_data, (const float *) x->data, (float *) mm->data,
             weights, ids, bias, ticket_counter, (int) w->ne[0], s_w, s_x, n_expert_used, clamp_val, scale_val,
             config);
     };
@@ -886,12 +1021,12 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
 template <typename T>
 static void dispatch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, float * weights,
         int32_t * ids, const float * bias, int n_expert_used, float clamp_val, float scale_val,
-        const topk_moe_config & config) {
+        const topk_moe_config & config, const T * w_override = nullptr) {
     switch (mm->ne[0]) {
-        case 128: launch_router_topk_moe_cuda<T, 128>(ctx, mm, weights, ids, bias, n_expert_used, clamp_val, scale_val, config); break;
-        case 256: launch_router_topk_moe_cuda<T, 256>(ctx, mm, weights, ids, bias, n_expert_used, clamp_val, scale_val, config); break;
-        case 288: launch_router_topk_moe_cuda<T, 288>(ctx, mm, weights, ids, bias, n_expert_used, clamp_val, scale_val, config); break;
-        case 512: launch_router_topk_moe_cuda<T, 512>(ctx, mm, weights, ids, bias, n_expert_used, clamp_val, scale_val, config); break;
+        case 128: launch_router_topk_moe_cuda<T, 128>(ctx, mm, weights, ids, bias, n_expert_used, clamp_val, scale_val, config, w_override); break;
+        case 256: launch_router_topk_moe_cuda<T, 256>(ctx, mm, weights, ids, bias, n_expert_used, clamp_val, scale_val, config, w_override); break;
+        case 288: launch_router_topk_moe_cuda<T, 288>(ctx, mm, weights, ids, bias, n_expert_used, clamp_val, scale_val, config, w_override); break;
+        case 512: launch_router_topk_moe_cuda<T, 512>(ctx, mm, weights, ids, bias, n_expert_used, clamp_val, scale_val, config, w_override); break;
         default: GGML_ABORT("unsupported expert count");
     }
 }
@@ -919,7 +1054,16 @@ void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
     switch (mm->src[0]->type) {
         case GGML_TYPE_F16:  dispatch_router_topk_moe_cuda<half>       (ctx, mm, weights_d, ids_d, bias_d, n_expert_used, clamp_val, scale_val, config); break;
         case GGML_TYPE_BF16: dispatch_router_topk_moe_cuda<nv_bfloat16>(ctx, mm, weights_d, ids_d, bias_d, n_expert_used, clamp_val, scale_val, config); break;
-        case GGML_TYPE_F32:  dispatch_router_topk_moe_cuda<float>      (ctx, mm, weights_d, ids_d, bias_d, n_expert_used, clamp_val, scale_val, config); break;
+        case GGML_TYPE_F32: {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (const nv_bfloat16 * bf16_w = ggml_cuda_router_get_exact_bf16_weight(ctx, mm->src[0])) {
+                dispatch_router_topk_moe_cuda<nv_bfloat16>(ctx, mm, weights_d, ids_d, bias_d, n_expert_used, clamp_val, scale_val, config, bf16_w);
+                break;
+            }
+#endif
+            dispatch_router_topk_moe_cuda<float>(ctx, mm, weights_d, ids_d, bias_d, n_expert_used, clamp_val, scale_val, config);
+            break;
+        }
         default: GGML_ABORT("unsupported router weight type");
     }
 }

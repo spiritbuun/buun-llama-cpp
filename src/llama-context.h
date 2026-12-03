@@ -629,6 +629,9 @@ private:
     // reuse the batch_allocr to avoid unnecessary memory allocations
     std::unique_ptr<llama_batch_allocr> balloc;
 
+    // tracks whether scheduled async compute/transfers have already been synchronized
+    bool is_synchronized = true;
+
     uint32_t n_input_tensors = 0; // number of tensors marked as input during the last graph reserve
     uint32_t n_outputs = 0; // number of actually-used outputs in the current ubatch or last logical batch
 
@@ -779,7 +782,7 @@ public:
     // the stage so they survive the next target decode (D2D; the caller must fence
     // this ctx's capture decode first — process() syncs before its per-seq loop)
     ggml_tensor * dflash_draft_stage_carry_tensor() const { return dflash_stage_carry; }
-    bool dflash_draft_stage_carry(int32_t src_row0, int32_t n_rows, int32_t dst_row0);
+    bool dflash_draft_stage_carry(int32_t src_row0, int32_t n_rows, int32_t dst_row0, llama_context * ctx_dft = nullptr);
     // (this ctx = drafter): arm/disarm the fused decode for the next graph build
     void set_dflash_oneg_inject(ggml_tensor * carry, int32_t n_inject);
     void set_dflash_n_slots(int n);

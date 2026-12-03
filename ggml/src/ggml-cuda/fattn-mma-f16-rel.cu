@@ -1184,7 +1184,7 @@ static __device__ __forceinline__ void mma_m16n8k16_f32_f16(
 #endif
 }
 
-template <int N_MTILES, bool HAS_GATE, bool GATE_SIGMOID, bool BF16_OUT = false>
+template <int N_MTILES, bool HAS_GATE, bool GATE_SIGMOID, bool BF16_OUT = false, bool SINGLE_TILE = false>
 __launch_bounds__(128, 4)
 static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
         const char * __restrict__ Q_ptr,
@@ -1219,11 +1219,10 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
     const int gqa     = n_head / n_head_kv;
     const int M_total = gqa * T;
 
-    const int k_beg = split * tiles_per_split * GQA_TILE_K;
-    const int k_end = min(n_kv, k_beg + tiles_per_split * GQA_TILE_K);
+    const int k_beg = SINGLE_TILE ? (split * GQA_TILE_K) : (split * tiles_per_split * GQA_TILE_K);
+    const int k_end = SINGLE_TILE ? min(n_kv, k_beg + GQA_TILE_K) : min(n_kv, k_beg + tiles_per_split * GQA_TILE_K);
 
     ggml_cuda_pdl_sync();
-    ggml_cuda_pdl_lc();
 
     const char * mask_seq = mask_ptr + int64_t(seq % mask_ne3) * nb33;
 
@@ -1235,6 +1234,217 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
                 meta_part[meta_base + tid] = make_float2(-FLT_MAX / 2.0f, 0.0f);
             }
         }
+        ggml_cuda_pdl_lc();
+        return;
+    }
+
+    if constexpr (SINGLE_TILE) {
+        const int k_lim = k_end - k_beg;
+        __shared__ int s_wvalid[4];
+        __shared__ float s_mask[8][GQA_TILE_K];
+        {
+            int found = 0;
+            if (tid < T * GQA_TILE_K) {
+                const int t  = tid >> 4;
+                const int kc = tid & 15;
+                if (kc < k_lim) {
+                    const float mv = __half2float(reinterpret_cast<const half *>(mask_seq + int64_t(t) * nb31)[k_beg + kc]);
+                    s_mask[t][kc] = mv;
+                    if (isfinite(mv)) {
+                        found = 1;
+                    }
+                } else {
+                    s_mask[t][kc] = -INFINITY;
+                }
+            }
+            const int wv = __any_sync(0xffffffffu, found);
+            if (lane == 0) {
+                s_wvalid[warp] = wv;
+            }
+        }
+        __syncthreads();
+
+        const int64_t meta_base = ((int64_t(seq) * n_splits + split) * n_head_kv + kv_head) * M_total;
+        if ((s_wvalid[0] | s_wvalid[1] | s_wvalid[2] | s_wvalid[3]) == 0) {
+            if (tid < M_total) {
+                meta_part[meta_base + tid] = make_float2(-FLT_MAX / 2.0f, 0.0f);
+            }
+            ggml_cuda_pdl_lc();
+            return;
+        }
+
+        __shared__ __align__(16) half  s_Q[M_MAX][GQA_STRIDE_KV];
+        __shared__ __align__(16) half  s_K[GQA_TILE_K][GQA_STRIDE_KV];
+        __shared__ __align__(16) half  s_V[GQA_TILE_K][GQA_STRIDE_KV];
+        __shared__ __align__(16) float s_S[M_MAX][GQA_STRIDE_S];
+        __shared__ __align__(16) half  s_P[M_MAX][GQA_STRIDE_S];
+        __shared__ int32_t s_bin[8][GQA_TILE_K];
+        __shared__ uint8_t s_row_g[M_MAX];
+        __shared__ uint8_t s_row_t[M_MAX];
+        __shared__ float   s_inv_l[M_MAX];
+
+        // Load Q, K, V, and rel bias_idxs together before a single barrier.
+        for (int idx = tid; idx < M_MAX * (REL_DKQ / 4); idx += 128) {
+            const int m  = idx / (REL_DKQ / 4);
+            const int c4 = idx % (REL_DKQ / 4);
+            half2 h0 = make_half2(0.0f, 0.0f);
+            half2 h1 = make_half2(0.0f, 0.0f);
+            if (m < M_total) {
+                const int g    = m / T;
+                const int t    = m % T;
+                const int head = kv_head * gqa + g;
+                const float4 qv = reinterpret_cast<const float4 *>(
+                    Q_ptr + seq * nb03 + int64_t(head) * nb02 + int64_t(t) * nb01)[c4];
+                h0 = __floats2half2_rn(qv.x * scale, qv.y * scale);
+                h1 = __floats2half2_rn(qv.z * scale, qv.w * scale);
+            }
+            half2 * dst_h2 = reinterpret_cast<half2 *>(&s_Q[m][0]);
+            dst_h2[c4 * 2 + 0] = h0;
+            dst_h2[c4 * 2 + 1] = h1;
+        }
+        const char * K_base = K_ptr + seq * nb13 + int64_t(kv_head) * nb12;
+        const char * V_base = V_ptr + seq * nb23 + int64_t(kv_head) * nb22;
+#pragma unroll
+        for (int iter = 0; iter < 2; ++iter) {
+            const int idx = tid + iter * 128;
+            const int kr  = idx >> 4;
+            const int c8  = idx & 15;
+            uint4 kv = make_uint4(0, 0, 0, 0);
+            uint4 vv = make_uint4(0, 0, 0, 0);
+            if (kr < k_lim) {
+                kv = __ldg(reinterpret_cast<const uint4 *>(K_base + int64_t(k_beg + kr) * nb11) + c8);
+                vv = __ldg(reinterpret_cast<const uint4 *>(V_base + int64_t(k_beg + kr) * nb21) + c8);
+            }
+            reinterpret_cast<uint4 *>(&s_K[kr][0])[c8] = kv;
+            reinterpret_cast<uint4 *>(&s_V[kr][0])[c8] = vv;
+        }
+        if (tid < T * GQA_TILE_K) {
+            const int t  = tid >> 4;
+            const int kc = tid & 15;
+            if (kc < k_lim) {
+                const int64_t q_flat = int64_t(seq) * T + t;
+                s_bin[t][kc] = rel.bias_idxs[q_flat * rel.n_keys + (k_beg + kc)];
+            } else {
+                s_bin[t][kc] = -1;
+            }
+        }
+        if (tid < M_MAX) {
+            s_row_g[tid] = (tid < M_total) ? uint8_t(tid / T) : 0;
+            s_row_t[tid] = (tid < M_total) ? uint8_t(tid % T) : 0;
+        }
+        __syncthreads();
+
+        const int gid = lane >> 2;
+        const int gth = lane & 3;
+
+        // S = Q @ K^T + mask + rel_bias
+        {
+            const int mt = (N_MTILES == 2) ? (warp >> 1) : 0;
+            const int n0 = (warp & 1) * 8;
+            if (N_MTILES == 2 || warp < 2) {
+                const int m0 = mt * 16;
+                float c[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll 2
+                for (int kk = 0; kk < REL_DKQ; kk += 16) {
+                    const uint32_t * q0 = reinterpret_cast<const uint32_t *>(&s_Q[m0 + gid][kk]);
+                    const uint32_t * q1 = reinterpret_cast<const uint32_t *>(&s_Q[m0 + gid + 8][kk]);
+                    const uint32_t * kb = reinterpret_cast<const uint32_t *>(&s_K[n0 + gid][kk]);
+                    uint32_t a[4] = { q0[gth], q1[gth], q0[gth + 4], q1[gth + 4] };
+                    uint32_t b[2] = { kb[gth], kb[gth + 4] };
+                    mma_m16n8k16_f32_f16(c, a, b);
+                }
+                const int row0 = m0 + gid;
+                const int row1 = row0 + 8;
+                const int col0 = n0 + 2 * gth;
+                const int col1 = col0 + 1;
+                auto add_mask_bias = [&](const int row, const int col, float val) -> float {
+                    if (row >= M_total || col >= k_lim) {
+                        return -INFINITY;
+                    }
+                    const int g    = s_row_g[row];
+                    const int t    = s_row_t[row];
+                    const int head = kv_head * gqa + g;
+                    float mval = s_mask[t][col];
+                    const int bin = s_bin[t][col];
+                    if (bin >= 0 && bin < rel.n_bins) {
+                        const int64_t q_flat = int64_t(seq) * T + t;
+                        mval += __ldg(&rel.bias[q_flat * rel.query_stride + int64_t(head) * rel.n_bins + bin]);
+                    }
+                    return val + mval;
+                };
+                s_S[row0][col0] = add_mask_bias(row0, col0, c[0]);
+                s_S[row0][col1] = add_mask_bias(row0, col1, c[1]);
+                s_S[row1][col0] = add_mask_bias(row1, col0, c[2]);
+                s_S[row1][col1] = add_mask_bias(row1, col1, c[3]);
+            }
+        }
+        __syncthreads();
+
+        // Single-tile softmax: no online rescale, directly write meta_part and s_inv_l.
+        {
+            const int sub = lane >> 4;
+            const int kl  = lane & 15;
+            for (int row = warp * 2 + sub; row < M_MAX; row += 8) {
+                const bool valid = (row < M_total);
+                const float s_val = valid ? s_S[row][kl] : -INFINITY;
+                float m_tile = s_val;
+#pragma unroll
+                for (int off = 8; off >= 1; off >>= 1) {
+                    m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, off, 16));
+                }
+                const float diff_val = s_val - m_tile;
+                const float p_val    = (valid && isfinite(s_val) && diff_val >= SOFTMAX_FTZ_THRESHOLD) ? __expf(diff_val) : 0.0f;
+                float l_tile = p_val;
+#pragma unroll
+                for (int off = 8; off >= 1; off >>= 1) {
+                    l_tile += __shfl_xor_sync(0xffffffffu, l_tile, off, 16);
+                }
+                s_P[row][kl] = __float2half_rn(p_val);
+                if (kl == 0 && valid) {
+                    meta_part[meta_base + row] = make_float2(m_tile, l_tile);
+                    s_inv_l[row] = (l_tile > 0.0f) ? (1.0f / l_tile) : 0.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Streaming P @ V + FP16 writeback (4 live accumulator regs instead of 32!).
+        const int64_t part_base = meta_base * REL_DV;
+        half * dst_part_h = reinterpret_cast<half *>(dst_part);
+        const int d_warp = warp * 32;
+#pragma unroll
+        for (int mt = 0; mt < N_MTILES; ++mt) {
+            const int m0   = mt * 16;
+            const int row0 = m0 + gid;
+            const int row1 = row0 + 8;
+            const float inv0 = (row0 < M_total) ? s_inv_l[row0] : 0.0f;
+            const float inv1 = (row1 < M_total) ? s_inv_l[row1] : 0.0f;
+            const uint32_t * p0 = reinterpret_cast<const uint32_t *>(&s_P[row0][0]);
+            const uint32_t * p1 = reinterpret_cast<const uint32_t *>(&s_P[row1][0]);
+            uint32_t a[4] = { p0[gth], p1[gth], p0[gth + 4], p1[gth + 4] };
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int d_col = d_warp + nt * 8 + gid;
+                const half2 b0 = __halves2half2(s_V[2 * gth][d_col],     s_V[2 * gth + 1][d_col]);
+                const half2 b1 = __halves2half2(s_V[2 * gth + 8][d_col], s_V[2 * gth + 9][d_col]);
+                uint32_t b[2] = {
+                    *reinterpret_cast<const uint32_t *>(&b0),
+                    *reinterpret_cast<const uint32_t *>(&b1)
+                };
+                float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                mma_m16n8k16_f32_f16(acc, a, b);
+                const int d0 = d_warp + nt * 8 + 2 * gth;
+                if (row0 < M_total) {
+                    *reinterpret_cast<half2 *>(dst_part_h + part_base + int64_t(row0) * REL_DV + d0) =
+                        __floats2half2_rn(acc[0] * inv0, acc[1] * inv0);
+                }
+                if (row1 < M_total) {
+                    *reinterpret_cast<half2 *>(dst_part_h + part_base + int64_t(row1) * REL_DV + d0) =
+                        __floats2half2_rn(acc[2] * inv1, acc[3] * inv1);
+                }
+            }
+        }
+        ggml_cuda_pdl_lc();
         return;
     }
 
@@ -1278,6 +1488,7 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
                 }
             }
         }
+        ggml_cuda_pdl_lc();
         return;
     }
 
@@ -1576,6 +1787,7 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
                 store_pair(row1, d0, O_acc[mt][nt][2], O_acc[mt][nt][3], inv1);
             }
         }
+        ggml_cuda_pdl_lc();
         return;
     }
 
@@ -1609,6 +1821,7 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
             }
         }
     }
+    ggml_cuda_pdl_lc();
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, gate_ptr, dst_part, meta_part,
         scale, T, n_head, n_kv, n_head_kv, mask_ne3, n_splits, tiles_per_split,
@@ -1762,9 +1975,12 @@ static bool launch_gqa_splitk_rel_f16(
 
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
     const int n_k_tiles = int((n_kv + GQA_TILE_K - 1) / GQA_TILE_K);
-    // __launch_bounds__(128, 4) fits up to 4 CTAs/SM (~22 KB smem), so allowing 2 CTAs/SM
-    // keeps n_kv=512 at tiles_per_split=1 (256 CTAs in 1 resident wave on 188 SMs vs 128 CTAs x 2 tiles!).
-    const int max_splits = std::min(32, std::max(1, (nsm * 2) / std::max(1, int(n_head_kv * n_seq))));
+    // __launch_bounds__(128, 4) fits up to 4 CTAs/SM (~22 KB smem).
+    // For n_kv <= 512 (n_k_tiles <= 32), capping splits at 16 keeps grid=(8,16)=128 CTAs in 1 wave
+    // on 188 SMs while halving partial writeback/combine traffic and FP16 partial roundings;
+    // for longer contexts (n_kv > 512), allow up to 32 splits to saturate all SMs.
+    const int max_splits_cap = (n_k_tiles <= 32) ? 16 : 32;
+    const int max_splits = std::min(max_splits_cap, std::max(1, (nsm * 2) / std::max(1, int(n_head_kv * n_seq))));
     int n_splits = std::min(n_k_tiles, max_splits);
     if (force_split && n_splits < 2) {
         if (n_k_tiles < 2) {
@@ -1797,13 +2013,14 @@ static bool launch_gqa_splitk_rel_f16(
     const float * sinks_d = sinks ? (const float *) sinks->data : nullptr;
     const float * gate_d  = gate_mul ? (const float *) gate_mul->data : nullptr;
 
-    auto run_main = [&](auto mt_tag, auto hg_tag, auto gs_tag, auto bf_tag) {
+    auto run_main = [&](auto mt_tag, auto hg_tag, auto gs_tag, auto bf_tag, auto st_tag) {
         constexpr int  MT = decltype(mt_tag)::value;
         constexpr bool HG = decltype(hg_tag)::value;
         constexpr bool GS = decltype(gs_tag)::value;
         constexpr bool BF = decltype(bf_tag)::value;
+        constexpr bool ST = decltype(st_tag)::value;
         ggml_cuda_kernel_launch(
-            flash_attn_ext_gqa_splitk_rel_f16<MT, HG, GS, BF>, lp,
+            flash_attn_ext_gqa_splitk_rel_f16<MT, HG, GS, BF, ST>, lp,
             (const char *) Q->data, (const char *) K->data, (const char *) V->data,
             (const char *) mask->data, sinks_d, gate_d, part_ptr, meta_ptr,
             scale, int32_t(T), int32_t(n_head), int32_t(n_kv), int32_t(n_head_kv),
@@ -1816,15 +2033,18 @@ static bool launch_gqa_splitk_rel_f16(
 
     const bool has_gate = (gate_mul != nullptr) && (actual_splits == 1);
     const bool main_bf16 = bf16_out && (actual_splits == 1);
+    const bool single_tile = (tiles_per_split == 1) && (actual_splits > 1);
     auto dispatch_main = [&](auto mt_tag) {
-        if (main_bf16) {
-            if (has_gate && gate_sigmoid) { run_main(mt_tag, std::true_type{},  std::true_type{},  std::true_type{}); }
-            else if (has_gate)            { run_main(mt_tag, std::true_type{},  std::false_type{}, std::true_type{}); }
-            else                          { run_main(mt_tag, std::false_type{}, std::false_type{}, std::true_type{}); }
+        if (single_tile) {
+            run_main(mt_tag, std::false_type{}, std::false_type{}, std::false_type{}, std::true_type{});
+        } else if (main_bf16) {
+            if (has_gate && gate_sigmoid) { run_main(mt_tag, std::true_type{},  std::true_type{},  std::true_type{},  std::false_type{}); }
+            else if (has_gate)            { run_main(mt_tag, std::true_type{},  std::false_type{}, std::true_type{},  std::false_type{}); }
+            else                          { run_main(mt_tag, std::false_type{}, std::false_type{}, std::true_type{},  std::false_type{}); }
         } else {
-            if (has_gate && gate_sigmoid) { run_main(mt_tag, std::true_type{},  std::true_type{},  std::false_type{}); }
-            else if (has_gate)            { run_main(mt_tag, std::true_type{},  std::false_type{}, std::false_type{}); }
-            else                          { run_main(mt_tag, std::false_type{}, std::false_type{}, std::false_type{}); }
+            if (has_gate && gate_sigmoid) { run_main(mt_tag, std::true_type{},  std::true_type{},  std::false_type{}, std::false_type{}); }
+            else if (has_gate)            { run_main(mt_tag, std::true_type{},  std::false_type{}, std::false_type{}, std::false_type{}); }
+            else                          { run_main(mt_tag, std::false_type{}, std::false_type{}, std::false_type{}, std::false_type{}); }
         }
     };
     if (M_total <= 16) {

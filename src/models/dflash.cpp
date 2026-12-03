@@ -1439,30 +1439,49 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         }
 
         ggml_tensor * Qcur = build_lora_mm(layer.wq, attn_inp, layer.wq_s, layer.wq_in_s);
-        if (n_inj > 0) {
-            // Retain the existing query/mask/cache topology. Placeholder queries
-            // are discarded below; only the tail's projection is computed.
-            Qcur = ggml_pad_ext(ctx0, Qcur, 0, 0, n_inj, 0, 0, 0, 0, 0);
-        }
-        Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
-        Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
-
         ggml_tensor * Kcur;
         ggml_tensor * Vcur;
         const bool shared_kv = hparams.dflash_shared_kv && !has_dflare;
         if (has_dflare && inp_raw != nullptr) {
-            ggml_tensor * ctx_il = build_dflare_mix(*this, model, inp_raw, il, layer.dflare_norm, il);
-            ggml_tensor * K_ctx = ggml_reshape_3d(ctx0, build_lora_mm(layer.wk_ctx, ctx_il), n_embd_head, n_head_kv, n_inj);
-            K_ctx = build_norm(K_ctx, layer.attn_k_norm_ctx, NULL, LLM_NORM_RMS, il);
-            ggml_tensor * V_ctx = ggml_reshape_3d(ctx0, build_lora_mm(layer.wv_ctx, ctx_il), n_embd_head, n_head_kv, n_inj);
+            // Emit attn_inp projections (Q, K_blk, V_blk) consecutively and ctx_il projections (K_ctx, V_ctx)
+            // consecutively so backends fuse them into 2 packed multi-GEMMs instead of 5 separate launches.
+            ggml_tensor * K_blk_raw = build_lora_mm(layer.wk, attn_inp);
+            ggml_tensor * V_blk_raw = build_lora_mm(layer.wv, attn_inp);
+            ggml_build_forward_expand(gf, Qcur);
+            ggml_build_forward_expand(gf, K_blk_raw);
+            ggml_build_forward_expand(gf, V_blk_raw);
 
-            ggml_tensor * K_blk = ggml_reshape_3d(ctx0, build_lora_mm(layer.wk, attn_inp), n_embd_head, n_head_kv, n_noise);
+            ggml_tensor * ctx_il = build_dflare_mix(*this, model, inp_raw, il, layer.dflare_norm, il);
+            ggml_tensor * K_ctx_raw = build_lora_mm(layer.wk_ctx, ctx_il);
+            ggml_tensor * V_ctx_raw = build_lora_mm(layer.wv_ctx, ctx_il);
+            ggml_build_forward_expand(gf, K_ctx_raw);
+            ggml_build_forward_expand(gf, V_ctx_raw);
+
+            if (n_inj > 0) {
+                Qcur = ggml_pad_ext(ctx0, Qcur, 0, 0, n_inj, 0, 0, 0, 0, 0);
+            }
+            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
+            Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
+
+            ggml_tensor * K_ctx = ggml_reshape_3d(ctx0, K_ctx_raw, n_embd_head, n_head_kv, n_inj);
+            K_ctx = build_norm(K_ctx, layer.attn_k_norm_ctx, NULL, LLM_NORM_RMS, il);
+            ggml_tensor * V_ctx = ggml_reshape_3d(ctx0, V_ctx_raw, n_embd_head, n_head_kv, n_inj);
+
+            ggml_tensor * K_blk = ggml_reshape_3d(ctx0, K_blk_raw, n_embd_head, n_head_kv, n_noise);
             K_blk = build_norm(K_blk, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
-            ggml_tensor * V_blk = ggml_reshape_3d(ctx0, build_lora_mm(layer.wv, attn_inp), n_embd_head, n_head_kv, n_noise);
+            ggml_tensor * V_blk = ggml_reshape_3d(ctx0, V_blk_raw, n_embd_head, n_head_kv, n_noise);
 
             Kcur = ggml_concat(ctx0, K_ctx, K_blk, 2);
             Vcur = ggml_concat(ctx0, V_ctx, V_blk, 2);
         } else {
+            if (n_inj > 0) {
+                // Retain the existing query/mask/cache topology. Placeholder queries
+                // are discarded below; only the tail's projection is computed.
+                Qcur = ggml_pad_ext(ctx0, Qcur, 0, 0, n_inj, 0, 0, 0, 0, 0);
+            }
+            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
+            Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
+
             if (inp_g) {
                 // K/V rows [0, n_inj) come from the encoder output (injection), the rest
                 // from the noise tokens — per-row math matches both standalone graphs
