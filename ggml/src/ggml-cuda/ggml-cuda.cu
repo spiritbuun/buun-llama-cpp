@@ -31,6 +31,7 @@
 #include "ggml-cuda/diagmask.cuh"
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
+#include "ggml-cuda/fattn-mma-f16-rel.cuh"
 #include "ggml-cuda/fp8-channel.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -4080,6 +4081,81 @@ static void ggml_cuda_mul_mat_id_windowed(ggml_backend_cuda_context & ctx, ggml_
     }
 }
 
+struct ggml_cuda_deferred_rel_bias_staging {
+    void * r_ptr = nullptr;
+    size_t r_cap = 0;
+    void * s_ptr = nullptr;
+    size_t s_cap = 0;
+    int    device = -1;
+};
+
+static std::unordered_map<ggml_backend_cuda_context *, ggml_cuda_deferred_rel_bias_staging> g_rel_bias_staging;
+static std::mutex g_rel_bias_staging_mutex;
+
+static void ggml_cuda_rel_bias_staging_release(ggml_backend_cuda_context * ctx) {
+    std::lock_guard<std::mutex> lock(g_rel_bias_staging_mutex);
+    auto it = g_rel_bias_staging.find(ctx);
+    if (it != g_rel_bias_staging.end()) {
+        if (it->second.r_ptr || it->second.s_ptr) {
+            ggml_cuda_set_device(it->second.device);
+            if (it->second.r_ptr) {
+                CUDA_CHECK(cudaFree(it->second.r_ptr));
+            }
+            if (it->second.s_ptr) {
+                CUDA_CHECK(cudaFree(it->second.s_ptr));
+            }
+        }
+        g_rel_bias_staging.erase(it);
+    }
+}
+
+static void * ggml_cuda_rel_bias_staging_ensure(
+        ggml_backend_cuda_context * ctx, bool is_r, size_t nbytes, bool capturing) {
+    std::lock_guard<std::mutex> lock(g_rel_bias_staging_mutex);
+    auto & st = g_rel_bias_staging[ctx];
+    st.device = ctx->device;
+    void *& ptr = is_r ? st.r_ptr : st.s_ptr;
+    size_t & cap = is_r ? st.r_cap : st.s_cap;
+    if (cap >= nbytes && ptr != nullptr) {
+        return ptr;
+    }
+    if (capturing) {
+        return nullptr;
+    }
+    if (ptr != nullptr) {
+        CUDA_CHECK(cudaFree(ptr));
+        ptr = nullptr;
+        cap = 0;
+    }
+    if (ggml_cuda_device_malloc(&ptr, nbytes, ctx->device) != cudaSuccess) {
+        ptr = nullptr;
+        cap = 0;
+        return nullptr;
+    }
+    cap = nbytes;
+    return ptr;
+}
+
+struct ggml_cuda_deferred_rel_bias_scope {
+    ggml_backend_cuda_context * ctx = nullptr;
+    std::unordered_map<const ggml_tensor *, ggml_cuda_fattn_rel_bias_onfly> entries;
+    ggml_cuda_deferred_rel_bias_scope * prev = nullptr;
+
+    explicit ggml_cuda_deferred_rel_bias_scope(ggml_backend_cuda_context * c);
+    ~ggml_cuda_deferred_rel_bias_scope();
+};
+
+static thread_local ggml_cuda_deferred_rel_bias_scope * tl_rel_bias_scope = nullptr;
+
+ggml_cuda_deferred_rel_bias_scope::ggml_cuda_deferred_rel_bias_scope(ggml_backend_cuda_context * c) : ctx(c) {
+    prev = tl_rel_bias_scope;
+    tl_rel_bias_scope = this;
+}
+
+ggml_cuda_deferred_rel_bias_scope::~ggml_cuda_deferred_rel_bias_scope() {
+    tl_rel_bias_scope = prev;
+}
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_ARGMAX:
@@ -4388,6 +4464,20 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_argsort(ctx, dst);
             break;
         case GGML_OP_FLASH_ATTN_EXT:
+            if (tl_rel_bias_scope && tl_rel_bias_scope->ctx == &ctx && dst->src[6] != nullptr) {
+                auto it = tl_rel_bias_scope->entries.find(dst->src[6]);
+                if (it != tl_rel_bias_scope->entries.end()) {
+                    const ggml_cuda_fattn_rel_bias_onfly onfly = it->second;
+                    tl_rel_bias_scope->entries.erase(it);
+                    ggml_cuda_flash_attn_ext_mma_f16_rel(ctx, dst, &onfly);
+                    break;
+                }
+            }
+            if (ggml_flash_attn_ext_bias_is_indexed(dst) &&
+                    ggml_cuda_flash_attn_ext_mma_f16_rel_supported(ctx.device, dst, nullptr)) {
+                ggml_cuda_flash_attn_ext_mma_f16_rel(ctx, dst, nullptr);
+                break;
+            }
             ggml_cuda_flash_attn_ext(ctx, dst);
             break;
         case GGML_OP_CROSS_ENTROPY_LOSS:
@@ -4479,6 +4569,7 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
 static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+    ggml_cuda_rel_bias_staging_release(cuda_ctx);
     delete cuda_ctx;
     delete backend;
 }
@@ -7573,6 +7664,120 @@ static int ggml_cuda_fuse_elem_chain(ggml_backend_cuda_context & ctx, const ggml
     return -1;
 }
 
+static bool ggml_cuda_try_defer_rel_bias(
+        ggml_backend_cuda_context * cuda_ctx,
+        const ggml_cgraph * cgraph,
+        const int i,
+        const int n,
+        const int fuse_end,
+        const ggml_tensor * sub,
+        const ggml_tensor * w,
+        const ggml_tensor * r,
+        const ggml_tensor * sinks,
+        const bool has_clip,
+        const ggml_tensor * clip_w,
+        const float clip_eps,
+        const float clip_scale,
+        const float clip_bias,
+        const ggml_tensor * clip_f) {
+    if (!tl_rel_bias_scope || tl_rel_bias_scope->ctx != cuda_ctx) {
+        return false;
+    }
+    if (r->ne[2] < 2 || w->ne[0] != 16 || (sub->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    if (!tl_rel_bias_scope->entries.empty()) {
+        return false;
+    }
+
+    int fa_idx = -1;
+    for (int k = 0; k < cgraph->n_nodes; ++k) {
+        if (k >= i && k < i + n) {
+            continue;
+        }
+        const ggml_tensor * kn = cgraph->nodes[k];
+        if (kn->view_src == sub) {
+            return false;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (kn->src[s] == sub) {
+                if (fa_idx >= 0 || k < i + n || k >= fuse_end ||
+                        kn->op != GGML_OP_FLASH_ATTN_EXT || s != 6) {
+                    return false;
+                }
+                fa_idx = k;
+            }
+        }
+    }
+    if (fa_idx < 0) {
+        return false;
+    }
+    const ggml_tensor * fa = cgraph->nodes[fa_idx];
+
+    ggml_cuda_fattn_rel_bias_onfly onfly;
+    onfly.w          = w;
+    onfly.r          = r;
+    onfly.sinks      = sinks;
+    onfly.has_clip   = has_clip;
+    onfly.clip_w     = clip_w;
+    onfly.clip_f     = clip_f;
+    onfly.clip_eps   = clip_eps;
+    onfly.clip_scale = clip_scale;
+    onfly.clip_bias  = clip_bias;
+
+    if (!ggml_cuda_flash_attn_ext_mma_f16_rel_supported(cuda_ctx->device, fa, &onfly)) {
+        return false;
+    }
+
+    bool r_clobbered     = false;
+    bool sinks_clobbered = false;
+    for (int k = i + n; k < fa_idx; ++k) {
+        const ggml_tensor * kn = cgraph->nodes[k];
+        if (kn->op == GGML_OP_NONE || kn->op == GGML_OP_VIEW || kn->op == GGML_OP_RESHAPE ||
+                kn->op == GGML_OP_PERMUTE || kn->op == GGML_OP_TRANSPOSE) {
+            continue;
+        }
+        if (ggml_cuda_tensors_overlap(kn, w) ||
+                (clip_w && ggml_cuda_tensors_overlap(kn, clip_w)) ||
+                (clip_f && ggml_cuda_tensors_overlap(kn, clip_f))) {
+            return false;
+        }
+        if (ggml_cuda_tensors_overlap(kn, r)) {
+            r_clobbered = true;
+        }
+        if (ggml_cuda_tensors_overlap(kn, sinks)) {
+            sinks_clobbered = true;
+        }
+    }
+
+    if (r_clobbered || sinks_clobbered) {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool capturing = (cudaStreamIsCapturing(cuda_ctx->stream(), &cap_status) == cudaSuccess) &&
+                               (cap_status != cudaStreamCaptureStatusNone);
+        if (r_clobbered) {
+            const size_t nb = ggml_nbytes(r);
+            void * dst_r = ggml_cuda_rel_bias_staging_ensure(cuda_ctx, /*is_r=*/true, nb, capturing);
+            if (!dst_r) {
+                return false;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(dst_r, r->data, nb, cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+            onfly.r_data = dst_r;
+        }
+        if (sinks_clobbered) {
+            const size_t nb = ggml_nbytes(sinks);
+            void * dst_s = ggml_cuda_rel_bias_staging_ensure(cuda_ctx, /*is_r=*/false, nb, capturing);
+            if (!dst_s) {
+                return false;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(dst_s, sinks->data, nb, cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+            onfly.sinks_data = dst_s;
+        }
+    }
+
+    tl_rel_bias_scope->entries[sub] = onfly;
+    return true;
+}
+
 // fused op chains of the Inkling 2 graph (inkling2.cuh, ggml_cuda_op_l2_clip)
 
 // a dimension of src broadcasts to dst if it is 1 or equal
@@ -7720,9 +7925,13 @@ static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml
                         !ggml_cuda_tensor_produced_in_range(cgraph, i, n + n_rb, rb_w) &&
                         !ggml_cuda_tensor_produced_in_range(cgraph, i, n + n_rb, sinks);
                     if (no_overlap && ext_inputs_ok && ggml_can_fuse_subgraph_ext(cgraph, c_idxs, c_n, c_ops, &c_out, 1)) {
-                        ggml_cuda_op_rel_bias(*cuda_ctx, rb_w, x, sinks, sub,
+                        if (!ggml_cuda_try_defer_rel_bias(cuda_ctx, cgraph, i, n + n_rb, fuse_end, sub, rb_w, x, sinks,
                                 true, w, ggml_get_op_params_f32(l2, 0),
-                                ggml_get_op_params_f32(sc, 0), ggml_get_op_params_f32(sc, 1), f);
+                                ggml_get_op_params_f32(sc, 0), ggml_get_op_params_f32(sc, 1), f)) {
+                            ggml_cuda_op_rel_bias(*cuda_ctx, rb_w, x, sinks, sub,
+                                    true, w, ggml_get_op_params_f32(l2, 0),
+                                    ggml_get_op_params_f32(sc, 0), ggml_get_op_params_f32(sc, 1), f);
+                        }
                         return n + n_rb - 1;
                     }
                 }
@@ -8158,7 +8367,10 @@ static int ggml_cuda_try_fuse_rel_bias(ggml_backend_cuda_context * cuda_ctx, ggm
         return 0;
     }
 
-    ggml_cuda_op_rel_bias(*cuda_ctx, w, r, sinks, sub);
+    if (!ggml_cuda_try_defer_rel_bias(cuda_ctx, cgraph, i, n, fuse_end, sub, w, r, sinks,
+            false, nullptr, 0.0f, 1.0f, 0.0f, nullptr)) {
+        ggml_cuda_op_rel_bias(*cuda_ctx, w, r, sinks, sub);
+    }
     return n - 1;
 }
 
@@ -13105,6 +13317,7 @@ static void ggml_cuda_q8_cache_invalidate_node(ggml_backend_cuda_context & ctx, 
 }
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, ggml_cuda_graph * active_graph) {
+    ggml_cuda_deferred_rel_bias_scope rel_bias_scope(cuda_ctx);
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
