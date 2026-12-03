@@ -3382,10 +3382,20 @@ static __device__ __forceinline__ uint32_t f32_to_tf32(float x) {
     return r;
 }
 
+static __device__ __forceinline__ float tanh_approx_f32(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_TURING
+    float y;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+#else
+    return tanhf(x);
+#endif
+}
+
 // Prefill fused loop_ctrl up + tanh + blend using TF32 mma.m16n8k8.
-// Tile: BT=64 tokens x BD=64 channels, BK=32 rank per step, 4 warps (128 threads), 27 KiB SMEM.
-// Coalesced float2 reads/writes for cur, msg, dst; zero intermediate gain/forget VRAM buffers.
-__launch_bounds__(128, 3)
+// Tile: BT=32 tokens x BD=64 channels, BK=32 rank per step, 4 warps (2x2 warp grid, 128 threads), 23 KiB SMEM.
+// Halves register pressure vs BT=64 (4 CTAs/SM) and eliminates wave quantization on pp512 (576 CTAs).
+__launch_bounds__(128, 4)
 static __global__ void loop_ctrl_up_blend_tf32_kernel(
         const float * __restrict__ gate,
         const float * __restrict__ wg,
@@ -3399,17 +3409,20 @@ static __global__ void loop_ctrl_up_blend_tf32_kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     ggml_cuda_pdl_lc();
     const int d0   = blockIdx.x * 64;
-    const int t0   = blockIdx.y * 64;
+    const int t0   = blockIdx.y * 32;
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
     const int tid  = warp * 32 + lane;
 
-    __shared__ uint32_t s_gate[64][36];
+    __shared__ uint32_t s_gate[32][36];
     __shared__ uint32_t s_wg[64][36];
     __shared__ uint32_t s_wf[64][36];
 
-    float acc_g[8][4] = {};
-    float acc_f[8][4] = {};
+    const int m_base = (warp >> 1) * 16;
+    const int n_base = (warp & 1) * 32;
+
+    float acc_g[4][4] = {};
+    float acc_f[4][4] = {};
 
     const bool gate_vec4 = (rank % 4 == 0) && (gate_s1 % 4 == 0) && ((uintptr_t(gate) & 15) == 0);
     const bool w_vec4    = (rank % 4 == 0) && (wg_s1 % 4 == 0) && (wf_s1 % 4 == 0) &&
@@ -3417,11 +3430,11 @@ static __global__ void loop_ctrl_up_blend_tf32_kernel(
 
     ggml_cuda_pdl_sync();
     for (int k0 = 0; k0 < rank; k0 += 32) {
-        // Load 64x32 tiles into SMEM (512 float4s = 4 per thread across 128 threads).
+        // Load 32x32 gate tile (256 float4s = 2 per thread) and 64x32 weight tiles (512 float4s = 4 per thread).
 #pragma unroll
-        for (int iter = 0; iter < 4; ++iter) {
+        for (int iter = 0; iter < 2; ++iter) {
             const int idx = iter * 128 + tid;
-            const int r   = idx >> 3;       // 0..63
+            const int r   = idx >> 3;       // 0..31
             const int c4  = (idx & 7) << 2; // 0,4,...,28
             const int k   = k0 + c4;
 
@@ -3438,6 +3451,13 @@ static __global__ void loop_ctrl_up_blend_tf32_kernel(
                     s_gate[r][c4 + u] = f32_to_tf32(v);
                 }
             }
+        }
+#pragma unroll
+        for (int iter = 0; iter < 4; ++iter) {
+            const int idx = iter * 128 + tid;
+            const int r   = idx >> 3;       // 0..63
+            const int c4  = (idx & 7) << 2; // 0,4,...,28
+            const int k   = k0 + c4;
 
             if (w_vec4 && d0 + r < n && k + 3 < rank) {
                 const float4 vg = *reinterpret_cast<const float4 *>(wg + int64_t(d0 + r) * wg_s1 + k);
@@ -3462,8 +3482,8 @@ static __global__ void loop_ctrl_up_blend_tf32_kernel(
         }
         __syncthreads();
 
-        const int r0 = warp * 16 + (lane >> 2);
-        const int r1 = r0 + 8;
+        const int r0  = m_base + (lane >> 2);
+        const int r1  = r0 + 8;
         const int l_k = lane & 3;
         const int l_n = lane >> 2;
 
@@ -3477,8 +3497,8 @@ static __global__ void loop_ctrl_up_blend_tf32_kernel(
             const uint32_t a3 = s_gate[r1][c1];
 
 #pragma unroll
-            for (int nt = 0; nt < 8; ++nt) {
-                const int dn = nt * 8 + l_n;
+            for (int nt = 0; nt < 4; ++nt) {
+                const int dn = n_base + nt * 8 + l_n;
                 const uint32_t bg0 = s_wg[dn][c0];
                 const uint32_t bg1 = s_wg[dn][c1];
                 asm volatile(
@@ -3499,19 +3519,19 @@ static __global__ void loop_ctrl_up_blend_tf32_kernel(
         __syncthreads();
     }
 
-    const int tr0 = t0 + warp * 16 + (lane >> 2);
+    const int tr0 = t0 + m_base + (lane >> 2);
     const int tr1 = tr0 + 8;
     const bool vec2_ok = ((cur_s1 | msg_s1 | dst_s1) & 1) == 0 &&
                          (((uintptr_t(cur) | uintptr_t(msg) | uintptr_t(dst)) & 7) == 0);
 
     auto blend = [] __device__ (float c, float m, float f, float g) -> float {
-        const float a = __fsub_rn(c, __fmul_rn(tanhf(f), c));
-        return __fadd_rn(a, __fmul_rn(tanhf(g), m));
+        const float a = __fsub_rn(c, __fmul_rn(tanh_approx_f32(f), c));
+        return __fadd_rn(a, __fmul_rn(tanh_approx_f32(g), m));
     };
 
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
-        const int dc0 = d0 + nt * 8 + (lane & 3) * 2;
+    for (int nt = 0; nt < 4; ++nt) {
+        const int dc0 = d0 + n_base + nt * 8 + (lane & 3) * 2;
         if (tr0 < T) {
             if (vec2_ok && dc0 + 1 < n) {
                 const float2 c = *reinterpret_cast<const float2 *>(cur + int64_t(tr0) * cur_s1 + dc0);
@@ -3573,6 +3593,18 @@ void ggml_cuda_op_loop_ctrl_prefill(ggml_backend_cuda_context & ctx, const ggml_
     const int64_t wf_s1  = w_forget->nb[1] / sizeof(float);
     const int64_t dst_s1 = dst->nb[1] / sizeof(float);
 
+    ggml_cuda_pool_alloc<float> gate_alloc(ctx.pool());
+    float * gate_ptr = nullptr;
+    int64_t gate_s1  = rank;
+    if (gate != nullptr) {
+        gate_ptr = (float *) gate->data;
+        gate_s1  = gate->nb[1] / sizeof(float);
+    } else {
+        gate_alloc.alloc(size_t(rank) * size_t(T));
+        gate_ptr = gate_alloc.ptr;
+        gate_s1  = rank;
+    }
+
     // 1. Fused pair RMSNorm into pool buffer [2*n, T] F32.
     ggml_cuda_pool_alloc<float> normed_alloc(ctx.pool(), size_t(2 * n) * size_t(T));
     const bool vec4_ok = (n % 4 == 0) && (cur_s1 % 4 == 0) && (msg_s1 % 4 == 0) &&
@@ -3590,18 +3622,6 @@ void ggml_cuda_op_loop_ctrl_prefill(ggml_backend_cuda_context & ctx, const ggml_
     }
 
     // 2. Down projection via cuBLAS TF32: gate[rank, T] = w_down^T * normed.
-    ggml_cuda_pool_alloc<float> gate_alloc(ctx.pool());
-    float * gate_ptr = nullptr;
-    int64_t gate_s1  = rank;
-    if (gate != nullptr) {
-        gate_ptr = (float *) gate->data;
-        gate_s1  = gate->nb[1] / sizeof(float);
-    } else {
-        gate_alloc.alloc(size_t(rank) * size_t(T));
-        gate_ptr = gate_alloc.ptr;
-        gate_s1  = rank;
-    }
-
     const float alpha = 1.0f;
     const float beta  = 0.0f;
     cublasHandle_t cublas_h = ctx.cublas_handle();
@@ -3628,7 +3648,7 @@ void ggml_cuda_op_loop_ctrl_prefill(ggml_backend_cuda_context & ctx, const ggml_
     // 3. Fused TF32 MMA up + tanh + blend (zero gain/forget VRAM buffers).
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (cc >= GGML_CUDA_CC_AMPERE) {
-        const dim3 up_grid((unsigned) ((n + 63) / 64), (unsigned) ((T + 63) / 64), 1);
+        const dim3 up_grid((unsigned) ((n + 63) / 64), (unsigned) ((T + 31) / 32), 1);
         const ggml_cuda_kernel_launch_params up_params(up_grid, dim3(32, 4, 1), 0, stream);
         ggml_cuda_kernel_launch(loop_ctrl_up_blend_tf32_kernel, up_params,
             gate_ptr, (const float *) w_gain->data, (const float *) w_forget->data,

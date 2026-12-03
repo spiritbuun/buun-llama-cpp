@@ -9431,7 +9431,7 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(
         const bool is_nvfp4 = dn->src[0]->type == GGML_TYPE_NVFP4;
         if (dn->ne[2] != 1) {
             if (!(is_nvfp4 && cc == GGML_CUDA_CC_BLACKWELL && blackwell_mma_available(cc) &&
-                    dn->ne[2] >= 1024 && dn->ne[0] % 128 == 0 &&
+                    dn->ne[2] >= 256 && dn->ne[0] % 128 == 0 &&
                     dn->src[0]->ne[0] >= 128 && dn->src[0]->ne[0] % 128 == 0)) {
                 return 0;
             }

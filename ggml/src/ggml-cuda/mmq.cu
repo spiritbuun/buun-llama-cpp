@@ -3,6 +3,7 @@
 #include "quantize.cuh"
 #include "mmid.cuh"
 #include "mmq-nvfp4-tma.cuh"
+#include "mmq-q8-async.cuh"
 
 #include <cstdint>
 #include <cstdlib>
@@ -638,13 +639,16 @@ bool ggml_cuda_mul_mat_q_nvfp4_reduce(
     CUDA_CHECK(cudaMemsetAsync(reduced_dst, 0, size_t(ne01) * size_t(ne12) * sizeof(float), stream));
 
     const int64_t ncols_expert = (ne_get_rows + ne02 - 1) / ne02;
-    const int J = ncols_expert <= 64 ? 64 : 128;
+    const int J = ncols_expert <= 20 ? 32 : (ncols_expert <= 64 ? 64 : 128);
     const int nty = int(ne01 / 128);
     const uint3 nty_fd = init_fastdiv_values(nty);
 
     ggml_cuda_pool_alloc<unsigned int> tile_prefix(ctx.pool(), ne02 + 1);
     ggml_cuda_pool_alloc<unsigned int> work_counter(ctx.pool(), 1);
-    if (J == 64) {
+    if (J == 32) {
+        build_sparse_tile_prefix<32><<<1, 1, 0, stream>>>(
+            expert_bounds.get(), tile_prefix.get(), work_counter.get(), int(ne02), nty);
+    } else if (J == 64) {
         build_sparse_tile_prefix<64><<<1, 1, 0, stream>>>(
             expert_bounds.get(), tile_prefix.get(), work_counter.get(), int(ne02), nty);
     } else {
@@ -825,7 +829,7 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
     }
 
     const int64_t ncols_expert = (ne_get_rows + E - 1) / E;
-    const int J = ncols_expert <= 64 ? 64 : 128;
+    const int J = ncols_expert <= 20 ? 32 : (ncols_expert <= 64 ? 64 : 128);
     const int nty_gu = int(N_gu / 128);
     const int nty_dn = int(N_dn / 128);
     const uint3 nty_gu_fd = init_fastdiv_values(nty_gu);
@@ -833,7 +837,10 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
 
     ggml_cuda_pool_alloc<unsigned int> tile_prefix_gu(ctx.pool(), E + 1);
     ggml_cuda_pool_alloc<unsigned int> work_counter(ctx.pool(), 1);
-    if (J == 64) {
+    if (J == 32) {
+        build_sparse_tile_prefix<32><<<1, 1, 0, stream>>>(
+            expert_bounds.get(), tile_prefix_gu.get(), work_counter.get(), int(E), nty_gu);
+    } else if (J == 64) {
         build_sparse_tile_prefix<64><<<1, 1, 0, stream>>>(
             expert_bounds.get(), tile_prefix_gu.get(), work_counter.get(), int(E), nty_gu);
     } else {
@@ -876,7 +883,10 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
     } else {
         tile_prefix_dn_buf.alloc(E + 1);
         tile_prefix_dn = tile_prefix_dn_buf.get();
-        if (J == 64) {
+        if (J == 32) {
+            build_sparse_tile_prefix<32><<<1, 1, 0, stream>>>(
+                expert_bounds.get(), tile_prefix_dn_buf.get(), work_counter.get(), int(E), nty_dn);
+        } else if (J == 64) {
             build_sparse_tile_prefix<64><<<1, 1, 0, stream>>>(
                 expert_bounds.get(), tile_prefix_dn_buf.get(), work_counter.get(), int(E), nty_dn);
         } else {

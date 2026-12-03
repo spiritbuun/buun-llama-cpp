@@ -1643,6 +1643,9 @@ bool ggml_cuda_mmq_nvfp4_tma(ggml_backend_cuda_context & ctx, const mmq_args & a
 bool ggml_cuda_mmq_nvfp4_tma_sparse(
         ggml_backend_cuda_context & ctx, const mmq_args & args, int J,
         const unsigned int * tile_prefix, unsigned int * work_counter, uint3 nty_fd, cudaStream_t stream);
+bool ggml_cuda_mmq_q8_0_async_sparse(
+        const mmq_args & args, int J,
+        const unsigned int * tile_prefix, unsigned int * work_counter, uint3 nty_fd, cudaStream_t stream);
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
     const size_t nbs_ids = config.J*sizeof(int);
@@ -1725,8 +1728,13 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
                     const uint3 nty_fd = init_fastdiv_values(nty);
                     build_sparse_tile_prefix<J><<<1, 1, 0, stream>>>(
                         args.expert_bounds, tile_prefix.get(), work_counter.get(), args.nchannels_y, nty);
-                    if constexpr (type == GGML_TYPE_NVFP4 && prec_src1 == GGML_PREC_Q4 && (J == 64 || J == 128) && !fallback) {
+                    if constexpr (type == GGML_TYPE_NVFP4 && prec_src1 == GGML_PREC_Q4 && (J == 32 || J == 64 || J == 128) && !fallback) {
                         if (ggml_cuda_mmq_nvfp4_tma_sparse(ctx, args, J, tile_prefix.get(), work_counter.get(), nty_fd, stream)) {
+                            return;
+                        }
+                    }
+                    if constexpr (type == GGML_TYPE_Q8_0 && prec_src1 == GGML_PREC_Q8 && (J == 32 || J == 64 || J == 128) && !fallback) {
+                        if (ggml_cuda_mmq_q8_0_async_sparse(args, J, tile_prefix.get(), work_counter.get(), nty_fd, stream)) {
                             return;
                         }
                     }
@@ -1856,7 +1864,7 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
         args.expert_bounds && args.nsamples_y == 1 && args.ncols_max >= 128) {
         const int64_t ncols_expert = (args.ncols_y + args.nchannels_x - 1) / args.nchannels_x;
         if (ncols_expert <= 64) {
-            J_cap = std::min(J_cap, (ncols_expert <= 32 && type != GGML_TYPE_NVFP4) ? 32 : 64);
+            J_cap = std::min(J_cap, (ncols_expert <= 20 && type != GGML_TYPE_NVFP4) ? 32 : 64);
         }
     }
 
