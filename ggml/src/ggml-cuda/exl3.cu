@@ -4,6 +4,7 @@
 // exllamav3_ext/quant/{exl3_gemv_kernel,hadamard_inner,reconstruct}.cu*.
 #include "exl3.cuh"
 #include "inkling2.cuh"
+#include "mmvq.cuh"
 
 #define EXL3_DISPATCH_CB(fn, bits, cb, ...)                    \
     switch (bits) {                                          \
@@ -255,9 +256,9 @@ int * exl3_int8_counters(ggml_backend_cuda_context & ctx) {
     if (ws == nullptr || !inited) {
         ggml_cuda_set_device(ctx.device);
         const size_t bytes = EXL3_INT8_COUNTERS * sizeof(int);
-#if !defined(GGML_USE_HIP)
         cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
         CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_status));
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         if (cap_status != cudaStreamCaptureStatusNone) {
             // Initialize outside the active capture on a dedicated non-blocking stream so
             // an aborted graph capture can never leave the published counter block unzeroed.
@@ -282,7 +283,11 @@ int * exl3_int8_counters(ggml_backend_cuda_context & ctx) {
             CUDA_CHECK(cudaMalloc(&ws, bytes));
         }
         CUDA_CHECK(cudaMemsetAsync(ws, 0, bytes, ctx.stream()));
-        inited = true;
+        // On HIP/MUSA, if first init happens during capture, leave inited=false so an aborted
+        // capture still re-initializes the counter block on the next retry.
+        if (cap_status == cudaStreamCaptureStatusNone) {
+            inited = true;
+        }
     }
     return ws;
 }
@@ -504,19 +509,43 @@ void exl3_moe_run(ggml_backend_cuda_context & ctx, const float * x, const half *
 // tensor-core grouped GEMM instead of either.
 constexpr int EXL3_MOE_PAIRS_MAX = 2048;
 
+// Check effective byte alignment of a tensor both before allocation (planning time: walk view_offs
+// against >=32B root allocation guarantee) and after allocation (runtime data pointer).
+static bool exl3_ptr_aligned(const ggml_tensor * t, size_t align) {
+    if (t == nullptr) {
+        return false;
+    }
+    if (t->data != nullptr) {
+        return (((uintptr_t) t->data) & (align - 1)) == 0;
+    }
+    size_t off = 0;
+    for (const ggml_tensor * cur = t; cur != nullptr; cur = cur->view_src) {
+        off += cur->view_offs;
+        if (cur->view_src == nullptr && cur->data != nullptr) {
+            return ((((uintptr_t) cur->data) + off) & (align - 1)) == 0;
+        }
+    }
+    return (off & (align - 1)) == 0;
+}
+
 // MoE shapes the grouped kernel takes: F32 in/out, contiguous dst, pair count under the crossover
 bool exl3_mul_mat_id_fast_shape(const ggml_tensor * dst) {
     const ggml_tensor * w = dst->src[0], * x = dst->src[1], * ids = dst->src[2];
+    const ggml_tensor * svh = dst->src[3], * suh = dst->src[4];
     const int64_t pairs = ids->ne[0] * ids->ne[1];
     return w->ne[0] % 128 == 0 && w->ne[1] % 128 == 0 && w->ne[1] <= int64_t(EXL3_INT8_MAX_N) &&
         x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
         ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
         x->ne[1] > 0 && ids->ne[0] % x->ne[1] == 0 &&
-        ((uintptr_t) x->data & 15) == 0 && (x->nb[1] & 15) == 0 && (x->nb[2] & 15) == 0 &&
-        ((uintptr_t) dst->data & 15) == 0 && (dst->nb[1] & 15) == 0 &&
+        exl3_ptr_aligned(x, 16) && (x->nb[1] & 15) == 0 && (x->nb[2] & 15) == 0 &&
+        exl3_ptr_aligned(dst, 16) && (dst->nb[1] & 15) == 0 &&
         pairs >= 1 && pairs <= EXL3_MOE_PAIRS_MAX && size_t(pairs) * ((w->ne[1] + exl3_int8::COLS - 1) / exl3_int8::COLS) <= EXL3_INT8_COUNTERS &&
-        dst->src[3] != nullptr && dst->src[4] != nullptr &&
-        ((uintptr_t) dst->src[3]->data & 3) == 0 && ((uintptr_t) dst->src[4]->data & 3) == 0;
+        svh != nullptr && suh != nullptr &&
+        svh->type == GGML_TYPE_F16 && suh->type == GGML_TYPE_F16 &&
+        svh->nb[0] == sizeof(half) && suh->nb[0] == sizeof(half) &&
+        svh->ne[0] == w->ne[1] && svh->ne[1] == w->ne[2] && svh->nb[1] == size_t(w->ne[1]) * sizeof(half) &&
+        suh->ne[0] == w->ne[0] && suh->ne[1] == w->ne[2] && suh->nb[1] == size_t(w->ne[0]) * sizeof(half) &&
+        exl3_ptr_aligned(svh, 4) && exl3_ptr_aligned(suh, 4);
 }
 
 bool exl3_int8_applicable(int bits, int m, int k, int n, int cc) {
@@ -713,6 +742,12 @@ static bool exl3_int8_multi_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
     for (int p = n_mats; p < exl3_int8::EXL3_MULTI_MAX; ++p) {
         ma.block_end[p] = blk_acc;
     }
+    // Invalidate any live q8_cache entries whose source bytes will be overwritten by this EXL3 multi-launch
+    // (including the actual redirected sigmoid destination when present).
+    for (int p = 0; p < n_mats; ++p) {
+        const ggml_tensor * out_p = (p == n_mats - 1 && sigmoid_dst) ? sigmoid_dst : mms[p];
+        ggml_cuda_q8_cache_invalidate_range(ctx, out_p->data, ggml_nbytes(out_p));
+    }
     const ggml_cuda_kernel_launch_params launch_params(dim3(total_blocks), dim3(exl3_int8::THREADS), max_smem, ctx.stream());
     ggml_cuda_kernel_launch(kernel, launch_params,
         (const uint8_t *) nullptr, (const float *) nullptr, (const half *) nullptr, (const half *) nullptr,
@@ -754,6 +789,9 @@ bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const *
             return false;
         }
         if (((uintptr_t) mm->src[1]->data & 15) != 0 || ((uintptr_t) out_p->data & 15) != 0 ||
+                mm->src[2]->type != GGML_TYPE_F16 || mm->src[3]->type != GGML_TYPE_F16 ||
+                mm->src[2]->nb[0] != sizeof(half) || mm->src[3]->nb[0] != sizeof(half) ||
+                mm->src[2]->ne[0] != mm->ne[0] || mm->src[3]->ne[0] != k ||
                 ((uintptr_t) mm->src[2]->data & 3) != 0 || ((uintptr_t) mm->src[3]->data & 3) != 0) {
             return false;
         }
@@ -786,6 +824,12 @@ bool ggml_cuda_exl3_bundle(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggm
             a->src[1] != b->src[1] || a->src[0]->type != b->src[0]->type ||
             !ggml_cuda_exl3_supports_mul_mat(a) || !ggml_cuda_exl3_supports_mul_mat(b) ||
             !a->src[2] || !a->src[3] || !b->src[2] || !b->src[3] ||
+            a->src[2]->type != GGML_TYPE_F16 || a->src[3]->type != GGML_TYPE_F16 ||
+            b->src[2]->type != GGML_TYPE_F16 || b->src[3]->type != GGML_TYPE_F16 ||
+            a->src[2]->nb[0] != sizeof(half) || a->src[3]->nb[0] != sizeof(half) ||
+            b->src[2]->nb[0] != sizeof(half) || b->src[3]->nb[0] != sizeof(half) ||
+            a->src[2]->ne[0] != a->ne[0] || a->src[3]->ne[0] != a->src[0]->ne[0] ||
+            b->src[2]->ne[0] != b->ne[0] || b->src[3]->ne[0] != b->src[0]->ne[0] ||
             (((uintptr_t) a->src[1]->data | (uintptr_t) a->data | (uintptr_t) b->data) & 15) != 0 ||
             (((uintptr_t) a->src[2]->data | (uintptr_t) a->src[3]->data |
               (uintptr_t) b->src[2]->data | (uintptr_t) b->src[3]->data) & 3) != 0 ||
@@ -926,26 +970,40 @@ static void exl3_mul_mat_plane(ggml_backend_cuda_context & ctx, const ggml_tenso
     const int n = int(src0->ne[1]);
     const int m = int(src1->ne[1]);
     cudaStream_t stream = ctx.stream();
-    // EXL3 kernels issue 16B float4 loads/stores on src1/dst. If a legal contiguous view is
-    // 4B/8B offset (not 16B aligned), stage through 16B-aligned pool scratch so fallback stays safe.
-    if ((((uintptr_t) src1->data) & 15) != 0 || (((uintptr_t) dst->data) & 15) != 0) {
-        ggml_tensor x_st = *src1;
-        ggml_tensor y_st = *dst;
-        ggml_cuda_pool_alloc<float> x_buf(ctx.pool());
-        ggml_cuda_pool_alloc<float> y_buf(ctx.pool());
-        if ((((uintptr_t) src1->data) & 15) != 0) {
+    // EXL3 kernels issue 16B float4 loads/stores on src1/dst and 4B half2 loads on svh/suh.
+    // If a legal contiguous view is misaligned, stage through pool scratch so fallback stays safe.
+    const bool align_x   = (((uintptr_t) src1->data) & 15) != 0;
+    const bool align_y   = (((uintptr_t) dst->data)  & 15) != 0;
+    const bool align_svh = (((uintptr_t) dst->src[2]->data) & 3) != 0;
+    const bool align_suh = (((uintptr_t) dst->src[3]->data) & 3) != 0;
+    if (align_x || align_y || align_svh || align_suh) {
+        ggml_tensor x_st = *src1, y_st = *dst, svh_st = *dst->src[2], suh_st = *dst->src[3];
+        ggml_cuda_pool_alloc<float> x_buf(ctx.pool()), y_buf(ctx.pool());
+        ggml_cuda_pool_alloc<half>  svh_buf(ctx.pool()), suh_buf(ctx.pool());
+        if (align_x) {
             x_buf.alloc(size_t(m) * size_t(k));
             CUDA_CHECK(cudaMemcpyAsync(x_buf.get(), src1->data, size_t(m) * size_t(k) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
             x_st.data = x_buf.get();
             y_st.src[1] = &x_st;
         }
-        const bool stage_y = (((uintptr_t) dst->data) & 15) != 0;
-        if (stage_y) {
+        if (align_y) {
             y_buf.alloc(size_t(m) * size_t(n));
             y_st.data = y_buf.get();
         }
+        if (align_svh) {
+            svh_buf.alloc(size_t(n));
+            CUDA_CHECK(cudaMemcpyAsync(svh_buf.get(), dst->src[2]->data, size_t(n) * sizeof(half), cudaMemcpyDeviceToDevice, stream));
+            svh_st.data = svh_buf.get();
+            y_st.src[2] = &svh_st;
+        }
+        if (align_suh) {
+            suh_buf.alloc(size_t(k));
+            CUDA_CHECK(cudaMemcpyAsync(suh_buf.get(), dst->src[3]->data, size_t(k) * sizeof(half), cudaMemcpyDeviceToDevice, stream));
+            suh_st.data = suh_buf.get();
+            y_st.src[3] = &suh_st;
+        }
         exl3_mul_mat_plane(ctx, src0, &x_st, &y_st);
-        if (stage_y) {
+        if (align_y) {
             CUDA_CHECK(cudaMemcpyAsync(dst->data, y_buf.get(), size_t(m) * size_t(n) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         }
         return;
@@ -1133,6 +1191,9 @@ bool ggml_cuda_mul_mat_exl3_mul_in(ggml_backend_cuda_context & ctx,
         const ggml_cuda_mmvf_short_conv_epilogue * sc) {
     const ggml_tensor * src0 = dst->src[0];
     if (!ggml_cuda_exl3_supports_mul_mat(dst) || dst->src[2] == nullptr || dst->src[3] == nullptr ||
+            dst->src[2]->type != GGML_TYPE_F16 || dst->src[3]->type != GGML_TYPE_F16 ||
+            dst->src[2]->nb[0] != sizeof(half) || dst->src[3]->nb[0] != sizeof(half) ||
+            dst->src[2]->ne[0] != src0->ne[1] || dst->src[3]->ne[0] != src0->ne[0] ||
             a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_are_same_shape(a, b) ||
             ((uintptr_t) a->data & 15) != 0 || ((uintptr_t) b->data & 15) != 0 ||
@@ -1470,11 +1531,10 @@ bool ggml_cuda_exl3_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
         constexpr bool SF = decltype(sf_tag)::value;
         constexpr bool R  = decltype(r_tag)::value;
         const auto kernel = exl3_int8::exl3_moe_down_reduce_short_conv_k4_kernel<ST, SF, R>;
-        static bool attr_set[GGML_CUDA_MAX_DEVICES] = {};
-        if (!attr_set[ctx.device]) {
+        static std::once_flag attr_once[GGML_CUDA_MAX_DEVICES];
+        std::call_once(attr_once[ctx.device], [&] {
             ggml_cuda_set_max_dynamic_smem(kernel, int(cap));
-            attr_set[ctx.device] = true;
-        }
+        });
         ggml_cuda_kernel_launch(kernel, lp,
             static_cast<const uint8_t *>(w->data), static_cast<const float *>(x->data),
             static_cast<const half *>(suh->data), static_cast<const half *>(svh->data),
@@ -1539,10 +1599,11 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
         return false;
     }
     if (svh->type != GGML_TYPE_F16 || suh->type != GGML_TYPE_F16 ||
-            !ggml_is_contiguous(svh) || !ggml_is_contiguous(suh) ||
-            svh->ne[0] != n || svh->ne[1] != n_experts ||
-            suh->ne[0] != k || suh->ne[1] != n_experts ||
-            svh->nb[1] % sizeof(half) != 0 || suh->nb[1] % sizeof(half) != 0) {
+            svh->nb[0] != sizeof(half) || suh->nb[0] != sizeof(half) ||
+            svh->ne[0] != n || svh->ne[1] != n_experts || svh->ne[2] != 1 || svh->ne[3] != 1 ||
+            suh->ne[0] != k || suh->ne[1] != n_experts || suh->ne[2] != 1 || suh->ne[3] != 1 ||
+            (((uintptr_t) svh->data) & 3) != 0 || (svh->nb[1] & 3) != 0 ||
+            (((uintptr_t) suh->data) & 3) != 0 || (suh->nb[1] & 3) != 0) {
         return false;
     }
     if (ne_active_rows <= 0) {
@@ -1802,6 +1863,7 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (dst_aliases_src) {
         CUDA_CHECK(cudaMemcpyAsync(dst->data, a.out, size_t(n_tok) * k1 * sizeof(float), cudaMemcpyDeviceToDevice, ctx.stream()));
     }
+    ggml_cuda_q8_cache_invalidate_range(ctx, dst->data, ggml_nbytes(dst));
     return true;
 }
 

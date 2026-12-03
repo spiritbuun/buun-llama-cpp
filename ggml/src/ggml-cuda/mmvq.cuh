@@ -41,6 +41,7 @@ bool ggml_cuda_mul_mat_vec_q_mul_in_sc(ggml_backend_cuda_context & ctx,
 bool   ggml_cuda_q8_cacheable(const ggml_backend_cuda_context & ctx, size_t q8_bytes);
 char * ggml_cuda_q8_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type_src0,
                                 size_t q8_bytes, int64_t ne10_padded);
+void   ggml_cuda_q8_cache_invalidate_range(ggml_backend_cuda_context & ctx, const void * data, size_t nbytes);
 
 void ggml_cuda_mul_mat_vec_q_fwht(ggml_backend_cuda_context & ctx,
     const ggml_tensor * input, const ggml_tensor * signs, ggml_tensor * dst);

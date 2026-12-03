@@ -2168,7 +2168,7 @@ static __global__ void mmvf_moe_down_reduce_short_conv_f32(
         if (c < nrows) {
             float cur_val = 0.0f;
             for (int j = 0; j < a.n_expert_used; ++j) {
-                cur_val = __fadd_rn(cur_val, s_exp[lane][j]);
+                cur_val = j == 0 ? s_exp[lane][0] : __fadd_rn(cur_val, s_exp[lane][j]);
             }
 
             const int K = a.sc.K;
@@ -2230,6 +2230,13 @@ bool ggml_cuda_mmvf_moe_gate_up_situ(ggml_backend_cuda_context & ctx,
     if (ggml_moe_cache_route_find(src0->data, route)) {
         return false;
     }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    // Match exact baseline dispatch arithmetic: only fuse where NVIDIA mmf (T-rounded activations, F32 accum)
+    // is the baseline executor (declines AMD F32-act mmvf and 1 < ne11 < n_used F16 cuBLAS fallback).
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) ||
+            !ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, /*src1_ncols=*/1, /*mul_mat_id=*/true)) {
+        return false;
+    }
     const int64_t ncols         = src0->ne[0];
     const int64_t nrows_full    = src0->ne[1];
     const int64_t n_expert_used = ids->ne[0];
@@ -2237,7 +2244,7 @@ bool ggml_cuda_mmvf_moe_gate_up_situ(ggml_backend_cuda_context & ctx,
             src1->ne[0] != ncols || src1->ne[2] != 1 || src1->ne[3] != 1 ||
             src0->ne[3] != 1 || ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
             dst->ne[0] != nrows_full / 2 || dst->ne[1] != n_expert_used || dst->ne[2] != 1 || dst->ne[3] != 1 ||
-            n_expert_used < 1 || src1->ne[1] <= 0 || n_expert_used % src1->ne[1] != 0 ||
+            n_expert_used < 1 || (src1->ne[1] != 1 && src1->ne[1] != n_expert_used) ||
             src0->nb[1] % 16 != 0 || src0->nb[2] % 16 != 0 || (uintptr_t) src0->data % 16 != 0 ||
             src1->nb[0] != sizeof(float) || src1->nb[1] % 16 != 0 || (uintptr_t) src1->data % 16 != 0 ||
             ids->nb[0] != sizeof(int32_t) || !ggml_is_contiguous(dst)) {
@@ -2294,11 +2301,16 @@ bool ggml_cuda_mmvf_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
     if (ggml_moe_cache_route_find(down_w->data, route)) {
         return false;
     }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) ||
+            !ggml_cuda_should_use_mmf(down_w->type, cc, WARP_SIZE, down_w->ne, down_w->nb, /*src1_ncols=*/1, /*mul_mat_id=*/true)) {
+        return false;
+    }
     const int64_t ncols = down_w->ne[0];
     const int64_t nrows = down_w->ne[1];
     if (nrows != args.sc.C || ncols < 8 || ncols % 8 != 0 ||
             down_x->ne[0] != ncols || down_x->ne[2] != 1 || down_x->ne[3] != 1 ||
-            down_x->ne[1] <= 0 || args.n_expert_used % down_x->ne[1] != 0 ||
+            (down_x->ne[1] != 1 && down_x->ne[1] != args.n_expert_used) ||
             down_w->ne[3] != 1 || down_ids->ne[0] != args.n_expert_used ||
             down_ids->ne[1] != 1 || down_ids->ne[2] != 1 || down_ids->ne[3] != 1 ||
             down_w->nb[1] % 16 != 0 || down_w->nb[2] % 16 != 0 || (uintptr_t) down_w->data % 16 != 0 ||

@@ -3046,6 +3046,22 @@ char * ggml_cuda_q8_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tens
     return qe->ptr;
 }
 
+void ggml_cuda_q8_cache_invalidate_range(ggml_backend_cuda_context & ctx, const void * data, size_t nbytes) {
+    if (data == nullptr || nbytes == 0) {
+        return;
+    }
+    const char * p = static_cast<const char *>(data);
+    for (auto & e : ctx.q8_cache.entries) {
+        if (e.epoch == ctx.graph_epoch && e.data != nullptr && e.src_bytes > 0) {
+            const char * ep = static_cast<const char *>(e.data);
+            const size_t en = e.src_bytes;
+            if (p < ep + en && ep < p + nbytes) {
+                e.epoch = 0;
+            }
+        }
+    }
+}
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
 // Direct F32 x NVFP4 Blackwell-native MoE GEMV (hardware cvt.rn.f16x2.e2m1x2 + fp8 e4m3 scale):
 // eliminates quantize_q8_1, shared-memory reduction, and idle warps on K=1152/2304 Inkling-2 experts.
@@ -4157,6 +4173,8 @@ static void ggml_cuda_mul_mat_vec_q_impl(
         quantize_row_q8_1_cuda(src1_d, nullptr, q8_dst, src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
     }
     char * const act_q8 = src1_q8_1_d != nullptr ? src1_q8_1_d : src1_q8_1.get();
+    // If dst overwrites any live q8_cache source range (e.g. in-place / reused dead buffer), invalidate it now.
+    ggml_cuda_q8_cache_invalidate_range(ctx, dst->data, ggml_nbytes(dst));
 
     int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;
@@ -4638,24 +4656,12 @@ void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, ggml_tensor 
     }
 
     // Invalidate any live q8_cache entry whose source buffer will be overwritten by this launch's outputs.
-    auto invalidate_overlaps = [&](const ggml_tensor * out_t) {
-        if (!out_t) { return; }
-        const char * p = static_cast<const char *>(out_t->data);
-        const size_t n = ggml_nbytes(out_t);
-        for (auto & e : ctx.q8_cache.entries) {
-            if (e.epoch == ctx.graph_epoch && e.data != nullptr && e.src_bytes > 0) {
-                const char * ep = static_cast<const char *>(e.data);
-                const size_t en = e.src_bytes;
-                if (p < ep + en && ep < p + n) {
-                    e.epoch = 0;
-                }
-            }
-        }
-    };
     for (int k = 0; k < n_mats; ++k) {
-        invalidate_overlaps(mms[k]);
+        ggml_cuda_q8_cache_invalidate_range(ctx, mms[k]->data, ggml_nbytes(mms[k]));
     }
-    invalidate_overlaps(sigmoid);
+    if (sigmoid) {
+        ggml_cuda_q8_cache_invalidate_range(ctx, sigmoid->data, ggml_nbytes(sigmoid));
+    }
 
     mmvq_multi_args args = {};
     int rows = 0;

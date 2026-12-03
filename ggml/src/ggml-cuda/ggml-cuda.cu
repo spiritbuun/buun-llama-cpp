@@ -3591,6 +3591,24 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     return true;
 }
 
+// Pack a strided [ne10, ne11, ne12] F32 activation view into contiguous [ne10, ne11 * ne12] rows
+// so the flattened MUL_MAT_ID sorted gather respects both nb11 and nb12 (including non-integral slab strides).
+static __global__ void k_pack_mmid_src1_f32(
+        const char * __restrict__ src, float * __restrict__ dst,
+        int64_t ne10, int64_t ne11, int64_t ne12, size_t nb11, size_t nb12) {
+    const int64_t row = blockIdx.x;
+    if (row >= ne12 * ne11) {
+        return;
+    }
+    const int64_t i12 = row / ne11;
+    const int64_t i11 = row - i12 * ne11;
+    const float * s = reinterpret_cast<const float *>(src + i12 * nb12 + i11 * nb11);
+    float * d = dst + row * ne10;
+    for (int64_t i0 = threadIdx.x; i0 < ne10; i0 += blockDim.x) {
+        d[i0] = s[i0];
+    }
+}
+
 static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -3647,8 +3665,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, cc));
     cudaStream_t stream = ctx.stream();
 
-    GGML_ASSERT(nb12 % nb11 == 0);
-    GGML_ASSERT(nb2  % nb1  == 0);
+    GGML_ASSERT(nb2 % nb1 == 0);
 
     const ggml_type type_src1_sorted = (src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc))
         || ggml_is_quantized(src0->type) ? GGML_TYPE_F32 : src0->type;
@@ -3661,14 +3678,15 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     std::vector<int32_t> ids_to_sorted_host;
     ids_to_sorted_host.reserve(2*ne_get_rows);
-    std::vector<int32_t> ids_from_sorted_host(ne_get_rows, 0); // 0: rows of a foreign expert gather any row and are zeroed afterwards
+    // Sentinel row index `ne_get_rows` points to a zeroed tail row in dst_sorted for masked/skipped slots.
+    std::vector<int32_t> ids_from_sorted_host(ne_get_rows, int32_t(ne_get_rows));
 
     ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), 2*ne_get_rows);
 
     std::vector<int32_t> tokens_per_expert(ne02);
 
     ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
-    ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), ne2 *n_expert_used* ne0*ts_dst_sorted);
+    ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), (ne_get_rows + 1)*ne0*ts_dst_sorted);
 
     std::vector<char> ids_host(ggml_nbytes(ids));
     CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
@@ -3682,7 +3700,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         for (int64_t iex = 0; iex < n_expert_used; ++iex) {
             const int32_t expert_to_use = *(const int32_t *)(row_ptr + iex * ids->nb[0]);
             if (expert_to_use < 0 || expert_to_use >= ne02) {
-                continue; // expert-parallel window or out-of-range id: ignored identically to legacy loop
+                continue; // negative/foreign slot or out-of-range id: masked to zero sentinel row
             }
             if (last_seen_tok[expert_to_use] != i12) {
                 last_seen_tok[expert_to_use] = i12;
@@ -3723,11 +3741,33 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int32_t * ids_to_sorted   = ids_buf_dev.ptr + 0*ne_get_rows;
     const int32_t * ids_from_sorted = ids_buf_dev.ptr + 1*ne_get_rows;
 
-    get_rows_cuda(src1->data, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
-        ne10, nb11, nb12, nb13,
+    // When nb12 != ne11 * nb11 (padded token slabs, integral or non-integral), pack [ne10, ne11, ne12]
+    // before the 1D flattened get_rows_cuda gather so token strides are respected.
+    ggml_cuda_pool_alloc<float> src1_packed(ctx.pool());
+    const void * src1_gather_ptr = src1->data;
+    size_t       src1_gather_nb1 = nb11;
+    size_t       src1_gather_nb2 = nb12;
+    if (ne12 > 1 && nb12 != (size_t) ne11 * nb11) {
+        src1_packed.alloc(size_t(ne12 * ne11) * size_t(ne10));
+        k_pack_mmid_src1_f32<<<unsigned(ne12 * ne11), 256, 0, stream>>>(
+            static_cast<const char *>(src1->data), src1_packed.get(),
+            ne10, ne11, ne12, nb11, nb12);
+        CUDA_CHECK(cudaGetLastError());
+        src1_gather_ptr = src1_packed.get();
+        src1_gather_nb1 = size_t(ne10) * sizeof(float);
+        src1_gather_nb2 = size_t(ne11) * src1_gather_nb1;
+    }
+
+    get_rows_cuda(src1_gather_ptr, src1->type, ids_to_sorted, src1_sorted.ptr, type_src1_sorted,
+        ne10, src1_gather_nb1, src1_gather_nb2, nb13,
         ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
         ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, stream);
     CUDA_CHECK(cudaGetLastError());
+
+    if (ne_active_rows < ne_get_rows) {
+        // Zero the extra sentinel row at index `ne_get_rows` so all masked/out-of-range/skipped slots scatter 0.0f.
+        CUDA_CHECK(cudaMemsetAsync(dst_sorted.ptr + ne_get_rows * ne0 * ts_dst_sorted, 0, ne0 * ts_dst_sorted, stream));
+    }
 
     const bool exl3_prefill_done =
         ggml_cuda_is_exl3(src0->type) &&
@@ -15078,24 +15118,38 @@ static size_t ggml_backend_cuda_mul_mat_id_sorted_bytes(ggml_backend_dev_t dev, 
         t.nb[2] = t.nb[1]*ne1;
         t.nb[3] = t.nb[2]*ne2;
     };
-    ggml_tensor w = {}, x = {}, ids = {}, dst = {};
+    ggml_tensor w = {}, x = {}, ids = {}, dst = {}, svh = {}, suh = {};
     shape(w,   type,           n_in,   n_out,    n_expert);
     shape(x,   GGML_TYPE_F32,  n_in,   1,        n_tokens);
     shape(ids, GGML_TYPE_I32,  n_used, n_tokens, 1);
     shape(dst, GGML_TYPE_F32,  n_out,  n_used,   n_tokens);
+    shape(svh, GGML_TYPE_F16,  n_out,  n_expert, 1);
+    shape(suh, GGML_TYPE_F16,  n_in,   n_expert, 1);
     dst.op     = GGML_OP_MUL_MAT_ID;
     dst.src[0] = &w;
     dst.src[1] = &x;
     dst.src[2] = &ids;
-    // EXL3 expert banks carry their trellis tables as extra sources
-    dst.src[3] = &w;
-    dst.src[4] = &w;
+    // EXL3 expert banks carry their F16 trellis scale/sign tables as extra sources
+    dst.src[3] = &svh;
+    dst.src[4] = &suh;
     if (!ggml_cuda_mul_mat_id_needs_sync(&dst, cc)) {
         return 0;
     }
     const size_t ts_x = (type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) || ggml_is_quantized(type)
         ? sizeof(float) : ggml_type_size(type);
-    return (size_t) (n_tokens*n_used) * (n_in*ts_x + n_out*sizeof(float));
+    const size_t pairs = (size_t) (n_tokens * n_used);
+    size_t bytes = pairs * (n_in * ts_x + n_out * sizeof(float)) + (size_t) n_out * sizeof(float);
+#if !defined(GGML_USE_HIP)
+    // Budget the EXL3 4-bit grouped prefill F16 activation workspace (xh) + metadata/tile descriptors
+    // allocated while src1_sorted and dst_sorted are live.
+    if (ggml_cuda_is_exl3(type) && ggml_cuda_exl3_bits(type) == 4 && ggml_cuda_exl3_codebook(type) == 2 &&
+            turing_mma_available(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_TURING &&
+            n_in % 128 == 0 && n_out % 128 == 0) {
+        bytes += pairs * (size_t) n_in * sizeof(half) +
+                 (2 * pairs + 3 * (pairs / 32 + (size_t) n_expert + 1)) * sizeof(int32_t);
+    }
+#endif
+    return bytes;
 }
 
 // test hook: cumulative count of a named fusion on this context ("gdn_state_read")
