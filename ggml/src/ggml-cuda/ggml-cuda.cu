@@ -8961,6 +8961,66 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
                     ggml_cuda_tensors_overlap(m0.down, m0.wf) || ggml_cuda_tensors_overlap(m0.down, m0.ctrl_d)) {
                 return 0;
             }
+        } else {
+            // Try batching 3 consecutive independent 12-node prefill controllers (Q, K, V).
+            auto skip_views_p = [&](int pos) {
+                while (pos < fuse_end && ggml_cuda_is_view_or_noop(cgraph->nodes[pos])) {
+                    ++pos;
+                }
+                return pos;
+            };
+            const int i1 = skip_views_p(i + 12);
+            loop_ctrl_match_info m1, m2;
+            if (ggml_cuda_match_one_loop_ctrl(cgraph, i1, fuse_end, m1, false) &&
+                    m1.ne == m0.ne && m1.T == m0.T && m1.rank == m0.rank && m1.eps == m0.eps) {
+                const int i2 = skip_views_p(i1 + 12);
+                if (ggml_cuda_match_one_loop_ctrl(cgraph, i2, fuse_end, m2, false) &&
+                        m2.ne == m0.ne && m2.T == m0.T && m2.rank == m0.rank && m2.eps == m0.eps) {
+                    const int total_n = i2 + 12 - i;
+                    const int out1 = i1 + 11;
+                    const int out2 = i2 + 11;
+                    const loop_ctrl_match_info * ms[3] = { &m0, &m1, &m2 };
+                    bool batch_ok =
+                        ggml_can_fuse_subgraph(cgraph, i1, 12, prefill_ops, &out1, 1) &&
+                        ggml_can_fuse_subgraph(cgraph, i2, 12, prefill_ops, &out2, 1);
+                    for (int a = 0; batch_ok && a < 3; ++a) {
+                        if (ggml_cuda_tensor_produced_in_range(cgraph, i, total_n, ms[a]->cur) ||
+                                ggml_cuda_tensor_produced_in_range(cgraph, i, total_n, ms[a]->msg) ||
+                                ggml_cuda_tensor_produced_in_range(cgraph, i, total_n, ms[a]->wd) ||
+                                ggml_cuda_tensor_produced_in_range(cgraph, i, total_n, ms[a]->wg) ||
+                                ggml_cuda_tensor_produced_in_range(cgraph, i, total_n, ms[a]->wf)) {
+                            batch_ok = false;
+                            break;
+                        }
+                        for (int b = 0; b < 3; ++b) {
+                            if (a != b && ggml_cuda_tensors_overlap(ms[a]->ctrl_d, ms[b]->ctrl_d)) {
+                                batch_ok = false;
+                                break;
+                            }
+                            const bool cur_ip_same = (a == b) && (ms[a]->ctrl_d->data == ms[b]->cur->data);
+                            const bool msg_ip_same = (a == b) && (ms[a]->ctrl_d->data == ms[b]->msg->data);
+                            if ((!cur_ip_same && ggml_cuda_tensors_overlap(ms[a]->ctrl_d, ms[b]->cur)) ||
+                                    (!msg_ip_same && ggml_cuda_tensors_overlap(ms[a]->ctrl_d, ms[b]->msg)) ||
+                                    ggml_cuda_tensors_overlap(ms[a]->ctrl_d, ms[b]->wd) ||
+                                    ggml_cuda_tensors_overlap(ms[a]->ctrl_d, ms[b]->wg) ||
+                                    ggml_cuda_tensors_overlap(ms[a]->ctrl_d, ms[b]->wf)) {
+                                batch_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (batch_ok) {
+                        const ggml_tensor * cur3[3] = { m0.cur, m1.cur, m2.cur };
+                        const ggml_tensor * msg3[3] = { m0.msg, m1.msg, m2.msg };
+                        const ggml_tensor * wd3[3]  = { m0.wd,  m1.wd,  m2.wd  };
+                        const ggml_tensor * wg3[3]  = { m0.wg,  m1.wg,  m2.wg  };
+                        const ggml_tensor * wf3[3]  = { m0.wf,  m1.wf,  m2.wf  };
+                        ggml_tensor * dst3[3]       = { m0.ctrl_d, m1.ctrl_d, m2.ctrl_d };
+                        ggml_cuda_op_loop_ctrl_prefill_batch3(*cuda_ctx, cur3, msg3, m0.eps, wd3, wg3, wf3, dst3);
+                        return total_n - 1;
+                    }
+                }
+            }
         }
         ggml_cuda_op_loop_ctrl_prefill(*cuda_ctx, m0.cur, m0.msg, m0.eps, m0.wd, m0.wg, m0.wf,
             down_is_internal ? nullptr : m0.down, m0.ctrl_d);

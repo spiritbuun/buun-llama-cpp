@@ -324,7 +324,7 @@ bool ggml_cuda_mmq_q8_0_async_sparse(
         return ggml_cuda_mmq_q8_0_async_sparse_impl<128, 128>(args, tile_prefix, work_counter, nty_fd, stream);
     }
     if (J == 64) {
-        return ggml_cuda_mmq_q8_0_async_sparse_impl<64, 64>(args, tile_prefix, work_counter, nty_fd, stream);
+        return ggml_cuda_mmq_q8_0_async_sparse_impl<64, 128>(args, tile_prefix, work_counter, nty_fd, stream);
     }
     if (J == 32) {
         return ggml_cuda_mmq_q8_0_async_sparse_impl<32, 128>(args, tile_prefix, work_counter, nty_fd, stream);

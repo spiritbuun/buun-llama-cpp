@@ -3466,6 +3466,307 @@ static __global__ void loop_ctrl_wd_f32_to_f16_kernel(const float * src, half * 
         dst[i] = __float2half_rn(src[i]);
     }
 }
+
+struct loop_ctrl_prefill3_args {
+    const float * cur[3];
+    const float * msg[3];
+    const float * wg[3];
+    const float * wf[3];
+    float       * dst[3];
+    int64_t       cur_s1[3];
+    int64_t       msg_s1[3];
+    int64_t       wg_s1[3];
+    int64_t       wf_s1[3];
+    int64_t       dst_s1[3];
+    bool          shared_cur;
+};
+
+template <int MAX_V4, int BS>
+static __global__ void loop_ctrl_pair_rms_norm_f16_batch3_vec4(
+        const loop_ctrl_prefill3_args a, half * normed,
+        const int n, const int T, const float eps) {
+    ggml_cuda_pdl_lc();
+    const int t   = blockIdx.x;
+    const int by  = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int n4  = n / 4;
+    const int64_t stride_j = int64_t(T) * (2 * n);
+
+    ggml_cuda_pdl_sync();
+
+    const bool write_all_cur = a.shared_cur && (by == 0);
+    const int  j   = a.shared_cur ? (by == 0 ? 0 : by - 1) : (by >> 1);
+    const int  src = a.shared_cur ? (by == 0 ? 0 : 1)      : (by & 1);
+
+    const float4 * in4 = reinterpret_cast<const float4 *>(
+        src == 0 ? (a.cur[j] + int64_t(t) * a.cur_s1[j]) : (a.msg[j] + int64_t(t) * a.msg_s1[j]));
+
+    float4 cached[MAX_V4];
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < MAX_V4; ++k) {
+        const int i4 = tid + k * BS;
+        if (i4 < n4) {
+            const float4 v = in4[i4];
+            cached[k] = v;
+            ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    }
+
+    constexpr int NW = BS / WARP_SIZE;
+    ss = warp_reduce_sum<WARP_SIZE>(ss);
+    __shared__ float s_sum[NW];
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    if (lane == 0) {
+        s_sum[warp] = ss;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float tot = lane < NW ? s_sum[lane] : 0.0f;
+        tot = warp_reduce_sum<WARP_SIZE>(tot);
+        if (lane == 0) {
+            s_sum[0] = rsqrtf(tot / float(n) + eps);
+        }
+    }
+    __syncthreads();
+    const float rstd = s_sum[0];
+
+    if (write_all_cur) {
+        uint2 * out0 = reinterpret_cast<uint2 *>(normed + 0 * stride_j + int64_t(t) * (2 * n));
+        uint2 * out1 = reinterpret_cast<uint2 *>(normed + 1 * stride_j + int64_t(t) * (2 * n));
+        uint2 * out2 = reinterpret_cast<uint2 *>(normed + 2 * stride_j + int64_t(t) * (2 * n));
+#pragma unroll
+        for (int k = 0; k < MAX_V4; ++k) {
+            const int i4 = tid + k * BS;
+            if (i4 < n4) {
+                const float4 v = cached[k];
+                const half2 h0 = __floats2half2_rn(v.x * rstd, v.y * rstd);
+                const half2 h1 = __floats2half2_rn(v.z * rstd, v.w * rstd);
+                uint2 packed;
+                packed.x = *reinterpret_cast<const uint32_t *>(&h0);
+                packed.y = *reinterpret_cast<const uint32_t *>(&h1);
+                out0[i4] = packed;
+                out1[i4] = packed;
+                out2[i4] = packed;
+            }
+        }
+    } else {
+        uint2 * out4 = reinterpret_cast<uint2 *>(normed + int64_t(j) * stride_j + int64_t(t) * (2 * n) + (src == 0 ? 0 : n));
+#pragma unroll
+        for (int k = 0; k < MAX_V4; ++k) {
+            const int i4 = tid + k * BS;
+            if (i4 < n4) {
+                const float4 v = cached[k];
+                const half2 h0 = __floats2half2_rn(v.x * rstd, v.y * rstd);
+                const half2 h1 = __floats2half2_rn(v.z * rstd, v.w * rstd);
+                uint2 packed;
+                packed.x = *reinterpret_cast<const uint32_t *>(&h0);
+                packed.y = *reinterpret_cast<const uint32_t *>(&h1);
+                out4[i4] = packed;
+            }
+        }
+    }
+}
+
+static __device__ __forceinline__ uint32_t f32_to_tf32(float x) {
+    uint32_t r;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+#else
+    r = __float_as_uint(x);
+#endif
+    return r;
+}
+
+static __device__ __forceinline__ float tanh_approx_f32(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_TURING
+    float y;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+#else
+    return tanhf(x);
+#endif
+}
+
+__launch_bounds__(128, 4)
+static __global__ void loop_ctrl_up_blend_tf32_batch3_kernel(
+        const float * gate_base, const loop_ctrl_prefill3_args a,
+        const int n, const int T, const int rank) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    ggml_cuda_pdl_lc();
+    const int d0   = blockIdx.x * 64;
+    const int t0   = blockIdx.y * 32;
+    const int j    = blockIdx.z;
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid  = warp * 32 + lane;
+
+    const float * gate = gate_base + int64_t(j) * T * rank;
+    const float * wg   = a.wg[j];
+    const float * wf   = a.wf[j];
+    const float * cur  = a.cur[j];
+    const float * msg  = a.msg[j];
+    float       * dst  = a.dst[j];
+    const int64_t wg_s1  = a.wg_s1[j];
+    const int64_t wf_s1  = a.wf_s1[j];
+    const int64_t cur_s1 = a.cur_s1[j];
+    const int64_t msg_s1 = a.msg_s1[j];
+    const int64_t dst_s1 = a.dst_s1[j];
+
+    __shared__ uint32_t s_gate[32][36];
+    __shared__ uint32_t s_wg[64][36];
+    __shared__ uint32_t s_wf[64][36];
+
+    const int m_base = (warp >> 1) * 16;
+    const int n_base = (warp & 1) * 32;
+
+    float acc_g[4][4] = {};
+    float acc_f[4][4] = {};
+
+    const bool gate_vec4 = (rank % 4 == 0) && ((uintptr_t(gate) & 15) == 0);
+    const bool w_vec4    = (rank % 4 == 0) && (wg_s1 % 4 == 0) && (wf_s1 % 4 == 0) &&
+                           (((uintptr_t(wg) | uintptr_t(wf)) & 15) == 0);
+
+    ggml_cuda_pdl_sync();
+    for (int k0 = 0; k0 < rank; k0 += 32) {
+#pragma unroll
+        for (int iter = 0; iter < 2; ++iter) {
+            const int idx = iter * 128 + tid;
+            const int r   = idx >> 3;
+            const int c4  = (idx & 7) << 2;
+            const int k   = k0 + c4;
+            if (gate_vec4 && t0 + r < T && k + 3 < rank) {
+                const float4 v = *reinterpret_cast<const float4 *>(gate + int64_t(t0 + r) * rank + k);
+                s_gate[r][c4 + 0] = f32_to_tf32(v.x);
+                s_gate[r][c4 + 1] = f32_to_tf32(v.y);
+                s_gate[r][c4 + 2] = f32_to_tf32(v.z);
+                s_gate[r][c4 + 3] = f32_to_tf32(v.w);
+            } else {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float v = (t0 + r < T && k + u < rank) ? gate[int64_t(t0 + r) * rank + k + u] : 0.0f;
+                    s_gate[r][c4 + u] = f32_to_tf32(v);
+                }
+            }
+        }
+#pragma unroll
+        for (int iter = 0; iter < 4; ++iter) {
+            const int idx = iter * 128 + tid;
+            const int r   = idx >> 3;
+            const int c4  = (idx & 7) << 2;
+            const int k   = k0 + c4;
+            if (w_vec4 && d0 + r < n && k + 3 < rank) {
+                const float4 vg = *reinterpret_cast<const float4 *>(wg + int64_t(d0 + r) * wg_s1 + k);
+                const float4 vf = *reinterpret_cast<const float4 *>(wf + int64_t(d0 + r) * wf_s1 + k);
+                s_wg[r][c4 + 0] = f32_to_tf32(vg.x);
+                s_wg[r][c4 + 1] = f32_to_tf32(vg.y);
+                s_wg[r][c4 + 2] = f32_to_tf32(vg.z);
+                s_wg[r][c4 + 3] = f32_to_tf32(vg.w);
+                s_wf[r][c4 + 0] = f32_to_tf32(vf.x);
+                s_wf[r][c4 + 1] = f32_to_tf32(vf.y);
+                s_wf[r][c4 + 2] = f32_to_tf32(vf.z);
+                s_wf[r][c4 + 3] = f32_to_tf32(vf.w);
+            } else {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float vg = (d0 + r < n && k + u < rank) ? wg[int64_t(d0 + r) * wg_s1 + k + u] : 0.0f;
+                    const float vf = (d0 + r < n && k + u < rank) ? wf[int64_t(d0 + r) * wf_s1 + k + u] : 0.0f;
+                    s_wg[r][c4 + u] = f32_to_tf32(vg);
+                    s_wf[r][c4 + u] = f32_to_tf32(vf);
+                }
+            }
+        }
+        __syncthreads();
+
+        const int r0  = m_base + (lane >> 2);
+        const int r1  = r0 + 8;
+        const int l_k = lane & 3;
+        const int l_n = lane >> 2;
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 8) {
+            const int c0 = kk + l_k;
+            const int c1 = c0 + 4;
+            const uint32_t a0 = s_gate[r0][c0];
+            const uint32_t a1 = s_gate[r1][c0];
+            const uint32_t a2 = s_gate[r0][c1];
+            const uint32_t a3 = s_gate[r1][c1];
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int dn = n_base + nt * 8 + l_n;
+                const uint32_t bg0 = s_wg[dn][c0];
+                const uint32_t bg1 = s_wg[dn][c1];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+f"(acc_g[nt][0]), "+f"(acc_g[nt][1]), "+f"(acc_g[nt][2]), "+f"(acc_g[nt][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bg0), "r"(bg1));
+                const uint32_t bf0 = s_wf[dn][c0];
+                const uint32_t bf1 = s_wf[dn][c1];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+f"(acc_f[nt][0]), "+f"(acc_f[nt][1]), "+f"(acc_f[nt][2]), "+f"(acc_f[nt][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bf0), "r"(bf1));
+            }
+        }
+        __syncthreads();
+    }
+
+    const int tr0 = t0 + m_base + (lane >> 2);
+    const int tr1 = tr0 + 8;
+    const bool vec2_ok = ((cur_s1 | msg_s1 | dst_s1) & 1) == 0 &&
+                         (((uintptr_t(cur) | uintptr_t(msg) | uintptr_t(dst)) & 7) == 0);
+    auto blend = [] __device__ (float c, float m, float f, float g) -> float {
+        const float v = __fsub_rn(c, __fmul_rn(tanh_approx_f32(f), c));
+        return __fadd_rn(v, __fmul_rn(tanh_approx_f32(g), m));
+    };
+
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int dc0 = d0 + n_base + nt * 8 + (lane & 3) * 2;
+        if (tr0 < T) {
+            if (vec2_ok && dc0 + 1 < n) {
+                const float2 c = *reinterpret_cast<const float2 *>(cur + int64_t(tr0) * cur_s1 + dc0);
+                const float2 m = *reinterpret_cast<const float2 *>(msg + int64_t(tr0) * msg_s1 + dc0);
+                *reinterpret_cast<float2 *>(dst + int64_t(tr0) * dst_s1 + dc0) = make_float2(
+                    blend(c.x, m.x, acc_f[nt][0], acc_g[nt][0]),
+                    blend(c.y, m.y, acc_f[nt][1], acc_g[nt][1]));
+            } else {
+                if (dc0 < n) {
+                    dst[int64_t(tr0) * dst_s1 + dc0] = blend(
+                        cur[int64_t(tr0) * cur_s1 + dc0], msg[int64_t(tr0) * msg_s1 + dc0], acc_f[nt][0], acc_g[nt][0]);
+                }
+                if (dc0 + 1 < n) {
+                    dst[int64_t(tr0) * dst_s1 + dc0 + 1] = blend(
+                        cur[int64_t(tr0) * cur_s1 + dc0 + 1], msg[int64_t(tr0) * msg_s1 + dc0 + 1], acc_f[nt][1], acc_g[nt][1]);
+                }
+            }
+        }
+        if (tr1 < T) {
+            if (vec2_ok && dc0 + 1 < n) {
+                const float2 c = *reinterpret_cast<const float2 *>(cur + int64_t(tr1) * cur_s1 + dc0);
+                const float2 m = *reinterpret_cast<const float2 *>(msg + int64_t(tr1) * msg_s1 + dc0);
+                *reinterpret_cast<float2 *>(dst + int64_t(tr1) * dst_s1 + dc0) = make_float2(
+                    blend(c.x, m.x, acc_f[nt][2], acc_g[nt][2]),
+                    blend(c.y, m.y, acc_f[nt][3], acc_g[nt][3]));
+            } else {
+                if (dc0 < n) {
+                    dst[int64_t(tr1) * dst_s1 + dc0] = blend(
+                        cur[int64_t(tr1) * cur_s1 + dc0], msg[int64_t(tr1) * msg_s1 + dc0], acc_f[nt][2], acc_g[nt][2]);
+                }
+                if (dc0 + 1 < n) {
+                    dst[int64_t(tr1) * dst_s1 + dc0 + 1] = blend(
+                        cur[int64_t(tr1) * cur_s1 + dc0 + 1], msg[int64_t(tr1) * msg_s1 + dc0 + 1], acc_f[nt][3], acc_g[nt][3]);
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(gate_base, a, n, T, rank);
+    NO_DEVICE_CODE;
+#endif
+}
 #endif
 
 static __global__ void loop_ctrl_pair_rms_norm_f32_scalar(
@@ -3509,26 +3810,6 @@ static __global__ void loop_ctrl_pair_rms_norm_f32_scalar(
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-static __device__ __forceinline__ uint32_t f32_to_tf32(float x) {
-    uint32_t r;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
-#else
-    r = __float_as_uint(x);
-#endif
-    return r;
-}
-
-static __device__ __forceinline__ float tanh_approx_f32(float x) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_TURING
-    float y;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-#else
-    return tanhf(x);
-#endif
-}
-
 // Prefill fused loop_ctrl up + tanh + blend using TF32 mma.m16n8k8.
 // Tile: BT=32 tokens x BD=64 channels, BK=32 rank per step, 4 warps (2x2 warp grid, 128 threads), 23 KiB SMEM.
 // Halves register pressure vs BT=64 (4 CTAs/SM) and eliminates wave quantization on pp512 (576 CTAs).
@@ -3855,6 +4136,105 @@ void ggml_cuda_op_loop_ctrl_prefill(ggml_backend_cuda_context & ctx, const ggml_
     }
 #endif
     GGML_ABORT("ggml_cuda_op_loop_ctrl_prefill requires SM >= 80");
+}
+
+void ggml_cuda_op_loop_ctrl_prefill_batch3(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * const cur[3], const ggml_tensor * const msg[3], float eps,
+        const ggml_tensor * const w_down[3], const ggml_tensor * const w_gain[3], const ggml_tensor * const w_forget[3],
+        ggml_tensor * const dst[3]) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const int64_t n    = cur[0]->ne[0];
+    const int64_t T    = cur[0]->ne[1];
+    const int64_t rank = w_down[0]->ne[1];
+    const int cc       = ggml_cuda_info().devices[ctx.device].cc;
+    cudaStream_t stream = ctx.stream();
+
+    loop_ctrl_prefill3_args a = {};
+    bool ok = (cc >= GGML_CUDA_CC_AMPERE) && (n % 4 == 0) && (n / 4 <= 576);
+    for (int j = 0; j < 3; ++j) {
+        a.cur[j]    = (const float *) cur[j]->data;
+        a.msg[j]    = (const float *) msg[j]->data;
+        a.wg[j]     = (const float *) w_gain[j]->data;
+        a.wf[j]     = (const float *) w_forget[j]->data;
+        a.dst[j]    = (float *) dst[j]->data;
+        a.cur_s1[j] = cur[j]->nb[1] / sizeof(float);
+        a.msg_s1[j] = msg[j]->nb[1] / sizeof(float);
+        a.wg_s1[j]  = w_gain[j]->nb[1] / sizeof(float);
+        a.wf_s1[j]  = w_forget[j]->nb[1] / sizeof(float);
+        a.dst_s1[j] = dst[j]->nb[1] / sizeof(float);
+        ok = ok && (a.cur_s1[j] % 4 == 0) && (a.msg_s1[j] % 4 == 0) &&
+             (((uintptr_t(a.cur[j]) | uintptr_t(a.msg[j])) & 15) == 0) &&
+             (int64_t(w_down[j]->nb[1] / sizeof(float)) == 2 * n) &&
+             ggml_cuda_tensor_is_immutable_weights(w_down[j]);
+    }
+    a.shared_cur = (a.cur[0] == a.cur[1] && a.cur[0] == a.cur[2] &&
+                    a.cur_s1[0] == a.cur_s1[1] && a.cur_s1[0] == a.cur_s1[2]);
+
+    half * wd3_f16 = nullptr;
+    if (ok) {
+        const uint64_t cur_epoch = ggml_cuda_weight_buffer_epoch().load(std::memory_order_relaxed);
+        if (ctx.cached_weight_epoch != cur_epoch) {
+            ctx.clear_weight_caches();
+            ctx.cached_weight_epoch = cur_epoch;
+        }
+        const uintptr_t h = (uintptr_t(w_down[0]->data) * 11400714819323198485ULL) ^
+                            (uintptr_t(w_down[1]->data) * 14029467366897019727ULL) ^
+                            (uintptr_t(w_down[2]->data) * 1609587929392839161ULL);
+        const void * key = reinterpret_cast<const void *>(h | 1ULL);
+        auto it = ctx.loop_ctrl_wd_f16_cache.find(key);
+        if (it != ctx.loop_ctrl_wd_f16_cache.end()) {
+            wd3_f16 = it->second;
+        } else {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                    cap_status == cudaStreamCaptureStatusNone) {
+                const int64_t ne_one = 2 * n * rank;
+                half * dev_wd = nullptr;
+                if (cudaMalloc(&dev_wd, size_t(3 * ne_one) * sizeof(half)) == cudaSuccess) {
+                    const int threads = 256;
+                    const int blocks  = int((ne_one + threads - 1) / threads);
+                    for (int j = 0; j < 3; ++j) {
+                        loop_ctrl_wd_f32_to_f16_kernel<<<blocks, threads, 0, stream>>>(
+                            (const float *) w_down[j]->data, dev_wd + j * ne_one, ne_one);
+                    }
+                    CUDA_CHECK(cudaGetLastError());
+                    ctx.loop_ctrl_wd_f16_cache.emplace(key, dev_wd);
+                    wd3_f16 = dev_wd;
+                }
+            }
+        }
+    }
+
+    if (wd3_f16 != nullptr) {
+        ggml_cuda_pool_alloc<half>  normed_f16(ctx.pool(), size_t(3 * 2 * n) * size_t(T));
+        ggml_cuda_pool_alloc<float> gate_alloc(ctx.pool(), size_t(3 * rank)  * size_t(T));
+
+        const dim3 norm_grid((unsigned) T, a.shared_cur ? 4u : 6u, 1);
+        const ggml_cuda_kernel_launch_params norm_params(norm_grid, dim3(192, 1, 1), 0, stream);
+        ggml_cuda_kernel_launch(loop_ctrl_pair_rms_norm_f16_batch3_vec4<3, 192>, norm_params,
+            a, normed_f16.ptr, (int) n, (int) T, eps);
+
+        const float alpha = 1.0f;
+        const float beta  = 0.0f;
+        cublasHandle_t cublas_h = ctx.cublas_handle();
+        CUBLAS_CHECK(cublasSetStream(cublas_h, stream));
+        CUBLAS_CHECK(cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+            (int) rank, (int) T, (int) (2 * n),
+            &alpha, wd3_f16,        CUDA_R_16F, (int) (2 * n), (long long) (2 * n * rank),
+                    normed_f16.ptr, CUDA_R_16F, (int) (2 * n), (long long) (2 * n * T),
+            &beta,  gate_alloc.ptr, CUDA_R_32F, (int) rank,    (long long) (rank * T),
+            3, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+        const dim3 up_grid((unsigned) ((n + 63) / 64), (unsigned) ((T + 31) / 32), 3);
+        const ggml_cuda_kernel_launch_params up_params(up_grid, dim3(32, 4, 1), 0, stream);
+        ggml_cuda_kernel_launch(loop_ctrl_up_blend_tf32_batch3_kernel, up_params,
+            gate_alloc.ptr, a, (int) n, (int) T, (int) rank);
+        return;
+    }
+#endif
+    for (int j = 0; j < 3; ++j) {
+        ggml_cuda_op_loop_ctrl_prefill(ctx, cur[j], msg[j], eps, w_down[j], w_gain[j], w_forget[j], nullptr, dst[j]);
+    }
 }
 
 // Fused T == 1, S == 1 parallel pre-attention chain:

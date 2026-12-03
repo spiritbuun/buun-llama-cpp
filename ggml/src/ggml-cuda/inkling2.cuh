@@ -141,10 +141,17 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
         const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * gate, ggml_tensor * dst);
 
 // Prefill (T > GGML_CUDA_LOOP_CTRL_MAX_TOKENS) fused loop controller:
-//   pair_rms_norm -> cuBLAS TF32 down -> fused TF32 MMA up + tanh + blend (zero gain/forget VRAM buffers).
+//   pair_rms_norm -> cuBLAS FP16/TF32 down -> fused TF32 MMA up + tanh + blend (zero gain/forget VRAM buffers).
 // `gate` may be nullptr when the intermediate down projection has no external readers (allocated from ctx.pool()).
 void ggml_cuda_op_loop_ctrl_prefill(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg, float eps,
         const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * gate, ggml_tensor * dst);
+
+// Prefill batched 3x loop controller (Q, K, V): deduplicates cur reads on SWA layers (cur[0]==cur[1]==cur[2])
+// and launches 1 batched pair_rms_norm_f16 + 1 strided-batched FP16 w_down GEMM + 1 batched up_blend_tf32.
+void ggml_cuda_op_loop_ctrl_prefill_batch3(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * const cur[3], const ggml_tensor * const msg[3], float eps,
+        const ggml_tensor * const w_down[3], const ggml_tensor * const w_gain[3], const ggml_tensor * const w_forget[3],
+        ggml_tensor * const dst[3]);
 
 // Batched 3x loop controller (Q, K, V) with optional fused trailing rms_norm(out, norm_eps) * norm_w[j].
 // Uses ctx.pool() for internal gate/ctrl scratch when norm_w[0] != nullptr so aliased intermediates cannot collide.
