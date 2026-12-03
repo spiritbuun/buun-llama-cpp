@@ -303,7 +303,7 @@ static __device__ __forceinline__ void nvfp4_async_copy_stage_n64(
                 const void *   s2 = gx + int64_t(r2) * stride_x_i32 + c2 * 4;
                 asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;" :: "r"(d2), "l"(s2));
             }
-            // Odd rows (8 rows): 8B cp.async.ca (16 contiguous 8B chunks per half-warp + 2 tail chunks).
+            // Odd rows (8 rows): 8B cp.async.ca.L2::256B (16 contiguous 8B chunks per half-warp + 2 tail chunks).
             const int half_w = lane >> 4;
             const int c16    = lane & 15;
 #pragma unroll
@@ -311,32 +311,40 @@ static __device__ __forceinline__ void nvfp4_async_copy_stage_n64(
                 const int r = r_base + 1 + (rr + half_w) * 2;
                 const unsigned dst_addr = sx_base + unsigned((r * 36 + c16 * 2) * sizeof(int));
                 const void * src_ptr = gx + int64_t(r) * stride_x_i32 + c16 * 2;
-                asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" :: "r"(dst_addr), "l"(src_ptr));
+                asm volatile("cp.async.ca.shared.global.L2::256B [%0], [%1], 8;" :: "r"(dst_addr), "l"(src_ptr));
             }
             if (lane < 16) {
                 const int r = r_base + 1 + (lane >> 1) * 2;
                 const int c = 16 + (lane & 1);
                 const unsigned dst_addr = sx_base + unsigned((r * 36 + c * 2) * sizeof(int));
                 const void * src_ptr = gx + int64_t(r) * stride_x_i32 + c * 2;
-                asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" :: "r"(dst_addr), "l"(src_ptr));
+                asm volatile("cp.async.ca.shared.global.L2::256B [%0], [%1], 8;" :: "r"(dst_addr), "l"(src_ptr));
             }
         }
     } else {
-        // nfrags == 2 -> 9 uint64/row: 8 contiguous 8B chunks per quarter-warp + 1 tail chunk.
+        // nfrags == 2 -> 18 ints (72 B)/row:
+        // Even rows (8 rows) are 16B aligned -> 4x 16B cp.async.cg.L2::256B + 1x 8B; odd rows -> 9x 8B cp.async.ca.L2::256B.
+        const int r_even = r_base + ((lane >> 2) * 2); // 0,2,...,14 across 32 lanes (4 lanes/row = 4x 16B)
+        const int c4     = lane & 3;
+        {
+            const unsigned dst_addr = sx_base + unsigned((r_even * 36 + c4 * 4) * sizeof(int));
+            const void * src_ptr = gx + int64_t(r_even) * stride_x_i32 + c4 * 4;
+            asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;" :: "r"(dst_addr), "l"(src_ptr));
+        }
         const int qw = lane >> 3;
         const int c8 = lane & 7;
 #pragma unroll
-        for (int rr = 0; rr < 16; rr += 4) {
-            const int r = r_base + rr + qw;
+        for (int rr = 0; rr < 8; rr += 4) {
+            const int r = r_base + 1 + (rr + qw) * 2;
             const unsigned dst_addr = sx_base + unsigned((r * 36 + c8 * 2) * sizeof(int));
             const void * src_ptr = gx + int64_t(r) * stride_x_i32 + c8 * 2;
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" :: "r"(dst_addr), "l"(src_ptr));
+            asm volatile("cp.async.ca.shared.global.L2::256B [%0], [%1], 8;" :: "r"(dst_addr), "l"(src_ptr));
         }
         if (lane < 16) {
             const int r = r_base + lane;
             const unsigned dst_addr = sx_base + unsigned((r * 36 + 16) * sizeof(int));
             const void * src_ptr = gx + int64_t(r) * stride_x_i32 + 16;
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" :: "r"(dst_addr), "l"(src_ptr));
+            asm volatile("cp.async.ca.shared.global.L2::256B [%0], [%1], 8;" :: "r"(dst_addr), "l"(src_ptr));
         }
     }
     // Copy y: y_cols rows x 9 uint4 (16B aligned).
@@ -1024,6 +1032,9 @@ static __global__ __launch_bounds__(128, 4) void mul_mat_nvfp4_tma_sparse_n64(
     const int row_base = zt * n + it * 64;
     unsigned phase[2] = {0, 0};
 
+    // Wait for upstream quantize_mmq_nvfp4 / situ_quantize before reading activation/scale.
+    ggml_cuda_pdl_sync();
+
     for (int jt = 0; jt * 8 < col_diff; ++jt) {
         if (tid < 8) {
             const int col = col_low + jt * 8 + tid;
@@ -1067,7 +1078,9 @@ static __global__ __launch_bounds__(128, 4) void mul_mat_nvfp4_tma_sparse_n64(
                     y_base + int64_t(ncols_y) * nh * 36, row_base, nh, active_cols, s.full + nslot);
             }
             nvfp4_tma_dot_sparse<8, 4>(s.x[slot], s.y[slot], active_cols, sum);
-            __syncthreads();
+            if (h + 1 < n_stages) {
+                __syncthreads();
+            }
         }
 
         using TC = tile<16, 8, float>;
@@ -1104,6 +1117,10 @@ static __global__ __launch_bounds__(128, 4) void mul_mat_nvfp4_tma_sparse_n64(
         if ((jt + 1) * 8 < col_diff) {
             __syncthreads();
         }
+    }
+    // Emit pdl_lc ONLY after writeback (tail wave) so dependent situ_quantize never steals SM slots from waves 1..5!
+    if constexpr (compact_bf16) {
+        ggml_cuda_pdl_lc();
     }
 #else
     GGML_UNUSED_VARS(map, activation, ids_dst, expert_bounds, active_experts, scale, dst, n, ncols_y, k,
@@ -1153,6 +1170,8 @@ static __global__ __launch_bounds__(128, 4) void mul_mat_nvfp4_async_sparse_n64(
     const int64_t row_base = int64_t(zt) * n + int64_t(it) * 64;
     const int * gx_base = weights + row_base * stride_x_i32;
 
+    ggml_cuda_pdl_sync();
+
     for (int jt = 0; jt * 8 < col_diff; ++jt) {
         if (tid < 8) {
             const int col = col_low + jt * 8 + tid;
@@ -1200,21 +1219,21 @@ static __global__ __launch_bounds__(128, 4) void mul_mat_nvfp4_async_sparse_n64(
                 }
                 __syncthreads();
                 nvfp4_tma_dot_sparse<8, 4>(s.x[slot], s.y[slot], active_cols, sum);
-                __syncthreads();
+                if (h + 1 < n_full) {
+                    __syncthreads();
+                }
             }
             if (has_half) {
                 const int slot = n_full & 1;
                 asm volatile("cp.async.wait_group 0;");
                 __syncthreads();
                 nvfp4_tma_dot_sparse<8, 2>(s.x[slot], s.y[slot], active_cols, sum);
-                __syncthreads();
             }
         } else if (has_half) {
             nvfp4_async_copy_stage_n64<2>(s.x[0], s.y[0], gx_base, gy_base, stride_x_i32, tid, active_cols);
             asm volatile("cp.async.wait_group 0;");
             __syncthreads();
             nvfp4_tma_dot_sparse<8, 2>(s.x[0], s.y[0], active_cols, sum);
-            __syncthreads();
         }
 
         using TC = tile<16, 8, float>;
@@ -1353,7 +1372,8 @@ static bool ggml_cuda_mmq_nvfp4_tma_sparse_impl(
                 GGML_UNUSED(ctx);
                 const auto & launch_map = map;
 #endif
-                mul_mat_nvfp4_tma_sparse_n64<fused_reduce, compact_bf16><<<grid64, block64, bytes64, stream>>>(
+                const ggml_cuda_kernel_launch_params lp64(grid64, block64, bytes64, stream);
+                ggml_cuda_kernel_launch(mul_mat_nvfp4_tma_sparse_n64<fused_reduce, compact_bf16>, lp64,
                     launch_map, a.y, a.ids_dst, a.expert_bounds, active_experts, a.y_scale, a.dst,
                     int(a.nrows_x), int(a.ncols_y), int(a.ncols_x),
                     scale_table, expert_scale, routing_weights, n_expert_used);
@@ -1363,7 +1383,8 @@ static bool ggml_cuda_mmq_nvfp4_tma_sparse_impl(
             if constexpr (!compact_bf16) {
                 if (uintptr_t(a.x) % 16 == 0) {
                     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_nvfp4_async_sparse_n64<fused_reduce>), bytes64);
-                    mul_mat_nvfp4_async_sparse_n64<fused_reduce><<<grid64, block64, bytes64, stream>>>(
+                    const ggml_cuda_kernel_launch_params lp64(grid64, block64, bytes64, stream);
+                    ggml_cuda_kernel_launch(mul_mat_nvfp4_async_sparse_n64<fused_reduce>, lp64,
                         reinterpret_cast<const int *>(a.x), a.y, a.ids_dst, a.expert_bounds, active_experts, a.y_scale, a.dst,
                         int(a.nrows_x), int(a.ncols_y), int(a.ncols_x),
                         scale_table, expert_scale, routing_weights, n_expert_used);

@@ -221,15 +221,18 @@ bool llama_kv_cache::vbr_hard_seal_step_blocked(
 // Tensor-split step graphs benefit from fewer read-extent shape changes. Scope
 // that policy to this cache's model; creating another model must not change it.
 uint32_t llama_kv_cache::get_pad_floor() const {
-    static const uint32_t env_cells = [] {
+    static const int env_raw = [] {
         const char * env = getenv("LLAMA_KV_PAD");
-        uint32_t v = env != nullptr ? (uint32_t) atoi(env) : 256u;
-        if (v < 256u || (v & (v - 1)) != 0) {
-            v = 256u;
+        if (env == nullptr) {
+            return -1;
         }
-        return v;
+        int v = atoi(env);
+        return (v >= 256 && (v & (v - 1)) == 0) ? v : 256;
     }();
-    return std::max(env_cells, model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ? 2048u : 256u);
+    const uint32_t arch_default =
+        (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_DFLASH) ? 512u : 256u;
+    const uint32_t base_cells = env_raw > 0 ? (uint32_t) env_raw : arch_default;
+    return std::max(base_cells, model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ? 2048u : base_cells);
 }
 
 // Resolve a ladder step to its codec-owned representation type. Movability is defined by

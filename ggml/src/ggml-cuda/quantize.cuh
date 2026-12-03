@@ -86,7 +86,8 @@ void quantize_scatter_mmq_fp4_cuda(const float *   x,
                                    int64_t         n_tokens,
                                    int64_t         nrows_dst,
                                    int             n_expert_used,
-                                   cudaStream_t    stream);
+                                   cudaStream_t    stream,
+                                   bool            emit_pdl_lc = false);
 
 void quantize_scatter_mmq_q8_1_cuda(const float *   x,
                                     const int32_t * ids_src1_inv,
@@ -135,7 +136,8 @@ void situ_quantize_mmq_nvfp4_bf16_cuda(
         cudaStream_t        stream,
         unsigned int *      work_counter = nullptr,
         float *             zero_buf = nullptr,
-        int64_t             zero_count = 0);
+        int64_t             zero_count = 0,
+        bool                emit_pdl_lc = false);
 
 struct ggml_cuda_nvfp4_moe_gu_args {
     const ggml_tensor * gate_up_w;

@@ -1335,13 +1335,19 @@ static bool server_preflight_dflash2(common_params & params) {
     return true;
 }
 
+static bool is_shared_block_diffusion_type(common_speculative_type type) {
+    return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+           type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+}
+
+static bool has_shared_block_diffusion_draft(const common_params_speculative & spec) {
+    return spec.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
+           spec.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+}
+
 static server_shared_draft_device_config server_prepare_shared_draft_devices(const common_params & params) {
     server_shared_draft_device_config result;
-    const auto & types = params.speculative.types;
-    const bool has_shared_draft =
-        std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != types.end() ||
-        std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != types.end();
-    if (!has_shared_draft) {
+    if (!has_shared_block_diffusion_draft(params.speculative)) {
         return result;
     }
 
@@ -2994,7 +3000,7 @@ struct server_slot {
         generated_token_probs.push_back(token);
     }
 
-    int get_n_draft_max() const {
+    int get_n_draft_max(bool keep_fixed_block = false) const {
         GGML_ASSERT(task);
 
         if (!can_speculate()) {
@@ -3014,7 +3020,12 @@ struct server_slot {
         int n_draft_max = common_speculative_n_max(get_spec(), task->params.speculative);
         n_draft_max = std::min(n_draft_max, n_ctx - prompt.n_tokens() - 2);
 
-        if (n_remaining() > 0) {
+        // For fixed-block CUDA-graphed drafters (DSpark / DFlash), shrinking
+        // n_draft_max near n_predict forces new target verify batch sizes (e.g.
+        // T=7, 4, 2), each triggering a ~20-25 ms graph reallocation and eager
+        // launch stall. Keep the full block and truncate accepted tokens to
+        // n_remaining() during post_decode instead.
+        if (n_remaining() > 0 && !(keep_fixed_block && (stats.n_draft_verif_steps > 0 || n_remaining() > 1))) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
         }
 
@@ -8212,7 +8223,7 @@ private:
                 (type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP &&
                  type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE &&
                  type != COMMON_SPECULATIVE_TYPE_DFLASH &&
-                 type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)) { return {}; }
+                 !is_shared_block_diffusion_type(type))) { return {}; }
             selected = type;
         }
         return selected;
@@ -8285,7 +8296,7 @@ private:
         const bool mtp = *draft_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
                          *draft_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
         const bool dflash = *draft_type == COMMON_SPECULATIVE_TYPE_DFLASH;
-        const bool shared_dflash = *draft_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+        const bool shared_dflash = is_shared_block_diffusion_type(*draft_type);
         const bool drafting = mtp || dflash || shared_dflash;
         auto * draft_ctx = dflash ? ctx_dft_shared.get() : ctx_dft.get();
         if (drafting != bool(draft_ctx) || drafting != dst.can_speculate()) { return; }
@@ -8844,7 +8855,7 @@ private:
 
         mtp_was_active_before_swap = ctx_dft != nullptr && !model_dft;
         external_draft_was_active_before_swap = ctx_dft != nullptr && model_dft &&
-            params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+            has_shared_block_diffusion_draft(params_base.speculative);
         try {
             unbind_slots_from_draft_context();
             ctx_dft.reset();
@@ -9962,7 +9973,7 @@ private:
         // the auto-fit advertise a context that leaves no room for the image phase.
         if (params_base.mmproj_gpu_swap && has_mmproj && has_draft &&
             params_base.fit_params && params_base.n_ctx == 0 &&
-            params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)) {
+            has_shared_block_diffusion_draft(params_base.speculative)) {
             const auto target_devices = server_target_fit_devices(params_base);
             auto mparams_gpu = make_mmproj_params(true);
             const auto mmproj_mem = mtmd_get_memory_usage(mmproj_path.c_str(), mparams_gpu).backend_mem_usage;
@@ -10440,8 +10451,7 @@ private:
             // sidecars run plain block-diffusion.
             if (llama_model_dflash_block_size(model_dft.get()) > 0 &&
                 params_base.speculative.type() != COMMON_SPECULATIVE_TYPE_DFLASH &&
-                !params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) &&
-                !params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) {
+                !has_shared_block_diffusion_draft(params_base.speculative)) {
                 char arch_buf[128] = {};
                 llama_model_meta_val_str(model_dft.get(), "general.architecture", arch_buf, sizeof(arch_buf));
                 const std::string arch_dft = arch_buf;
@@ -10463,8 +10473,7 @@ private:
 
             // Shared DFlash2/DSpark host CopySpec in the same multi-sequence owner.
             // Suffix/recycle remain per-slot and cannot yet be composed with it.
-            if (params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
-                params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) {
+            if (has_shared_block_diffusion_draft(params_base.speculative)) {
                 const auto is_unsupported_type = [](common_speculative_type type) {
                     return type == COMMON_SPECULATIVE_TYPE_SUFFIX ||
                            type == COMMON_SPECULATIVE_TYPE_RECYCLE;
@@ -10499,8 +10508,7 @@ private:
                 }
             }
 
-            if (params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
-                params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) {
+            if (has_shared_block_diffusion_draft(params_base.speculative)) {
                 // the shared multi-seq speculative state addresses drafter sequences by
                 // slot id, so the drafter context needs one sequence per server slot
                 params_dft.n_parallel = params_base.n_parallel;
@@ -10612,8 +10620,7 @@ private:
             // layer placement leaves the target tensor on a foreign device.
             if ((spec_mtp && !combined_external_and_mtp) ||
                 params_base.speculative.type() == COMMON_SPECULATIVE_TYPE_DFLASH ||
-                params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
-                params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) {
+                has_shared_block_diffusion_draft(params_base.speculative)) {
                 llama_model_share_tensors(model_dft.get(), llama_get_model(ctx_tgt));
             }
 
@@ -10621,15 +10628,12 @@ private:
             // (it shares tok_embd/output with the target through cparams_dft.ctx_other)
             // and wire the draft params so the shared speculative init below picks the
             // draft-dflash / draft-dspark implementation.
-            if (params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
-                params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) {
-                // Retain owning copies of placement/device vectors for DFlash reloads.
+            if (has_shared_block_diffusion_draft(params_base.speculative)) {
+                // Retain owning copies of placement/device vectors for DFlash/DSpark reloads.
                 // llama_model_params contains pointers into these vectors and cannot be
                 // stored directly across an mmproj swap.
-                if (params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)) {
-                    external_draft_reload_params = params_dft;
-                    external_draft_reload_configured = true;
-                }
+                external_draft_reload_params = params_dft;
+                external_draft_reload_configured = true;
                 params_base.speculative.cparams_dft.n_rs_seq = 0;
                 ctx_dft.reset(llama_init_from_model(model_dft.get(), params_base.speculative.cparams_dft));
                 if (ctx_dft == nullptr) {
@@ -10724,7 +10728,7 @@ private:
             }
 
             const bool external_dflash_swap = model_dft &&
-                params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+                has_shared_block_diffusion_draft(params_base.speculative);
             mmproj_gpu_swap = params_base.mmproj_gpu_swap && (!model_dft || external_dflash_swap);
             // Note: ctx_dft is NOT required here. Without a speculative model, the
             // swap simply keeps mmproj on CPU until an image arrives. External
@@ -20199,11 +20203,16 @@ private:
                 ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
                 recurrent_expansion.retry_deferred);
         };
+        const bool keep_fixed_draft_block =
+            params_base.speculative.type() == COMMON_SPECULATIVE_TYPE_DFLASH ||
+            has_shared_block_diffusion_draft(params_base.speculative);
+
         if (ctx_dft_shared) {
             int n_drafting = 0;
             for (const auto & slot : slots) {
                 if (!speculation_deferred() &&
-                    slot.state == SLOT_STATE_GENERATING && slot.can_speculate() && slot.get_n_draft_max() > 0) {
+                    slot.state == SLOT_STATE_GENERATING && slot.can_speculate() &&
+                    slot.get_n_draft_max(keep_fixed_draft_block) > 0) {
                     n_drafting++;
                 }
             }
@@ -20216,7 +20225,8 @@ private:
 
                 for (auto & slot : slots) {
                     if (!speculation_deferred() &&
-                        slot.state == SLOT_STATE_GENERATING && slot.can_speculate() && slot.get_n_draft_max() > 0) {
+                        slot.state == SLOT_STATE_GENERATING && slot.can_speculate() &&
+                        slot.get_n_draft_max(keep_fixed_draft_block) > 0) {
                         batch_specs.push_back(slot.get_spec());
                         batch_id_lasts.push_back(slot.sampled);
                         batch_slot_ids.push_back(slot.id);
@@ -20238,16 +20248,14 @@ private:
             }
         }
 
+        const bool shared_block_diffusion =
+            has_shared_block_diffusion_draft(params_base.speculative);
         const bool shared_model_draft =
             params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE) ||
             params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3) ||
             params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP) ||
             params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) ||
-            params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
-            params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
-        const bool shared_block_diffusion =
-            params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
-            params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+            shared_block_diffusion;
 
         // Shared model drafters accept one armed descriptor per sequence. Arm every
         // generating slot before invoking the shared implementation so both draft and
@@ -20260,7 +20268,7 @@ private:
                 if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate()) {
                     continue;
                 }
-                const int n_draft_max = speculation_deferred() ? 0 : slot.get_n_draft_max();
+                const int n_draft_max = speculation_deferred() ? 0 : slot.get_n_draft_max(keep_fixed_draft_block);
                 if (n_draft_max <= 0) {
                     continue;
                 }
@@ -20317,7 +20325,7 @@ private:
                 return;
             }
 
-            const int n_draft_max = speculation_deferred() ? 0 : slot.get_n_draft_max();
+            const int n_draft_max = speculation_deferred() ? 0 : slot.get_n_draft_max(keep_fixed_draft_block);
             if (n_draft_max > 0) {
                 const int64_t t_draft_slot_start = ggml_time_us();
 
@@ -22116,11 +22124,14 @@ private:
                                     params_base.speculative.uses_mtp_as_primary_drafter());
                             const bool mtp_checkpoint_required =
                                 checkpoint_policy.require_complete_draft_and_state;
-                            // An empty DFlash2 sequence needs its complete draft
-                            // image (including retained SWA), not just target RS.
-                            const bool capture_dflash = active_prefix_enabled() && slot.can_speculate() &&
+                            // An empty DFlash2/DSpark sequence needs its complete draft
+                            // image (including retained SWA), not just target RS. Capture
+                            // it for both single-slot (-np 1) and multi-slot checkpoints
+                            // whenever ctx_dft is synchronized to pos_max (checked below).
+                            const auto active_draft_type = active_prefix_draft_type();
+                            const bool capture_dflash = ctx_dft != nullptr && slot.can_speculate() &&
                                 !slot.prompt.tokens.has_media() &&
-                                active_prefix_draft_type() == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+                                (active_draft_type && is_shared_block_diffusion_type(*active_draft_type));
                             const bool capture_draft = checkpoint_policy.capture_draft || capture_dflash;
                             std::vector<uint8_t> spec_state;
                             const bool mtp_state_ready = !mtp_checkpoint_required ||
@@ -22656,8 +22667,7 @@ private:
         const common_speculative_type spec_type = params_base.speculative.type();
         const bool spec_type_target_argmax =
             spec_type == COMMON_SPECULATIVE_TYPE_DFLASH ||
-            spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
-            spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+            is_shared_block_diffusion_type(spec_type) ||
             spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
         // Tensor split shards result_output across the vocabulary axis. Its Meta
         // backend cannot reduce GGML_OP_ARGMAX across that axis, so keep the ordinary
@@ -23549,6 +23559,17 @@ private:
                     slot.spec_i_batch, slot.spec_draft);
             }
 
+            // Fixed-block drafters (DSpark / DFlash) may verify a full block when
+            // n_remaining() <= n_draft to avoid end-of-prompt graph reallocations.
+            // Preserve the true target acceptance count for the depth controller,
+            // then truncate ids to the remaining token budget BEFORE updating
+            // prompt tokens, KV/draft rollbacks, and emission.
+            const size_t n_accepted_raw = ids.size() - 1;
+            const int32_t n_rem_budget  = slot.n_remaining();
+            if (n_rem_budget > 0 && (int32_t) ids.size() > n_rem_budget) {
+                ids.resize((size_t) n_rem_budget);
+            }
+
             // Keep the small output-index table until token stop handling has
             // had a chance to retain the exact terminal vocabulary row.
             const std::vector<int32_t> verified_output_rows =
@@ -23610,10 +23631,14 @@ private:
             // Notify the implementation that produced this draft. The fork DFlash
             // route is per-slot; the upstream route shares one multi-seq state.
             // Zero accepted tokens are still a controller outcome.
+            const bool keep_fixed_draft_block =
+                params_base.speculative.type() == COMMON_SPECULATIVE_TYPE_DFLASH ||
+                has_shared_block_diffusion_draft(params_base.speculative);
+            const size_t n_accepted_for_ctrl = keep_fixed_draft_block ? n_accepted_raw : n_accepted;
             if (slot.spec) {
-                common_speculative_accept(slot.spec.get(), ids.size() - 1);
+                common_speculative_accept(slot.spec.get(), n_accepted_for_ctrl);
             } else if (spec) {
-                common_speculative_accept(spec.get(), slot.id, ids.size() - 1);
+                common_speculative_accept(spec.get(), slot.id, n_accepted_for_ctrl);
             }
 
             // add accepted tokens to the prompt

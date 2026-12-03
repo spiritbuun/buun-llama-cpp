@@ -1609,7 +1609,7 @@ static bool can_use_kq_mask_pos_op(
         const llama_hparams & hparams,
         uint32_t              extent,
         uint32_t              extent_swa) {
-    if (ubatch.n_tokens < 32 || !cparams.causal_attn || hparams.use_alibi || ubatch.is_pos_2d()) {
+    if (ubatch.n_tokens < 4 || !cparams.causal_attn || hparams.use_alibi || ubatch.is_pos_2d()) {
         return false;
     }
     if (extent > (uint32_t) INT32_MAX || extent_swa > (uint32_t) INT32_MAX || hparams.n_swa > (uint32_t) INT32_MAX) {

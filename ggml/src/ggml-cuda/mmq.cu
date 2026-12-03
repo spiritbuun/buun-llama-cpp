@@ -746,6 +746,105 @@ bool ggml_cuda_mul_mat_q_nvfp4_situ(
     return true;
 }
 
+// 1-CTA fused routing sort + active_experts compaction for small speculative batches (T*k <= 64, E <= 256):
+// O(1) parallel smem histogram + warp prefix sum + parallel scatter (zero serial loops) + PDL overlap with quantize.
+static __global__ void build_moe_ids_and_active_t8_kernel(
+        const int32_t * __restrict__ ids,
+        int32_t       * __restrict__ ids_src1_inv,
+        int32_t       * __restrict__ ids_dst,
+        int32_t       * __restrict__ expert_bounds,
+        int32_t       * __restrict__ active_experts,
+        const int n_experts,
+        const int n_tokens,
+        const int n_expert_used,
+        const int si1,
+        const int max_active) {
+    const int tid  = threadIdx.x; // 0..255
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int ne_get_rows = n_tokens * n_expert_used;
+
+    __shared__ int32_t s_cnt[256];
+    __shared__ int32_t s_base[256];
+    __shared__ int32_t s_slot[64];
+    __shared__ int32_t s_wsum[8];
+    __shared__ int32_t s_wact[8];
+
+    s_cnt[tid] = 0;
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+    __syncthreads();
+
+    int my_e = -1;
+    if (tid < ne_get_rows) {
+        const int it  = tid / n_expert_used;
+        const int iex = tid % n_expert_used;
+        int e = ids[it * si1 + iex];
+        if (e < 0 || e >= n_experts) {
+            ids_src1_inv[tid] = -1;
+            e = -1;
+        } else {
+            s_slot[tid] = atomicAdd(&s_cnt[e], 1);
+        }
+        my_e = e;
+    }
+    __syncthreads();
+
+    const int cnt = (tid < n_experts) ? s_cnt[tid] : 0;
+
+    // Inclusive warp prefix sum of cnt
+    int scan = cnt;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int v = __shfl_up_sync(0xffffffffu, scan, off);
+        if (lane >= off) {
+            scan += v;
+        }
+    }
+    const bool act = (tid < n_experts && cnt > 0);
+    const unsigned act_mask = __ballot_sync(0xffffffffu, act);
+    const int w_act_off = __popc(act_mask & ((1u << lane) - 1u));
+    if (lane == 31) {
+        s_wsum[warp] = scan;
+        s_wact[warp] = __popc(act_mask);
+    }
+    __syncthreads();
+
+    int w_base = 0;
+    int a_base = 0;
+    int total_act = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (w < warp) {
+            w_base += s_wsum[w];
+            a_base += s_wact[w];
+        }
+        total_act += s_wact[w];
+    }
+
+    const int base = w_base + scan - cnt;
+    s_base[tid] = base;
+    if (tid < n_experts) {
+        expert_bounds[tid] = base;
+        if (tid == n_experts - 1) {
+            expert_bounds[n_experts] = base + cnt;
+        }
+    }
+    if (act && (a_base + w_act_off) < max_active) {
+        active_experts[a_base + w_act_off] = tid;
+    }
+    if (tid >= total_act && tid < max_active) {
+        active_experts[tid] = -1;
+    }
+    __syncthreads();
+
+    if (tid < ne_get_rows && my_e >= 0) {
+        const int dst_col = s_base[my_e] + s_slot[tid];
+        ids_dst[dst_col]  = tid;
+        ids_src1_inv[tid] = dst_col;
+    }
+}
+
 bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
         ggml_backend_cuda_context & ctx,
         const ggml_cuda_nvfp4_moe_gu_args & gu,
@@ -802,11 +901,33 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
     const int64_t K_gu_padded = GGML_PAD(K_gu, QK_FP4_MMQ);
     const int64_t K_dn_padded = GGML_PAD(K_dn, QK_FP4_MMQ);
 
-    // 1. Single routing sort shared across both gate_up and down.
+    const int64_t ncols_expert = (ne_get_rows + E - 1) / E;
+    const int J = T <= 8 ? 8 : (ncols_expert <= 20 ? 32 : (ncols_expert <= 64 ? 64 : 128));
+    const int nty_gu = int(N_gu / 128);
+    const int nty_dn = int(N_dn / 128);
+    const uint3 nty_gu_fd = init_fastdiv_values(nty_gu);
+    const uint3 nty_dn_fd = init_fastdiv_values(nty_dn);
+
+    ggml_cuda_pool_alloc<unsigned int> tile_prefix_gu(ctx.pool(), E + 1);
+    ggml_cuda_pool_alloc<unsigned int> work_counter(ctx.pool(), 1);
+    const bool j8_n64_active = (J == 8 && E <= 65535);
+    const bool fused_ids_t8 = j8_n64_active && E >= 1 && E <= 256 && ne_get_rows >= 1 && ne_get_rows <= 64;
+
+    // 1. Single routing sort (+ active_experts compaction for small T<=8 batches) shared across gate_up and down.
     ggml_cuda_pool_alloc<int32_t> ids_src1_inv(ctx.pool(), ne_get_rows);
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows);
     ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), E + 1);
-    {
+    if (fused_ids_t8) {
+        const int si1 = int(ids->nb[1] / sizeof(int32_t));
+        const int max_active = int(std::min<int64_t>(E, ne_get_rows));
+        const ggml_cuda_kernel_launch_params lp(dim3(1, 1, 1), dim3(256, 1, 1), 0, stream);
+        ggml_cuda_kernel_launch(build_moe_ids_and_active_t8_kernel, lp,
+            (const int32_t *) ids->data,
+            ids_src1_inv.get(), ids_dst.get(), expert_bounds.get(),
+            reinterpret_cast<int32_t *>(tile_prefix_gu.get()),
+            int(E), int(T), n_expert_used, si1, max_active);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
         const int si1  = int(ids->nb[1] / sizeof(int32_t));
         const int sis1 = int(x_in->nb[2] / x_in->nb[1]);
         ggml_cuda_launch_mm_ids_helper(ctx.pool(), (const int32_t *) ids->data,
@@ -824,36 +945,29 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
         const int64_t s12 = x_in->nb[2] / sizeof(float);
         const bool use_aligned_float8 = ggml_cuda_is_aligned(x_in, 32);
         quantize_scatter_mmq_fp4_cuda((const float *) x_in->data, ids_src1_inv.get(), gu_fp4.get(), gu_scale.ptr,
-            gu_w->type, use_aligned_float8, K_gu, s12, K_gu_padded, T, ne_get_rows, n_expert_used, stream);
+            gu_w->type, use_aligned_float8, K_gu, s12, K_gu_padded, T, ne_get_rows, n_expert_used, stream,
+            /*emit_pdl_lc=*/fused_ids_t8);
         CUDA_CHECK(cudaGetLastError());
     }
 
-    const int64_t ncols_expert = (ne_get_rows + E - 1) / E;
-    const int J = T <= 8 ? 8 : (ncols_expert <= 20 ? 32 : (ncols_expert <= 64 ? 64 : 128));
-    const int nty_gu = int(N_gu / 128);
-    const int nty_dn = int(N_dn / 128);
-    const uint3 nty_gu_fd = init_fastdiv_values(nty_gu);
-    const uint3 nty_dn_fd = init_fastdiv_values(nty_dn);
-
-    ggml_cuda_pool_alloc<unsigned int> tile_prefix_gu(ctx.pool(), E + 1);
-    ggml_cuda_pool_alloc<unsigned int> work_counter(ctx.pool(), 1);
-    const bool j8_n64_active = (J == 8 && E <= 65535);
-    if (j8_n64_active) {
-        const int max_active = int(std::min<int64_t>(E, ne_get_rows));
-        build_active_experts_kernel<<<1, 128, 0, stream>>>(
-            expert_bounds.get(), reinterpret_cast<int32_t *>(tile_prefix_gu.get()), int(E), max_active);
-    } else if (J == 8) {
-        build_sparse_tile_prefix<8><<<1, 128, 0, stream>>>(
-            expert_bounds.get(), tile_prefix_gu.get(), work_counter.get(), int(E), nty_gu);
-    } else if (J == 32) {
-        build_sparse_tile_prefix<32><<<1, 128, 0, stream>>>(
-            expert_bounds.get(), tile_prefix_gu.get(), work_counter.get(), int(E), nty_gu);
-    } else if (J == 64) {
-        build_sparse_tile_prefix<64><<<1, 128, 0, stream>>>(
-            expert_bounds.get(), tile_prefix_gu.get(), work_counter.get(), int(E), nty_gu);
-    } else {
-        build_sparse_tile_prefix<128><<<1, 128, 0, stream>>>(
-            expert_bounds.get(), tile_prefix_gu.get(), work_counter.get(), int(E), nty_gu);
+    if (!fused_ids_t8) {
+        if (j8_n64_active) {
+            const int max_active = int(std::min<int64_t>(E, ne_get_rows));
+            build_active_experts_kernel<<<1, 128, 0, stream>>>(
+                expert_bounds.get(), reinterpret_cast<int32_t *>(tile_prefix_gu.get()), int(E), max_active);
+        } else if (J == 8) {
+            build_sparse_tile_prefix<8><<<1, 128, 0, stream>>>(
+                expert_bounds.get(), tile_prefix_gu.get(), work_counter.get(), int(E), nty_gu);
+        } else if (J == 32) {
+            build_sparse_tile_prefix<32><<<1, 128, 0, stream>>>(
+                expert_bounds.get(), tile_prefix_gu.get(), work_counter.get(), int(E), nty_gu);
+        } else if (J == 64) {
+            build_sparse_tile_prefix<64><<<1, 128, 0, stream>>>(
+                expert_bounds.get(), tile_prefix_gu.get(), work_counter.get(), int(E), nty_gu);
+        } else {
+            build_sparse_tile_prefix<128><<<1, 128, 0, stream>>>(
+                expert_bounds.get(), tile_prefix_gu.get(), work_counter.get(), int(E), nty_gu);
+        }
     }
 
     // 3. gate_up -> sequential compact BF16 in L2 (75.5 MB < 128 MiB L2 on Blackwell, expert_scale folded in).
@@ -884,7 +998,8 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
         K_dn, K_dn_padded, ne_get_rows, stream,
         (!j8_n64_active && nty_dn == nty_gu) ? work_counter.get() : nullptr,
         reduced_dst,
-        reduced_dst != nullptr ? (N_dn * T) : 0);
+        reduced_dst != nullptr ? (N_dn * T) : 0,
+        /*emit_pdl_lc=*/j8_n64_active);
     CUDA_CHECK(cudaGetLastError());
 
     // 5. down (+ optional atomicAdd weighted reduction), reusing expert_bounds, ids_dst, and tile_prefix/active_experts.

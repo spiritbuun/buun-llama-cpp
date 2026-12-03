@@ -8,6 +8,12 @@
 void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
     const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 
+// Fused F16/BF16 MUL_MAT + softcap (scale1 -> tanh -> scale2) for small decode batches (1..8 tokens),
+// eliminating the full-vocab softcap_f32 read/write pass on lm_head.
+bool ggml_cuda_mul_mat_vec_f_softcap(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+    float scale1, float scale2);
+
 struct ggml_cuda_mmvf_short_conv_epilogue {
     const float * past;
     int64_t       past_s1;

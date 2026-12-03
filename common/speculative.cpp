@@ -1361,9 +1361,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 std::strcmp(buf, "true") == 0;
             if (!has_conf) {
                 if (llama_model_dspark_has_rnn_markov(model_dft)) {
-                    LOG_WRN("%s: Inkling-2 DSpark has no confidence head; ignoring p_min %.2f\n",
-                            __func__, this->params.p_min);
+                    LOG_WRN("%s: Inkling-2 DSpark has no confidence head; ignoring p_min %.2f / p_cum %.2f\n",
+                            __func__, this->params.p_min, p_cum);
                     this->params.p_min = 0.0f;
+                    p_cum = 0.0f;
                 } else {
                     throw std::runtime_error("DSpark draft has no confidence head: please set --spec-draft-p-min 0");
                 }

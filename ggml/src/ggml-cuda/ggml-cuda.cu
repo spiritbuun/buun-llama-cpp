@@ -3745,11 +3745,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // Skip when GGML_PREC_F32 is requested: cuBLAS falls back to chunked BF16->F32
     // conversion + F32 gemvx (~5x slower), whereas mmvf accumulates in F32 directly.
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    // 1-kernel BF16 m16n8k16 MMA GEMM for small multi-token batches (2 <= T <= 8) on Blackwell:
+    // 1-kernel BF16 m16n8k16 MMA GEMM for small multi-token batches (2 <= T <= 16) on Blackwell:
     // reads F32 (or retained BF16) activations directly, eliminating convert_unary + splitKreduce.
-    if (cc == GGML_CUDA_CC_BLACKWELL && src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 &&
+    if (cc == GGML_CUDA_CC_BLACKWELL && src0->op == GGML_OP_NONE &&
+            src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 &&
             dst->type == GGML_TYPE_F32 && ggml_prec(dst->op_params[0]) != GGML_PREC_F32 &&
-            ne11 >= 2 && ne11 <= 8 && ne01 >= 512 && ne01 < 32768 && (ne00 % 64) == 0 && ne00 >= 256 &&
+            ne11 >= 2 && ne11 <= 16 && ne01 >= 256 && ne01 < 32768 && (ne00 % 64) == 0 && ne00 >= 256 &&
             ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
             ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
         const bool x_is_bf16 =
@@ -9249,10 +9250,13 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
                 }
                 for (int j = 0; j < 3 && can_batch; ++j) {
                     if (k != j) {
+                        // When m0.has_norm is true, ggml_cuda_op_loop_ctrl_batch3 stages all 3 controller
+                        // outputs into a disjoint pool buffer (ctrl_alloc) before rms_norm_mul_batch3 writes
+                        // out_d[0..2], so out_d[k] overlapping dead cur[j]/msg[j] is safe.
                         if (ms[k]->cur == ms[j]->out_d || ms[k]->msg == ms[j]->out_d ||
                                 ggml_cuda_tensors_overlap(ms[k]->out_d, ms[j]->out_d) ||
-                                ggml_cuda_tensors_overlap(ms[k]->out_d, ms[j]->cur) ||
-                                ggml_cuda_tensors_overlap(ms[k]->out_d, ms[j]->msg) ||
+                                (!m0.has_norm && ggml_cuda_tensors_overlap(ms[k]->out_d, ms[j]->cur)) ||
+                                (!m0.has_norm && ggml_cuda_tensors_overlap(ms[k]->out_d, ms[j]->msg)) ||
                                 ggml_cuda_tensors_overlap(ms[k]->out_d, ms[j]->wd) ||
                                 ggml_cuda_tensors_overlap(ms[k]->out_d, ms[j]->wg) ||
                                 ggml_cuda_tensors_overlap(ms[k]->out_d, ms[j]->wf) ||
@@ -9260,8 +9264,8 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
                             can_batch = false;
                         }
                     } else {
-                        const bool cur_ip = ms[k]->out_d->data == ms[k]->cur->data && ms[k]->out_d->nb[1] == ms[k]->cur->nb[1];
-                        const bool msg_ip = ms[k]->out_d->data == ms[k]->msg->data && ms[k]->out_d->nb[1] == ms[k]->msg->nb[1];
+                        const bool cur_ip = m0.has_norm || (ms[k]->out_d->data == ms[k]->cur->data && ms[k]->out_d->nb[1] == ms[k]->cur->nb[1]);
+                        const bool msg_ip = m0.has_norm || (ms[k]->out_d->data == ms[k]->msg->data && ms[k]->out_d->nb[1] == ms[k]->msg->nb[1]);
                         if ((!cur_ip && ggml_cuda_tensors_overlap(ms[k]->out_d, ms[k]->cur)) ||
                                 (!msg_ip && ggml_cuda_tensors_overlap(ms[k]->out_d, ms[k]->msg)) ||
                                 ggml_cuda_tensors_overlap(ms[k]->out_d, ms[k]->wd) ||
@@ -11831,8 +11835,8 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
                 }
 
                 if (packed_w != nullptr) {
-                    if (cc == GGML_CUDA_CC_BLACKWELL && T >= 2 && T <= 8 &&
-                            M_total >= 512 && M_total < 32768 && (K_in % 64) == 0 && K_in >= 256) {
+                    if (cc == GGML_CUDA_CC_BLACKWELL && T >= 2 && T <= 16 &&
+                            M_total >= 256 && M_total < 32768 && (K_in % 64) == 0 && K_in >= 256) {
                         float * dsts[8];
                         int row_ends[8];
                         int acc = 0;
@@ -14582,6 +14586,33 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (fused_mul_mat_vec) {
         return fused_node_count - 1;
+    }
+
+    // Fused lm_head MUL_MAT (F16/BF16, T<=8, nrows>=16384) + softcap (SCALE -> TANH -> SCALE):
+    // eliminates full-vocab 2x DRAM pass of softcap_f32 on both Target and Draft.
+    if (node->op == GGML_OP_MUL_MAT && i + 3 < cgraph->n_nodes &&
+            node->src[0] && node->src[1] &&
+            (node->src[0]->type == GGML_TYPE_BF16 || node->src[0]->type == GGML_TYPE_F16) &&
+            node->src[0]->ne[1] >= 16384 &&
+            node->src[1]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+            cuda_ctx->humming_bf16_activations.count(node->src[1]) == 0 &&
+            cuda_ctx->humming_bf16_activation_uses.count(node->src[1]) == 0) {
+        const ggml_tensor * sc1  = cgraph->nodes[i + 1];
+        const ggml_tensor * th   = cgraph->nodes[i + 2];
+        ggml_tensor       * sc2  = cgraph->nodes[i + 3];
+        const ggml_op ops4[] = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE };
+        const int out_idx = i + 3;
+        if (sc1->op == GGML_OP_SCALE && th->op == GGML_OP_UNARY && sc2->op == GGML_OP_SCALE &&
+                sc1->src[0] == node && th->src[0] == sc1 && sc2->src[0] == th &&
+                ggml_get_unary_op(th) == GGML_UNARY_OP_TANH &&
+                ggml_get_op_params_f32(sc1, 1) == 0.0f && ggml_get_op_params_f32(sc2, 1) == 0.0f &&
+                ggml_can_fuse_subgraph(cgraph, i, 4, ops4, &out_idx, 1)) {
+            const float s1 = ggml_get_op_params_f32(sc1, 0);
+            const float s2 = ggml_get_op_params_f32(sc2, 0);
+            if (ggml_cuda_mul_mat_vec_f_softcap(*cuda_ctx, node->src[0], node->src[1], sc2, s1, s2)) {
+                return 3;
+            }
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {

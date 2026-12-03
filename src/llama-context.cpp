@@ -2277,10 +2277,8 @@ void llama_context::set_dflash_argmax(bool enable) {
         return;
     }
     cparams.dflash_argmax = enable;
-    // invalidate graph cache: the tail's presence changes graph topology and the
-    // reuse check does not compare cparams (a stale reused graph would keep
-    // producing t_logits_argmax and skip the raw logits extraction)
-    invalidate_graph_results();
+    // llm_graph_params::allow_reuse() compares cparams.dflash_argmax per slot,
+    // so toggling it never needs to wipe unrelated graph slots.
     if (!enable) {
         // drop stale tail results: subsequent decodes will not refill these, and
         // consumers key the GPU-vs-host sampling path on get_logits_argmax()
@@ -2296,7 +2294,6 @@ void llama_context::set_dflash_target_argmax(int32_t k) {
         return;
     }
     cparams.dflash_target_argmax_k = k;
-    invalidate_graph_results();
 }
 
 void llama_context::set_dflash_target_mmq_batch(int32_t n_tokens) {
@@ -2305,7 +2302,6 @@ void llama_context::set_dflash_target_mmq_batch(int32_t n_tokens) {
         return;
     }
     cparams.dflash_target_mmq_batch = n_tokens;
-    invalidate_graph_results();
 }
 
 void llama_context::set_dflash_fused_inject(bool enable) {
@@ -5404,7 +5400,6 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
                 ggml_tensor ** stage_want = stage_ok ? dflash_capture->stage_tensors.data() : nullptr;
                 if (stage_want != cparams.capture_stage) {
                     cparams.capture_stage = stage_want;
-                    invalidate_graph_results();
                 }
                 if (stage_ok) {
                     dflash_capture->stage_n_tokens = (int) ubatch.n_tokens;
@@ -6121,7 +6116,16 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 // ones share one, separately for batches with and without outputs.
 int llama_context::graph_slot(const llama_ubatch & ubatch) const {
     const int half = GGML_SCHED_MAX_GRAPH_SLOTS / 2;
-    return (n_outputs > 0 ? half : 0) + (int) std::min<uint32_t>(ubatch.n_tokens - 1, half - 1);
+    // Keep T=8 (block-8 speculative verify/draft) separate from T>=9 (fused
+    // inject+draft T=17 and larger prefills) when half == 8.
+    int sub = (int) std::min<uint32_t>(ubatch.n_tokens - 1, half - 1);
+    if (half == 8 && ubatch.n_tokens >= 5) {
+        if (ubatch.n_tokens <= 6)      { sub = 4; }
+        else if (ubatch.n_tokens == 7) { sub = 5; }
+        else if (ubatch.n_tokens == 8) { sub = 6; }
+        else                           { sub = 7; }
+    }
+    return (n_outputs > 0 ? half : 0) + sub;
 }
 
 llm_graph_result * llama_context::get_gf_res_prev(int slot) {
