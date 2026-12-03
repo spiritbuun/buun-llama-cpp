@@ -7960,13 +7960,21 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
                     !ggml_cuda_tensors_overlap(post_m, cur) &&
                     !ggml_cuda_tensors_overlap(post_m, query) &&
                     !ggml_cuda_tensors_overlap(post_m, post_w);
-                if (post_disjoint &&
-                        !ggml_cuda_tensor_produced_in_range(cgraph, i, n_ext, post_w) &&
-                        ggml_can_fuse_subgraph(cgraph, i, n_ext, ops_ext, &out_ext, 1) &&
-                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_ext, &out_ext, 1)) {
+                if (!ggml_cuda_tensor_produced_in_range(cgraph, i, n_ext, post_w) &&
+                        ggml_can_fuse_subgraph(cgraph, i, n_ext, ops_ext, &out_ext, 1)) {
                     const float post_eps = ggml_get_op_params_f32(post_rn, 0);
-                    ggml_cuda_op_depth_mix(*cuda_ctx, stack, cur, has_norm, eps, query,
-                            ggml_get_op_params_f32(sm, 0), post_m, dst_ne_major, post_w, post_eps);
+                    if (post_disjoint) {
+                        ggml_cuda_op_depth_mix(*cuda_ctx, stack, cur, has_norm, eps, query,
+                                ggml_get_op_params_f32(sm, 0), post_m, dst_ne_major, post_w, post_eps);
+                    } else {
+                        const size_t nbytes = ggml_nbytes(post_m);
+                        ggml_cuda_pool_alloc<char> staged(cuda_ctx->pool(), nbytes);
+                        ggml_tensor post_tmp = *post_m;
+                        post_tmp.data = staged.ptr;
+                        ggml_cuda_op_depth_mix(*cuda_ctx, stack, cur, has_norm, eps, query,
+                                ggml_get_op_params_f32(sm, 0), &post_tmp, dst_ne_major, post_w, post_eps);
+                        CUDA_CHECK(cudaMemcpyAsync(post_m->data, staged.ptr, nbytes, cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+                    }
                     return n_ext - 1;
                 }
             }
@@ -8066,14 +8074,24 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
     }
 
     const int out = i + n - 1;
-    if (ggml_cuda_tensors_overlap(mm2, stack) || ggml_cuda_tensors_overlap(mm2, cur) ||
-            ggml_cuda_tensors_overlap(mm2, query) ||
-            !ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1) ||
-            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out, 1)) {
+    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1)) {
         return 0;
     }
 
-    ggml_cuda_op_depth_mix(*cuda_ctx, stack, cur, has_norm, eps, query, ggml_get_op_params_f32(sm, 0), mm2, dst_ne_major);
+    const bool mm2_disjoint =
+        !ggml_cuda_tensors_overlap(mm2, stack) &&
+        !ggml_cuda_tensors_overlap(mm2, cur) &&
+        !ggml_cuda_tensors_overlap(mm2, query);
+    if (mm2_disjoint) {
+        ggml_cuda_op_depth_mix(*cuda_ctx, stack, cur, has_norm, eps, query, ggml_get_op_params_f32(sm, 0), mm2, dst_ne_major);
+    } else {
+        const size_t nbytes = ggml_nbytes(mm2);
+        ggml_cuda_pool_alloc<char> staged(cuda_ctx->pool(), nbytes);
+        ggml_tensor mm2_tmp = *mm2;
+        mm2_tmp.data = staged.ptr;
+        ggml_cuda_op_depth_mix(*cuda_ctx, stack, cur, has_norm, eps, query, ggml_get_op_params_f32(sm, 0), &mm2_tmp, dst_ne_major);
+        CUDA_CHECK(cudaMemcpyAsync(mm2->data, staged.ptr, nbytes, cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+    }
     return n - 1;
 }
 
