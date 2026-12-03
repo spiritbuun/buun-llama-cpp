@@ -8,6 +8,18 @@
 #include <mutex>
 #include <vector>
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#else
+#  include <unistd.h>
+#endif
+
 struct moe_zc_state {
     bool init = false;
     size_t budget = 0;
@@ -21,6 +33,19 @@ struct moe_zc_state {
 
 static moe_zc_state g_zc;
 
+// Physical RAM, queried directly: libggml-cuda links only ggml-base, not the backend registry.
+static size_t moe_zc_host_ram() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    return GlobalMemoryStatusEx(&status) ? (size_t) status.ullTotalPhys : 0;
+#else
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGE_SIZE);
+    return pages > 0 && page_size > 0 ? (size_t) pages * (size_t) page_size : 0;
+#endif
+}
+
 static void moe_zc_init() {
     if (g_zc.init) {
         return;
@@ -30,12 +55,7 @@ static void moe_zc_init() {
     g_zc.budget = (size_t) ((gb ? atof(gb) : 64.0) * (1ull << 30));
     if (!gb) {
         // registered pages stay locked in RAM: default to half of it, so fill registration covers big MoEs
-        ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-        size_t free = 0, total = 0;
-        if (cpu) {
-            ggml_backend_dev_memory(cpu, &free, &total);
-        }
-        g_zc.budget = std::max(g_zc.budget, total / 2);
+        g_zc.budget = std::max(g_zc.budget, moe_zc_host_ram() / 2);
     }
 }
 

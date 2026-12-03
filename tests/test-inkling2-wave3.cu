@@ -3905,7 +3905,7 @@ static bool test_r5_regressions(ggml_backend_t cuda, ggml_backend_t cpu, ggml_ba
             // 2) Full scheduler execution with moe_cache ON for BOTH packed (routed) and transposed (copied/fallback)
             for (bool transposed : { false, true }) {
                 ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
-                ggml_backend_sched_set_moe_cache(sched, GGML_MOE_CACHE_MODE_ON, 64, 1, 0, 0, nullptr);
+                ggml_backend_sched_set_moe_cache(sched, GGML_MOE_CACHE_MODE_ON, 64, 1, nullptr, 0, 0, nullptr);
                 GGML_ASSERT(ggml_backend_sched_has_moe_cache(sched));
 
                 // Allocate graph inputs (x, ids_in) in a CUDA buffer (as in production inference)
@@ -4704,7 +4704,7 @@ static bool test_r6_regressions(ggml_backend_t cuda, ggml_backend_t cpu) {
                 }
 
                 ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
-                ggml_backend_sched_set_moe_cache(sched, GGML_MOE_CACHE_MODE_ON, 64, 1, 0, 0, nullptr);
+                ggml_backend_sched_set_moe_cache(sched, GGML_MOE_CACHE_MODE_ON, 64, 1, nullptr, 0, 0, nullptr);
                 GGML_ASSERT(ggml_backend_sched_has_moe_cache(sched));
 
                 // Put x and ids_in on CPU, force ids (transpose) on CPU and y (MUL_MAT_ID) on CUDA!
