@@ -25,8 +25,9 @@ static inline bool ggml_cuda_tensor_is_immutable_weights(const ggml_tensor * t) 
 #define GGML_CUDA_LOOP_CTRL_MAX_TOKENS 8
 
 // situ(g, u) = (s1*tanh(s0*g + b0) + b1)*sigmoid(g)*(s3*tanh(s2*u + b2) + b3), with s and b of the four SCALE nodes
+// Optional per-row scalar broadcast multiplier `row_scale` ([1, ne1, ne2, ne3], F32) applied to g and u before SITU.
 void ggml_cuda_op_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
-        const float * s, const float * b, ggml_tensor * dst);
+        const float * s, const float * b, ggml_tensor * dst, const ggml_tensor * row_scale = nullptr);
 
 // causal short conv: x = [past; cur^T], y = conv(x, w) (+ input-dependent taps per head), dst = s*(cur + y) + b (+ res)
 // the K - 1 columns of x that end at token Ts - 1 - slot are the conv state of slot, for the last kw slots (kw = 1 without rollback)

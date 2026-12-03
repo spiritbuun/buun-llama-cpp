@@ -7,10 +7,15 @@
 // the fused kernels keep the operation order of the unfused graph where it is cheap to do so,
 // __fmul_rn/__fadd_rn stop the compiler from contracting a separate MUL and ADD into one FMA
 
+template <bool has_scale>
 static __global__ void situ_f32(
-        const float * gate, const float * up, float * dst, const int ne0, const int ne1, const int ne2, const int64_t nrows,
-        const int64_t g_s1, const int64_t g_s2, const int64_t g_s3, const int64_t u_s1, const int64_t u_s2, const int64_t u_s3,
-        const float s0, const float b0, const float s1, const float b1, const float s2, const float b2, const float s3, const float b3) {
+        const float * gate, const float * up, const float * row_scale, float * dst,
+        const int ne0, const int ne1, const int ne2, const int64_t nrows,
+        const int64_t g_s1, const int64_t g_s2, const int64_t g_s3,
+        const int64_t u_s1, const int64_t u_s2, const int64_t u_s3,
+        const int64_t rs_s1, const int64_t rs_s2, const int64_t rs_s3,
+        const float s0, const float b0, const float s1, const float b1,
+        const float s2, const float b2, const float s3, const float b3) {
     ggml_cuda_pdl_lc();
     const int i0 = blockIdx.x*blockDim.x + threadIdx.x;
 
@@ -24,8 +29,13 @@ static __global__ void situ_f32(
         const int64_t i2 = (row / ne1) % ne2;
         const int64_t i3 = row / ((int64_t) ne1*ne2);
 
-        const float g = gate[i3*g_s3 + i2*g_s2 + i1*g_s1 + i0];
-        const float u = up  [i3*u_s3 + i2*u_s2 + i1*u_s1 + i0];
+        float g = gate[i3*g_s3 + i2*g_s2 + i1*g_s1 + i0];
+        float u = up  [i3*u_s3 + i2*u_s2 + i1*u_s1 + i0];
+        if constexpr (has_scale) {
+            const float rs = row_scale[i3*rs_s3 + i2*rs_s2 + i1*rs_s1];
+            g = __fmul_rn(g, rs);
+            u = __fmul_rn(u, rs);
+        }
 
         const float act = s1*tanhf(s0*g + b0) + b1;
         const float sig = 1.0f/(1.0f + expf(-g));
@@ -35,24 +45,106 @@ static __global__ void situ_f32(
     }
 }
 
+template <bool has_scale>
+static __global__ void situ_f32_vec4(
+        const float4 * __restrict__ gate, const float4 * __restrict__ up,
+        const float * __restrict__ row_scale, float4 * __restrict__ dst,
+        const int n4, const int64_t nrows, const int64_t g_s1_4, const int64_t u_s1_4,
+        const float s0, const float b0, const float s1, const float b1,
+        const float s2, const float b2, const float s3, const float b3) {
+    ggml_cuda_pdl_lc();
+    const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    ggml_cuda_pdl_sync();
+    if (i4 >= n4) {
+        return;
+    }
+
+    auto eval = [=] __device__ (float g, float u, float rs) -> float {
+        if constexpr (has_scale) {
+            g = __fmul_rn(g, rs);
+            u = __fmul_rn(u, rs);
+        }
+        const float act = s1*tanhf(s0*g + b0) + b1;
+        const float sig = 1.0f/(1.0f + expf(-g));
+        const float lin = s3*tanhf(s2*u + b2) + b3;
+        return __fmul_rn(__fmul_rn(act, sig), lin);
+    };
+
+    for (int64_t row = blockIdx.y; row < nrows; row += gridDim.y) {
+        const float rs = has_scale ? row_scale[row] : 1.0f;
+        const float4 gv = gate[row * g_s1_4 + i4];
+        const float4 uv = up  [row * u_s1_4 + i4];
+        dst[row * n4 + i4] = make_float4(
+            eval(gv.x, uv.x, rs),
+            eval(gv.y, uv.y, rs),
+            eval(gv.z, uv.z, rs),
+            eval(gv.w, uv.w, rs));
+    }
+}
+
 void ggml_cuda_op_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
-        const float * s, const float * b, ggml_tensor * dst) {
+        const float * s, const float * b, ggml_tensor * dst, const ggml_tensor * row_scale) {
     GGML_ASSERT(gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
     GGML_ASSERT(gate->nb[0] == sizeof(float) && up->nb[0] == sizeof(float) && ggml_is_contiguous(dst));
     GGML_ASSERT(ggml_are_same_shape(gate, up) && ggml_are_same_shape(gate, dst));
+    if (row_scale) {
+        GGML_ASSERT(row_scale->type == GGML_TYPE_F32 && row_scale->ne[0] == 1 &&
+                row_scale->ne[1] == gate->ne[1] && row_scale->ne[2] == gate->ne[2] && row_scale->ne[3] == gate->ne[3]);
+    }
 
     const int64_t ne0   = gate->ne[0];
     const int64_t nrows = ggml_nrows(gate);
 
+    const bool flat_2d =
+        gate->nb[2] == gate->nb[1] * gate->ne[1] && gate->nb[3] == gate->nb[2] * gate->ne[2] &&
+        up->nb[2]   == up->nb[1]   * up->ne[1]   && up->nb[3]   == up->nb[2]   * up->ne[2] &&
+        (!row_scale || ggml_is_contiguous(row_scale));
+    const bool vec4_ok = flat_2d && (ne0 % 4 == 0) &&
+        ((uintptr_t(gate->data) | uintptr_t(up->data) | uintptr_t(dst->data)) & 15) == 0 &&
+        (gate->nb[1] & 15) == 0 && (up->nb[1] & 15) == 0;
+
+    if (vec4_ok) {
+        const int64_t n4 = ne0 / 4;
+        const int block_size = n4 <= 128 ? 128 : 256;
+        const dim3 grid((n4 + block_size - 1) / block_size, std::min<int64_t>(nrows, 65535), 1);
+        const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
+        if (row_scale) {
+            ggml_cuda_kernel_launch(situ_f32_vec4<true>, params,
+                (const float4 *) gate->data, (const float4 *) up->data, (const float *) row_scale->data, (float4 *) dst->data,
+                (int) n4, nrows, (int64_t)(gate->nb[1] / sizeof(float4)), (int64_t)(up->nb[1] / sizeof(float4)),
+                s[0], b[0], s[1], b[1], s[2], b[2], s[3], b[3]);
+        } else {
+            ggml_cuda_kernel_launch(situ_f32_vec4<false>, params,
+                (const float4 *) gate->data, (const float4 *) up->data, (const float *) nullptr, (float4 *) dst->data,
+                (int) n4, nrows, (int64_t)(gate->nb[1] / sizeof(float4)), (int64_t)(up->nb[1] / sizeof(float4)),
+                s[0], b[0], s[1], b[1], s[2], b[2], s[3], b[3]);
+        }
+        return;
+    }
+
     const int  block_size = 256;
     const dim3 grid((ne0 + block_size - 1)/block_size, std::min<int64_t>(nrows, 65535), 1);
-
     const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
-    ggml_cuda_kernel_launch(situ_f32, params,
-            (const float *) gate->data, (const float *) up->data, (float *) dst->data, (int) ne0, (int) gate->ne[1], (int) gate->ne[2], nrows,
+    const int64_t rs_s1 = row_scale ? (int64_t)(row_scale->nb[1] / sizeof(float)) : 0;
+    const int64_t rs_s2 = row_scale ? (int64_t)(row_scale->nb[2] / sizeof(float)) : 0;
+    const int64_t rs_s3 = row_scale ? (int64_t)(row_scale->nb[3] / sizeof(float)) : 0;
+    if (row_scale) {
+        ggml_cuda_kernel_launch(situ_f32<true>, params,
+            (const float *) gate->data, (const float *) up->data, (const float *) row_scale->data, (float *) dst->data,
+            (int) ne0, (int) gate->ne[1], (int) gate->ne[2], nrows,
             (int64_t) (gate->nb[1]/sizeof(float)), (int64_t) (gate->nb[2]/sizeof(float)), (int64_t) (gate->nb[3]/sizeof(float)),
             (int64_t) (up->nb[1]/sizeof(float)), (int64_t) (up->nb[2]/sizeof(float)), (int64_t) (up->nb[3]/sizeof(float)),
+            rs_s1, rs_s2, rs_s3,
             s[0], b[0], s[1], b[1], s[2], b[2], s[3], b[3]);
+    } else {
+        ggml_cuda_kernel_launch(situ_f32<false>, params,
+            (const float *) gate->data, (const float *) up->data, (const float *) nullptr, (float *) dst->data,
+            (int) ne0, (int) gate->ne[1], (int) gate->ne[2], nrows,
+            (int64_t) (gate->nb[1]/sizeof(float)), (int64_t) (gate->nb[2]/sizeof(float)), (int64_t) (gate->nb[3]/sizeof(float)),
+            (int64_t) (up->nb[1]/sizeof(float)), (int64_t) (up->nb[2]/sizeof(float)), (int64_t) (up->nb[3]/sizeof(float)),
+            rs_s1, rs_s2, rs_s3,
+            s[0], b[0], s[1], b[1], s[2], b[2], s[3], b[3]);
+    }
 }
 
 // one thread per (channel, run of tokens of one sequence). the last K columns of x stay in registers, right-aligned in
