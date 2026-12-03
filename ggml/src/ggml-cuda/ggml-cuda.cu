@@ -2976,38 +2976,99 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     return true;
 }
 
+static bool ggml_cuda_ptr_aligned_plan(const ggml_tensor * t, size_t align) {
+    if (t == nullptr) {
+        return false;
+    }
+    if (t->data != nullptr) {
+        return (((uintptr_t) t->data) & (align - 1)) == 0;
+    }
+    size_t off = 0;
+    for (const ggml_tensor * cur = t; cur != nullptr; cur = cur->view_src) {
+        off += cur->view_offs;
+        if (cur->view_src == nullptr && cur->data != nullptr) {
+            return ((((uintptr_t) cur->data) + off) & (align - 1)) == 0;
+        }
+    }
+    return (off & (align - 1)) == 0;
+}
+
 static bool ggml_cuda_f8_mmvq_layout_supported(const ggml_tensor * weight) {
     return weight->type != GGML_TYPE_F8_E4M3 ||
-           (weight->ne[0] % QK8_1 == 0 && weight->nb[1] % QK8_1 == 0 &&
+           (weight->nb[0] == 1 && ggml_cuda_ptr_aligned_plan(weight, 16) &&
+            weight->ne[0] % QK8_1 == 0 && weight->nb[1] % QK8_1 == 0 &&
             weight->nb[2] % QK8_1 == 0 && weight->nb[3] % QK8_1 == 0);
 }
 
-static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
+// Shared layout-safety predicate for ordinary, indexed, and fused MMVF (half2/nv_bfloat162/float2 loads).
+static bool ggml_cuda_mmvf_layout_supported(
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
+        const ggml_tensor * dst, const ggml_tensor * gate = nullptr) {
+    if (src0 == nullptr || src1 == nullptr || dst == nullptr) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    const size_t ts0 = ggml_type_size(src0->type);
+    const size_t vec_align_x = 2 * ts0; // half2/nv_bfloat162 = 4B, float2 = 8B
+    if (src0->ne[0] % 2 != 0 || src0->nb[0] != ts0 || !ggml_cuda_ptr_aligned_plan(src0, vec_align_x)) {
+        return false;
+    }
+    for (size_t d = 1; d < GGML_MAX_DIMS; ++d) {
+        if (src0->nb[d] % vec_align_x != 0) {
+            return false;
+        }
+    }
+    if (gate != nullptr) {
+        if (gate->type != src0->type || gate->nb[0] != ts0 || !ggml_cuda_ptr_aligned_plan(gate, vec_align_x)) {
+            return false;
+        }
+        for (size_t d = 1; d < GGML_MAX_DIMS; ++d) {
+            if (gate->nb[d] % vec_align_x != 0) {
+                return false;
+            }
+        }
+    }
+    // Activations are read as float2 (8B aligned) with even element row/channel/sample strides.
+    if (src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float) ||
+            !ggml_cuda_ptr_aligned_plan(src1, 2 * sizeof(float)) ||
+            (src1->nb[1] & 7) != 0 ||
+            (src1->ne[2] > 1 && (src1->nb[2] & 7) != 0) ||
+            (src1->ne[3] > 1 && (src1->nb[3] & 7) != 0)) {
+        return false;
+    }
+    if (dst->type != GGML_TYPE_F32 || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (ids != nullptr && (ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t))) {
+        return false;
+    }
+    return true;
+}
+
+static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, const ggml_tensor * gate = nullptr) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 
     const bool is_mul_mat_id = tensor->op == GGML_OP_MUL_MAT_ID;
-    if (is_mul_mat_id) {
-        if (ggml_mmid_window_n_local(tensor) != 0 ||
-                src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) ||
-                tensor->src[2] == nullptr || tensor->src[2]->type != GGML_TYPE_I32 ||
-                tensor->src[2]->nb[0] != sizeof(int32_t)) {
-            return false; // expert-parallel windows and strided layouts are handled by per-node execution only
-        }
+    if (is_mul_mat_id && ggml_mmid_window_n_local(tensor) != 0) {
+        return false; // expert-parallel windows are applied by the per-node executor only
     }
 
     if (!is_mul_mat_id && tensor->src[3] != nullptr) {
         return false;
     }
 
-    bool use_mul_mat_vec_f =
-        (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
-        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
+    if (!ggml_cuda_mmvf_layout_supported(src0, src1, is_mul_mat_id ? tensor->src[2] : nullptr, dst, gate)) {
+        return false;
+    }
 
     const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
-    use_mul_mat_vec_f = use_mul_mat_vec_f && ggml_cuda_should_use_mmvf(src0->type, cc, warp_size, src0->ne, src0->nb, is_mul_mat_id ? src1->ne[2] : src1->ne[1]);
+    bool use_mul_mat_vec_f = ggml_cuda_should_use_mmvf(
+        src0->type, cc, warp_size, src0->ne, src0->nb, is_mul_mat_id ? src1->ne[2] : src1->ne[1]);
 
     //we only support fusion for ncols_dst = 1
     if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
@@ -3022,7 +3083,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     return use_mul_mat_vec_f;
 }
 
-static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
+static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const ggml_tensor * gate = nullptr);
 
 static bool ggml_cuda_should_fuse_mmvq_post_silu(const ggml_tensor * mm) {
     if (!ggml_cuda_should_fuse_mul_mat_vec_q(mm) ||
@@ -3036,7 +3097,7 @@ static bool ggml_cuda_should_fuse_mmvq_post_silu(const ggml_tensor * mm) {
         ggml_cuda_q8_0_mmv_post_silu_supported(cc, mm->src[0]->ne[0]);
 }
 
-static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const ggml_tensor * gate) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -3059,7 +3120,9 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
 
     const int64_t mmvq_batch = tensor->op == GGML_OP_MUL_MAT_ID ? dst->ne[2] : src1->ne[1];
     bool use_mul_mat_vec_q = (ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_F8_E4M3) &&
-                             ggml_cuda_f8_mmvq_layout_supported(src0) && !bad_padding_clear && src1->type == GGML_TYPE_F32 &&
+                             ggml_cuda_f8_mmvq_layout_supported(src0) &&
+                             (gate == nullptr || ggml_cuda_f8_mmvq_layout_supported(gate)) &&
+                             !bad_padding_clear && src1->type == GGML_TYPE_F32 &&
 #if !defined(GGML_USE_HIP)
                              !ggml_cuda_marlin_owner_is_repacked(src0) &&
 #endif
@@ -3209,23 +3272,6 @@ __global__ void dequantize_quanto_f8_bf16(
 }
 
 #endif
-
-static bool ggml_cuda_ptr_aligned_plan(const ggml_tensor * t, size_t align) {
-    if (t == nullptr) {
-        return false;
-    }
-    if (t->data != nullptr) {
-        return (((uintptr_t) t->data) & (align - 1)) == 0;
-    }
-    size_t off = 0;
-    for (const ggml_tensor * cur = t; cur != nullptr; cur = cur->view_src) {
-        off += cur->view_offs;
-        if (cur->view_src == nullptr && cur->data != nullptr) {
-            return ((((uintptr_t) cur->data) + off) & (align - 1)) == 0;
-        }
-    }
-    return (off & (align - 1)) == 0;
-}
 
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
@@ -3524,7 +3570,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
         return;
     }
-    if (ggml_cuda_ptr_aligned_plan(src0, 2 * ggml_type_size(src0->type)) &&
+    if (ggml_cuda_mmvf_layout_supported(src0, src1, nullptr, dst) &&
             ggml_cuda_should_use_mmvf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11)) {
         // The custom F16 vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
@@ -3535,7 +3581,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ne01 == 1 && ne11 > MMVF_MAX_BATCH_SIZE && ne2 == 1 && ne3 == 1
             && src0->type == GGML_TYPE_F32
             && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)
-            && ggml_cuda_ptr_aligned_plan(src1, 2 * ggml_type_size(src1->type))
+            && ggml_cuda_mmvf_layout_supported(src1, src0, nullptr, dst)
             && ggml_cuda_should_use_mmvf(src1->type, cc, warp_size, src1->ne, src1->nb, /*ne11 =*/ 1)) {
         ggml_tensor dst_vec = *dst;
         dst_vec.ne[0] = ne11;
@@ -3622,7 +3668,8 @@ static ggml_cuda_mmid_dispatch ggml_cuda_select_mmid_dispatch(const ggml_tensor 
             if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
                 return ggml_cuda_mmid_dispatch::MMVQ;
             }
-        } else if (!ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_F8_E4M3 && GGML_CUDA_CC_IS_AMD(cc)) {
+        } else if (!ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_F8_E4M3 && GGML_CUDA_CC_IS_AMD(cc) &&
+                ggml_cuda_mmvf_layout_supported(src0, src1, ids, dst)) {
             return ggml_cuda_mmid_dispatch::MMVF;
         }
     }
@@ -12111,7 +12158,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const ggml_tensor * src1 = up_n->src[1];
             const ggml_tensor * ids  = up_n->src[2];
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_f(up_n)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_f(up_n, gate_n->src[0])) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate_n->src[0];
                 fusion_data.x_bias    = up_bias_tensor;
@@ -12125,7 +12172,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, gate_n->src[0])) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate_n->src[0];
                 fusion_data.x_bias    = up_bias_tensor;
@@ -12202,7 +12249,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             }
 
 #endif
-            if (ggml_cuda_should_fuse_mul_mat_vec_f(up)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_f(up, gate->src[0])) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
@@ -12214,7 +12261,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, gate->src[0])) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
                 fusion_data.glu_op    = ggml_get_glu_op(glu);

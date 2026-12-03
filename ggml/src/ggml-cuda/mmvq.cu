@@ -2538,6 +2538,53 @@ static void mul_mat_vec_q_moe_cache_launch(
     ggml_cuda_moe_cache_flat_hits_record(flat_hits.path);
 }
 
+// Single authoritative warp-count override selector for indexed single-token (ncols_dst == 1)
+// MMVQ decode on NVIDIA, shared between standalone mul_mat_vec_q_switch_ncols_dst and fused
+// ggml_cuda_mmvq_moe_down_reduce_short_conv so both always preserve the exact FP32 accumulation tree.
+// Returns 0 when no override applies (use calc_nwarps(type, 1, table_id, false, false)).
+static int mmvq_id1_nwarps_override(
+        ggml_type type, int cc, int64_t nchannels_dst, bool has_shared_up, bool has_post_silu) {
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_BLACKWELL && nchannels_dst >= 8 && !has_shared_up) {
+        if (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K) {
+            return 1;
+        }
+        if (type == GGML_TYPE_Q6_K) {
+            return 2;
+        }
+        if (type == GGML_TYPE_Q8_0 && !has_post_silu) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int mmvq_id1_baseline_nwarps(
+        ggml_type type, int cc, int warp_size, int64_t ncols_x, int64_t nchannels_dst) {
+    const int ovr = mmvq_id1_nwarps_override(type, cc, nchannels_dst, /*has_shared_up=*/false, /*has_post_silu=*/false);
+    if (ovr > 0) {
+        return ovr;
+    }
+    const mmvq_parameter_table_id table_id = get_device_table_id(cc);
+    if (type == GGML_TYPE_Q8_0) {
+        constexpr int qk = ggml_cuda_type_traits<GGML_TYPE_Q8_0>::qk;
+        constexpr int qi = ggml_cuda_type_traits<GGML_TYPE_Q8_0>::qi;
+        constexpr int vdr = get_vdr_mmvq(GGML_TYPE_Q8_0);
+        const int blocks_per_row_x = int(ncols_x / qk);
+        const int blocks_per_iter_1warp = vdr * warp_size / qi;
+        const int generic_nwarps = calc_nwarps(type, 1, table_id, false, false);
+        const bool is_nvidia_pascal_older = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA;
+        const bool use_small_k = generic_nwarps > 1 && blocks_per_row_x < generic_nwarps * blocks_per_iter_1warp &&
+            !is_nvidia_pascal_older && !GGML_CUDA_CC_IS_RDNA(cc);
+        const ggml_cuda_q8_0_mmv_path path = ggml_cuda_select_q8_0_mmv_path({
+            cc, 1, /*has_ids=*/true, ggml_cuda_q8_0_mmv_fusion_kind::none, use_small_k, /*halve_iters=*/false,
+        });
+        if (path == ggml_cuda_q8_0_mmv_path::nwarps_2) {
+            return 2;
+        }
+    }
+    return calc_nwarps(type, /*ncols_dst=*/1, table_id, /*small_k=*/false, /*halve_iters=*/false);
+}
+
 template <ggml_type type>
 static void mul_mat_vec_q_switch_ncols_dst(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mmvq_fusion_args_device fusion, float * dst,
@@ -2655,32 +2702,26 @@ static void mul_mat_vec_q_switch_ncols_dst(
             static constexpr int c_ncols_dst = 1;
             const bool has_existing_fusion = mmvq_has_existing_fusion(fusion);
 
-            if constexpr (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K) {
-                // Blackwell has enough grid-level parallelism when several indexed experts are active.
-                // A single warp avoids redundant per-block setup and cross-warp reduction in this case.
-                if (has_ids && nchannels_dst >= 8 && !fusion.shared_up && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_BLACKWELL) {
+            if constexpr (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
+                const int nw_ovr = has_ids ? mmvq_id1_nwarps_override(type, cc, nchannels_dst, fusion.shared_up != nullptr, false) : 0;
+                if (nw_ovr > 0) {
                     const dim3 block_nums(nrows_x, nchannels_dst, nsamples_dst);
-                    const dim3 block_dims(warp_size, 1, 1);
-                    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, 1>(
-                        false,
-                        vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, stride_col_y,
-                        stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y,
-                        stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y,
-                        stride_sample_dst, block_nums, block_dims, 0, ids_stride, stream);
-                    break;
-                }
-            }
-            if constexpr (type == GGML_TYPE_Q6_K) {
-                // Q6_K has qi/vdr = 64, so nwarps = 2 is the minimum (1 block per iter, zero tail on odd block counts).
-                if (has_ids && nchannels_dst >= 8 && !fusion.shared_up && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_BLACKWELL) {
-                    const dim3 block_nums(nrows_x, nchannels_dst, nsamples_dst);
-                    const dim3 block_dims(warp_size, 2, 1);
-                    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, 2>(
-                        false,
-                        vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, stride_col_y,
-                        stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y,
-                        stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y,
-                        stride_sample_dst, block_nums, block_dims, 0, ids_stride, stream);
+                    const dim3 block_dims(warp_size, nw_ovr, 1);
+                    if constexpr (type == GGML_TYPE_Q6_K) {
+                        mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, 2>(
+                            false,
+                            vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, stride_col_y,
+                            stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y,
+                            stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y,
+                            stride_sample_dst, block_nums, block_dims, 0, ids_stride, stream);
+                    } else {
+                        mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, 1>(
+                            false,
+                            vx, vy, ids, fusion, dst, ncols_x, nrows_x, nchannels_y_fd, stride_row_x, stride_col_y,
+                            stride_col_dst, channel_ratio_fd, stride_channel_x, stride_channel_y,
+                            stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y,
+                            stride_sample_dst, block_nums, block_dims, 0, ids_stride, stream);
+                    }
                     break;
                 }
             }
@@ -2709,8 +2750,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             const bool halve_iters = !use_small_k && should_halve_iters();
 
             if constexpr (type == GGML_TYPE_Q8_0) {
-                if (has_ids && nchannels_dst >= 8 && !fusion.shared_up && !fusion.post_silu &&
-                        GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_BLACKWELL) {
+                if (has_ids && mmvq_id1_nwarps_override(type, cc, nchannels_dst, fusion.shared_up != nullptr, fusion.post_silu) == 1) {
                     const dim3 block_nums(nrows_x, nchannels_dst, nsamples_dst);
                     const dim3 block_dims(warp_size, 1, 1);
                     mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, 1>(
@@ -3906,15 +3946,7 @@ bool ggml_cuda_mmvq_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
     }
 
     const int cc = dev_info.cc;
-    int base_nwarps = calc_nwarps(down_w->type, /*ncols_dst=*/1, get_device_table_id(cc),
-        /*small_k=*/false, /*halve_iters=*/false);
-    if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_BLACKWELL && args.n_expert_used >= 8) {
-        if (down_w->type == GGML_TYPE_Q3_K || down_w->type == GGML_TYPE_Q4_K) {
-            base_nwarps = 1;
-        } else if (down_w->type == GGML_TYPE_Q6_K) {
-            base_nwarps = 2;
-        }
-    }
+    const int base_nwarps = mmvq_id1_baseline_nwarps(down_w->type, cc, dev_info.warp_size, ncols_x, args.n_expert_used);
     if (base_nwarps != 1 && base_nwarps != 2 && base_nwarps != 4) {
         return false;
     }

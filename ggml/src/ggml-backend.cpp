@@ -2310,9 +2310,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             for (int64_t col = 0; col < route->ne[0]; ++col) {
                 const int32_t raw_id = ids[row * route->nb[1]/sizeof(int32_t) + col * route->nb[0]/sizeof(int32_t)];
                 const int32_t id = ggml_mmid_expert_index(raw_id, lo, n_local);
-                // Windowed banks zero absent experts instead of reading weights.
-                if (n_local != 0 && id < 0) continue;
-                GGML_ASSERT(id >= 0 && id < n_expert);
+                // Masked/negative slots (both windowed foreign slots and non-windowed negative masked slots)
+                // produce deterministic 0.0f outputs without reading expert weights; omit them from upload.
+                if (id < 0) continue;
+                GGML_ASSERT(id < n_expert);
                 ggml_bitset_set(used_ids.data(), id);
             }
         }
