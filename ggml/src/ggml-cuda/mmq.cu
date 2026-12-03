@@ -756,11 +756,11 @@ bool ggml_cuda_mul_mat_q_nvfp4_situ(
 // 1-CTA fused routing sort + active_experts compaction for small speculative batches (T*k <= 64, E <= 256):
 // O(1) parallel smem histogram + warp prefix sum + parallel scatter (zero serial loops) + PDL overlap with quantize.
 static __global__ void build_moe_ids_and_active_t8_kernel(
-        const int32_t * __restrict__ ids,
-        int32_t       * __restrict__ ids_src1_inv,
-        int32_t       * __restrict__ ids_dst,
-        int32_t       * __restrict__ expert_bounds,
-        int32_t       * __restrict__ active_experts,
+        const int32_t * ids,
+        int32_t       * ids_src1_inv,
+        int32_t       * ids_dst,
+        int32_t       * expert_bounds,
+        int32_t       * active_experts,
         const int n_experts,
         const int n_tokens,
         const int n_expert_used,
@@ -903,8 +903,9 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
         return false;
     }
     if (!reduced_dst && (!down_dst || down_dst->type != GGML_TYPE_F32 ||
+            down_scale_table != nullptr || down_expert_scale != nullptr ||
             down_dst->ne[0] != N_dn || down_dst->ne[1] != n_expert_used || down_dst->ne[2] != T ||
-            down_dst->nb[0] != sizeof(float) || down_dst->nb[2] % down_dst->nb[1] != 0)) {
+            !ggml_is_contiguous(down_dst))) {
         return false;
     }
 

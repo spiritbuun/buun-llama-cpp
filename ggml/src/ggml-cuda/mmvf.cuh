@@ -10,9 +10,11 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
 // Fused F16/BF16 MUL_MAT + softcap (scale1 -> tanh -> scale2) for small decode batches (1..8 tokens),
 // eliminating the full-vocab softcap_f32 read/write pass on lm_head.
+// When round_x_bf16 is true (BF16 weights where standalone dispatch would run BF16 MMA / cuBLAS BF16),
+// F32 activations are rounded to BF16 inline to preserve parity with standalone MUL_MAT.
 bool ggml_cuda_mul_mat_vec_f_softcap(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-    float scale1, float scale2);
+    float scale1, float scale2, bool round_x_bf16 = false);
 
 struct ggml_cuda_mmvf_short_conv_epilogue {
     const float * past;
@@ -102,11 +104,32 @@ static __device__ __forceinline__ void mmvf_f16_row_dot(const half * w, const fl
     }
 }
 
-template <int n_tokens, bool do_pdl_sync = false>
+static __device__ __forceinline__ float4 mmvf_round_f4_bf16(const float4 v) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const float2 lo = __bfloat1622float2(__float22bfloat162_rn(make_float2(v.x, v.y)));
+    const float2 hi = __bfloat1622float2(__float22bfloat162_rn(make_float2(v.z, v.w)));
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+#else
+    return make_float4(
+        __bfloat162float(__float2bfloat16(v.x)),
+        __bfloat162float(__float2bfloat16(v.y)),
+        __bfloat162float(__float2bfloat16(v.z)),
+        __bfloat162float(__float2bfloat16(v.w)));
+#endif
+}
+
+template <int n_tokens, bool do_pdl_sync = false, bool round_x_bf16 = false>
 static __device__ __forceinline__ void mmvf_bf16_row_dot(const nv_bfloat16 * w, const float * x, const int64_t stride_x,
         const int ncols, const int lane, float (&sum)[n_tokens]) {
     constexpr int STEP = WARP_SIZE * 8;
     int c = lane * 8;
+    auto load_x4 = [](const float * p) -> float4 {
+        const float4 v = *reinterpret_cast<const float4 *>(p);
+        if constexpr (round_x_bf16) {
+            return mmvf_round_f4_bf16(v);
+        }
+        return v;
+    };
     if constexpr (n_tokens > 4) {
         auto load_w = [](const nv_bfloat16 * p) -> int4 {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -141,8 +164,8 @@ static __device__ __forceinline__ void mmvf_bf16_row_dot(const nv_bfloat16 * w, 
                 }
 #pragma unroll
                 for (int t = 0; t < n_tokens; ++t) {
-                    const float4 x0 = *reinterpret_cast<const float4 *>(x + t * stride_x + c);
-                    const float4 x1 = *reinterpret_cast<const float4 *>(x + t * stride_x + c + 4);
+                    const float4 x0 = load_x4(x + t * stride_x + c);
+                    const float4 x1 = load_x4(x + t * stride_x + c + 4);
                     sum[t] += wf[0].x * x0.x + wf[0].y * x0.y + wf[1].x * x0.z + wf[1].y * x0.w +
                               wf[2].x * x1.x + wf[2].y * x1.y + wf[3].x * x1.z + wf[3].y * x1.w;
                 }
@@ -163,8 +186,8 @@ static __device__ __forceinline__ void mmvf_bf16_row_dot(const nv_bfloat16 * w, 
             }
 #pragma unroll
             for (int t = 0; t < n_tokens; ++t) {
-                const float4 x0 = *reinterpret_cast<const float4 *>(x + t * stride_x + c);
-                const float4 x1 = *reinterpret_cast<const float4 *>(x + t * stride_x + c + 4);
+                const float4 x0 = load_x4(x + t * stride_x + c);
+                const float4 x1 = load_x4(x + t * stride_x + c + 4);
                 sum[t] += wf[0].x * x0.x + wf[0].y * x0.y + wf[1].x * x0.z + wf[1].y * x0.w +
                           wf[2].x * x1.x + wf[2].y * x1.y + wf[3].x * x1.z + wf[3].y * x1.w;
             }
@@ -200,10 +223,10 @@ static __device__ __forceinline__ void mmvf_bf16_row_dot(const nv_bfloat16 * w, 
 #pragma unroll
             for (int t = 0; t < n_tokens; ++t) {
                 const float * xt = x + t * stride_x;
-                const float4 x0 = *reinterpret_cast<const float4 *>(xt + c);
-                const float4 x1 = *reinterpret_cast<const float4 *>(xt + c + 4);
-                const float4 y0 = *reinterpret_cast<const float4 *>(xt + c + STEP);
-                const float4 y1 = *reinterpret_cast<const float4 *>(xt + c + STEP + 4);
+                const float4 x0 = load_x4(xt + c);
+                const float4 x1 = load_x4(xt + c + 4);
+                const float4 y0 = load_x4(xt + c + STEP);
+                const float4 y1 = load_x4(xt + c + STEP + 4);
                 sum[t]  += wf0[0].x * x0.x + wf0[0].y * x0.y + wf0[1].x * x0.z + wf0[1].y * x0.w +
                            wf0[2].x * x1.x + wf0[2].y * x1.y + wf0[3].x * x1.z + wf0[3].y * x1.w;
                 sum1[t] += wf1[0].x * y0.x + wf1[0].y * y0.y + wf1[1].x * y0.z + wf1[1].y * y0.w +
@@ -223,8 +246,8 @@ static __device__ __forceinline__ void mmvf_bf16_row_dot(const nv_bfloat16 * w, 
             }
 #pragma unroll
             for (int t = 0; t < n_tokens; ++t) {
-                const float4 x0 = *reinterpret_cast<const float4 *>(x + t * stride_x + c);
-                const float4 x1 = *reinterpret_cast<const float4 *>(x + t * stride_x + c + 4);
+                const float4 x0 = load_x4(x + t * stride_x + c);
+                const float4 x1 = load_x4(x + t * stride_x + c + 4);
                 sum[t] += wf[0].x * x0.x + wf[0].y * x0.y + wf[1].x * x0.z + wf[1].y * x0.w +
                           wf[2].x * x1.x + wf[2].y * x1.y + wf[3].x * x1.z + wf[3].y * x1.w;
             }
@@ -250,10 +273,10 @@ static __device__ __forceinline__ void mmvf_bf16_row_dot(const nv_bfloat16 * w, 
 #pragma unroll
         for (int t = 0; t < n_tokens; ++t) {
             const float * xt = x + t * stride_x;
-            const float4 x0 = *reinterpret_cast<const float4 *>(xt + c);
-            const float4 x1 = *reinterpret_cast<const float4 *>(xt + c + 4);
-            const float4 y0 = *reinterpret_cast<const float4 *>(xt + c + STEP);
-            const float4 y1 = *reinterpret_cast<const float4 *>(xt + c + STEP + 4);
+            const float4 x0 = load_x4(xt + c);
+            const float4 x1 = load_x4(xt + c + 4);
+            const float4 y0 = load_x4(xt + c + STEP);
+            const float4 y1 = load_x4(xt + c + STEP + 4);
             sum[t]  += wf0[0].x * x0.x + wf0[0].y * x0.y + wf0[1].x * x0.z + wf0[1].y * x0.w +
                        wf0[2].x * x1.x + wf0[2].y * x1.y + wf0[3].x * x1.z + wf0[3].y * x1.w;
             sum1[t] += wf1[0].x * y0.x + wf1[0].y * y0.y + wf1[1].x * y0.z + wf1[1].y * y0.w +
@@ -274,8 +297,8 @@ static __device__ __forceinline__ void mmvf_bf16_row_dot(const nv_bfloat16 * w, 
         }
 #pragma unroll
         for (int t = 0; t < n_tokens; ++t) {
-            const float4 x0 = *reinterpret_cast<const float4 *>(x + t * stride_x + c);
-            const float4 x1 = *reinterpret_cast<const float4 *>(x + t * stride_x + c + 4);
+            const float4 x0 = load_x4(x + t * stride_x + c);
+            const float4 x1 = load_x4(x + t * stride_x + c + 4);
             sum[t] += wf[0].x * x0.x + wf[0].y * x0.y + wf[1].x * x0.z + wf[1].y * x0.w +
                       wf[2].x * x1.x + wf[2].y * x1.y + wf[3].x * x1.z + wf[3].y * x1.w;
         }

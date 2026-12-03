@@ -47,8 +47,8 @@ static __global__ void situ_f32(
 
 template <bool has_scale>
 static __global__ void situ_f32_vec4(
-        const float4 * __restrict__ gate, const float4 * __restrict__ up,
-        const float * __restrict__ row_scale, float4 * __restrict__ dst,
+        const float4 * gate, const float4 * up,
+        const float * row_scale, float4 * dst,
         const int n4, const int64_t nrows, const int64_t g_s1_4, const int64_t u_s1_4,
         const float s0, const float b0, const float s1, const float b1,
         const float s2, const float b2, const float s3, const float b3) {
@@ -293,9 +293,9 @@ static __global__ void short_conv_f32_vec4(const ggml_cuda_short_conv_args a) {
         }
     }
 
-    const float4 * __restrict__ cur4 = reinterpret_cast<const float4 *>(a.cur);
-    const float4 * __restrict__ res4 = has_res ? reinterpret_cast<const float4 *>(a.res) : nullptr;
-    float4       * __restrict__ dst4 = reinterpret_cast<float4 *>(a.dst);
+    const float4 * cur4 = reinterpret_cast<const float4 *>(a.cur);
+    const float4 * res4 = has_res ? reinterpret_cast<const float4 *>(a.res) : nullptr;
+    float4       * dst4 = reinterpret_cast<float4 *>(a.dst);
 
     const int n_runs = (a.Ts + a.run - 1) / a.run;
     for (int r = blockIdx.y; r < a.S * n_runs; r += gridDim.y) {
@@ -752,8 +752,8 @@ struct depth_mix_post_ptrs {
 // and optionally writes directly to Q separate contiguous [n, T] outputs (with or without post-RMSNorm).
 template <int block_size, int Q_FIXED, int MAX_B, int REG_ITERS, bool HAS_POST_NORM, bool DST_SPLIT>
 static __global__ void depth_mix_f32_multi_q_vec4(
-        const float * __restrict__ stack, const float * __restrict__ cur, const float * __restrict__ query,
-        float * __restrict__ dst, const int n4, const int B,
+        const float * stack, const float * cur, const float * query,
+        float * dst, const int n4, const int B,
         const int64_t stack_s1_4, const int64_t stack_s2_4, const int64_t cur_s1_4, const int64_t query_s1_4,
         const bool norm_cur, const float eps, const float scale,
         const depth_mix_post_ptrs post, const float post_eps) {
@@ -765,9 +765,9 @@ static __global__ void depth_mix_f32_multi_q_vec4(
     const int lane = tid % WARP_SIZE;
     const int warp = tid / WARP_SIZE;
 
-    const float4 * __restrict__ qv = reinterpret_cast<const float4 *>(query);
-    const float4 * __restrict__ st = reinterpret_cast<const float4 *>(stack) + (int64_t) t * stack_s2_4;
-    const float4 * __restrict__ xc = reinterpret_cast<const float4 *>(cur)   + (int64_t) t * cur_s1_4;
+    const float4 * qv = reinterpret_cast<const float4 *>(query);
+    const float4 * st = reinterpret_cast<const float4 *>(stack) + (int64_t) t * stack_s2_4;
+    const float4 * xc = reinterpret_cast<const float4 *>(cur)   + (int64_t) t * cur_s1_4;
 
     float dot[Q_FIXED][MAX_B + 1];
 #pragma unroll
@@ -1960,12 +1960,12 @@ void ggml_cuda_op_depth_mix_split(ggml_backend_cuda_context & ctx, const ggml_te
 }
 
 static __global__ void mul_sigmoid_f32_vec4(
-        const float4 * __restrict__ a, const float4 * __restrict__ b,
-        float4 * __restrict__ dst, const int64_t n4) {
-    ggml_cuda_pdl_lc();
+        const float4 * a, const float4 * b,
+        float4 * dst, const int64_t n4) {
     const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t stride = (int64_t) gridDim.x * blockDim.x;
     ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
     for (int64_t i = idx; i < n4; i += stride) {
         const float4 av = a[i];
         const float4 bv = b[i];
@@ -1979,12 +1979,12 @@ static __global__ void mul_sigmoid_f32_vec4(
 
 #if defined(GGML_CUDA_BF16_AVAILABLE) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE) || !defined(GGML_USE_HIP)
 static __global__ void mul_sigmoid_bf16_vec4(
-        const float4 * __restrict__ a, const float4 * __restrict__ b,
-        uint2 * __restrict__ dst, const int64_t n4) {
-    ggml_cuda_pdl_lc();
+        const float4 * a, const float4 * b,
+        uint2 * dst, const int64_t n4) {
     const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t stride = (int64_t) gridDim.x * blockDim.x;
     ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
     for (int64_t i = idx; i < n4; i += stride) {
         const float4 av = a[i];
         const float4 bv = b[i];
@@ -2035,7 +2035,7 @@ struct split_f32_multi_args {
 };
 
 static __global__ void split_f32_multi_vec4(
-        const float4 * __restrict__ src_f32, const split_f32_multi_args args, const int M4, const int T) {
+        const float4 * src_f32, const split_f32_multi_args args, const int M4, const int T) {
     const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
     ggml_cuda_pdl_sync();
     ggml_cuda_pdl_lc();
@@ -2056,7 +2056,7 @@ static __global__ void split_f32_multi_vec4(
 }
 
 static __global__ void split_f32_multi_scalar(
-        const float * __restrict__ src_f32, const split_f32_multi_args args, const int M_total, const int T) {
+        const float * src_f32, const split_f32_multi_args args, const int M_total, const int T) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     ggml_cuda_pdl_sync();
     ggml_cuda_pdl_lc();
@@ -2477,10 +2477,10 @@ static __global__ void loop_ctrl_down_r4_f32_vec4(
 }
 
 static __global__ void loop_ctrl_wd_f32_to_f16_check_kernel(
-        const float * __restrict__ src, half * __restrict__ dst, const int64_t ne, uint32_t * __restrict__ out_of_range);
+        const float * src, half * dst, const int64_t ne, uint32_t * out_of_range);
 
 static __global__ void loop_ctrl_w_f32_to_bf16_check_kernel(
-        const float * __restrict__ src, nv_bfloat16 * __restrict__ dst, const int64_t ne, uint32_t * __restrict__ non_exact) {
+        const float * src, nv_bfloat16 * dst, const int64_t ne, uint32_t * non_exact) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < ne) {
         const float v = src[i];
@@ -2557,8 +2557,8 @@ static nv_bfloat16 * ggml_cuda_loop_ctrl_get_bf16_weight(
 // Multi-row (R_TILE=4) BF16-weight loop_ctrl_down for T >= 2: 2x less weight bandwidth + 4x fewer cur/msg loads & reductions.
 template <int block_size>
 static __global__ void loop_ctrl_down_r4_bf16_vec4(
-        const float * __restrict__ cur, const float * __restrict__ msg, const nv_bfloat16 * __restrict__ w_bf16,
-        float * __restrict__ gate, const int n4, const int rank,
+        const float * cur, const float * msg, const nv_bfloat16 * w_bf16,
+        float * gate, const int n4, const int rank,
         const int64_t cur_s1_4, const int64_t msg_s1_4, const int64_t gate_s1, const float eps) {
     const int r0   = blockIdx.x * 4;
     const int t    = blockIdx.y;
@@ -4227,7 +4227,7 @@ void ggml_cuda_op_loop_ctrl_batch3(ggml_backend_cuda_context & ctx,
 // block (t, 1) normalizes msg[:, t] -> dst[n..2*n-1, t]. Keeps values in registers for n4 <= 768 (1-pass!).
 template <int MAX_V4>
 static __global__ void loop_ctrl_pair_rms_norm_f32_vec4(
-        const float * __restrict__ cur, const float * __restrict__ msg, float * __restrict__ normed,
+        const float * cur, const float * msg, float * normed,
         const int n, const int64_t cur_s1, const int64_t msg_s1, const float eps) {
     ggml_cuda_pdl_lc();
     const int t   = blockIdx.x;
@@ -4345,7 +4345,7 @@ static __global__ void loop_ctrl_pair_rms_norm_f16_vec4(
 }
 
 static __global__ void loop_ctrl_wd_f32_to_f16_check_kernel(
-        const float * __restrict__ src, half * __restrict__ dst, const int64_t ne, uint32_t * __restrict__ out_of_range) {
+        const float * src, half * dst, const int64_t ne, uint32_t * out_of_range) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < ne) {
         const float v = src[i];
@@ -4661,7 +4661,7 @@ static __global__ void loop_ctrl_up_blend_tf32_batch3_kernel(
 #endif
 
 static __global__ void loop_ctrl_pair_rms_norm_f32_scalar(
-        const float * __restrict__ cur, const float * __restrict__ msg, float * __restrict__ normed,
+        const float * cur, const float * msg, float * normed,
         const int n, const int64_t cur_s1, const int64_t msg_s1, const float eps) {
     ggml_cuda_pdl_lc();
     const int t   = blockIdx.x;
@@ -4706,12 +4706,12 @@ static __global__ void loop_ctrl_pair_rms_norm_f32_scalar(
 // Halves register pressure vs BT=64 (4 CTAs/SM) and eliminates wave quantization on pp512 (576 CTAs).
 __launch_bounds__(128, 4)
 static __global__ void loop_ctrl_up_blend_tf32_kernel(
-        const float * __restrict__ gate,
-        const float * __restrict__ wg,
-        const float * __restrict__ wf,
-        const float * __restrict__ cur,
-        const float * __restrict__ msg,
-        float       * __restrict__ dst,
+        const float * gate,
+        const float * wg,
+        const float * wf,
+        const float * cur,
+        const float * msg,
+        float       * dst,
         const int n, const int T, const int rank,
         const int64_t gate_s1, const int64_t wg_s1, const int64_t wf_s1,
         const int64_t cur_s1, const int64_t msg_s1, const int64_t dst_s1) {
@@ -5530,9 +5530,9 @@ static __device__ __forceinline__ int32_t rel_pos_val(int32_t p0, int32_t p1, in
 }
 
 static __global__ void kq_mask_pos_f16_vec8_kernel(
-        const int32_t * __restrict__ k_pos,
-        const int32_t * __restrict__ q_pos,
-        uint4         * __restrict__ dst_vec,
+        const int32_t * k_pos,
+        const int32_t * q_pos,
+        uint4         * dst_vec,
         int64_t n_kv_vec, int64_t n_q, int32_t n_swa, int32_t swa_type, int32_t causal) {
     ggml_cuda_pdl_sync();
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -5559,9 +5559,9 @@ static __global__ void kq_mask_pos_f16_vec8_kernel(
 }
 
 static __global__ void kq_mask_pos_f16_scalar_kernel(
-        const int32_t * __restrict__ k_pos,
-        const int32_t * __restrict__ q_pos,
-        uint16_t      * __restrict__ dst,
+        const int32_t * k_pos,
+        const int32_t * q_pos,
+        uint16_t      * dst,
         int64_t n_kv, int64_t n_q, int32_t n_swa, int32_t swa_type, int32_t causal) {
     ggml_cuda_pdl_sync();
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -5575,9 +5575,9 @@ static __global__ void kq_mask_pos_f16_scalar_kernel(
 }
 
 static __global__ void kq_mask_pos_f32_vec4_kernel(
-        const int32_t * __restrict__ k_pos,
-        const int32_t * __restrict__ q_pos,
-        float4        * __restrict__ dst_vec,
+        const int32_t * k_pos,
+        const int32_t * q_pos,
+        float4        * dst_vec,
         int64_t n_kv_vec, int64_t n_q, int32_t n_swa, int32_t swa_type, int32_t causal) {
     ggml_cuda_pdl_sync();
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -5598,9 +5598,9 @@ static __global__ void kq_mask_pos_f32_vec4_kernel(
 }
 
 static __global__ void kq_mask_pos_f32_scalar_kernel(
-        const int32_t * __restrict__ k_pos,
-        const int32_t * __restrict__ q_pos,
-        float         * __restrict__ dst,
+        const int32_t * k_pos,
+        const int32_t * q_pos,
+        float         * dst,
         int64_t n_kv, int64_t n_q, int32_t n_swa, int32_t swa_type, int32_t causal) {
     ggml_cuda_pdl_sync();
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -5614,9 +5614,9 @@ static __global__ void kq_mask_pos_f32_scalar_kernel(
 }
 
 static __global__ void rel_pos_i32_vec4_kernel(
-        const int32_t * __restrict__ k_pos,
-        const int32_t * __restrict__ q_pos,
-        int4          * __restrict__ dst_vec,
+        const int32_t * k_pos,
+        const int32_t * q_pos,
+        int4          * dst_vec,
         int64_t n_kv_vec, int64_t n_q, int32_t extent) {
     ggml_cuda_pdl_sync();
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -5637,9 +5637,9 @@ static __global__ void rel_pos_i32_vec4_kernel(
 }
 
 static __global__ void rel_pos_i32_scalar_kernel(
-        const int32_t * __restrict__ k_pos,
-        const int32_t * __restrict__ q_pos,
-        int32_t       * __restrict__ dst,
+        const int32_t * k_pos,
+        const int32_t * q_pos,
+        int32_t       * dst,
         int64_t n_kv, int64_t n_q, int32_t extent) {
     ggml_cuda_pdl_sync();
     const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -5725,11 +5725,11 @@ void ggml_cuda_op_kq_mask_pos(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 template <bool has_b1, bool has_b2, bool has_softcap>
 static __global__ void dspark_fold_gemv_bf16_k256_f32(
-        const nv_bfloat16 * __restrict__ W,
-        const float * __restrict__ x,
-        const float * __restrict__ b1,
-        const float * __restrict__ b2,
-        float * __restrict__ dst,
+        const nv_bfloat16 * W,
+        const float * x,
+        const float * b1,
+        const float * b2,
+        float * dst,
         const int64_t nrows,
         const float inv_cap,
         const float cap) {
@@ -5864,12 +5864,12 @@ bool ggml_cuda_op_dspark_fold_gemv_bf16_k256(
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 template <bool has_b1, bool has_b2>
 static __global__ void dspark_fold_gemv_bf16_k256_argmax_f32(
-        const nv_bfloat16 * __restrict__ W,
-        const float       * __restrict__ x,
-        const float       * __restrict__ b1,
-        const float       * __restrict__ b2,
-        float             * __restrict__ part_val,
-        int32_t           * __restrict__ part_idx,
+        const nv_bfloat16 * W,
+        const float       * x,
+        const float       * b1,
+        const float       * b2,
+        float             * part_val,
+        int32_t           * part_idx,
         const int64_t nrows) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     constexpr int NWARPS = 4;
@@ -5954,9 +5954,9 @@ static __global__ void dspark_fold_gemv_bf16_k256_argmax_f32(
 }
 
 static __global__ void dspark_argmax_stage2_f32(
-        const float   * __restrict__ part_val,
-        const int32_t * __restrict__ part_idx,
-        int32_t       * __restrict__ dst,
+        const float   * part_val,
+        const int32_t * part_idx,
+        int32_t       * dst,
         const int n_parts) {
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
@@ -6004,13 +6004,13 @@ static __global__ void dspark_argmax_stage2_f32(
 
 template <bool w1_bf16, bool proj_bf16>
 static __global__ void dspark_rnn_step_f32_kernel(
-        const void    * __restrict__ w1_ptr,
-        const int32_t * __restrict__ prev_ptr,
-        const float   * __restrict__ state_in,
-        const void    * __restrict__ proj_ptr,
-        const float   * __restrict__ ctx_s,
-        float         * __restrict__ latent_out,
-        float         * __restrict__ state_out,
+        const void    * w1_ptr,
+        const int32_t * prev_ptr,
+        const float   * state_in,
+        const void    * proj_ptr,
+        const float   * ctx_s,
+        float         * latent_out,
+        float         * state_out,
         const int rank,
         const int64_t w1_s1) {
     // 128 threads/CTA, 2 output indices per CTA (for rank=256 -> 128 CTAs = 1 wave on 188 SMs).
@@ -6248,8 +6248,8 @@ struct bf16_t8_out_desc {
 // N_TILES=1 handles T<=8; N_TILES=2 handles 9<=T<=16 reusing the exact same A[4] weight registers.
 template <int NWARPS, bool X_IS_BF16, int N_TILES = 1>
 static __global__ __launch_bounds__(NWARPS * 32, NWARPS == 4 ? 4 : 2) void mul_mat_bf16_t8_mma_kernel(
-        const nv_bfloat16 * __restrict__ W,
-        const void        * __restrict__ X_ptr,
+        const nv_bfloat16 * W,
+        const void        * X_ptr,
         const int64_t M,
         const int64_t K,
         const int64_t T,

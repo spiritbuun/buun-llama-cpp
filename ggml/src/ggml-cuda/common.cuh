@@ -1840,10 +1840,6 @@ struct ggml_backend_cuda_context {
     }
 #endif
 
-    // Set during stream capture when an op falls back to non-persistent legacy pool scratch
-    // that would not remain safely pinned across future replays under memory pressure.
-    bool disable_capture_this_graph = false;
-
 #ifdef USE_CUDA_GRAPH
     // One entry per split and shape. Speculative verification alternates batch
     // widths; sharing a single warmup entry across those shapes prevents any of

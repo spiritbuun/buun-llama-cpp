@@ -250,14 +250,14 @@ static __device__ __forceinline__ float rel_dot16_from_w(
 template <int ncols1, int nwarps, bool on_the_fly, bool has_clip, bool has_clip_w, bool has_clip_f, bool k_aligned>
 __launch_bounds__(nwarps * 32, nwarps == 4 ? 2 : (nwarps == 2 ? 4 : 4))
 static __global__ void flash_attn_ext_f16_rel_kernel(
-        const char * __restrict__ Q_ptr,
-        const char * __restrict__ K_ptr,
-        const char * __restrict__ V_ptr,
-        const char * __restrict__ mask_ptr,
-        const float * __restrict__ sinks_attn_ptr,
-        const int2  * __restrict__ KV_minmax_ptr,
-        const float * __restrict__ gate_mul_in_ptr,
-        float       * __restrict__ dst_ptr,
+        const char * Q_ptr,
+        const char * K_ptr,
+        const char * V_ptr,
+        const char * mask_ptr,
+        const float * sinks_attn_ptr,
+        const int2  * KV_minmax_ptr,
+        const float * gate_mul_in_ptr,
+        float       * dst_ptr,
         const float scale,
         const int32_t ne01,
         const int32_t ne02,
@@ -280,7 +280,6 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
     using T_C_VKQ = tile<16,  8, half2>;
 
     // Schedule longest query tiles first (reverse jt) to eliminate causal tail bubbles across waves.
-    ggml_cuda_pdl_lc();
     const int iter_j   = gridDim.x;
     const int jt       = (iter_j - 1) - int(blockIdx.x);
     const int head     = blockIdx.y;
@@ -289,6 +288,7 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
     const int z_KV     = head / gqa_ratio;
 
     ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
     const int2 kb_range = KV_minmax_ptr[int64_t(sequence % ne33) * iter_j + jt];
     const int kb0_start = kb_range.x;
     const int kb0_stop  = kb_range.y;
@@ -587,10 +587,10 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
                             // Read every entry's actual bias_idxs[q, k] and take the branchless shared-cache
                             // path only when all 256 entries in this 16x16 sub-tile are proven to hit s_B
                             // (or all fall in the beyond-extent [n_ext, n_bins) range).
-                            const int2 ba0 = __ldg(reinterpret_cast<const int2 *>(bidx_a + 2 * i2_0));
-                            const int2 ba1 = __ldg(reinterpret_cast<const int2 *>(bidx_a + 2 * i2_1));
-                            const int2 bb0 = __ldg(reinterpret_cast<const int2 *>(bidx_b + 2 * i2_0));
-                            const int2 bb1 = __ldg(reinterpret_cast<const int2 *>(bidx_b + 2 * i2_1));
+                            const int2 ba0 = *reinterpret_cast<const int2 *>(bidx_a + 2 * i2_0);
+                            const int2 ba1 = *reinterpret_cast<const int2 *>(bidx_a + 2 * i2_1);
+                            const int2 bb0 = *reinterpret_cast<const int2 *>(bidx_b + 2 * i2_0);
+                            const int2 bb1 = *reinterpret_cast<const int2 *>(bidx_b + 2 * i2_1);
                             const float2 ma0 = __half22float2(mask_a[i2_0]);
                             const float2 ma1 = __half22float2(mask_a[i2_1]);
                             const float2 mb0 = __half22float2(mask_b[i2_0]);
@@ -938,9 +938,8 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
             float p_scale[2];
 #pragma unroll
             for (int col = 0; col < 2; ++col) {
-                const float diff = KQ_max[col] - KQ_max_new[col];
-                float alpha = __expf(diff);
-                *reinterpret_cast<uint32_t *>(&alpha) *= (diff >= SOFTMAX_FTZ_THRESHOLD);
+                const float diff  = KQ_max[col] - KQ_max_new[col];
+                const float alpha = (KQ_rowsum[col] > 0.0f) ? expf(diff) : 0.0f;
                 KQ_max[col] = KQ_max_new[col];
                 const float old_scaled = alpha * KQ_rowsum[col];
                 const float new_rowsum = old_scaled + KQ_rowsum_add[col];
@@ -1016,11 +1015,10 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
         for (int col = 0; col < 2; ++col) {
             const float KQ_max_new = fmaxf(KQ_max[col], sink);
             const float diff       = KQ_max[col] - KQ_max_new;
-            float alpha = __expf(diff);
-            *reinterpret_cast<uint32_t *>(&alpha) *= (diff >= SOFTMAX_FTZ_THRESHOLD);
+            const float alpha      = (KQ_rowsum[col] > 0.0f) ? expf(diff) : 0.0f;
             KQ_max[col] = KQ_max_new;
             const float old_scaled = alpha * KQ_rowsum[col];
-            const float new_rowsum = old_scaled + __expf(sink - KQ_max_new);
+            const float new_rowsum = old_scaled + expf(sink - KQ_max_new);
             KQ_rowsum[col] = new_rowsum;
             vkq_sink_scale[col] = (new_rowsum > 0.0f) ? (old_scaled / new_rowsum) : 0.0f;
         }
@@ -1244,14 +1242,14 @@ static __device__ __forceinline__ void mma_m16n8k16_f32_f16(
 template <int N_MTILES, bool HAS_GATE, bool GATE_SIGMOID, bool BF16_OUT = false, bool SINGLE_TILE = false>
 __launch_bounds__(128, 4)
 static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
-        const char * __restrict__ Q_ptr,
-        const char * __restrict__ K_ptr,
-        const char * __restrict__ V_ptr,
-        const char * __restrict__ mask_ptr,
-        const float * __restrict__ sinks_ptr,
-        const float * __restrict__ gate_ptr,
-        float * __restrict__ dst_part,     // [n_seq, n_splits, n_head_kv, M_total, 128] or final dst if n_splits==1
-        float2 * __restrict__ meta_part,   // [n_seq, n_splits, n_head_kv, M_total] (unused if n_splits==1)
+        const char * Q_ptr,
+        const char * K_ptr,
+        const char * V_ptr,
+        const char * mask_ptr,
+        const float * sinks_ptr,
+        const float * gate_ptr,
+        float * dst_part,     // [n_seq, n_splits, n_head_kv, M_total, 128] or final dst if n_splits==1
+        float2 * meta_part,   // [n_seq, n_splits, n_head_kv, M_total] (unused if n_splits==1)
         const float scale,
         const int32_t T,
         const int32_t n_head,
@@ -1369,8 +1367,8 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
             uint4 kv = make_uint4(0, 0, 0, 0);
             uint4 vv = make_uint4(0, 0, 0, 0);
             if (kr < k_lim) {
-                kv = __ldg(reinterpret_cast<const uint4 *>(K_base + int64_t(k_beg + kr) * nb11) + c8);
-                vv = __ldg(reinterpret_cast<const uint4 *>(V_base + int64_t(k_beg + kr) * nb21) + c8);
+                kv = *(reinterpret_cast<const uint4 *>(K_base + int64_t(k_beg + kr) * nb11) + c8);
+                vv = *(reinterpret_cast<const uint4 *>(V_base + int64_t(k_beg + kr) * nb21) + c8);
             }
             reinterpret_cast<uint4 *>(&s_K[kr][0])[c8] = kv;
             reinterpret_cast<uint4 *>(&s_V[kr][0])[c8] = vv;
@@ -1425,7 +1423,7 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
                     const int bin = s_bin[t][col];
                     if (bin >= 0 && bin < rel.n_bins) {
                         const int64_t q_flat = int64_t(seq) * T + t;
-                        mval += __ldg(&rel.bias[q_flat * rel.query_stride + int64_t(head) * rel.n_bins + bin]);
+                        mval += rel.bias[q_flat * rel.query_stride + int64_t(head) * rel.n_bins + bin];
                     }
                     return val + mval;
                 };
@@ -1633,8 +1631,8 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
             uint4 kv = make_uint4(0, 0, 0, 0);
             uint4 vv = make_uint4(0, 0, 0, 0);
             if (kr < k_lim) {
-                kv = __ldg(reinterpret_cast<const uint4 *>(K_base + int64_t(k0 + kr) * nb11) + c8);
-                vv = __ldg(reinterpret_cast<const uint4 *>(V_base + int64_t(k0 + kr) * nb21) + c8);
+                kv = *(reinterpret_cast<const uint4 *>(K_base + int64_t(k0 + kr) * nb11) + c8);
+                vv = *(reinterpret_cast<const uint4 *>(V_base + int64_t(k0 + kr) * nb21) + c8);
             }
             reinterpret_cast<uint4 *>(&s_K[kr][0])[c8] = kv;
             reinterpret_cast<uint4 *>(&s_V[kr][0])[c8] = vv;
@@ -1687,7 +1685,7 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
                     const int bin = s_bin[t][col];
                     if (bin >= 0 && bin < rel.n_bins) {
                         const int64_t q_flat = int64_t(seq) * T + t;
-                        mval += __ldg(&rel.bias[q_flat * rel.query_stride + int64_t(head) * rel.n_bins + bin]);
+                        mval += rel.bias[q_flat * rel.query_stride + int64_t(head) * rel.n_bins + bin];
                     }
                     return val + mval;
                 };
@@ -1877,11 +1875,11 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
 
 template <bool HAS_GATE, bool GATE_SIGMOID, bool BF16_OUT = false>
 static __global__ void flash_attn_ext_gqa_splitk_combine_f16(
-        const float * __restrict__ dst_part,
-        const float2 * __restrict__ meta_part,
-        const float * __restrict__ sinks_ptr,
-        const float * __restrict__ gate_ptr,
-        float * __restrict__ dst,
+        const float * dst_part,
+        const float2 * meta_part,
+        const float * sinks_ptr,
+        const float * gate_ptr,
+        float * dst,
         const int32_t T,
         const int32_t n_head,
         const int32_t n_head_kv,
@@ -1910,14 +1908,14 @@ static __global__ void flash_attn_ext_gqa_splitk_combine_f16(
     const int64_t meta_stride = int64_t(n_head_kv) * M_total;
     const int64_t meta_base   = ((int64_t(seq) * n_splits * n_head_kv) + kv_head) * M_total + m;
     const float2 ml = (lane < n_splits)
-        ? __ldg(&meta_part[meta_base + int64_t(lane) * meta_stride])
+        ? meta_part[meta_base + int64_t(lane) * meta_stride]
         : make_float2(-FLT_MAX / 2.0f, 0.0f);
     float m_max = (lane < n_splits && ml.y > 0.0f) ? ml.x : (-FLT_MAX / 2.0f);
 #pragma unroll
     for (int off = 16; off >= 1; off >>= 1) {
         m_max = fmaxf(m_max, __shfl_xor_sync(0xffffffffu, m_max, off));
     }
-    const float sink_v = sinks_ptr ? __ldg(&sinks_ptr[head]) : (-FLT_MAX / 2.0f);
+    const float sink_v = sinks_ptr ? sinks_ptr[head] : (-FLT_MAX / 2.0f);
     m_max = fmaxf(m_max, sink_v);
 
     float w_lane = 0.0f;

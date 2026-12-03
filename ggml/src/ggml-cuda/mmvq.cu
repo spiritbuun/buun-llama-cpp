@@ -537,15 +537,7 @@ static nv_bfloat16 * ggml_cuda_humming_get_input(
         return ptr;
     }
     // Capture-time growth of persistent humming_inputs is disallowed; fall back to stream-safe pool staging.
-    // On a legacy non-VMM pool, a temporary pool allocation could be freed under memory pressure before a
-    // future graph replay, so decline persisting this capture and run eagerly once to grow humming_inputs.
-    if (!ctx.pool().is_vmm()) {
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-                cap_status != cudaStreamCaptureStatusNone) {
-            ctx.disable_capture_this_graph = true;
-        }
-    }
+    // (Legacy non-VMM pools decline graph capture for Humming/Marlin graphs before recording begins.)
     fallback.alloc(count);
     const auto to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
     to_bf16(src->data, fallback.get(), count, stream);
@@ -3358,9 +3350,9 @@ struct moe_group_table {
 // 1-warp kernel that sorts & groups <= 64 (tok, slot) MoE routing pairs by expert_id
 // so multi-token verify (2 <= T <= 8) reads each unique active expert weight matrix ONCE.
 static __global__ void moe_group_ids_kernel(
-        const int32_t * __restrict__ ids_ptr,
+        const int32_t * ids_ptr,
         const int n_used, const int n_tok, const int stride_col_ids,
-        moe_group_table * __restrict__ tbl) {
+        moe_group_table * tbl) {
     const int lane = threadIdx.x;
     const int N = n_used * n_tok;
 
@@ -3474,11 +3466,11 @@ static __global__ void moe_group_ids_kernel(
 // with optional fused SITU activation for gate_up projections.
 template <int SUBWARP, bool has_situ>
 static __global__ void q8_0_moe_grouped_dp4a(
-        const void * __restrict__ vx_ptr, const void * __restrict__ vgate_ptr,
-        const block_q8_1 * __restrict__ y_ptr,
-        const moe_group_table * __restrict__ tbl,
-        const float * __restrict__ x_scale_ptr, const float * __restrict__ gate_scale_ptr,
-        float * __restrict__ dst_ptr,
+        const void * vx_ptr, const void * vgate_ptr,
+        const block_q8_1 * y_ptr,
+        const moe_group_table * tbl,
+        const float * x_scale_ptr, const float * gate_scale_ptr,
+        float * dst_ptr,
         const int ncols_x, const int nrows_x, const int nchannels_y,
         const int stride_row_x, const int stride_channel_x,
         const int stride_channel_y, const int stride_channel_dst,

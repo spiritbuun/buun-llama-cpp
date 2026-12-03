@@ -204,6 +204,10 @@ public:
         return size_t(offset_);
     }
 
+    size_t remaining_bytes() const override {
+        return offset_ <= source_.size() ? size_t(source_.size() - offset_) : 0;
+    }
+
 private:
     const artifact_segment_chain & source_;
     std::vector<uint8_t> scratch_;

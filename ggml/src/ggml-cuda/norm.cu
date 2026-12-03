@@ -304,8 +304,8 @@ static __global__ void rms_norm_mul_bcast_f32(const float * x,
 // multiply roundings explicit: the unfused graph stores RMS_NORM before MUL.
 template <int block_size>
 static __global__ void rms_norm_mul_grouped_f32(
-        const float * __restrict__ x, const float * __restrict__ gamma,
-        float * __restrict__ dst, const int ncols,
+        const float * x, const float * gamma,
+        float * dst, const int ncols,
         const int64_t stride_row, const int64_t stride_channel,
         const int64_t stride_sample, const float eps) {
     const int nrows     = gridDim.x;
@@ -659,13 +659,12 @@ static __global__ void l2_clip_f32(
 // 1-pass vectorized l2_clip for ncols == 128 (4 rows/CTA, 1 warp/row, 1 float4/thread).
 template <bool has_w, bool has_f>
 static __global__ void l2_clip_f32_d128_vec4(
-        const float * __restrict__ x, const float * __restrict__ w, const float * __restrict__ f,
-        float * __restrict__ dst, const int nrows, const int nchannels, const int nsamples,
+        const float * x, const float * w, const float * f,
+        float * dst, const int nrows, const int nchannels, const int nsamples,
         const int64_t stride_row4, const int64_t stride_channel4, const int64_t stride_sample4,
         const int64_t w_stride_row4, const int64_t w_stride_channel4, const int64_t w_stride_sample4,
         const int64_t f_stride_channel, const int64_t f_stride_sample,
         const float eps, const float scale, const float bias) {
-    ggml_cuda_pdl_lc();
     constexpr int ROWS_PER_CTA = 4;
     const int warp = threadIdx.x / WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
@@ -673,6 +672,7 @@ static __global__ void l2_clip_f32_d128_vec4(
     const int64_t flat_row = int64_t(blockIdx.x) * ROWS_PER_CTA + warp;
 
     ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
     if (flat_row >= total_rows) {
         return;
     }
@@ -720,13 +720,12 @@ static __global__ void l2_clip_f32_d128_vec4(
 // 1-pass half-warp l2_clip for ncols == 16 (8 rows/CTA, 16 threads/row, 1 float/thread).
 template <bool has_w, bool has_f>
 static __global__ void l2_clip_f32_d16(
-        const float * __restrict__ x, const float * __restrict__ w, const float * __restrict__ f,
-        float * __restrict__ dst, const int nrows, const int nchannels, const int nsamples,
+        const float * x, const float * w, const float * f,
+        float * dst, const int nrows, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample,
         const int64_t w_stride_row, const int64_t w_stride_channel, const int64_t w_stride_sample,
         const int64_t f_stride_channel, const int64_t f_stride_sample,
         const float eps, const float scale, const float bias) {
-    ggml_cuda_pdl_lc();
     constexpr int ROWS_PER_CTA = 8;
     const int sub_row = threadIdx.x / 16;
     const int lane16  = threadIdx.x % 16;
@@ -734,6 +733,7 @@ static __global__ void l2_clip_f32_d16(
     const int64_t flat_row = int64_t(blockIdx.x) * ROWS_PER_CTA + sub_row;
 
     ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
     const bool active = flat_row < total_rows;
     const int row     = active ? int(flat_row % nrows) : 0;
     const int64_t cs  = active ? (flat_row / nrows) : 0;

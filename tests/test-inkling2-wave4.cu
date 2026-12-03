@@ -2214,6 +2214,306 @@ static bool test_r3_regressions(ggml_backend_dev_t gpu_dev, ggml_backend_t cuda,
     return ok;
 }
 
+// ----------------------------------------------------------------------------
+// R4-#6, #9, #10, #11, #12: Long-prefix sink rescale, retained BF16 ADD bias,
+// async 2D weight epoch invalidation, M=16384 T=2 softcap, mixed large/thin BF16
+// ----------------------------------------------------------------------------
+static bool test_r4_regressions(ggml_backend_dev_t gpu_dev, ggml_backend_t cuda, ggml_backend_t cpu) {
+    printf("[r4_regressions]\n");
+    bool ok = true;
+
+    // R4-#6: Non-split D=128, T=16, K=4096 unmasked keys with logits=-21, V=65504, zero sink -> ~0.2034
+    {
+        const int64_t D = 128, T = 16, K = 4096, NH = 4, NKV = 2, NBINS = 1;
+        const float scale = 1.0f / sqrtf(float(D));
+        std::vector<float> hQ(D * T * NH, 0.0f), hK(D * K * NKV, 0.0f), hV(D * K * NKV, 65504.0f);
+        std::vector<float> hM(K * T, 0.0f), hB(NBINS * NH * T, -21.0f), hS(NH, 0.0f);
+        std::vector<int32_t> hIdx(K * T, 0);
+
+        ggml_context * ctx = ggml_init({ 32 * 1024 * 1024, nullptr, true });
+        ggml_tensor * Q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, T, NH, 1);
+        ggml_tensor * Kt = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, K, NKV, 1);
+        ggml_tensor * Vt = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, K, NKV, 1);
+        ggml_tensor * M  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, K, T, 1, 1);
+        ggml_tensor * S  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, NH);
+        ggml_tensor * B  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, NBINS, NH, T);
+        ggml_tensor * Bidx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, K, T);
+        ggml_tensor * fa = ggml_flash_attn_ext(ctx, Q, Kt, Vt, M, scale, 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_sinks(fa, S);
+        ggml_flash_attn_ext_set_bias(fa, B, Bidx);
+        ggml_set_output(fa);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, fa);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+        set_tensor_f32(Q, hQ); set_tensor_f32(Kt, hK); set_tensor_f32(Vt, hV);
+        set_tensor_f32(M, hM); set_tensor_f32(S, hS); set_tensor_f32(B, hB);
+        ggml_backend_tensor_set(Bidx, hIdx.data(), 0, ggml_nbytes(Bidx));
+        GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(cuda);
+        auto got = get_tensor_f32(fa);
+        const float mass = 4096.0f * expf(-21.0f);
+        const float expected = (mass / (mass + 1.0f)) * 65504.0f;
+        std::vector<float> ref(got.size(), expected);
+        ok &= check_close("r4_06_nonsplit_sink_long_prefix", got, ref, 1e-2f, 5e-2f);
+        ggml_backend_buffer_free(buf); ggml_free(ctx);
+    }
+
+    // R4-#9: Single-token SiLU(a)*b width 17408 feeding BF16 projection + same-shape ADD bias
+    {
+        const int64_t K = 17408, M = 64, T = 1;
+        std::vector<float> ha(K * T), hb(K * T), hw(K * M), hbias(M * T);
+        fill_f32(ha, 4901, 0.5f); fill_f32(hb, 4902, 0.5f);
+        fill_f32(hw, 4903, 0.1f); fill_f32(hbias, 4904, 0.2f);
+
+        auto run = [&](ggml_backend_t be) {
+            ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+            ggml_tensor * a    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+            ggml_tensor * b    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+            ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, K, M);
+            ggml_tensor * bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, M, T);
+            ggml_tensor * act  = ggml_mul(ctx, ggml_silu(ctx, a), b);
+            ggml_tensor * mm   = ggml_mul_mat(ctx, w, act);
+            ggml_tensor * out  = ggml_add(ctx, mm, bias);
+            ggml_set_output(out);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            set_tensor_f32(a, ha); set_tensor_f32(b, hb); set_tensor_f32(w, hw); set_tensor_f32(bias, hbias);
+            set_tensor_f32(act, std::vector<float>(K * T, 1000.0f)); // poison F32 slot!
+            GGML_ASSERT(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(be);
+            auto res = get_tensor_f32(out);
+            ggml_backend_buffer_free(buf); ggml_free(ctx);
+            return res;
+        };
+        ok &= check_close("r4_09_silu_mul_bf16_add_bias", run(cuda), run(cpu), 0.25f, 3e-2f);
+    }
+
+    // R4-#10: Async 2D WEIGHTS update must invalidate exact-BF16 router pack
+    {
+        const int64_t K = 256, E = 128, T = 1, U = 2;
+        std::vector<float> hx(K * T, 0.0f), hw(K * E, 0.0f);
+        hx[0] = 1.0f;
+        hw[0 * K + 0] = 2.0f; // initially expert 0 wins
+        hw[1 * K + 0] = 1.0f;
+
+        ggml_backend_t cuda2 = ggml_backend_dev_init(gpu_dev, nullptr);
+        ggml_context * wctx = ggml_init({ 4 * 1024 * 1024, nullptr, true });
+        ggml_tensor * wg = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, K, E);
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, cuda2);
+        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        set_tensor_f32(wg, hw);
+
+        ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+        ggml_tensor * lg  = ggml_mul_mat(ctx, wg, x);
+        ggml_tensor * pr  = ggml_soft_max(ctx, lg);
+        ggml_tensor * idx = ggml_argsort(ctx, pr, GGML_SORT_ORDER_DESC);
+        ggml_tensor * top = ggml_view_2d(ctx, idx, U, T, idx->nb[1], 0);
+        ggml_tensor * wt  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, pr, 1, E, T), top);
+        ggml_tensor * top_out = ggml_cont(ctx, top);
+        ggml_set_output(wt); ggml_set_output(top_out);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, wt);
+        ggml_build_forward_expand(gf, top_out);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda2);
+        set_tensor_f32(x, hx);
+        // Warm exact-BF16 router pack
+        for (int r = 0; r < 2; ++r) {
+            GGML_ASSERT(ggml_backend_graph_compute(cuda2, gf) == GGML_STATUS_SUCCESS);
+        }
+        ggml_backend_synchronize(cuda2);
+        int32_t top0_before = -1;
+        ggml_backend_tensor_get(top_out, &top0_before, 0, sizeof(int32_t));
+
+        // Update rows 0 and 1 via ggml_backend_tensor_set_2d_async so expert 1 wins!
+        std::vector<float> patch(2 * K, 0.0f);
+        patch[0 * K + 0] = 0.5f;
+        patch[1 * K + 0] = 3.0f;
+        ggml_backend_tensor_set_2d_async(cuda2, wg, patch.data(), 0, size_t(K) * sizeof(float), 2, wg->nb[1], size_t(K) * sizeof(float));
+        ggml_backend_synchronize(cuda2);
+        GGML_ASSERT(ggml_backend_graph_compute(cuda2, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(cuda2);
+        int32_t top0_after = -1;
+        ggml_backend_tensor_get(top_out, &top0_after, 0, sizeof(int32_t));
+        if (top0_before != 0 || top0_after != 1) {
+            fprintf(stderr, "FAIL [r4_10_async_2d_weight_epoch]: before=%d after=%d (expected 0, 1)\n", top0_before, top0_after);
+            ok = false;
+        } else {
+            printf("  PASS [r4_10_async_2d_weight_epoch]\n");
+        }
+        ggml_backend_buffer_free(buf); ggml_free(ctx);
+        ggml_backend_buffer_free(wbuf); ggml_free(wctx);
+        ggml_backend_free(cuda2);
+    }
+
+    // R4-#11: Blackwell BF16 W[1024, 16384], X[1024, 2] softcap matches standalone BF16 MMA (0.0)
+    {
+        const int64_t K = 1024, N = 16384, T = 2;
+        std::vector<float> hw(K * N, 0.0f), hx(K * T, 0.0f);
+        hw[0] = 64.0f; hw[1] = -64.0f;
+        for (int64_t t = 0; t < T; ++t) {
+            hx[t * K + 0] = 1.0f + ldexpf(1.0f, -9);
+            hx[t * K + 1] = 1.0f;
+        }
+        ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, K, N);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+        ggml_tensor * y = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, ggml_mul_mat(ctx, w, x), 1.0f)), 1.0f);
+        ggml_set_output(y);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, y);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+        set_tensor_f32(w, hw); set_tensor_f32(x, hx);
+        GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(cuda);
+        auto got = get_tensor_f32(y);
+        if (fabsf(got[0]) > 1e-6f || fabsf(got[N]) > 1e-6f) {
+            fprintf(stderr, "FAIL [r4_11_lm_head_softcap_m16384_t2]: got[0]=%g got[N]=%g (expected 0.0)\n", got[0], got[N]);
+            ok = false;
+        } else {
+            printf("  PASS [r4_11_lm_head_softcap_m16384_t2]\n");
+        }
+        ggml_backend_buffer_free(buf); ggml_free(ctx);
+    }
+
+    // R4-#12: Mixed large/thin consecutive immutable BF16 projections M=[256, 64] on Blackwell
+    {
+        const int64_t K = 256, M0 = 256, M1 = 64, T = 2;
+        std::vector<float> hw0(K * M0, 0.0f), hw1(K * M1, 0.0f), hx(K * T, 0.0f);
+        hw0[0] = 1.0f; hw0[1] = -1.0f;
+        hw1[0] = 1.0f; hw1[1] = -1.0f;
+        for (int64_t t = 0; t < T; ++t) {
+            hx[t * K + 0] = 1.0f + ldexpf(1.0f, -9);
+            hx[t * K + 1] = 1.0f;
+        }
+        ggml_backend_t cuda2 = ggml_backend_dev_init(gpu_dev, nullptr);
+        ggml_context * wctx = ggml_init({ 4 * 1024 * 1024, nullptr, true });
+        ggml_tensor * w0 = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, K, M0);
+        ggml_tensor * w1 = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, K, M1);
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, cuda2);
+        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        set_tensor_f32(w0, hw0); set_tensor_f32(w1, hw1);
+
+        ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+        ggml_tensor * y0 = ggml_mul_mat(ctx, w0, x);
+        ggml_tensor * y1 = ggml_mul_mat(ctx, w1, x);
+        ggml_set_output(y0); ggml_set_output(y1);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, y0);
+        ggml_build_forward_expand(gf, y1);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda2);
+        set_tensor_f32(x, hx);
+        GGML_ASSERT(ggml_backend_graph_compute(cuda2, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(cuda2);
+        auto g0 = get_tensor_f32(y0);
+        auto g1 = get_tensor_f32(y1);
+        const float exp1 = ldexpf(1.0f, -9);
+        if (fabsf(g0[0]) > 1e-6f || fabsf(g1[0] - exp1) > 1e-6f) {
+            fprintf(stderr, "FAIL [r4_12_mixed_large_thin_bf16]: g0[0]=%g (exp 0) g1[0]=%g (exp %g)\n", g0[0], g1[0], exp1);
+            ok = false;
+        } else {
+            printf("  PASS [r4_12_mixed_large_thin_bf16]\n");
+        }
+        ggml_backend_buffer_free(buf); ggml_free(ctx);
+        ggml_backend_buffer_free(wbuf); ggml_free(wctx);
+        ggml_backend_free(cuda2);
+    }
+
+    // R4-#13 (live -np 4 bug): Unreduced NVFP4 MoE prefill at J==32 for BOTH TMA (K_dn%256==0)
+    // and cp.async (K_dn%256==128) paths. Previously mul_mat_nvfp4_{tma,async}_sparse<32,false,false>
+    // called ggml_cuda_mmq_write_back_mma (rows_per_warp=16 for J=32) instead of ntx=2 (rows_per_warp=32).
+    for (int64_t N : { int64_t(256), int64_t(384) }) {
+        const int64_t K = 256, U = 8, E = 32, T = 32; // T>8 && ceil(T*U/E)=8<=20 => J==32
+        std::vector<float> hw_gu(K * (2 * N) * E), hw_dn(N * K * E), hx(K * 1 * T);
+        fill_f32(hw_gu, 4131 + int(N), 0.25f);
+        fill_f32(hw_dn, 4132 + int(N), 0.25f);
+        fill_f32(hx,    4133 + int(N), 0.35f);
+
+        std::vector<int32_t> hids(U * T);
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t u = 0; u < U; ++u) {
+                hids[t * U + u] = int32_t((t * 5 + u * 3) % E);
+            }
+        }
+
+        auto run_nvfp4_moe = [&](ggml_backend_t bk, bool force_unfused) {
+            ggml_context * ctx = ggml_init({ 64 * 1024 * 1024, nullptr, true });
+            ggml_tensor * w_gu = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, K, 2 * N, E);
+            ggml_tensor * w_dn = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, N, K, E);
+            ggml_tensor * ids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, U, T);
+            ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, T);
+            ggml_tensor * gu   = ggml_mul_mat_id(ctx, w_gu, x, ids);
+            ggml_tensor * act  = build_situ(ctx, gu);
+            if (force_unfused) {
+                ggml_set_output(act); // blocks ggml_cuda_try_fuse_gate_up_situ
+            }
+            ggml_tensor * dn   = ggml_mul_mat_id(ctx, w_dn, act, ids);
+            ggml_set_output(dn);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, dn);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, bk);
+            set_tensor_f32(w_gu, hw_gu);
+            set_tensor_f32(w_dn, hw_dn);
+            ggml_backend_tensor_set(ids, hids.data(), 0, ggml_nbytes(ids));
+            set_tensor_f32(x, hx);
+            GGML_ASSERT(ggml_backend_graph_compute(bk, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(bk);
+            auto out = get_tensor_f32(dn);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return out;
+        };
+
+        auto got_fused   = run_nvfp4_moe(cuda, false);
+        auto got_unfused = run_nvfp4_moe(cuda, true);
+        char label[96];
+        snprintf(label, sizeof(label), "r4_13_nvfp4_unreduced_j32_%s", (N % 256 == 0) ? "tma" : "async");
+        // Compact BF16 intermediate adds ~1e-2 BF16 rounding vs F32 unfused; scrambled J=32 writeback gives >1.0 errors.
+        ok &= check_close(label, got_fused, got_unfused, 5e-2f, 5e-2f);
+    }
+
+    // R4-#14: Non-contiguous 1D bias view in MUL_MAT + ADD (DSpark ctx_s pattern) must NOT be fused into mmvf/mmvq
+    {
+        const int64_t K = 256, M = 128, S = 4;
+        std::vector<float> hw(K * M), hx(K), hb2d(S * M);
+        fill_f32(hw, 4141, 0.3f);
+        fill_f32(hx, 4142, 0.5f);
+        fill_f32(hb2d, 4143, 2.0f);
+
+        auto run_strided_bias = [&](ggml_backend_t bk) {
+            ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, K, M);
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
+            ggml_tensor * b2d = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S, M);
+            ggml_tensor * b_col = ggml_view_2d(ctx, b2d, 1, M, b2d->nb[1], sizeof(float)); // column 1 of [S, M]
+            ggml_tensor * b_row = ggml_transpose(ctx, b_col); // shape [M, 1], nb[0] = S*sizeof(float) (non-contiguous!)
+            ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
+            ggml_tensor * out = ggml_add(ctx, mm, b_row);
+            ggml_set_output(out);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, bk);
+            set_tensor_f32(w, hw);
+            set_tensor_f32(x, hx);
+            set_tensor_f32(b2d, hb2d);
+            GGML_ASSERT(ggml_backend_graph_compute(bk, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(bk);
+            auto res = get_tensor_f32(out);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return res;
+        };
+
+        auto got = run_strided_bias(cuda);
+        auto ref = run_strided_bias(cpu);
+        ok &= check_close("r4_14_strided_bias_mul_mat_add", got, ref, 1e-2f, 1e-2f);
+    }
+
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     std::string only_case;
     for (int i = 1; i < argc; ++i) {
@@ -2266,6 +2566,7 @@ int main(int argc, char ** argv) {
     if (want("r2_10_11_12_fattn"))    ok &= test_r2_10_11_12_fattn_range_and_races(cuda, cpu);
     if (want("r2_14_20_proj_moe"))    ok &= test_r2_14_15_17_19_20_projections_and_moe(gpu_dev, cuda, cpu);
     if (want("r3_regressions"))       ok &= test_r3_regressions(gpu_dev, cuda, cpu);
+    if (want("r4_regressions"))       ok &= test_r4_regressions(gpu_dev, cuda, cpu);
 
     ggml_backend_free(cpu);
     ggml_backend_free(cuda);

@@ -1212,7 +1212,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     int32_t      carry_rows_per_seq = 0;  // carry capacity per seq (>= n_max + 1, spooled target-only rows)
     llama_seq_id oneg_scratch_seq   = -1;
 
-    bool oneg() const { return carry_handle != nullptr; }
+    bool oneg() const { return carry_handle != nullptr && oneg_n_inject > 0 && oneg_scratch_seq >= 0; }
     struct oneg_stash {
         bool      pending = false;
         llama_pos pos0    = 0;
@@ -2290,11 +2290,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         // Prepare each drafting sequence (frontier, draft depth, rollback repair, block width)
-        // before building decode batches so ragged DSpark widths can be grouped into equal-width batches.
+        // before building decode batches so ragged or non-consecutive DSpark slots can be grouped
+        // into equal-width, consecutive-ID batches (preserving a single ubatch argmax layout).
         std::vector<int32_t> n_pos  (n_seq, -1);
         std::vector<int32_t> n_block(n_seq,  0);
         std::vector<int32_t> n_emit (n_seq,  0);
-        std::vector<int32_t> width_groups;
+        std::vector<std::vector<llama_seq_id>> batch_groups;
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -2397,29 +2398,31 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             n_block[seq_id] = n_block_tokens;
             n_emit [seq_id] = n_draft;
 
-            const int32_t grp_key = is_dspark ? n_block_tokens : -1;
-            if (std::find(width_groups.begin(), width_groups.end(), grp_key) == width_groups.end()) {
-                width_groups.push_back(grp_key);
+            if (!is_dspark) {
+                if (batch_groups.empty()) {
+                    batch_groups.emplace_back();
+                }
+                batch_groups[0].push_back(seq_id);
+            } else if (!batch_groups.empty() &&
+                    n_block[seq_id] == n_block[batch_groups.back().back()] &&
+                    seq_id == batch_groups.back().back() + 1) {
+                batch_groups.back().push_back(seq_id);
+            } else {
+                batch_groups.push_back({ seq_id });
             }
         }
 
-        if (width_groups.empty()) {
+        if (batch_groups.empty()) {
             return;
         }
 
-        // Decode one equal-width batch per width group (always 1 pass for non-DSpark or uniform widths).
-        for (const int32_t grp_width : width_groups) {
+        // Decode one batch per group (always 1 pass for non-DSpark or uniform consecutive DSpark slots).
+        for (const auto & grp_seqs : batch_groups) {
         common_batch_clear(batch);
         std::vector<int32_t> i_block_beg(n_seq, -1);
         int32_t out_off = 0; // output rows start after the fused inject rows
 
-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            if (n_pos[seq_id] < 0) {
-                continue;
-            }
-            if (is_dspark && n_block[seq_id] != grp_width) {
-                continue;
-            }
+        for (const llama_seq_id seq_id : grp_seqs) {
             auto & dp = dparams[seq_id];
             const int32_t n              = n_pos[seq_id];
             const int32_t n_draft        = n_emit[seq_id];

@@ -7045,6 +7045,10 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
 }
 
 size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
+    if (size == (size_t) -1 && cparams.dspark_f_rnn != nullptr) {
+        LLAMA_LOG_ERROR("%s: unsized state restore is not supported for DSpark contexts; use llama_state_set_data with an explicit byte size\n", __func__);
+        return 0;
+    }
     llama_io_read_host io(src, size);
     try {
         return state_read_data(io);
@@ -7670,22 +7674,21 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     if (cparams.dspark_f_rnn != nullptr) {
         static constexpr uint32_t DSPARK_FRNN_MAGIC = 0x4E525344u; // "DSRN"
         const size_t expected = ggml_nbytes(cparams.dspark_f_rnn);
-        if (io.remaining_bytes() == 0) {
-            // Backward-compatible restore of legacy DSpark state written without trailing f_rnn:
-            // zero the bank cleanly rather than failing and discarding the restored KV cache.
-            std::vector<uint8_t> zeros(expected, 0);
-            ggml_backend_tensor_set(cparams.dspark_f_rnn, zeros.data(), 0, expected);
-        } else {
-            uint32_t magic  = 0;
-            uint32_t nbytes = 0;
-            io.read(&magic,  sizeof(magic));
-            io.read(&nbytes, sizeof(nbytes));
-            if (magic != DSPARK_FRNN_MAGIC || (size_t) nbytes != expected) {
-                throw std::runtime_error(format("invalid DSpark f_rnn state trailer (magic=0x%08x, size=%u, expected=%zu)",
-                                                magic, nbytes, expected));
-            }
-            io.read_tensor(cparams.dspark_f_rnn, 0, expected);
+        const size_t rem      = io.remaining_bytes();
+        const size_t needed   = sizeof(uint32_t) * 2 + expected;
+        if (rem == SIZE_MAX || rem < needed) {
+            throw std::runtime_error(format("missing or incompatible DSpark f_rnn state trailer (remaining=%zu, needed=%zu)",
+                                            rem, needed));
         }
+        uint32_t magic  = 0;
+        uint32_t nbytes = 0;
+        io.read(&magic,  sizeof(magic));
+        io.read(&nbytes, sizeof(nbytes));
+        if (magic != DSPARK_FRNN_MAGIC || (size_t) nbytes != expected) {
+            throw std::runtime_error(format("invalid DSpark f_rnn state trailer (magic=0x%08x, size=%u, expected=%zu)",
+                                            magic, nbytes, expected));
+        }
+        io.read_tensor(cparams.dspark_f_rnn, 0, expected);
     }
 
     return io.n_bytes();
@@ -7715,20 +7718,21 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     if (cparams.dspark_f_rnn != nullptr && seq_id >= 0 && seq_id < cparams.dspark_f_rnn->ne[1]) {
         static constexpr uint32_t DSPARK_FRNN_MAGIC = 0x4E525344u; // "DSRN"
         const size_t col_bytes = cparams.dspark_f_rnn->nb[1];
-        if (io.remaining_bytes() == 0) {
-            std::vector<uint8_t> zeros(col_bytes, 0);
-            ggml_backend_tensor_set(cparams.dspark_f_rnn, zeros.data(), (size_t) seq_id * col_bytes, col_bytes);
-        } else {
-            uint32_t magic  = 0;
-            uint32_t nbytes = 0;
-            io.read(&magic,  sizeof(magic));
-            io.read(&nbytes, sizeof(nbytes));
-            if (magic != DSPARK_FRNN_MAGIC || (size_t) nbytes != col_bytes) {
-                throw std::runtime_error(format("invalid DSpark seq f_rnn state trailer (magic=0x%08x, size=%u, expected=%zu)",
-                                                magic, nbytes, col_bytes));
-            }
-            io.read_tensor(cparams.dspark_f_rnn, (size_t) seq_id * col_bytes, col_bytes);
+        const size_t rem       = io.remaining_bytes();
+        const size_t needed    = sizeof(uint32_t) * 2 + col_bytes;
+        if (rem == SIZE_MAX || rem < needed) {
+            throw std::runtime_error(format("missing or incompatible DSpark seq f_rnn state trailer (remaining=%zu, needed=%zu)",
+                                            rem, needed));
         }
+        uint32_t magic  = 0;
+        uint32_t nbytes = 0;
+        io.read(&magic,  sizeof(magic));
+        io.read(&nbytes, sizeof(nbytes));
+        if (magic != DSPARK_FRNN_MAGIC || (size_t) nbytes != col_bytes) {
+            throw std::runtime_error(format("invalid DSpark seq f_rnn state trailer (magic=0x%08x, size=%u, expected=%zu)",
+                                            magic, nbytes, col_bytes));
+        }
+        io.read_tensor(cparams.dspark_f_rnn, (size_t) seq_id * col_bytes, col_bytes);
     }
 
     return io.n_bytes();

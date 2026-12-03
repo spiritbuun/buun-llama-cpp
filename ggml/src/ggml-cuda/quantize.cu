@@ -264,7 +264,7 @@ __device__ __forceinline__ uint8_t compute_e8m0_scale(float amax) {
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
 template <bool scatter, bool use_aligned_float8, int BLOCK_SIZE = CUDA_QUANTIZE_BLOCK_SIZE_MMQ, bool emit_pdl_lc = false>
 static __global__ void quantize_mmq_nvfp4(
-        const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy, float * __restrict__ scale,
+        const float * x, const int32_t * ids, void * vy, float * scale,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int64_t ne1, const int64_t ne2, const int n_expert_used) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
@@ -281,7 +281,7 @@ static __global__ void quantize_mmq_nvfp4(
         const int64_t i01 = ids ? ids[blockIdx.x] : blockIdx.x;
         base_idx = i3 * s03 + i2 * s02 + i01 * s01;
     }
-    const float * __restrict__  x_row = x + base_idx;
+    const float * GGML_CUDA_RESTRICT x_row = x + base_idx;
 
     float amax = 0.0f;
     if constexpr (use_aligned_float8) {
@@ -510,9 +510,9 @@ static __device__ __forceinline__ float ggml_cuda_fast_tanhf(float x) {
 
 template <bool has_scale, int BLOCK_SIZE>
 static __global__ void situ_quantize_mmq_nvfp4(
-        const float * __restrict__ gate, const float * __restrict__ up,
-        const float * __restrict__ row_scale, const int32_t * __restrict__ ids,
-        void * __restrict__ vy, float * __restrict__ scale,
+        const float * gate, const float * up,
+        const float * row_scale, const int32_t * ids,
+        void * vy, float * scale,
         const int64_t ne00, const int64_t g_s1, const int64_t u_s1,
         const int64_t ne0, const int64_t ne1,
         const float s0, const float b0, const float s1, const float b1,
@@ -531,8 +531,8 @@ static __global__ void situ_quantize_mmq_nvfp4(
     const int64_t i01 = ids ? ids[blockIdx.x] : blockIdx.x;
     const float rs = has_scale ? row_scale[i01] : 1.0f;
 
-    const float4 * __restrict__ gate4 = reinterpret_cast<const float4 *>(gate + i01 * g_s1);
-    const float4 * __restrict__ up4   = reinterpret_cast<const float4 *>(up   + i01 * u_s1);
+    const float4 * GGML_CUDA_RESTRICT gate4 = reinterpret_cast<const float4 *>(gate + i01 * g_s1);
+    const float4 * GGML_CUDA_RESTRICT up4   = reinterpret_cast<const float4 *>(up   + i01 * u_s1);
     float4 * s_situ4 = reinterpret_cast<float4 *>(s_situ);
 
     auto eval_situ = [=] __device__ (float g, float u) -> float {
@@ -705,9 +705,9 @@ static __global__ void situ_quantize_mmq_nvfp4(
 // i.e. a block a0-a31 is represented as a0a16,a1a17 ...a15a31
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
 template <bool scatter>
-static __global__ void quantize_mmq_mxfp4(const float * __restrict__ x,
-                                          const int32_t * __restrict__ ids,
-                                          void * __restrict__ vy,
+static __global__ void quantize_mmq_mxfp4(const float * x,
+                                          const int32_t * ids,
+                                          void * vy,
                                           const int64_t ne00,
                                           const int64_t s01,
                                           const int64_t s02,
@@ -827,7 +827,7 @@ static __global__ void quantize_mmq_mxfp4(const float * __restrict__ x,
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
 template <mmq_q8_1_ds_layout ds_layout, bool scatter, bool quantized_sum = false>
 static __global__ void quantize_mmq_q8_1(
-        const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
+        const float * x, const int32_t * ids, void * vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const int ne1, const int ne2, const int n_expert_used) {
 
@@ -1155,13 +1155,13 @@ void quantize_mmq_fp4_cuda(
 
 template <int BLOCK_SIZE, bool emit_pdl_lc = false>
 static __global__ void situ_quantize_mmq_nvfp4_bf16(
-        const nv_bfloat16 * __restrict__ compact_gu,
-        void * __restrict__ vy, float * __restrict__ scale,
+        const nv_bfloat16 * compact_gu,
+        void * vy, float * scale,
         const int64_t ne00, const int64_t ne0, const int64_t ne1,
         const float s0, const float b0, const float s1, const float b1,
         const float s2, const float b2, const float s3, const float b3,
-        unsigned int * __restrict__ work_counter,
-        float * __restrict__ zero_buf,
+        unsigned int * work_counter,
+        float * zero_buf,
         const int64_t zero_count) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
     extern __shared__ float s_situ[];
@@ -1191,15 +1191,16 @@ static __global__ void situ_quantize_mmq_nvfp4_bf16(
         }
     }
 
-    // Zeroing zero_buf/work_counter does not depend on compact_gu; sync PDL right before reading compact_gu.
+    // Zeroing zero_buf/work_counter does not alias compact_gu (gate_up only writes compact_gu, and work_counter is
+    // only non-null on non-PDL paths); sync PDL right before reading compact_gu.
     ggml_cuda_pdl_sync();
     if constexpr (emit_pdl_lc) {
         ggml_cuda_pdl_lc();
     }
 
     const nv_bfloat16 * row_ptr = compact_gu + int64_t(blockIdx.x) * (2 * ne00);
-    const uint2 * __restrict__ gate4 = reinterpret_cast<const uint2 *>(row_ptr);
-    const uint2 * __restrict__ up4   = reinterpret_cast<const uint2 *>(row_ptr + ne00);
+    const uint2 * GGML_CUDA_RESTRICT gate4 = reinterpret_cast<const uint2 *>(row_ptr);
+    const uint2 * GGML_CUDA_RESTRICT up4   = reinterpret_cast<const uint2 *>(row_ptr + ne00);
     float4 * s_situ4 = reinterpret_cast<float4 *>(s_situ);
 
     auto eval_situ = [=] __device__ (float g, float u) -> float {

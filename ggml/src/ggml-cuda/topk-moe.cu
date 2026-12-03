@@ -447,7 +447,7 @@ static __global__ void router_gemv_t1(const T * w, const float * x,
 template <typename T, int n_experts, bool has_bias, int ncols, bool static_w = false>
 __launch_bounds__(8 * WARP_SIZE, 1)
 static __global__ void router_gemv_multi_topk(
-        const T * __restrict__ w, const float * __restrict__ x,
+        const T * w, const float * x,
         float * logits, float * weights, int32_t * ids, const float * bias, unsigned int * ticket_counter,
         const int k, const int64_t s_w, const int64_t s_x, const int n_expert_used, const float clamp_val,
         const float scale_val, const topk_moe_config config) {

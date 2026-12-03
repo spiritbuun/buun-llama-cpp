@@ -737,8 +737,27 @@ static __global__ __launch_bounds__(256, J <= 32 ? 2 : 1) void mul_mat_nvfp4_tma
                 }
             }
         } else {
-            ggml_cuda_mmq_write_back_mma<GGML_TYPE_NVFP4, J, false, GGML_PREC_Q4>(
-                sum, s.ids, dst + it * 128, scale + col_low + jt * J, n, n - it * 128 - 1, col_diff - jt * J - 1);
+            using TC = tile<16, 8, float>;
+            const int i0 = (threadIdx.y / 2) * 32;
+            const int j_warp = (threadIdx.y % 2) * 8;
+            const int j_max = col_diff - jt * J - 1;
+            const float * sc_base = scale + col_low + jt * J;
+#pragma unroll
+            for (int j0 = 0; j0 < J; j0 += 16) {
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                    for (int l = 0; l < TC::ne; ++l) {
+                        const int j = j0 + j_warp + TC::get_j(l);
+                        if (j > j_max) {
+                            continue;
+                        }
+                        const int i = i0 + nt * 16 + TC::get_i(l);
+                        dst[int64_t(s.ids[j]) * n + it * 128 + i] =
+                            sc_base[j] * sum[(j0 / 8 + nt) * TC::ne + l];
+                    }
+                }
+            }
         }
         __syncthreads();
     }
@@ -959,8 +978,27 @@ static __global__ __launch_bounds__(256, J <= 32 ? 2 : 1) void mul_mat_nvfp4_asy
                 }
             }
         } else {
-            ggml_cuda_mmq_write_back_mma<GGML_TYPE_NVFP4, J, false, GGML_PREC_Q4>(
-                sum, s.ids, dst + it * 128, scale + col_low + jt * J, n, n - it * 128 - 1, col_diff - jt * J - 1);
+            using TC = tile<16, 8, float>;
+            const int i0 = (threadIdx.y / 2) * 32;
+            const int j_warp = (threadIdx.y % 2) * 8;
+            const int j_max = col_diff - jt * J - 1;
+            const float * sc_base = scale + col_low + jt * J;
+#pragma unroll
+            for (int j0 = 0; j0 < J; j0 += 16) {
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                    for (int l = 0; l < TC::ne; ++l) {
+                        const int j = j0 + j_warp + TC::get_j(l);
+                        if (j > j_max) {
+                            continue;
+                        }
+                        const int i = i0 + nt * 16 + TC::get_i(l);
+                        dst[int64_t(s.ids[j]) * n + it * 128 + i] =
+                            sc_base[j] * sum[(j0 / 8 + nt) * TC::ne + l];
+                    }
+                }
+            }
         }
         __syncthreads();
     }
@@ -983,18 +1021,18 @@ static __global__ __launch_bounds__(128, 4) void mul_mat_nvfp4_tma_sparse_n64(
 #else
         const CUtensorMap map,
 #endif
-        const int * __restrict__ activation,
-        const int32_t * __restrict__ ids_dst,
-        const int32_t * __restrict__ expert_bounds,
-        const int32_t * __restrict__ active_experts,
-        const float * __restrict__ scale,
-        float * __restrict__ dst,
+        const int * activation,
+        const int32_t * ids_dst,
+        const int32_t * expert_bounds,
+        const int32_t * active_experts,
+        const float * scale,
+        float * dst,
         const int n,
         const int ncols_y,
         const int k,
-        const float * __restrict__ scale_table = nullptr,
-        const float * __restrict__ expert_scale = nullptr,
-        const float * __restrict__ routing_weights = nullptr,
+        const float * scale_table = nullptr,
+        const float * expert_scale = nullptr,
+        const float * routing_weights = nullptr,
         const int n_expert_used = 1) {
 #ifdef BLACKWELL_MMA_AVAILABLE
 #if defined(_MSC_VER)
@@ -1004,6 +1042,8 @@ static __global__ __launch_bounds__(128, 4) void mul_mat_nvfp4_tma_sparse_n64(
     const CUtensorMap * map_ptr = &map;
 #endif
     const int it = blockIdx.x;
+    // active_experts and expert_bounds are already complete before the immediately preceding kernel
+    // emits pdl_lc (quantize_mmq_nvfp4 calls pdl_sync before pdl_lc; build_active_experts_kernel is non-PDL).
     const int zt = active_experts ? active_experts[blockIdx.y] : int(blockIdx.y);
     if (zt < 0) {
         return;
@@ -1133,22 +1173,23 @@ static __global__ __launch_bounds__(128, 4) void mul_mat_nvfp4_tma_sparse_n64(
 // 4 warps (128 threads), 21 KB smem, __launch_bounds__(128, 4) -> 4 CTAs/SM (752 resident CTAs on 188 SMs).
 template <bool fused_reduce = false, bool compact_bf16 = false>
 static __global__ __launch_bounds__(128, 4) void mul_mat_nvfp4_async_sparse_n64(
-        const int * __restrict__ weights,
-        const int * __restrict__ activation,
-        const int32_t * __restrict__ ids_dst,
-        const int32_t * __restrict__ expert_bounds,
-        const int32_t * __restrict__ active_experts,
-        const float * __restrict__ scale,
-        float * __restrict__ dst,
+        const int * weights,
+        const int * activation,
+        const int32_t * ids_dst,
+        const int32_t * expert_bounds,
+        const int32_t * active_experts,
+        const float * scale,
+        float * dst,
         const int n,
         const int ncols_y,
         const int k,
-        const float * __restrict__ scale_table = nullptr,
-        const float * __restrict__ expert_scale = nullptr,
-        const float * __restrict__ routing_weights = nullptr,
+        const float * scale_table = nullptr,
+        const float * expert_scale = nullptr,
+        const float * routing_weights = nullptr,
         const int n_expert_used = 1) {
 #ifdef BLACKWELL_MMA_AVAILABLE
     const int it = blockIdx.x;
+    // active_experts and expert_bounds were written before gate_up and situ_quantize; safe to read before pdl_sync.
     const int zt = active_experts ? active_experts[blockIdx.y] : int(blockIdx.y);
     if (zt < 0) {
         return;
@@ -1170,6 +1211,7 @@ static __global__ __launch_bounds__(128, 4) void mul_mat_nvfp4_async_sparse_n64(
     const int64_t row_base = int64_t(zt) * n + int64_t(it) * 64;
     const int * gx_base = weights + row_base * stride_x_i32;
 
+    // Wait for upstream situ_quantize before reading activation/scale.
     ggml_cuda_pdl_sync();
 
     for (int jt = 0; jt * 8 < col_diff; ++jt) {

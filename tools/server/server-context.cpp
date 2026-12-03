@@ -23773,8 +23773,12 @@ private:
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
+                    // Only authenticate frontier logits when the terminal stop occurs at the
+                    // final token of the retained accepted prefix (an earlier mid-block stop
+                    // leaves KV and prompt ledger at ids.size() - 1, not i).
                     if ((params_base.vbr_prompt_cache ||
                          !params_base.slot_save_path.empty()) &&
+                        i + 1 == ids.size() &&
                         i < verified_output_rows.size()) {
                         (void) ensure_frontier_sequence_epoch(slot.prompt);
                         (void) slot.capture_synchronized_frontier_logits(

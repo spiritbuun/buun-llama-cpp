@@ -2853,6 +2853,7 @@ static __global__ void ggml_cuda_fattn_bounded_prefill_scatter(
     if (i >= n) {
         return;
     }
+    ggml_cuda_pdl_sync();
     const int64_t row = i / 256;            // (token, head within the group)
     const int64_t tok = row / group_heads;
     const int64_t h   = row % group_heads;
