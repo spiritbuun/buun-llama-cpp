@@ -2551,12 +2551,13 @@ static void ggml_cuda_mul_mat_cublas_impl(
             src1_ptr = static_cast<const cuda_t *>(src1->data);
             reused_bf16_src1 = true;
         } else if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 &&
-                src0->ne[0] == 5120 && src0->ne[1] == 48 &&
-                src1->ne[0] == 5120 && src1->ne[1] > 16 &&
-                ggml_is_contiguously_allocated(src1)) {
+                src1->ne[1] > 16 && ggml_is_contiguously_allocated(src1)) {
             const size_t input_count = ggml_nelements(src1);
-            src1_ptr = ggml_cuda_prepare_bf16_input(ctx, src1, input_count, main_stream);
-            reused_bf16_src1 = true;
+            nv_bfloat16 * prepared = ggml_cuda_prepare_bf16_input(ctx, src1, input_count, main_stream);
+            if (prepared != nullptr) {
+                src1_ptr = prepared;
+                reused_bf16_src1 = true;
+            }
         }
     }
 #endif
@@ -10882,7 +10883,14 @@ static int ggml_cuda_try_fuse_sigmoid_mul(ggml_backend_cuda_context * cuda_ctx, 
     if (!ggml_can_fuse_subgraph(cgraph, i, 2, ops, &out, 1)) {
         return 0;
     }
-    ggml_cuda_op_mul_sigmoid(*cuda_ctx, a, b, mul);
+    const ggml_tensor * bf16_act = nullptr;
+#if !defined(GGML_USE_HIP)
+    if (mul->data != a->data && mul->data != b->data) {
+        bf16_act = ggml_cuda_find_bf16_projection_input(
+            cgraph, mul, ggml_cuda_info().devices[cuda_ctx->device].cc);
+    }
+#endif
+    ggml_cuda_op_mul_sigmoid(*cuda_ctx, a, b, mul, bf16_act);
     return 1;
 }
 
@@ -13909,6 +13917,21 @@ static void ggml_cuda_q8_cache_invalidate_node(ggml_backend_cuda_context & ctx, 
     if (node == nullptr || ggml_cuda_is_view_or_noop(node)) {
         return;
     }
+#if !defined(GGML_USE_HIP)
+    // Invalidate per-stream BF16 input cache if a write overlaps the cached source tensor.
+    {
+        auto & hi = ctx.humming_inputs[ctx.curr_stream_no];
+        if (hi.source != nullptr) {
+            if (node->op == GGML_OP_OPT_STEP_ADAMW || node->op == GGML_OP_OPT_STEP_SGD || node->op == GGML_OP_CUSTOM ||
+                    ggml_cuda_tensors_overlap(node, hi.source) ||
+                    (node->op == GGML_OP_CPY && node->src[1] != nullptr && ggml_cuda_tensors_overlap(node->src[1], hi.source)) ||
+                    (node->op == GGML_OP_SET_ROWS && node->src[2] != nullptr && ggml_cuda_tensors_overlap(node->src[2], hi.source))) {
+                hi.source = nullptr;
+                hi.source_count = 0;
+            }
+        }
+    }
+#endif
     bool any_live = false;
     for (const auto & e : ctx.q8_cache.entries) {
         if (e.epoch == ctx.graph_epoch && e.data != nullptr && e.src_bytes > 0) {

@@ -551,118 +551,132 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
                                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
                                 : "r"(r_tf32[4]), "r"(r_tf32[5]), "r"(r_tf32[6]), "r"(r_tf32[7]), "r"(w2), "r"(w3));
                             const int sc = mt * 8 + l_k * 2;
-                            s_B[l_n * REL_SB_STRIDE + sc + 0]       = d0;
-                            s_B[l_n * REL_SB_STRIDE + sc + 1]       = d1;
-                            s_B[(l_n + 8) * REL_SB_STRIDE + sc + 0] = d2;
-                            s_B[(l_n + 8) * REL_SB_STRIDE + sc + 1] = d3;
+                            s_B[l_n * REL_SB_STRIDE + sc + 0]       = d0 - sa;
+                            s_B[l_n * REL_SB_STRIDE + sc + 1]       = d1 - sa;
+                            s_B[(l_n + 8) * REL_SB_STRIDE + sc + 0] = d2 - sb;
+                            s_B[(l_n + 8) * REL_SB_STRIDE + sc + 1] = d3 - sb;
                         }
                         __syncwarp();
                     }
 
-                    auto eval_bin = [&] __device__ (int row_in_warp, int j_smem, float sink_v, int bin) -> float {
-                        if (bin < 0 || bin >= rel.n_bins) {
-                            return 0.0f;
+                    if (fast_toeplitz) {
+                        const float * s_Ba = s_B + l_n * REL_SB_STRIDE - warp_bin_base;
+                        const float * s_Bb = s_B + (l_n + 8) * REL_SB_STRIDE - warp_bin_base;
+#pragma unroll
+                        for (int sub_tc = 0; sub_tc < 2; ++sub_tc) {
+                            const int tc   = half_idx * 2 + sub_tc;
+                            const int i0   = tc * T_C_KQ::J;
+                            const int i2_0 = (i0 + l_k * 2) / 2;
+                            const int i2_1 = i2_0 + 4;
+
+                            const int ba0 = b00 + l_n - (2 * i2_0 - k_sub0);
+                            const int ba1 = ba0 - 8;
+                            const float2 ma0 = __half22float2(mask_a[i2_0]);
+                            const float2 ma1 = __half22float2(mask_a[i2_1]);
+                            KQ_C[tc].x[0] += ma0.x + s_Ba[ba0];
+                            KQ_C[tc].x[1] += ma0.y + s_Ba[ba0 - 1];
+                            KQ_C[tc].x[4] += ma1.x + s_Ba[ba1];
+                            KQ_C[tc].x[5] += ma1.y + s_Ba[ba1 - 1];
+
+                            const int bb0 = ba0 + 8;
+                            const int bb1 = ba0;
+                            const float2 mb0 = __half22float2(mask_b[i2_0]);
+                            const float2 mb1 = __half22float2(mask_b[i2_1]);
+                            KQ_C[tc].x[2] += mb0.x + s_Bb[bb0];
+                            KQ_C[tc].x[3] += mb0.y + s_Bb[bb0 - 1];
+                            KQ_C[tc].x[6] += mb1.x + s_Bb[bb1];
+                            KQ_C[tc].x[7] += mb1.y + s_Bb[bb1 - 1];
                         }
-                        if (bin >= rel.n_ext) {
-                            return -sink_v;
-                        }
-                        const int off = bin - warp_bin_base;
-                        if (!all_beyond && unsigned(off) < unsigned(REL_SB_ROWS)) {
-                            return s_B[row_in_warp * REL_SB_STRIDE + off] - sink_v;
-                        }
-                        return rel_dot16_ldg_smem_r(rel, tile_R + j_smem * 4, sink_v, bin);
-                    };
+                    } else {
+                        auto eval_bin = [&] __device__ (int row_in_warp, int j_smem, float sink_v, int bin) -> float {
+                            if (bin < 0 || bin >= rel.n_bins) {
+                                return 0.0f;
+                            }
+                            if (bin >= rel.n_ext) {
+                                return -sink_v;
+                            }
+                            const int off = bin - warp_bin_base;
+                            if (!all_beyond && unsigned(off) < unsigned(REL_SB_ROWS)) {
+                                return s_B[row_in_warp * REL_SB_STRIDE + off];
+                            }
+                            return rel_dot16_ldg_smem_r(rel, tile_R + j_smem * 4, sink_v, bin);
+                        };
 
 #pragma unroll
-                    for (int sub_tc = 0; sub_tc < 2; ++sub_tc) {
-                        const int tc   = half_idx * 2 + sub_tc;
-                        const int i0   = tc * T_C_KQ::J;
-                        const int i2_0 = (i0 + l_k * 2) / 2;
-                        const int i2_1 = i2_0 + 4;
+                        for (int sub_tc = 0; sub_tc < 2; ++sub_tc) {
+                            const int tc   = half_idx * 2 + sub_tc;
+                            const int i0   = tc * T_C_KQ::J;
+                            const int i2_0 = (i0 + l_k * 2) / 2;
+                            const int i2_1 = i2_0 + 4;
 
-                        // Row j_a (row_in_warp = l_n)
-                        {
-                            const float2 m0 = __half22float2(mask_a[i2_0]);
-                            float add0 = m0.x, add1 = m0.y;
-                            if (valid_a && (isfinite(m0.x) || isfinite(m0.y))) {
-                                const int k0 = 2 * i2_0;
-                                if (fast_toeplitz) {
-                                    const int b0 = b00 + l_n - (k0 - k_sub0);
-                                    if (isfinite(m0.x)) add0 += s_B[l_n * REL_SB_STRIDE + (b0 - warp_bin_base)] - sa;
-                                    if (isfinite(m0.y)) add1 += s_B[l_n * REL_SB_STRIDE + (b0 - 1 - warp_bin_base)] - sa;
-                                } else if constexpr (k_aligned) {
-                                    const int2 bins = *reinterpret_cast<const int2 *>(bidx_a + k0);
-                                    if (isfinite(m0.x)) add0 += eval_bin(l_n, j_a, sa, bins.x);
-                                    if (isfinite(m0.y)) add1 += eval_bin(l_n, j_a, sa, bins.y);
-                                } else {
-                                    if (k_VKQ_0 + k0 < ne11 && isfinite(m0.x))     add0 += eval_bin(l_n, j_a, sa, bidx_a[k0]);
-                                    if (k_VKQ_0 + k0 + 1 < ne11 && isfinite(m0.y)) add1 += eval_bin(l_n, j_a, sa, bidx_a[k0 + 1]);
+                            // Row j_a (row_in_warp = l_n)
+                            {
+                                const float2 m0 = __half22float2(mask_a[i2_0]);
+                                float add0 = m0.x, add1 = m0.y;
+                                if (valid_a && (isfinite(m0.x) || isfinite(m0.y))) {
+                                    const int k0 = 2 * i2_0;
+                                    if constexpr (k_aligned) {
+                                        const int2 bins = *reinterpret_cast<const int2 *>(bidx_a + k0);
+                                        if (isfinite(m0.x)) add0 += eval_bin(l_n, j_a, sa, bins.x);
+                                        if (isfinite(m0.y)) add1 += eval_bin(l_n, j_a, sa, bins.y);
+                                    } else {
+                                        if (k_VKQ_0 + k0 < ne11 && isfinite(m0.x))     add0 += eval_bin(l_n, j_a, sa, bidx_a[k0]);
+                                        if (k_VKQ_0 + k0 + 1 < ne11 && isfinite(m0.y)) add1 += eval_bin(l_n, j_a, sa, bidx_a[k0 + 1]);
+                                    }
                                 }
-                            }
-                            KQ_C[tc].x[0] += add0;
-                            KQ_C[tc].x[1] += add1;
+                                KQ_C[tc].x[0] += add0;
+                                KQ_C[tc].x[1] += add1;
 
-                            const float2 m1 = __half22float2(mask_a[i2_1]);
-                            float add4 = m1.x, add5 = m1.y;
-                            if (valid_a && (isfinite(m1.x) || isfinite(m1.y))) {
-                                const int k0 = 2 * i2_1;
-                                if (fast_toeplitz) {
-                                    const int b0 = b00 + l_n - (k0 - k_sub0);
-                                    if (isfinite(m1.x)) add4 += s_B[l_n * REL_SB_STRIDE + (b0 - warp_bin_base)] - sa;
-                                    if (isfinite(m1.y)) add5 += s_B[l_n * REL_SB_STRIDE + (b0 - 1 - warp_bin_base)] - sa;
-                                } else if constexpr (k_aligned) {
-                                    const int2 bins = *reinterpret_cast<const int2 *>(bidx_a + k0);
-                                    if (isfinite(m1.x)) add4 += eval_bin(l_n, j_a, sa, bins.x);
-                                    if (isfinite(m1.y)) add5 += eval_bin(l_n, j_a, sa, bins.y);
-                                } else {
-                                    if (k_VKQ_0 + k0 < ne11 && isfinite(m1.x))     add4 += eval_bin(l_n, j_a, sa, bidx_a[k0]);
-                                    if (k_VKQ_0 + k0 + 1 < ne11 && isfinite(m1.y)) add5 += eval_bin(l_n, j_a, sa, bidx_a[k0 + 1]);
+                                const float2 m1 = __half22float2(mask_a[i2_1]);
+                                float add4 = m1.x, add5 = m1.y;
+                                if (valid_a && (isfinite(m1.x) || isfinite(m1.y))) {
+                                    const int k0 = 2 * i2_1;
+                                    if constexpr (k_aligned) {
+                                        const int2 bins = *reinterpret_cast<const int2 *>(bidx_a + k0);
+                                        if (isfinite(m1.x)) add4 += eval_bin(l_n, j_a, sa, bins.x);
+                                        if (isfinite(m1.y)) add5 += eval_bin(l_n, j_a, sa, bins.y);
+                                    } else {
+                                        if (k_VKQ_0 + k0 < ne11 && isfinite(m1.x))     add4 += eval_bin(l_n, j_a, sa, bidx_a[k0]);
+                                        if (k_VKQ_0 + k0 + 1 < ne11 && isfinite(m1.y)) add5 += eval_bin(l_n, j_a, sa, bidx_a[k0 + 1]);
+                                    }
                                 }
+                                KQ_C[tc].x[4] += add4;
+                                KQ_C[tc].x[5] += add5;
                             }
-                            KQ_C[tc].x[4] += add4;
-                            KQ_C[tc].x[5] += add5;
-                        }
-                        // Row j_b (row_in_warp = l_n + 8)
-                        {
-                            const float2 m0 = __half22float2(mask_b[i2_0]);
-                            float add2 = m0.x, add3 = m0.y;
-                            if (valid_b && (isfinite(m0.x) || isfinite(m0.y))) {
-                                const int k0 = 2 * i2_0;
-                                if (fast_toeplitz) {
-                                    const int b0 = b00 + (l_n + 8) - (k0 - k_sub0);
-                                    if (isfinite(m0.x)) add2 += s_B[(l_n + 8) * REL_SB_STRIDE + (b0 - warp_bin_base)] - sb;
-                                    if (isfinite(m0.y)) add3 += s_B[(l_n + 8) * REL_SB_STRIDE + (b0 - 1 - warp_bin_base)] - sb;
-                                } else if constexpr (k_aligned) {
-                                    const int2 bins = *reinterpret_cast<const int2 *>(bidx_b + k0);
-                                    if (isfinite(m0.x)) add2 += eval_bin(l_n + 8, j_b, sb, bins.x);
-                                    if (isfinite(m0.y)) add3 += eval_bin(l_n + 8, j_b, sb, bins.y);
-                                } else {
-                                    if (k_VKQ_0 + k0 < ne11 && isfinite(m0.x))     add2 += eval_bin(l_n + 8, j_b, sb, bidx_b[k0]);
-                                    if (k_VKQ_0 + k0 + 1 < ne11 && isfinite(m0.y)) add3 += eval_bin(l_n + 8, j_b, sb, bidx_b[k0 + 1]);
+                            // Row j_b (row_in_warp = l_n + 8)
+                            {
+                                const float2 m0 = __half22float2(mask_b[i2_0]);
+                                float add2 = m0.x, add3 = m0.y;
+                                if (valid_b && (isfinite(m0.x) || isfinite(m0.y))) {
+                                    const int k0 = 2 * i2_0;
+                                    if constexpr (k_aligned) {
+                                        const int2 bins = *reinterpret_cast<const int2 *>(bidx_b + k0);
+                                        if (isfinite(m0.x)) add2 += eval_bin(l_n + 8, j_b, sb, bins.x);
+                                        if (isfinite(m0.y)) add3 += eval_bin(l_n + 8, j_b, sb, bins.y);
+                                    } else {
+                                        if (k_VKQ_0 + k0 < ne11 && isfinite(m0.x))     add2 += eval_bin(l_n + 8, j_b, sb, bidx_b[k0]);
+                                        if (k_VKQ_0 + k0 + 1 < ne11 && isfinite(m0.y)) add3 += eval_bin(l_n + 8, j_b, sb, bidx_b[k0 + 1]);
+                                    }
                                 }
-                            }
-                            KQ_C[tc].x[2] += add2;
-                            KQ_C[tc].x[3] += add3;
+                                KQ_C[tc].x[2] += add2;
+                                KQ_C[tc].x[3] += add3;
 
-                            const float2 m1 = __half22float2(mask_b[i2_1]);
-                            float add6 = m1.x, add7 = m1.y;
-                            if (valid_b && (isfinite(m1.x) || isfinite(m1.y))) {
-                                const int k0 = 2 * i2_1;
-                                if (fast_toeplitz) {
-                                    const int b0 = b00 + (l_n + 8) - (k0 - k_sub0);
-                                    if (isfinite(m1.x)) add6 += s_B[(l_n + 8) * REL_SB_STRIDE + (b0 - warp_bin_base)] - sb;
-                                    if (isfinite(m1.y)) add7 += s_B[(l_n + 8) * REL_SB_STRIDE + (b0 - 1 - warp_bin_base)] - sb;
-                                } else if constexpr (k_aligned) {
-                                    const int2 bins = *reinterpret_cast<const int2 *>(bidx_b + k0);
-                                    if (isfinite(m1.x)) add6 += eval_bin(l_n + 8, j_b, sb, bins.x);
-                                    if (isfinite(m1.y)) add7 += eval_bin(l_n + 8, j_b, sb, bins.y);
-                                } else {
-                                    if (k_VKQ_0 + k0 < ne11 && isfinite(m1.x))     add6 += eval_bin(l_n + 8, j_b, sb, bidx_b[k0]);
-                                    if (k_VKQ_0 + k0 + 1 < ne11 && isfinite(m1.y)) add7 += eval_bin(l_n + 8, j_b, sb, bidx_b[k0 + 1]);
+                                const float2 m1 = __half22float2(mask_b[i2_1]);
+                                float add6 = m1.x, add7 = m1.y;
+                                if (valid_b && (isfinite(m1.x) || isfinite(m1.y))) {
+                                    const int k0 = 2 * i2_1;
+                                    if constexpr (k_aligned) {
+                                        const int2 bins = *reinterpret_cast<const int2 *>(bidx_b + k0);
+                                        if (isfinite(m1.x)) add6 += eval_bin(l_n + 8, j_b, sb, bins.x);
+                                        if (isfinite(m1.y)) add7 += eval_bin(l_n + 8, j_b, sb, bins.y);
+                                    } else {
+                                        if (k_VKQ_0 + k0 < ne11 && isfinite(m1.x))     add6 += eval_bin(l_n + 8, j_b, sb, bidx_b[k0]);
+                                        if (k_VKQ_0 + k0 + 1 < ne11 && isfinite(m1.y)) add7 += eval_bin(l_n + 8, j_b, sb, bidx_b[k0 + 1]);
+                                    }
                                 }
+                                KQ_C[tc].x[6] += add6;
+                                KQ_C[tc].x[7] += add7;
                             }
-                            KQ_C[tc].x[6] += add6;
-                            KQ_C[tc].x[7] += add7;
                         }
                     }
                     __syncwarp();
@@ -858,7 +872,7 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
                 for (int l = 0; l < T_C_KQ::ne; ++l) {
                     if (k_aligned || k0 + T_C_KQ::get_j(l) < k_VKQ_sup) {
                         const int KQ_idx = (l / 2) % 2;
-                        const float p = expf(KQ_C[k0 / T_C_KQ::J].x[l] - KQ_max_new[KQ_idx]);
+                        const float p = __expf(KQ_C[k0 / T_C_KQ::J].x[l] - KQ_max_new[KQ_idx]);
                         KQ_C[k0 / T_C_KQ::J].x[l] = p;
                         KQ_rowsum_add[KQ_idx] += p;
                     } else {
@@ -871,7 +885,7 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
 #pragma unroll
             for (int col = 0; col < 2; ++col) {
                 const float diff = KQ_max[col] - KQ_max_new[col];
-                KQ_max_scale[col] = expf(diff);
+                KQ_max_scale[col] = __expf(diff);
                 KQ_max[col] = KQ_max_new[col];
                 *reinterpret_cast<uint32_t *>(&KQ_max_scale[col]) *= (diff >= SOFTMAX_FTZ_THRESHOLD);
                 KQ_rowsum[col] = KQ_max_scale[col] * KQ_rowsum[col] + KQ_rowsum_add[col];
@@ -944,10 +958,10 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
         for (int col = 0; col < 2; ++col) {
             const float KQ_max_new = fmaxf(KQ_max[col], sink);
             const float diff       = KQ_max[col] - KQ_max_new;
-            KQ_max_scale[col] = expf(diff);
+            KQ_max_scale[col] = __expf(diff);
             KQ_max[col]       = KQ_max_new;
             *reinterpret_cast<uint32_t *>(&KQ_max_scale[col]) *= (diff >= SOFTMAX_FTZ_THRESHOLD);
-            KQ_rowsum[col] = KQ_max_scale[col] * KQ_rowsum[col] + expf(sink - KQ_max_new);
+            KQ_rowsum[col] = KQ_max_scale[col] * KQ_rowsum[col] + __expf(sink - KQ_max_new);
         }
 #pragma unroll
         for (int col = 0; col < 2; ++col) {

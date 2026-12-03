@@ -1,5 +1,6 @@
 #include "mmvq.cuh"
 #include "mmvf.cuh"
+#include "convert.cuh"
 #include "inkling2.cuh"
 #include "mmvq-tuning.h"
 #include "moe-cache-mmv-tuning.h"
@@ -491,6 +492,10 @@ nv_bfloat16 * ggml_cuda_prepare_bf16_input(
         cudaStream_t stream) {
     auto & storage = ctx.humming_inputs[ctx.curr_stream_no];
     if (storage.count < count) {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
         if (storage.ptr != nullptr) {
             storage.retired.push_back(storage.ptr);
         }
@@ -499,8 +504,8 @@ nv_bfloat16 * ggml_cuda_prepare_bf16_input(
         storage.source = nullptr;
     }
     if (storage.source != src || storage.source_count != count) {
-        ggml_cuda_humming_fp8_input_f32_to_bf16(
-            static_cast<const float *>(src->data), storage.ptr, count, stream);
+        const auto to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+        to_bf16(src->data, storage.ptr, count, stream);
         storage.source = src;
         storage.source_count = count;
     }

@@ -1930,7 +1930,33 @@ static __global__ void mul_sigmoid_f32_vec4(
     }
 }
 
-void ggml_cuda_op_mul_sigmoid(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * dst) {
+#if defined(GGML_CUDA_BF16_AVAILABLE) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE) || !defined(GGML_USE_HIP)
+static __global__ void mul_sigmoid_bf16_vec4(
+        const float4 * __restrict__ a, const float4 * __restrict__ b,
+        uint2 * __restrict__ dst, const int64_t n4) {
+    ggml_cuda_pdl_lc();
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    ggml_cuda_pdl_sync();
+    for (int64_t i = idx; i < n4; i += stride) {
+        const float4 av = a[i];
+        const float4 bv = b[i];
+        const nv_bfloat162 o0 = __floats2bfloat162_rn(
+            av.x * __fdividef(1.0f, 1.0f + __expf(-bv.x)),
+            av.y * __fdividef(1.0f, 1.0f + __expf(-bv.y)));
+        const nv_bfloat162 o1 = __floats2bfloat162_rn(
+            av.z * __fdividef(1.0f, 1.0f + __expf(-bv.z)),
+            av.w * __fdividef(1.0f, 1.0f + __expf(-bv.w)));
+        uint2 packed;
+        packed.x = *reinterpret_cast<const uint32_t *>(&o0);
+        packed.y = *reinterpret_cast<const uint32_t *>(&o1);
+        dst[i] = packed;
+    }
+}
+#endif
+
+void ggml_cuda_op_mul_sigmoid(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * dst,
+        const ggml_tensor * bf16_activation) {
     GGML_ASSERT(a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(dst));
     const int64_t ne = ggml_nelements(dst);
@@ -1939,6 +1965,16 @@ void ggml_cuda_op_mul_sigmoid(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int block_size = 256;
     const int n_blocks = (int) std::min<int64_t>((n4 + block_size - 1) / block_size, 65535);
     const ggml_cuda_kernel_launch_params params(dim3(n_blocks, 1, 1), dim3(block_size, 1, 1), 0, ctx.stream());
+#if !defined(GGML_USE_HIP)
+    if (bf16_activation == dst && dst->data != a->data && dst->data != b->data) {
+        ggml_cuda_kernel_launch(mul_sigmoid_bf16_vec4, params,
+            (const float4 *) a->data, (const float4 *) b->data, (uint2 *) dst->data, n4);
+        ctx.humming_bf16_activations.insert(bf16_activation);
+        return;
+    }
+#else
+    GGML_UNUSED(bf16_activation);
+#endif
     ggml_cuda_kernel_launch(mul_sigmoid_f32_vec4, params,
         (const float4 *) a->data, (const float4 *) b->data, (float4 *) dst->data, n4);
 }

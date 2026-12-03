@@ -116,7 +116,8 @@ void ggml_cuda_op_depth_mix_split(ggml_backend_cuda_context & ctx, const ggml_te
         ggml_tensor * const * dsts, int Q);
 
 // Fused elementwise dst[i] = a[i] * sigmoid(b[i]) for contiguous same-shape F32 tensors.
-void ggml_cuda_op_mul_sigmoid(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * dst);
+void ggml_cuda_op_mul_sigmoid(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * dst,
+        const ggml_tensor * bf16_activation = nullptr);
 
 // relative-position bias: dst[d, h, t] = (d < n_ext ? dot(w[d, :], r[:, h, t]) : 0) - sinks[h, t]
 // fuses PAD(w, 0, 1, 0, 0) -> MUL_MAT(pad, r) -> [RESHAPE(sinks)] -> SUB
