@@ -22,6 +22,10 @@ ggml_moe_cpu_share_args ggml_moe_cpu_share_merge(const ggml_tensor *) {
     return {};
 }
 
+bool ggml_moe_cpu_share_merges(const ggml_tensor *) {
+    return false;
+}
+
 void ggml_moe_cpu_share_exl3_arm(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, float) {}
 
 const uint8_t * ggml_moe_cpu_share_exl3_launch(const ggml_tensor *, const ggml_moe_cache_route_table &, cudaStream_t, int, int) {
@@ -1451,6 +1455,13 @@ ggml_moe_cpu_share_args ggml_moe_cpu_share_down(const ggml_tensor * down, const 
 bool ggml_moe_cpu_share_hoist(int64_t n_tok) {
     static const bool off = getenv("GGML_CUDA_MOE_SHARE_HOIST") && atoi(getenv("GGML_CUDA_MOE_SHARE_HOIST")) == 0;
     return !off && share_gpu_fraction() >= 0.0f && n_tok <= share_max_tokens;
+}
+
+bool ggml_moe_cpu_share_merges(const ggml_tensor * experts) {
+    const share_host & h = share_get();
+    // a shared layer whose down has yet to launch, or whose down output has yet to merge
+    return (h.pending_ids && experts->src[2] && experts->src[2]->data == h.pending_ids) ||
+        (h.merge_experts && experts->data == h.merge_experts);
 }
 
 ggml_moe_cpu_share_args ggml_moe_cpu_share_merge(const ggml_tensor * experts) {

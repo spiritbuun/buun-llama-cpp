@@ -9006,7 +9006,7 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
     if (scale_get && match.expert_scale != scale_get) {
         return 0;
     }
-    if (ggml_moe_cpu_share_merge(match.experts).skip != nullptr) {
+    if (ggml_moe_cpu_share_merges(match.experts)) {
         return 0;
     }
     if (match.experts->ne[3] != 1) {
