@@ -2760,11 +2760,17 @@ static bool moe_cache_allocate_pool(
     if (ggml_cuda_info().devices[device.logical].vmm && !moe_cache_fail(session, "slab")) {
         const bool borrow = lend && device.scratch_base && (uint64_t)slot_count < shape.n_entries;
         slab = moe_cache_map_shared_slab(device, lend_offset, borrow ? lend : 0, allocated, vmm_size);
-        if (slab) {
+        const size_t mapped_slots = std::min({vmm_size / shape.expert_size,
+                (size_t)std::min<uint64_t>(shape.n_entries, INT_MAX),
+                ggml_moe_cache_max_pool_slots(shape.wtype, shape.expert_size)});
+        if (slab && mapped_slots < moe_cache_pool_slots_min) {
+            // rounding down to the VMM granularity cut the pool below its minimum: allocate it whole
+            moe_cache_free_slab(slab, vmm_size);
+            slab = nullptr;
+            vmm_size = 0;
+        } else if (slab) {
             if (borrow) first_shared = (int)(allocated / shape.expert_size);
-            slot_count = std::min({vmm_size / shape.expert_size,
-                    (size_t)std::min<uint64_t>(shape.n_entries, INT_MAX),
-                    ggml_moe_cache_max_pool_slots(shape.wtype, shape.expert_size)});
+            slot_count = mapped_slots;
         }
     }
 #endif
