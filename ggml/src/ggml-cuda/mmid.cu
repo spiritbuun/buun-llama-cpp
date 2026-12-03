@@ -106,7 +106,10 @@ static __global__ void mm_ids_helper(
             for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
                 const int iex = iex0 + threadIdx.x;
                 int expert_used = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
-                if (expert_used < 0) {
+                if (iex < n_expert_used && (expert_used < 0 || expert_used >= (int) gridDim.x)) {
+                    if (write_inverse && expert == 0) {
+                        ids_src1[it*n_expert_used + iex] = -1;
+                    }
                     expert_used = INT_MAX; // masked / expert-parallel window: routed elsewhere, never matches
                 }
                 nex_prev += expert_used < expert;
@@ -126,9 +129,12 @@ static __global__ void mm_ids_helper(
         for (int it0 = 0; it0 < n_tokens; it0 += warp_size/neu_padded) {
             const int it  = it0 + threadIdx.x / neu_padded;
             const int iex = threadIdx.x % neu_padded;
-            int expert_used = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
-                ids[it*si1 + iex] : INT_MAX;
-            if (expert_used < 0) {
+            const bool valid_slot = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens;
+            int expert_used = valid_slot ? ids[it*si1 + iex] : INT_MAX;
+            if (valid_slot && (expert_used < 0 || expert_used >= (int) gridDim.x)) {
+                if (write_inverse && expert == 0) {
+                    ids_src1[it*n_expert_used + iex] = -1;
+                }
                 expert_used = INT_MAX; // masked / expert-parallel window: routed elsewhere, never matches
             }
             nex_prev += expert_used < expert;
@@ -232,12 +238,14 @@ static void launch_mm_ids_helper(
     const size_t max_store_bytes = size_t(n_tokens) * size_t(n_expert_used_var) * sizeof(mm_ids_helper_store);
     const bool use_smem = max_store_bytes <= smpbo;
     const size_t nbytes_shared = use_smem ? max_store_bytes : 0;
-    // Slots routed to another device (expert-parallel window) produce no compact row, so the maps are not fully
-    // written: the inverse map marks such slots -1, and the forward map's unused tail points at row 0 so the
-    // consumers that walk all n_tokens*n_expert_used rows (the activation quantizers) gather a valid row.
-    CUDA_CHECK(cudaMemsetAsync(ids_src1, write_inverse ? 0xFF : 0, (size_t) n_tokens*n_expert_used_var*sizeof(int32_t), stream));
-    mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
-        (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse, use_smem);
+    // When write_inverse is true, mm_ids_helper writes every slot directly (-1 for masked/OOB slots in block 0),
+    // avoiding a cudaMemsetAsync stall before every MoE layer. For the forward map, zero the unused tail so
+    // activation quantizers that walk all n_tokens*n_expert_used rows gather a valid row.
+    if (!write_inverse) {
+        CUDA_CHECK(cudaMemsetAsync(ids_src1, 0, (size_t) n_tokens*n_expert_used_var*sizeof(int32_t), stream));
+    }
+    mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>(
+        ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse, use_smem);
 }
 
 void ggml_cuda_launch_mm_ids_helper(

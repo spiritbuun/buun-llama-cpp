@@ -451,6 +451,135 @@ static __global__ void router_gemv_t1(const T * w, const float * x,
     }
 }
 
+// Fused multi-token router GEMV + top-k (5 <= ncols <= 8): 1 CTA per expert (8 warps split K),
+// reads each expert's router weight row ONCE across all ncols tokens in registers, then the last
+// block to finish runs topk_moe_select (1 warp per token), eliminating a separate topk_moe_cuda launch.
+template <typename T, int n_experts, bool has_bias, int ncols>
+__launch_bounds__(8 * WARP_SIZE, 1)
+static __global__ void router_gemv_multi_topk(
+        const T * __restrict__ w, const float * __restrict__ x,
+        float * logits, float * weights, int32_t * ids, const float * bias, unsigned int * ticket_counter,
+        const int k, const int64_t s_w, const int64_t s_x, const int n_expert_used, const float clamp_val,
+        const float scale_val, const topk_moe_config config) {
+    constexpr int NW = 8;
+    const int row  = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid  = warp * WARP_SIZE + lane;
+    const T * wr   = w + (int64_t) row * s_w;
+
+    ggml_cuda_pdl_sync();
+
+    float acc[ncols] = { 0.0f };
+    if constexpr (std::is_same_v<T, float>) {
+        constexpr int STEP = NW * WARP_SIZE * 4;
+        for (int c = tid * 4; c < k; c += STEP) {
+            const float4 wv = *reinterpret_cast<const float4 *>(wr + c);
+#pragma unroll
+            for (int t = 0; t < ncols; ++t) {
+                const float4 xv = *reinterpret_cast<const float4 *>(x + (int64_t) t * s_x + c);
+                acc[t] = fmaf(wv.x, xv.x, acc[t]);
+                acc[t] = fmaf(wv.y, xv.y, acc[t]);
+                acc[t] = fmaf(wv.z, xv.z, acc[t]);
+                acc[t] = fmaf(wv.w, xv.w, acc[t]);
+            }
+        }
+    } else if constexpr (std::is_same_v<T, half>) {
+        constexpr int STEP = NW * WARP_SIZE * 8;
+        for (int c = tid * 8; c < k; c += STEP) {
+            const int4 raw = *reinterpret_cast<const int4 *>(wr + c);
+            const half2 * h = reinterpret_cast<const half2 *>(&raw);
+            const float2 w0 = __half22float2(h[0]);
+            const float2 w1 = __half22float2(h[1]);
+            const float2 w2 = __half22float2(h[2]);
+            const float2 w3 = __half22float2(h[3]);
+#pragma unroll
+            for (int t = 0; t < ncols; ++t) {
+                const float * xt = x + (int64_t) t * s_x + c;
+                const float4 x0 = *reinterpret_cast<const float4 *>(xt);
+                const float4 x1 = *reinterpret_cast<const float4 *>(xt + 4);
+                acc[t] = fmaf(w0.x, x0.x, acc[t]); acc[t] = fmaf(w0.y, x0.y, acc[t]);
+                acc[t] = fmaf(w1.x, x0.z, acc[t]); acc[t] = fmaf(w1.y, x0.w, acc[t]);
+                acc[t] = fmaf(w2.x, x1.x, acc[t]); acc[t] = fmaf(w2.y, x1.y, acc[t]);
+                acc[t] = fmaf(w3.x, x1.z, acc[t]); acc[t] = fmaf(w3.y, x1.w, acc[t]);
+            }
+        }
+    } else {
+        constexpr int STEP = NW * WARP_SIZE * 8;
+        for (int c = tid * 8; c < k; c += STEP) {
+            const int4 raw = *reinterpret_cast<const int4 *>(wr + c);
+            const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&raw);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            const float2 w0 = __bfloat1622float2(h[0]);
+            const float2 w1 = __bfloat1622float2(h[1]);
+            const float2 w2 = __bfloat1622float2(h[2]);
+            const float2 w3 = __bfloat1622float2(h[3]);
+#else
+            const float2 w0 = make_float2(__bfloat162float(h[0].x), __bfloat162float(h[0].y));
+            const float2 w1 = make_float2(__bfloat162float(h[1].x), __bfloat162float(h[1].y));
+            const float2 w2 = make_float2(__bfloat162float(h[2].x), __bfloat162float(h[2].y));
+            const float2 w3 = make_float2(__bfloat162float(h[3].x), __bfloat162float(h[3].y));
+#endif
+#pragma unroll
+            for (int t = 0; t < ncols; ++t) {
+                const float * xt = x + (int64_t) t * s_x + c;
+                const float4 x0 = *reinterpret_cast<const float4 *>(xt);
+                const float4 x1 = *reinterpret_cast<const float4 *>(xt + 4);
+                acc[t] = fmaf(w0.x, x0.x, acc[t]); acc[t] = fmaf(w0.y, x0.y, acc[t]);
+                acc[t] = fmaf(w1.x, x0.z, acc[t]); acc[t] = fmaf(w1.y, x0.w, acc[t]);
+                acc[t] = fmaf(w2.x, x1.x, acc[t]); acc[t] = fmaf(w2.y, x1.y, acc[t]);
+                acc[t] = fmaf(w3.x, x1.z, acc[t]); acc[t] = fmaf(w3.y, x1.w, acc[t]);
+            }
+        }
+    }
+
+    __shared__ float s_part[ncols][NW];
+#pragma unroll
+    for (int t = 0; t < ncols; ++t) {
+        acc[t] = warp_reduce_sum(acc[t]);
+        if (lane == 0) {
+            s_part[t][warp] = acc[t];
+        }
+    }
+    __syncthreads();
+
+    // Parallelize final across-warp reduction: 1 warp per token t < ncols!
+    if (warp < ncols) {
+        float total = lane < NW ? s_part[warp][lane] : 0.0f;
+#pragma unroll
+        for (int off = NW / 2; off >= 1; off >>= 1) {
+            total += __shfl_xor_sync(0xffffffffu, total, off, NW);
+        }
+        if (lane == 0) {
+            logits[(int64_t) warp * n_experts + row] = total;
+        }
+    }
+
+    if (ggml_cuda_block_ticket(ticket_counter) != gridDim.x - 1) {
+        return;
+    }
+
+    ggml_cuda_pdl_lc();
+
+    const int t = warp;
+    float wt[topk_moe_experts_per_thread(n_experts)];
+    if (t < ncols) {
+#pragma unroll
+        for (int i = 0; i < n_experts; i += WARP_SIZE) {
+            const int expert  = i + lane;
+            wt[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ?
+                __ldcg(logits + (int64_t) t * n_experts + expert) : -INFINITY;
+        }
+    }
+    // weights and ids can alias the logits of other tokens
+    __syncthreads();
+    if (t >= ncols) {
+        return;
+    }
+    topk_moe_select<n_experts, has_bias>(wt, weights + (int64_t) t * n_expert_used, ids + (int64_t) t * n_experts,
+        bias, true, n_expert_used, clamp_val, scale_val, config, lane);
+}
+
 // Router matmul + top-k at decode: one warp per expert computes the f16/bf16/f32 router logits of
 // every token, then the last block to finish runs the selection, one warp per token.
 template <typename T, int n_experts, bool has_bias, int ncols, int nwarps>
@@ -664,7 +793,7 @@ bool ggml_cuda_router_topk_moe_supported(const ggml_tensor * mm) {
         src0->ne[0] == src1->ne[0] && src0->ne[0] % 8 == 0 &&
         src0->nb[1] % 16 == 0 && (uintptr_t) src0->data % 16 == 0 &&
         src0->ne[2] == 1 && src0->ne[3] == 1 &&
-        src1->ne[1] >= 1 && src1->ne[1] <= MMVF_F16_MULTI_MAX_TOKENS && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        src1->ne[1] >= 1 && src1->ne[1] <= 8 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && (uintptr_t) src1->data % 16 == 0 &&
         mm->nb[0] == sizeof(float) &&
         (n_expert == 128 || n_expert == 256 || n_expert == 288 || n_expert == 512);
@@ -698,6 +827,33 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
         } else {
             launch_topk_moe_cuda<false>(ctx, (const float *) mm->data, weights, ids, nullptr,
                 1, n_experts, n_expert_used, clamp_val, scale_val, config);
+        }
+        return;
+    }
+    if (x->ne[1] > 4) {
+        unsigned int * ticket_counter = ggml_cuda_ticket_counter(ctx, GGML_CUDA_TICKET_ROUTER_TOPK_MOE);
+        const dim3 grid(n_experts, 1, 1);
+        const dim3 block(WARP_SIZE, 8, 1);
+        const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
+        const auto launch_m = [&](auto kernel) {
+            ggml_cuda_kernel_launch(kernel, params, (const T *) w->data, (const float *) x->data, (float *) mm->data,
+                weights, ids, bias, ticket_counter, (int) w->ne[0], s_w, s_x, n_expert_used, clamp_val, scale_val,
+                config);
+        };
+        const auto launch_m_ncols = [&](auto has_bias_tag) {
+            constexpr bool has_bias = decltype(has_bias_tag)::value;
+            switch (x->ne[1]) {
+                case 5: launch_m(router_gemv_multi_topk<T, n_experts, has_bias, 5>); break;
+                case 6: launch_m(router_gemv_multi_topk<T, n_experts, has_bias, 6>); break;
+                case 7: launch_m(router_gemv_multi_topk<T, n_experts, has_bias, 7>); break;
+                case 8: launch_m(router_gemv_multi_topk<T, n_experts, has_bias, 8>); break;
+                default: GGML_ABORT("unsupported token count");
+            }
+        };
+        if (bias) {
+            launch_m_ncols(std::true_type{});
+        } else {
+            launch_m_ncols(std::false_type{});
         }
         return;
     }

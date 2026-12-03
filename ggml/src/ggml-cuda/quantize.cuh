@@ -122,6 +122,7 @@ void situ_quantize_mmq_nvfp4_cuda(
         cudaStream_t    stream);
 
 // Fused SITU + NVFP4 MMQ activation quantization reading sequential compact BF16 [2*ne00, ne1] from L2.
+// Optionally zeros a scalar work_counter and a float buffer in-kernel to avoid cudaMemsetAsync barriers.
 void situ_quantize_mmq_nvfp4_bf16_cuda(
         const nv_bfloat16 * compact_gu,
         const float         s[4],
@@ -131,7 +132,10 @@ void situ_quantize_mmq_nvfp4_bf16_cuda(
         int64_t             ne00,
         int64_t             ne0,
         int64_t             ne1,
-        cudaStream_t        stream);
+        cudaStream_t        stream,
+        unsigned int *      work_counter = nullptr,
+        float *             zero_buf = nullptr,
+        int64_t             zero_count = 0);
 
 struct ggml_cuda_nvfp4_moe_gu_args {
     const ggml_tensor * gate_up_w;

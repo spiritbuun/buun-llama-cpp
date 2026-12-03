@@ -840,6 +840,10 @@ public:
     // phase-C carry: deferred-inject row storage
     ggml_tensor *              dflash_stage_carry   = nullptr;
 
+    // Inkling-2 DSpark persistent per-sequence f_rnn state (drafter ctx)
+    ggml_context_ptr           dspark_f_rnn_ctx;
+    ggml_backend_buffer_ptr    dspark_f_rnn_buf;
+
     // greedy MTP draft chain stages + pinned token history
     ggml_context_ptr           mtp_chain_ctx;
     ggml_backend_buffer_ptr    mtp_chain_buf;

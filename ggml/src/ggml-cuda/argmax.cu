@@ -411,6 +411,107 @@ static __global__ void topk_f32(
     }
 }
 
+// Two-stage parallel argmax for wide single/few-row vocab tensors (e.g. 200k logits in DSpark).
+// Stage 1: grid=(n_parts, nrows, 1) reduces strided chunks to per-CTA (maxval, argmax) pairs.
+// Stage 2: grid=(nrows, 1, 1) reduces n_parts pairs with exact lowest-index tie breaking.
+static constexpr int ARGMAX_PART_BLOCKS = 64;
+
+static __global__ void argmax_f32_stage1(
+        const float * __restrict__ x,
+        float * __restrict__ part_val,
+        int32_t * __restrict__ part_idx,
+        const int64_t ncols,
+        const float inv_temp) {
+    const int64_t row = blockIdx.y;
+    const float * rowx = x + row * ncols;
+
+    float maxval = -FLT_MAX;
+    int   argmax = -1;
+
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; col < ncols; col += stride) {
+        const float val = rowx[col] * inv_temp;
+        if (val > maxval || (val == maxval && (argmax < 0 || (int) col < argmax))) {
+            maxval = val;
+            argmax = (int) col;
+        }
+    }
+
+#pragma unroll
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        const float val = __shfl_xor_sync(0xFFFFFFFFULL, maxval, offset, WARP_SIZE);
+        const int   col = __shfl_xor_sync(0xFFFFFFFFULL, argmax, offset, WARP_SIZE);
+        if (val > maxval || (val == maxval && col >= 0 && (argmax < 0 || col < argmax))) {
+            maxval = val;
+            argmax = col;
+        }
+    }
+
+    constexpr int MAX_WARPS = 256 / WARP_SIZE;
+    __shared__ float s_val[MAX_WARPS];
+    __shared__ int   s_idx[MAX_WARPS];
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int warp = threadIdx.x / WARP_SIZE;
+    if (lane == 0) {
+        s_val[warp] = maxval;
+        s_idx[warp] = argmax;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        const int nwarps = blockDim.x / WARP_SIZE;
+        maxval = lane < nwarps ? s_val[lane] : -FLT_MAX;
+        argmax = lane < nwarps ? s_idx[lane] : -1;
+#pragma unroll
+        for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+            const float val = __shfl_xor_sync(0xFFFFFFFFULL, maxval, offset, WARP_SIZE);
+            const int   col = __shfl_xor_sync(0xFFFFFFFFULL, argmax, offset, WARP_SIZE);
+            if (val > maxval || (val == maxval && col >= 0 && (argmax < 0 || col < argmax))) {
+                maxval = val;
+                argmax = col;
+            }
+        }
+        if (lane == 0) {
+            part_val[row * gridDim.x + blockIdx.x] = maxval;
+            part_idx[row * gridDim.x + blockIdx.x] = argmax;
+        }
+    }
+}
+
+static __global__ void argmax_f32_stage2(
+        const float * __restrict__ part_val,
+        const int32_t * __restrict__ part_idx,
+        int32_t * __restrict__ dst,
+        const int n_parts) {
+    const int64_t row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    float maxval = -FLT_MAX;
+    int   argmax = -1;
+    for (int i = tid; i < n_parts; i += blockDim.x) {
+        const float val = part_val[row * n_parts + i];
+        const int   col = part_idx[row * n_parts + i];
+        if (col >= 0 && (val > maxval || (val == maxval && (argmax < 0 || col < argmax)))) {
+            maxval = val;
+            argmax = col;
+        }
+    }
+
+#pragma unroll
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        const float val = __shfl_xor_sync(0xFFFFFFFFULL, maxval, offset, WARP_SIZE);
+        const int   col = __shfl_xor_sync(0xFFFFFFFFULL, argmax, offset, WARP_SIZE);
+        if (col >= 0 && (val > maxval || (val == maxval && (argmax < 0 || col < argmax)))) {
+            maxval = val;
+            argmax = col;
+        }
+    }
+
+    if (tid == 0) {
+        dst[row] = argmax;
+    }
+}
+
 void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 
@@ -453,7 +554,17 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const dim3 blocks_num(num_blocks, 1, 1);
 
     if (K == 1) {
-        argmax_f32<<<blocks_num, blocks_dim, 0, stream>>>(src0_d, dst_d, ne00, nrows, inv_temp, seed, output_logprob);
+        if (!output_logprob && seed == 0 && ne00 >= 32768 && nrows >= 1 && nrows <= 16) {
+            const int n_parts = ARGMAX_PART_BLOCKS;
+            ggml_cuda_pool_alloc<float>   part_val(ctx.pool(), (size_t) nrows * n_parts);
+            ggml_cuda_pool_alloc<int32_t> part_idx(ctx.pool(), (size_t) nrows * n_parts);
+            argmax_f32_stage1<<<dim3(n_parts, (unsigned) nrows, 1), dim3(256, 1, 1), 0, stream>>>(
+                src0_d, part_val.get(), part_idx.get(), ne00, inv_temp);
+            argmax_f32_stage2<<<dim3((unsigned) nrows, 1, 1), dim3(WARP_SIZE, 1, 1), 0, stream>>>(
+                part_val.get(), part_idx.get(), dst_d, n_parts);
+        } else {
+            argmax_f32<<<blocks_num, blocks_dim, 0, stream>>>(src0_d, dst_d, ne00, nrows, inv_temp, seed, output_logprob);
+        }
     } else {
         // ggml_topk_ext() admits K in [1, 64]; the heap capacity is a template
         // parameter, so an out-of-range K here is a build-graph/kernel mismatch.

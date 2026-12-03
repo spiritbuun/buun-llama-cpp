@@ -2426,7 +2426,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (ggml_is_turbo_kv_type(K->type) || ggml_is_turbo_kv_type(V->type)) {
             return BEST_FATTN_KERNEL_VEC;
         }
-        if (logit_softcap == 0.0f && Q->ne[1] == 1 && K->ne[1] % FATTN_KQ_STRIDE == 0 &&
+        if (logit_softcap == 0.0f && Q->ne[1] <= 8 && K->ne[1] % FATTN_KQ_STRIDE == 0 &&
                 ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
             return BEST_FATTN_KERNEL_VEC;
         }

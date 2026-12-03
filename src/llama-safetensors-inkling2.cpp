@@ -1884,3 +1884,280 @@ std::vector<uint8_t> llama_safetensors_inkling2_importer::materialize(
 void llama_safetensors_inkling2_importer::validate_complete() const {
     quant_->validate_complete();
 }
+
+namespace {
+
+enum class dspark_kind {
+    NONE,
+    DIRECT,          // 2D BF16 matrix directly from mtp.safetensors
+    F32_1D,          // 1D BF16/F16/F32 norm/bias/embed -> F32
+    FUSE_SOFTMAX,    // fuse_weight [n_rows, n_taps] -> row-wise softmax F32
+    RNN_PROJ_STATE,  // markov_head.rnn_proj.weight[:, :2*rank] -> BF16 [2*rank, 3*rank]
+    RNN_PROJ_CTX,    // markov_head.rnn_proj.weight[:, 2*rank:] -> BF16 [2*hidden, 3*rank]
+};
+
+struct dspark_spec {
+    dspark_kind kind = dspark_kind::NONE;
+    std::string source;
+};
+
+dspark_spec map_inkling2_dspark_target(uint32_t n_layer, const std::string & target) {
+    if (target == "dspark.fuse_weight")              return { dspark_kind::FUSE_SOFTMAX,   "fuse_weight" };
+    if (target == "dspark.mask_embed")               return { dspark_kind::F32_1D,         "mask_embed" };
+    if (target == "output_norm.weight")              return { dspark_kind::F32_1D,         "norm.weight" };
+    if (target == "dspark.markov_dflare_norm.weight") return { dspark_kind::F32_1D,        "markov_head.dflare_norm.weight" };
+    if (target == "markov_w1.weight")                return { dspark_kind::DIRECT,         "markov_head.markov_w1.weight" };
+    if (target == "dspark.rnn_proj_state.weight")    return { dspark_kind::RNN_PROJ_STATE, "markov_head.rnn_proj.weight" };
+    if (target == "dspark.rnn_proj_ctx.weight")      return { dspark_kind::RNN_PROJ_CTX,   "markov_head.rnn_proj.weight" };
+    if (target == "dspark.rnn_proj.bias")            return { dspark_kind::F32_1D,         "markov_head.rnn_proj.bias" };
+    if (target == "dspark.hidden_out.weight")        return { dspark_kind::DIRECT,         "markov_head.hidden_out.weight" };
+    if (target == "dspark.hidden_out.bias")          return { dspark_kind::F32_1D,         "markov_head.hidden_out.bias" };
+
+    if (target.rfind("blk.", 0) == 0) {
+        const size_t dot = target.find('.', 4);
+        if (dot == std::string::npos) return {};
+        const uint32_t il = static_cast<uint32_t>(std::stoul(target.substr(4, dot - 4)));
+        if (il >= n_layer) return {};
+        const std::string suffix = target.substr(dot + 1);
+        const std::string p = "layers." + std::to_string(il) + ".";
+
+        if (suffix == "attn_norm.weight")       return { dspark_kind::F32_1D, p + "input_layernorm.weight" };
+        if (suffix == "ffn_norm.weight")        return { dspark_kind::F32_1D, p + "post_attention_layernorm.weight" };
+        if (suffix == "dflare_norm.weight")     return { dspark_kind::F32_1D, p + "dflare_norm.weight" };
+        if (suffix == "attn_q_norm.weight")     return { dspark_kind::F32_1D, p + "self_attn.q_norm.weight" };
+        if (suffix == "attn_k_norm.weight")     return { dspark_kind::F32_1D, p + "self_attn.k_norm.weight" };
+        if (suffix == "attn_k_norm_ctx.weight") return { dspark_kind::F32_1D, p + "self_attn.k_norm_ctx.weight" };
+
+        if (suffix == "attn_q.weight")          return { dspark_kind::DIRECT, p + "self_attn.q_proj.weight" };
+        if (suffix == "attn_k.weight")          return { dspark_kind::DIRECT, p + "self_attn.k_proj.weight" };
+        if (suffix == "attn_v.weight")          return { dspark_kind::DIRECT, p + "self_attn.v_proj.weight" };
+        if (suffix == "attn_output.weight")     return { dspark_kind::DIRECT, p + "self_attn.o_proj.weight" };
+        if (suffix == "attn_k_ctx.weight")      return { dspark_kind::DIRECT, p + "self_attn.k_proj_ctx.weight" };
+        if (suffix == "attn_v_ctx.weight")      return { dspark_kind::DIRECT, p + "self_attn.v_proj_ctx.weight" };
+        if (suffix == "ffn_gate.weight")        return { dspark_kind::DIRECT, p + "mlp.gate_proj.weight" };
+        if (suffix == "ffn_up.weight")          return { dspark_kind::DIRECT, p + "mlp.up_proj.weight" };
+        if (suffix == "ffn_down.weight")        return { dspark_kind::DIRECT, p + "mlp.down_proj.weight" };
+    }
+    return {};
+}
+
+} // namespace
+
+bool llama_safetensors_inkling2_dspark_importer::probe(const llama_safetensors_json & config) {
+    if (!llama_safetensors_inkling2_importer::probe(config)) {
+        return false;
+    }
+    if (!config.contains("mtp_config") || !config.at("mtp_config").is_object()) {
+        return false;
+    }
+    const auto & mtp = config.at("mtp_config");
+    return mtp.value("markov_head_type", std::string()) == "rnn_hidden";
+}
+
+llama_safetensors_inkling2_dspark_importer::llama_safetensors_inkling2_dspark_importer(
+        const std::filesystem::path & mtp_path,
+        llama_safetensors_json config,
+        llama_safetensors_io_mode io_mode) :
+    mtp_path_(mtp_path),
+    config_(std::move(config)),
+    mtp_config_(config_.at("mtp_config")),
+    registry_(llama_safetensors_registry::load(mtp_path_, io_mode)) {
+    n_layer_       = mtp_config_.at("num_hidden_layers").get<uint32_t>();
+    hidden_size_   = mtp_config_.at("hidden_size").get<uint32_t>();
+    markov_rank_   = mtp_config_.at("markov_rank").get<uint32_t>();
+    block_size_    = mtp_config_.at("block_size").get<uint32_t>();
+    target_layers_ = mtp_config_.at("target_layer_ids").get<std::vector<uint32_t>>();
+    const std::string w1_name = "markov_head.markov_w1.weight";
+    const auto & w1 = require_tensor(registry_, w1_name);
+    vocab_size_ = static_cast<uint32_t>(w1.shape.at(0));
+}
+
+gguf_context * llama_safetensors_inkling2_dspark_importer::build_metadata() const {
+    llama_safetensors_metadata_sink sink;
+    const std::string arch = "dflash";
+    const std::string prefix = arch + ".";
+
+    sink.set_string("general.architecture", arch);
+    sink.set_string("general.type", "model");
+    sink.set_string("general.name", mtp_path_.parent_path().filename().string() + "-DSpark");
+    sink.set_u32("general.file_type", LLAMA_FTYPE_MOSTLY_BF16);
+    sink.set_u32("general.quantization_version", 2);
+
+    sink.set_u32(prefix + "block_count", n_layer_);
+    sink.set_u32(prefix + "context_length", mtp_config_.at("max_position_embeddings").get<uint32_t>());
+    sink.set_u32(prefix + "embedding_length", hidden_size_);
+    sink.set_u32(prefix + "feed_forward_length", mtp_config_.at("intermediate_size").get<uint32_t>());
+    sink.set_u32(prefix + "attention.head_count", mtp_config_.at("num_attention_heads").get<uint32_t>());
+    sink.set_u32(prefix + "attention.head_count_kv", mtp_config_.at("num_key_value_heads").get<uint32_t>());
+    const uint32_t head_dim = mtp_config_.at("head_dim").get<uint32_t>();
+    sink.set_u32(prefix + "attention.key_length", head_dim);
+    sink.set_u32(prefix + "attention.value_length", head_dim);
+    sink.set_f32(prefix + "rope.freq_base", mtp_config_.at("rope_theta").get<float>());
+    sink.set_f32(prefix + "attention.layer_norm_rms_epsilon", mtp_config_.at("rms_norm_eps").get<float>());
+    sink.set_bool(prefix + "attention.causal", false);
+
+    sink.set_string("tokenizer.ggml.model", "none");
+    sink.set_u32("tokenizer.ggml.mask_token_id", 0U);
+    sink.set_u32(prefix + "vocab_size", vocab_size_);
+    sink.set_u32(prefix + "block_size", block_size_);
+    sink.set_u32_array(prefix + "target_layers", target_layers_.data(), target_layers_.size());
+    sink.set_string(prefix + "sample_from_anchor", "false");
+    sink.set_string(prefix + "has_confidence_head", "false");
+    sink.set_u32("dspark.markov_rank", markov_rank_);
+    sink.set_string("dspark.markov_head_type", "rnn_hidden");
+
+    const auto & lm_cfg = config_.contains("text_config") ? config_.at("text_config") : config_;
+    if (lm_cfg.contains("final_logit_softcapping") && !lm_cfg.at("final_logit_softcapping").is_null()) {
+        sink.set_f32(prefix + "final_logit_softcapping", lm_cfg.at("final_logit_softcapping").get<float>());
+    }
+
+    const uint32_t swa_win = mtp_config_.value("sliding_window_size", 0U);
+    const auto local_ids = mtp_config_.value("local_layer_ids", std::vector<uint32_t>{});
+    if (swa_win > 0 && !local_ids.empty()) {
+        // Keys a block sees: itself and the sliding window before it (matches vLLM window = swa + block).
+        sink.set_u32(prefix + "attention.sliding_window", swa_win + block_size_);
+        auto pattern = std::make_unique<bool[]>(n_layer_);
+        for (uint32_t i = 0; i < n_layer_; ++i) {
+            pattern[i] = std::find(local_ids.begin(), local_ids.end(), i) != local_ids.end();
+        }
+        gguf_context * metadata = sink.release();
+        gguf_set_arr_data(metadata, (prefix + "attention.sliding_window_pattern").c_str(),
+                GGUF_TYPE_BOOL, pattern.get(), n_layer_);
+        return metadata;
+    }
+    return sink.release();
+}
+
+bool llama_safetensors_inkling2_dspark_importer::describe(
+        const std::string & target,
+        ggml_type & type,
+        std::array<int64_t, GGML_MAX_DIMS> & ne) const {
+    const dspark_spec spec = map_inkling2_dspark_target(n_layer_, target);
+    if (spec.kind == dspark_kind::NONE) {
+        return false;
+    }
+    const auto * t = registry_.find(spec.source);
+    if (!t) {
+        return false;
+    }
+    ne = { 1, 1, 1, 1 };
+    switch (spec.kind) {
+        case dspark_kind::DIRECT:
+            return llama_safetensors_describe_tensor(registry_, { spec.source, std::nullopt }, type, ne);
+        case dspark_kind::F32_1D:
+            type = GGML_TYPE_F32;
+            ne[0] = static_cast<int64_t>(t->shape.at(0));
+            return true;
+        case dspark_kind::FUSE_SOFTMAX:
+            type = GGML_TYPE_F32;
+            ne[0] = static_cast<int64_t>(t->shape.at(1)); // n_taps
+            ne[1] = static_cast<int64_t>(t->shape.at(0)); // n_layers + 1
+            return true;
+        case dspark_kind::RNN_PROJ_STATE:
+            type = GGML_TYPE_BF16;
+            ne[0] = static_cast<int64_t>(2 * markov_rank_);
+            ne[1] = static_cast<int64_t>(3 * markov_rank_);
+            return true;
+        case dspark_kind::RNN_PROJ_CTX:
+            type = GGML_TYPE_BF16;
+            ne[0] = static_cast<int64_t>(2 * hidden_size_);
+            ne[1] = static_cast<int64_t>(3 * markov_rank_);
+            return true;
+        case dspark_kind::NONE:
+            return false;
+    }
+    return false;
+}
+
+size_t llama_safetensors_inkling2_dspark_importer::tensor_capacity_hint() const {
+    return 128;
+}
+
+void llama_safetensors_inkling2_dspark_importer::bind(const std::string & target) const {
+    (void) target;
+}
+
+bool llama_safetensors_inkling2_dspark_importer::load(
+        const std::string & target, ggml_tensor * destination, bool check_tensor) const {
+    const dspark_spec spec = map_inkling2_dspark_target(n_layer_, target);
+    if (spec.kind == dspark_kind::DIRECT) {
+        return llama_safetensors_load_tensor_direct(registry_, { spec.source, std::nullopt }, destination, check_tensor);
+    }
+    return false;
+}
+
+std::vector<uint8_t> llama_safetensors_inkling2_dspark_importer::materialize(
+        const std::string & target,
+        ggml_type /* target_type */,
+        size_t target_size) const {
+    const dspark_spec spec = map_inkling2_dspark_target(n_layer_, target);
+    const auto & src_t = require_tensor(registry_, spec.source);
+    std::vector<uint8_t> result;
+    switch (spec.kind) {
+        case dspark_kind::DIRECT: {
+            result = registry_.read(src_t);
+            break;
+        }
+        case dspark_kind::F32_1D: {
+            const std::vector<float> vals = read_as_f32(registry_, src_t);
+            result.resize(vals.size() * sizeof(float));
+            std::memcpy(result.data(), vals.data(), result.size());
+            break;
+        }
+        case dspark_kind::FUSE_SOFTMAX: {
+            const size_t n_rows = static_cast<size_t>(src_t.shape.at(0));
+            const size_t n_taps = static_cast<size_t>(src_t.shape.at(1));
+            const std::vector<float> raw = read_as_f32(registry_, src_t);
+            std::vector<float> alpha(n_rows * n_taps);
+            for (size_t r = 0; r < n_rows; ++r) {
+                float mx = raw[r * n_taps];
+                for (size_t k = 1; k < n_taps; ++k) {
+                    mx = std::max(mx, raw[r * n_taps + k]);
+                }
+                double sum = 0.0;
+                for (size_t k = 0; k < n_taps; ++k) {
+                    const double e = std::exp(static_cast<double>(raw[r * n_taps + k] - mx));
+                    alpha[r * n_taps + k] = static_cast<float>(e);
+                    sum += e;
+                }
+                for (size_t k = 0; k < n_taps; ++k) {
+                    alpha[r * n_taps + k] = static_cast<float>(alpha[r * n_taps + k] / sum);
+                }
+            }
+            result.resize(alpha.size() * sizeof(float));
+            std::memcpy(result.data(), alpha.data(), result.size());
+            break;
+        }
+        case dspark_kind::RNN_PROJ_STATE:
+        case dspark_kind::RNN_PROJ_CTX: {
+            if (src_t.dtype != llama_safetensors_dtype::BF16 || src_t.shape.size() != 2) {
+                throw std::runtime_error("expected BF16 2D markov_head.rnn_proj.weight");
+            }
+            const size_t n_rows = static_cast<size_t>(src_t.shape[0]);
+            const size_t n_cols = static_cast<size_t>(src_t.shape[1]);
+            const size_t col0   = spec.kind == dspark_kind::RNN_PROJ_STATE ? 0 : static_cast<size_t>(2 * markov_rank_);
+            const size_t w_cols = spec.kind == dspark_kind::RNN_PROJ_STATE
+                ? static_cast<size_t>(2 * markov_rank_)
+                : static_cast<size_t>(2 * hidden_size_);
+            if (col0 + w_cols > n_cols) {
+                throw std::runtime_error("markov_head.rnn_proj.weight column slice out of bounds");
+            }
+            const std::vector<uint8_t> raw = registry_.read(src_t);
+            result.resize(n_rows * w_cols * 2);
+            for (size_t r = 0; r < n_rows; ++r) {
+                std::memcpy(result.data() + r * w_cols * 2,
+                            raw.data() + (r * n_cols + col0) * 2,
+                            w_cols * 2);
+            }
+            break;
+        }
+        case dspark_kind::NONE:
+            throw std::runtime_error("unsupported Inkling2 DSpark tensor '" + target + "'");
+    }
+    if (result.size() != target_size) {
+        throw std::runtime_error("Inkling2 DSpark tensor '" + target + "' size mismatch");
+    }
+    return result;
+}
+
+void llama_safetensors_inkling2_dspark_importer::validate_complete() const {}

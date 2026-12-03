@@ -4493,6 +4493,8 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
     // width and must retain its own tensors.
     const bool share_embd = src->tok_embd != nullptr &&
         (dst->tok_embd == nullptr || dst->tok_embd == src->tok_embd);
+    const bool share_tok_norm = share_embd && src->tok_norm != nullptr &&
+        (dst->tok_norm == nullptr || dst->tok_norm == src->tok_norm);
     const bool share_out = src->output != nullptr &&
         (dst->output == nullptr || dst->output == src->output);
     if (!share_embd && !share_out) {
@@ -4508,10 +4510,11 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
         bool share;
     };
     std::vector<attachment> attachments = {
-        { &dst->tok_embd,    src->tok_embd,    share_embd },
-        { &dst->output,      src->output,      share_out  },
-        { &dst->output_s,    src->output_s,    share_out  },
-        { &dst->output_in_s, src->output_in_s, share_out  },
+        { &dst->tok_embd,    src->tok_embd,    share_embd     },
+        { &dst->tok_norm,    src->tok_norm,    share_tok_norm },
+        { &dst->output,      src->output,      share_out      },
+        { &dst->output_s,    src->output_s,    share_out      },
+        { &dst->output_in_s, src->output_in_s, share_out      },
     };
 
     // Folded weights must carry their transforms into the draft graph. Treat
@@ -4579,6 +4582,117 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
     for (const auto & a : attachments) {
         copying |= a.share && needs_copy(a.src);
     }
+    auto finish_dspark_shared = [&]() {
+        if (share_out && dst->output != nullptr) {
+            const int64_t n_vocab_src = (int64_t) src->vocab.n_tokens();
+            if (n_vocab_src > 0 && n_vocab_src <= dst->output->ne[1]) {
+                dst->dspark_real_vocab = n_vocab_src;
+            }
+        }
+        // Pre-fold lm_head[:n_vocab_real] @ hidden_out (+ bias) once on the drafter's
+        // device so each recurrent Markov step does a [rank, n_vocab_real] GEMV instead
+        // of [n_embd, n_vocab_real] (9x faster for Inkling-2-Mini: rank=256 vs n_embd=2304).
+        if (!share_out || dst->output == nullptr || dst->dspark_hidden_out == nullptr ||
+                dst->dspark_fold_w != nullptr || dst->hparams.no_alloc ||
+                dst->output_in_s != nullptr || dst->hadamard_rotations.count(dst->output) > 0) {
+            return;
+        }
+        const int64_t n_embd = dst->output->ne[0];
+        const int64_t n_vocab_real = dst->dspark_real_vocab > 0 ? dst->dspark_real_vocab : dst->output->ne[1];
+        const int64_t rank = dst->dspark_hidden_out->ne[0];
+        if (dst->dspark_hidden_out->ne[1] != n_embd || rank <= 0 || n_vocab_real <= 0) {
+            return;
+        }
+
+        ggml_backend_buffer_type_t fold_buft = dst->devices.empty()
+            ? ggml_backend_cpu_buffer_type()
+            : ggml_backend_dev_buffer_type(dst->devices[0].dev);
+
+        ggml_init_params fip = { 4 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr fctx_ptr { ggml_init(fip) };
+        ggml_context * fctx = fctx_ptr.get();
+
+        ggml_tensor * fold_w = ggml_new_tensor_2d(fctx, GGML_TYPE_BF16, rank, n_vocab_real);
+        ggml_set_name(fold_w, "dspark.fold_w");
+        ggml_tensor * fold_b = nullptr;
+        if (dst->dspark_hidden_out_b != nullptr) {
+            fold_b = ggml_new_tensor_1d(fctx, GGML_TYPE_F32, n_vocab_real);
+            ggml_set_name(fold_b, "dspark.fold_b");
+        }
+        ggml_backend_buffer_t fbuf = ggml_backend_alloc_ctx_tensors_from_buft(fctx, fold_buft);
+        if (!fbuf) {
+            LLAMA_LOG_WARN("%s: failed to allocate folded DSpark Markov projection (%.1f MiB); falling back to unfolded\n",
+                    __func__, (rank * n_vocab_real * 2 + n_vocab_real * 4) / (1024.0 * 1024.0));
+            return;
+        }
+
+        // Build and execute a 2-node compute graph on the drafter's backend (+ CPU fallback)
+        std::vector<ggml_backend_ptr> fold_backends;
+        std::vector<ggml_backend_t>   sched_backends;
+        std::vector<ggml_backend_buffer_type_t> sched_bufts;
+        for (const auto & d : dst->devices) {
+            if (d.dev && !d.is_meta) {
+                ggml_backend_t b = ggml_backend_dev_init(d.dev, nullptr);
+                if (b) {
+                    sched_backends.push_back(b);
+                    sched_bufts.push_back(ggml_backend_get_default_buffer_type(b));
+                    fold_backends.emplace_back(b);
+                }
+            }
+        }
+        {
+            ggml_backend_t b_cpu = ggml_backend_cpu_init();
+            sched_backends.push_back(b_cpu);
+            sched_bufts.push_back(ggml_backend_cpu_buffer_type());
+            fold_backends.emplace_back(b_cpu);
+        }
+
+        ggml_backend_sched_ptr sched {
+            ggml_backend_sched_new(sched_backends.data(), sched_bufts.data(), (int) sched_backends.size(), 128, false, true)
+        };
+        std::vector<uint8_t> gmem(ggml_tensor_overhead() * 64 + ggml_graph_overhead());
+        ggml_init_params gip = { gmem.size(), gmem.data(), true };
+        ggml_context_ptr gctx_ptr { ggml_init(gip) };
+        ggml_context * gctx = gctx_ptr.get();
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+
+        ggml_tensor * out_slice = n_vocab_real < dst->output->ne[1]
+            ? ggml_view_2d(gctx, dst->output, n_embd, n_vocab_real, dst->output->nb[1], 0)
+            : dst->output;
+        ggml_tensor * h_f32 = ggml_cast(gctx, dst->dspark_hidden_out, GGML_TYPE_F32);
+        ggml_tensor * h_t   = ggml_cont(gctx, ggml_transpose(gctx, h_f32)); // [n_embd, rank]
+        ggml_tensor * w_vr  = ggml_mul_mat(gctx, out_slice, h_t);            // [n_vocab_real, rank]
+        if (dst->output_s != nullptr) {
+            w_vr = ggml_mul(gctx, w_vr, dst->output_s);
+        }
+        ggml_tensor * w_rv = ggml_cont(gctx, ggml_transpose(gctx, w_vr));    // [rank, n_vocab_real]
+        ggml_build_forward_expand(gf, ggml_cpy(gctx, w_rv, fold_w));
+
+        if (fold_b != nullptr) {
+            ggml_tensor * b_f32 = ggml_cast(gctx, dst->dspark_hidden_out_b, GGML_TYPE_F32);
+            ggml_tensor * b_v   = ggml_mul_mat(gctx, out_slice, ggml_reshape_2d(gctx, b_f32, n_embd, 1));
+            if (dst->output_s != nullptr) {
+                b_v = ggml_mul(gctx, b_v, dst->output_s);
+            }
+            ggml_build_forward_expand(gf, ggml_cpy(gctx, ggml_reshape_1d(gctx, b_v, n_vocab_real), fold_b));
+        }
+
+        if (ggml_backend_sched_alloc_graph(sched.get(), gf) &&
+                ggml_backend_sched_graph_compute(sched.get(), gf) == GGML_STATUS_SUCCESS) {
+            ggml_backend_sched_synchronize(sched.get());
+            dst->dspark_fold_w = fold_w;
+            dst->dspark_fold_b = fold_b;
+            dst->adopt_buffer(std::move(fctx_ptr), ggml_backend_buffer_ptr(fbuf));
+            LLAMA_LOG_INFO("%s: folded DSpark Markov projection [%" PRId64 ", %" PRId64 "] BF16 (%.1f MiB on %s)\n",
+                    __func__, rank, n_vocab_real,
+                    ggml_backend_buffer_get_size(fbuf) / (1024.0 * 1024.0),
+                    ggml_backend_buft_name(fold_buft));
+        } else {
+            LLAMA_LOG_WARN("%s: failed to compute folded DSpark Markov projection; falling back to unfolded\n", __func__);
+            ggml_backend_buffer_free(fbuf);
+        }
+    };
+
     if (!copying) {
         for (const auto & a : attachments) {
             if (a.share) {
@@ -4586,6 +4700,7 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
             }
         }
         attach_transforms();
+        finish_dspark_shared();
         return;
     }
 
@@ -4649,6 +4764,8 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
 
     dst->adopt_buffer(std::move(ctx_ptr), ggml_backend_buffer_ptr(buf));
 
+    finish_dspark_shared();
+
     LLAMA_LOG_INFO("%s: target tensors not drafter-schedulable — %s %zu shared tensors on %s (%.1f MiB)\n",
             __func__,
             dst->hparams.no_alloc ? "projected" : "gathered",
@@ -4684,6 +4801,14 @@ int32_t llama_model_dflash_target_layer_ids(const llama_model * model, int32_t *
 
 bool llama_model_dspark_has_markov_head(const llama_model * model) {
     return model->dspark_markov_w1 != nullptr;
+}
+
+bool llama_model_dspark_has_dflare(const llama_model * model) {
+    return model->dspark_fuse_weight != nullptr;
+}
+
+bool llama_model_dspark_has_rnn_markov(const llama_model * model) {
+    return model->dspark_rnn_proj_state != nullptr;
 }
 
 extern "C" LLAMA_API bool llama_model_dflash2_has_selector(const llama_model * model) {

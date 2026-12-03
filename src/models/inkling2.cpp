@@ -341,6 +341,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     ggml_tensor * state   = recr->mctx->get_r_l(il);
     ggml_tensor * history = build_rs_in(recr, state, hparams.n_embd_r(), ubatch.n_seqs);
     history = ggml_reshape_3d(ctx0, history, hparams.n_shortconv_l_cache - 1, hparams.n_sconv_channels, ubatch.n_seqs);
+    if (n_tokens > 1 && n_tokens <= 8) {
+        ggml_build_forward_expand(gf, history);
+    }
 
     ggml_tensor * inpSA = cur;
 
@@ -396,10 +399,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * Rcur   = build_lora_mm(layer.attn_rel, inputs[0], layer.attn_rel_s, layer.attn_rel_in_s);
         ggml_tensor * sinks  = build_lora_mm(layer.attn_sink_proj, inputs[0]);
         ggml_tensor * Gate   = build_lora_mm(layer.wqkv_gate, inputs[0], layer.wqkv_gate_s, layer.wqkv_gate_in_s);
-        // For decode (n_tokens <= 8), keep sigmoid adjacent to the batched QKV/Gate linear projection so
-        // mmvf_multi / mmvq_multi / exl3_multi can fuse trailing sigmoid. For prefill (n_tokens > 8),
-        // defer sigmoid to right before cur * Gate_s so SIGMOID + MUL fuse into one pass.
-        ggml_tensor * Gate_s = n_tokens <= 8 ? ggml_sigmoid(ctx0, Gate) : nullptr;
+        // For decode/verify (n_tokens <= 8), keep sigmoid adjacent to the batched QKV/Gate linear projection so
+        // mmvf_multi / mmvq_multi / exl3_multi can fuse trailing sigmoid. For prefill (n_tokens > 8), group
+        // same-input projections contiguously for packed cuBLAS BF16 multi-GEMM and defer sigmoid to right
+        // before cur * Gate_s so SIGMOID + MUL fuse.
+        const ggml_type primary_type = layer.wq ? layer.wq->type : GGML_TYPE_F32;
+        const bool use_packed_order = n_tokens > 8 || (n_tokens >= 4 && primary_type == GGML_TYPE_BF16);
+        ggml_tensor * Gate_s = !use_packed_order ? ggml_sigmoid(ctx0, Gate) : nullptr;
         ggml_tensor * Kdyn   = is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]);
         ggml_tensor * Vdyn   = is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]);
 
@@ -407,7 +413,6 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         // backends can batch all same-type projections + trailing sigmoid into a single launch
         // (mmvf_multi for BF16/F16, mmvq_multi for K-quants/Q8_0, exl3_multi for EXL3), and batch
         // any secondary-type projections (e.g. F16 sinks/Kdyn/Vdyn on EXL3) contiguously as well.
-        const ggml_type primary_type = layer.wq ? layer.wq->type : GGML_TYPE_F32;
         const bool v_same    = layer.wv && layer.wv->type == primary_type;
         const bool k_same    = layer.wk && layer.wk->type == primary_type;
         const bool r_same    = layer.attn_rel && layer.attn_rel->type == primary_type;
@@ -425,14 +430,14 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             ggml_build_forward_expand(gf, Kraw);
         }
         if (v_same)    { ggml_build_forward_expand(gf, Vraw); }
-        if (n_tokens > 8 && vdyn_same) { ggml_build_forward_expand(gf, Vdyn); }
+        if (use_packed_order && vdyn_same) { ggml_build_forward_expand(gf, Vdyn); }
         if (k_same)    { ggml_build_forward_expand(gf, Kraw); }
-        if (n_tokens > 8 && kdyn_same) { ggml_build_forward_expand(gf, Kdyn); }
+        if (use_packed_order && kdyn_same) { ggml_build_forward_expand(gf, Kdyn); }
         ggml_build_forward_expand(gf, Qcur);
         if (r_same)    { ggml_build_forward_expand(gf, Rcur); }
         if (s_same)    { ggml_build_forward_expand(gf, sinks); }
-        if (n_tokens <= 8 && kdyn_same) { ggml_build_forward_expand(gf, Kdyn); }
-        if (n_tokens <= 8 && vdyn_same) { ggml_build_forward_expand(gf, Vdyn); }
+        if (!use_packed_order && kdyn_same) { ggml_build_forward_expand(gf, Kdyn); }
+        if (!use_packed_order && vdyn_same) { ggml_build_forward_expand(gf, Vdyn); }
         if (g_same)    { ggml_build_forward_expand(gf, Gate_s ? Gate_s : Gate); }
 
         // Secondary-type projections grouped contiguously after the primary run (e.g. F16 sinks/Kdyn/Vdyn on EXL3).
@@ -563,8 +568,16 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    // lm_head
-    cur = build_lora_mm(model.output, cur, model.output_s, model.output_in_s, GGML_PREC_F32);
+    // lm_head (slice padded BF16 vocab rows directly to avoid a 6.4 MB D2D cont copy + wasted rows)
+    ggml_tensor * out_w = model.output;
+    const bool direct_unpadded =
+        out_w->type == GGML_TYPE_BF16 && model.output_s == nullptr && model.output_in_s == nullptr &&
+        ggml_is_contiguous(out_w) && (!loras || loras->empty()) &&
+        hparams.n_vocab_unpadded > 0 && hparams.n_vocab_unpadded < out_w->ne[1];
+    if (direct_unpadded) {
+        out_w = ggml_view_2d(ctx0, out_w, out_w->ne[0], hparams.n_vocab_unpadded, out_w->nb[1], 0);
+    }
+    cur = build_lora_mm(out_w, cur, model.output_s, model.output_in_s, GGML_PREC_F32);
 
     if (hparams.f_final_logit_softcapping != 0.0f) {
         const float cap = hparams.f_final_logit_softcapping;
@@ -573,7 +586,9 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
     }
 
     // drop the padded vocabulary
-    cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
+    if (cur->ne[0] != hparams.n_vocab_unpadded) {
+        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
+    }
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;

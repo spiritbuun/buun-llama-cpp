@@ -1158,6 +1158,672 @@ static void launch_rel_kernel_impl(
     CUDA_CHECK(cudaGetLastError());
 }
 
+// ============================================================================
+// Split-KV GQA Tensor-Core FlashAttention for small multi-token batches (2 <= T <= 8)
+// with indexed relative bias (Inkling-2 speculative verification).
+//
+// Each CTA processes 1 KV head x (gqa * T <= 32) Q rows over a slice of KV tokens
+// in 32-token tiles using mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32, sharing
+// every K/V load across all gqa * T query rows (24x less KV traffic than fattn-vec).
+// ============================================================================
+constexpr int GQA_TILE_K    = 16;
+constexpr int GQA_STRIDE_KV = REL_DKQ + 8;       // 136 half (bank-conflict-free)
+constexpr int GQA_STRIDE_S  = GQA_TILE_K + 4;    // 20 float/half
+
+static __device__ __forceinline__ void mma_m16n8k16_f32_f16(
+        float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    GGML_UNUSED_VARS(d, a, b);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <int N_MTILES, bool HAS_GATE, bool GATE_SIGMOID, bool BF16_OUT = false>
+__launch_bounds__(128, 4)
+static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
+        const char * __restrict__ Q_ptr,
+        const char * __restrict__ K_ptr,
+        const char * __restrict__ V_ptr,
+        const char * __restrict__ mask_ptr,
+        const float * __restrict__ sinks_ptr,
+        const float * __restrict__ gate_ptr,
+        float * __restrict__ dst_part,     // [n_seq, n_splits, n_head_kv, M_total, 128] or final dst if n_splits==1
+        float2 * __restrict__ meta_part,   // [n_seq, n_splits, n_head_kv, M_total] (unused if n_splits==1)
+        const float scale,
+        const int32_t T,
+        const int32_t n_head,
+        const int32_t n_kv,
+        const int32_t n_head_kv,
+        const int32_t mask_ne3,
+        const int32_t n_splits,
+        const int32_t tiles_per_split,
+        const int32_t nb01, const int32_t nb02, const int64_t nb03,
+        const int32_t nb11, const int32_t nb12, const int64_t nb13,
+        const int32_t nb21, const int32_t nb22, const int64_t nb23,
+        const int32_t nb31, const int64_t nb33,
+        const rel_bias_dev_args rel) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int M_MAX = N_MTILES * 16;
+    const int kv_head = blockIdx.x;
+    const int split   = blockIdx.y;
+    const int seq     = blockIdx.z;
+    const int lane    = threadIdx.x; // 0..31
+    const int warp    = threadIdx.y; // 0..3
+    const int tid     = warp * 32 + lane;
+    const int gqa     = n_head / n_head_kv;
+    const int M_total = gqa * T;
+
+    const int k_beg = split * tiles_per_split * GQA_TILE_K;
+    const int k_end = min(n_kv, k_beg + tiles_per_split * GQA_TILE_K);
+
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+
+    const char * mask_seq = mask_ptr + int64_t(seq % mask_ne3) * nb33;
+
+    // Fast all-masked early exit before touching Q/K/V.
+    if (k_beg >= k_end) {
+        if (n_splits > 1) {
+            const int64_t meta_base = ((int64_t(seq) * n_splits + split) * n_head_kv + kv_head) * M_total;
+            if (tid < M_total) {
+                meta_part[meta_base + tid] = make_float2(-FLT_MAX / 2.0f, 0.0f);
+            }
+        }
+        return;
+    }
+
+    __shared__ int s_any_valid;
+    if (tid == 0) {
+        s_any_valid = 0;
+    }
+    __syncthreads();
+    {
+        int found = 0;
+        const int span = k_end - k_beg;
+        for (int idx = tid; idx < T * span && !found; idx += 128) {
+            const int t = idx / span;
+            const int k = k_beg + (idx % span);
+            const half mv = reinterpret_cast<const half *>(mask_seq + int64_t(t) * nb31)[k];
+            if (isfinite(__half2float(mv))) {
+                found = 1;
+            }
+        }
+        if (__any_sync(0xffffffffu, found) && lane == 0) {
+            atomicOr(&s_any_valid, 1);
+        }
+    }
+    __syncthreads();
+
+    if (s_any_valid == 0) {
+        if (n_splits > 1) {
+            const int64_t meta_base = ((int64_t(seq) * n_splits + split) * n_head_kv + kv_head) * M_total;
+            if (tid < M_total) {
+                meta_part[meta_base + tid] = make_float2(-FLT_MAX / 2.0f, 0.0f);
+            }
+        } else {
+            for (int idx = tid; idx < M_total * REL_DV; idx += 128) {
+                const int m    = idx / REL_DV;
+                const int d    = idx % REL_DV;
+                const int g    = m / T;
+                const int t    = m % T;
+                const int head = kv_head * gqa + g;
+                const int64_t out_off = ((int64_t(seq) * T + t) * n_head + head) * REL_DV + d;
+                if constexpr (BF16_OUT) {
+                    reinterpret_cast<nv_bfloat16 *>(dst_part)[out_off] = __float2bfloat16(0.0f);
+                } else {
+                    dst_part[out_off] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    __shared__ __align__(16) half  s_Q[M_MAX][GQA_STRIDE_KV];
+    __shared__ __align__(16) half  s_K[GQA_TILE_K][GQA_STRIDE_KV];
+    __shared__ __align__(16) half  s_V[GQA_TILE_K][GQA_STRIDE_KV];
+    __shared__ __align__(16) float s_S[M_MAX][GQA_STRIDE_S];
+    __shared__ __align__(16) half  s_P[M_MAX][GQA_STRIDE_S];
+    __shared__ float   s_mask[8][GQA_TILE_K];
+    __shared__ int32_t s_bin[8][GQA_TILE_K];
+    __shared__ uint8_t s_row_g[M_MAX];
+    __shared__ uint8_t s_row_t[M_MAX];
+    __shared__ float   s_m[M_MAX];
+    __shared__ float   s_l[M_MAX];
+    __shared__ float   s_rescale[M_MAX];
+
+    // Load Q[M_total][128] (scaled F32 -> F16) into s_Q, zero-pad unused rows up to M_MAX.
+    for (int idx = tid; idx < M_MAX * (REL_DKQ / 4); idx += 128) {
+        const int m  = idx / (REL_DKQ / 4);
+        const int c4 = idx % (REL_DKQ / 4);
+        half2 h0 = make_half2(0.0f, 0.0f);
+        half2 h1 = make_half2(0.0f, 0.0f);
+        if (m < M_total) {
+            const int g    = m / T;
+            const int t    = m % T;
+            const int head = kv_head * gqa + g;
+            const float4 qv = reinterpret_cast<const float4 *>(
+                Q_ptr + seq * nb03 + int64_t(head) * nb02 + int64_t(t) * nb01)[c4];
+            h0 = __floats2half2_rn(qv.x * scale, qv.y * scale);
+            h1 = __floats2half2_rn(qv.z * scale, qv.w * scale);
+        }
+        half2 * dst_h2 = reinterpret_cast<half2 *>(&s_Q[m][0]);
+        dst_h2[c4 * 2 + 0] = h0;
+        dst_h2[c4 * 2 + 1] = h1;
+    }
+    if (tid < M_MAX) {
+        s_m[tid] = -FLT_MAX / 2.0f;
+        s_l[tid] = 0.0f;
+        if (tid < M_total) {
+            s_row_g[tid] = uint8_t(tid / T);
+            s_row_t[tid] = uint8_t(tid % T);
+        } else {
+            s_row_g[tid] = 0;
+            s_row_t[tid] = 0;
+        }
+    }
+
+    // Per-warp O accumulator: warp owns 32 columns of D=128 (4 N-tiles of 8).
+    float O_acc[N_MTILES][4][4];
+#pragma unroll
+    for (int mt = 0; mt < N_MTILES; ++mt) {
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                O_acc[mt][nt][r] = 0.0f;
+            }
+        }
+    }
+
+    const char * K_base = K_ptr + seq * nb13 + int64_t(kv_head) * nb12;
+    const char * V_base = V_ptr + seq * nb23 + int64_t(kv_head) * nb22;
+    const int gid = lane >> 2; // 0..7
+    const int gth = lane & 3;  // 0..3
+
+    __syncthreads();
+
+    for (int k0 = k_beg; k0 < k_end; k0 += GQA_TILE_K) {
+        const int k_lim = min(GQA_TILE_K, k_end - k0);
+
+        // Quick tile mask check when a split covers multiple tiles.
+        if (tiles_per_split > 1) {
+            if (tid == 0) {
+                s_any_valid = 0;
+            }
+            __syncthreads();
+            int found = 0;
+            for (int idx = tid; idx < T * k_lim && !found; idx += 128) {
+                const int t = idx / k_lim;
+                const int k = k0 + (idx % k_lim);
+                const half mv = reinterpret_cast<const half *>(mask_seq + int64_t(t) * nb31)[k];
+                if (isfinite(__half2float(mv))) {
+                    found = 1;
+                }
+            }
+            if (__any_sync(0xffffffffu, found) && lane == 0) {
+                atomicOr(&s_any_valid, 1);
+            }
+            __syncthreads();
+            if (s_any_valid == 0) {
+                continue;
+            }
+        }
+
+        // Load K[16][128] and V[16][128] (uint4 = 8 halfs/thread, 128*2 = 256 uint4s = full 16x128 tile).
+#pragma unroll
+        for (int iter = 0; iter < 2; ++iter) {
+            const int idx = tid + iter * 128; // 0..255
+            const int kr  = idx >> 4;         // 0..15
+            const int c8  = idx & 15;         // 0..15 (x8 halfs = 128)
+            uint4 kv = make_uint4(0, 0, 0, 0);
+            uint4 vv = make_uint4(0, 0, 0, 0);
+            if (kr < k_lim) {
+                kv = reinterpret_cast<const uint4 *>(K_base + int64_t(k0 + kr) * nb11)[c8];
+                vv = reinterpret_cast<const uint4 *>(V_base + int64_t(k0 + kr) * nb21)[c8];
+            }
+            reinterpret_cast<uint4 *>(&s_K[kr][0])[c8] = kv;
+            reinterpret_cast<uint4 *>(&s_V[kr][0])[c8] = vv;
+        }
+        // Pre-stage mask[T][16] and bias_idxs[T][16] once per tile (shared across all GQA heads!).
+        if (tid < T * GQA_TILE_K) {
+            const int t  = tid >> 4;
+            const int kc = tid & 15;
+            if (kc < k_lim) {
+                const int k_abs = k0 + kc;
+                s_mask[t][kc] = __half2float(reinterpret_cast<const half *>(mask_seq + int64_t(t) * nb31)[k_abs]);
+                const int64_t q_flat = int64_t(seq) * T + t;
+                s_bin[t][kc] = rel.bias_idxs[q_flat * rel.n_keys + k_abs];
+            } else {
+                s_mask[t][kc] = -INFINITY;
+                s_bin[t][kc]  = -1;
+            }
+        }
+        __syncthreads();
+
+        // S = Q @ K^T: 4 warps compute the (N_MTILES x 2) 16x8 tiles concurrently (1 MMA tile/warp!).
+        {
+            const int mt = (N_MTILES == 2) ? (warp >> 1) : 0;
+            const int n0 = (warp & 1) * 8;
+            if (N_MTILES == 2 || warp < 2) {
+                const int m0 = mt * 16;
+                float c[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll 2
+                for (int kk = 0; kk < REL_DKQ; kk += 16) {
+                    const uint32_t * q0 = reinterpret_cast<const uint32_t *>(&s_Q[m0 + gid][kk]);
+                    const uint32_t * q1 = reinterpret_cast<const uint32_t *>(&s_Q[m0 + gid + 8][kk]);
+                    const uint32_t * kb = reinterpret_cast<const uint32_t *>(&s_K[n0 + gid][kk]);
+                    uint32_t a[4] = { q0[gth], q1[gth], q0[gth + 4], q1[gth + 4] };
+                    uint32_t b[2] = { kb[gth], kb[gth + 4] };
+                    mma_m16n8k16_f32_f16(c, a, b);
+                }
+                const int row0 = m0 + gid;
+                const int row1 = row0 + 8;
+                const int col0 = n0 + 2 * gth;
+                const int col1 = col0 + 1;
+
+                auto add_mask_bias = [&](const int row, const int col, float val) -> float {
+                    if (row >= M_total || col >= k_lim) {
+                        return -INFINITY;
+                    }
+                    const int g    = s_row_g[row];
+                    const int t    = s_row_t[row];
+                    const int head = kv_head * gqa + g;
+                    float mval = s_mask[t][col];
+                    const int bin = s_bin[t][col];
+                    if (bin >= 0 && bin < rel.n_bins) {
+                        const int64_t q_flat = int64_t(seq) * T + t;
+                        mval += rel.bias[q_flat * rel.query_stride + int64_t(head) * rel.n_bins + bin];
+                    }
+                    return val + mval;
+                };
+
+                s_S[row0][col0] = add_mask_bias(row0, col0, c[0]);
+                s_S[row0][col1] = add_mask_bias(row0, col1, c[1]);
+                s_S[row1][col0] = add_mask_bias(row1, col0, c[2]);
+                s_S[row1][col1] = add_mask_bias(row1, col1, c[3]);
+            }
+        }
+        __syncthreads();
+
+        // Online softmax: 16 lanes per row -> 2 rows per warp -> 8 rows simultaneously across 4 warps!
+        // Execute shfl_xor unconditionally across all 32 lanes (avoids half-warp divergence deadlock when M_total is odd).
+        {
+            const int sub = lane >> 4; // 0 or 1
+            const int kl  = lane & 15; // 0..15
+            for (int row = warp * 2 + sub; row < M_MAX; row += 8) {
+                const bool valid = (row < M_total);
+                const float s_val = valid ? s_S[row][kl] : -INFINITY;
+                float m_tile = s_val;
+#pragma unroll
+                for (int off = 8; off >= 1; off >>= 1) {
+                    m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, off, 16));
+                }
+                const float m_old = valid ? s_m[row] : (-FLT_MAX / 2.0f);
+                const float m_new = fmaxf(m_old, m_tile);
+                const float diff_old = m_old - m_new;
+                const float rescale  = (diff_old >= SOFTMAX_FTZ_THRESHOLD) ? __expf(diff_old) : 0.0f;
+                const float diff_val = s_val - m_new;
+                const float p_val    = (valid && isfinite(s_val) && diff_val >= SOFTMAX_FTZ_THRESHOLD) ? __expf(diff_val) : 0.0f;
+                float l_tile = p_val;
+#pragma unroll
+                for (int off = 8; off >= 1; off >>= 1) {
+                    l_tile += __shfl_xor_sync(0xffffffffu, l_tile, off, 16);
+                }
+                s_P[row][kl] = __float2half_rn(p_val);
+                if (kl == 0) {
+                    if (valid) {
+                        s_m[row]       = m_new;
+                        s_l[row]       = s_l[row] * rescale + l_tile;
+                        s_rescale[row] = rescale;
+                    } else {
+                        s_rescale[row] = 1.0f;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        // Rescale O_acc and accumulate P @ V (single kk=0 step since GQA_TILE_K == 16!).
+        const int d_warp = warp * 32;
+#pragma unroll
+        for (int mt = 0; mt < N_MTILES; ++mt) {
+            const int m0 = mt * 16;
+            const float rs0 = s_rescale[m0 + gid];
+            const float rs1 = s_rescale[m0 + gid + 8];
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                O_acc[mt][nt][0] *= rs0;
+                O_acc[mt][nt][1] *= rs0;
+                O_acc[mt][nt][2] *= rs1;
+                O_acc[mt][nt][3] *= rs1;
+            }
+            const uint32_t * p0 = reinterpret_cast<const uint32_t *>(&s_P[m0 + gid][0]);
+            const uint32_t * p1 = reinterpret_cast<const uint32_t *>(&s_P[m0 + gid + 8][0]);
+            uint32_t a[4] = { p0[gth], p1[gth], p0[gth + 4], p1[gth + 4] };
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int d_col = d_warp + nt * 8 + gid;
+                const half2 b0 = __halves2half2(s_V[2 * gth][d_col],     s_V[2 * gth + 1][d_col]);
+                const half2 b1 = __halves2half2(s_V[2 * gth + 8][d_col], s_V[2 * gth + 9][d_col]);
+                uint32_t b[2] = {
+                    *reinterpret_cast<const uint32_t *>(&b0),
+                    *reinterpret_cast<const uint32_t *>(&b1)
+                };
+                mma_m16n8k16_f32_f16(O_acc[mt][nt], a, b);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Writeback: if n_splits == 1, finalize (sinks + normalize + optional gate) directly to dst!
+    if (n_splits == 1) {
+        if (sinks_ptr && tid < M_total) {
+            const int g    = tid / T;
+            const int head = kv_head * gqa + g;
+            const float sink  = sinks_ptr[head];
+            const float m_old = s_m[tid];
+            const float m_new = fmaxf(m_old, sink);
+            const float diff  = m_old - m_new;
+            const float rsc   = (diff >= SOFTMAX_FTZ_THRESHOLD) ? __expf(diff) : 0.0f;
+            const float l_new = s_l[tid] * rsc + __expf(sink - m_new);
+            s_rescale[tid] = (l_new > 0.0f) ? (rsc / l_new) : 0.0f;
+        } else if (tid < M_total) {
+            const float l_cur = s_l[tid];
+            s_rescale[tid] = (l_cur > 0.0f) ? (1.0f / l_cur) : 0.0f;
+        }
+        __syncthreads();
+
+        const int d_warp = warp * 32;
+#pragma unroll
+        for (int mt = 0; mt < N_MTILES; ++mt) {
+            const int m0   = mt * 16;
+            const int row0 = m0 + gid;
+            const int row1 = row0 + 8;
+            const float inv0 = (row0 < M_total) ? s_rescale[row0] : 0.0f;
+            const float inv1 = (row1 < M_total) ? s_rescale[row1] : 0.0f;
+            auto store_pair = [&](const int row, const int d0, float v0, float v1, const float inv) {
+                if (row >= M_total) {
+                    return;
+                }
+                v0 *= inv;
+                v1 *= inv;
+                const int g    = row / T;
+                const int t    = row % T;
+                const int head = kv_head * gqa + g;
+                const int64_t out_off = ((int64_t(seq) * T + t) * n_head + head) * REL_DV + d0;
+                if constexpr (HAS_GATE) {
+                    const float2 gv = *reinterpret_cast<const float2 *>(gate_ptr + out_off);
+                    if constexpr (GATE_SIGMOID) {
+                        v0 *= 1.0f / (1.0f + __expf(-gv.x));
+                        v1 *= 1.0f / (1.0f + __expf(-gv.y));
+                    } else {
+                        v0 *= gv.x;
+                        v1 *= gv.y;
+                    }
+                }
+                if constexpr (BF16_OUT) {
+                    *reinterpret_cast<nv_bfloat162 *>(reinterpret_cast<nv_bfloat16 *>(dst_part) + out_off) = __floats2bfloat162_rn(v0, v1);
+                } else {
+                    *reinterpret_cast<float2 *>(dst_part + out_off) = make_float2(v0, v1);
+                }
+            };
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int d0 = d_warp + nt * 8 + 2 * gth;
+                store_pair(row0, d0, O_acc[mt][nt][0], O_acc[mt][nt][1], inv0);
+                store_pair(row1, d0, O_acc[mt][nt][2], O_acc[mt][nt][3], inv1);
+            }
+        }
+        return;
+    }
+
+    // Multi-split writeback: store unnormalized O_acc and (m, l) to split buffer.
+    const int64_t meta_base = ((int64_t(seq) * n_splits + split) * n_head_kv + kv_head) * M_total;
+    if (tid < M_total) {
+        meta_part[meta_base + tid] = make_float2(s_m[tid], s_l[tid]);
+    }
+    const int64_t part_base = meta_base * REL_DV;
+    const int d_warp = warp * 32;
+#pragma unroll
+    for (int mt = 0; mt < N_MTILES; ++mt) {
+        const int m0   = mt * 16;
+        const int row0 = m0 + gid;
+        const int row1 = row0 + 8;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int d0 = d_warp + nt * 8 + 2 * gth;
+            if (row0 < M_total) {
+                *reinterpret_cast<float2 *>(dst_part + part_base + int64_t(row0) * REL_DV + d0) =
+                    make_float2(O_acc[mt][nt][0], O_acc[mt][nt][1]);
+            }
+            if (row1 < M_total) {
+                *reinterpret_cast<float2 *>(dst_part + part_base + int64_t(row1) * REL_DV + d0) =
+                    make_float2(O_acc[mt][nt][2], O_acc[mt][nt][3]);
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, gate_ptr, dst_part, meta_part,
+        scale, T, n_head, n_kv, n_head_kv, mask_ne3, n_splits, tiles_per_split,
+        nb01, nb02, nb03, nb11, nb12, nb13, nb21, nb22, nb23, nb31, nb33, rel);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <bool HAS_GATE, bool GATE_SIGMOID, bool BF16_OUT = false>
+static __global__ void flash_attn_ext_gqa_splitk_combine_f16(
+        const float * __restrict__ dst_part,
+        const float2 * __restrict__ meta_part,
+        const float * __restrict__ sinks_ptr,
+        const float * __restrict__ gate_ptr,
+        float * __restrict__ dst,
+        const int32_t T,
+        const int32_t n_head,
+        const int32_t n_head_kv,
+        const int32_t n_splits) {
+    const int ty      = threadIdx.y; // 0 or 1 (2 tokens per CTA -> 96 CTAs on T=8, H=24: single wave on 188 SMs!)
+    const int t       = blockIdx.x * 2 + ty;
+    const int head    = blockIdx.y;
+    const int seq     = blockIdx.z;
+    const int d       = threadIdx.x; // 0..127
+    const int gqa     = n_head / n_head_kv;
+    const int kv_head = head / gqa;
+    const int g       = head % gqa;
+    const int m       = g * T + t;
+    const int M_total = gqa * T;
+    const bool valid  = t < T;
+
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+
+    __shared__ float2 s_ml[2][32];
+    if (valid && d < n_splits) {
+        const int64_t meta_idx = ((int64_t(seq) * n_splits + d) * n_head_kv + kv_head) * M_total + m;
+        s_ml[ty][d] = meta_part[meta_idx];
+    }
+    __syncthreads();
+
+    if (!valid) {
+        return;
+    }
+
+    float m_max = sinks_ptr ? sinks_ptr[head] : (-FLT_MAX / 2.0f);
+    for (int s = 0; s < n_splits; ++s) {
+        const float2 ml = s_ml[ty][s];
+        if (ml.y > 0.0f) {
+            m_max = fmaxf(m_max, ml.x);
+        }
+    }
+
+    float l_tot = sinks_ptr ? __expf(sinks_ptr[head] - m_max) : 0.0f;
+    float acc   = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+        const float2 ml = s_ml[ty][s];
+        if (ml.y > 0.0f) {
+            const float diff = ml.x - m_max;
+            if (diff >= SOFTMAX_FTZ_THRESHOLD) {
+                const float w = __expf(diff);
+                l_tot += ml.y * w;
+                const int64_t meta_idx = ((int64_t(seq) * n_splits + s) * n_head_kv + kv_head) * M_total + m;
+                acc += dst_part[meta_idx * REL_DV + d] * w;
+            }
+        }
+    }
+
+    float out = (l_tot > 0.0f) ? (acc / l_tot) : 0.0f;
+    const int64_t out_off = ((int64_t(seq) * T + t) * n_head + head) * REL_DV + d;
+    if constexpr (HAS_GATE) {
+        const float gv = gate_ptr[out_off];
+        if constexpr (GATE_SIGMOID) {
+            out *= 1.0f / (1.0f + __expf(-gv));
+        } else {
+            out *= gv;
+        }
+    }
+    if constexpr (BF16_OUT) {
+        reinterpret_cast<nv_bfloat16 *>(dst)[out_off] = __float2bfloat16(out);
+    } else {
+        dst[out_off] = out;
+    }
+}
+
+static bool launch_gqa_splitk_rel_f16(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * Q, const ggml_tensor * K, const ggml_tensor * V,
+        const ggml_tensor * mask, const ggml_tensor * sinks,
+        const ggml_tensor * gate_mul, bool gate_sigmoid, bool bf16_out, bool force_split,
+        ggml_tensor * dst,
+        float scale, const rel_bias_dev_args & rel) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const int64_t T         = Q->ne[1];
+    const int64_t n_head    = Q->ne[2];
+    const int64_t n_seq     = Q->ne[3];
+    const int64_t n_kv      = K->ne[1];
+    const int64_t n_head_kv = K->ne[2];
+    const int64_t gqa       = n_head / n_head_kv;
+    const int64_t M_total   = gqa * T;
+    if (cc < GGML_CUDA_CC_AMPERE || T < 2 || T > 8 || M_total > 32 ||
+            Q->ne[0] != REL_DKQ || V->ne[0] != REL_DV ||
+            (uintptr_t(Q->data) & 15) != 0 || (Q->nb[1] & 15) != 0 || (Q->nb[2] & 15) != 0 ||
+            (uintptr_t(K->data) & 15) != 0 || (uintptr_t(V->data) & 15) != 0) {
+        return false;
+    }
+
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+    const int n_k_tiles = int((n_kv + GQA_TILE_K - 1) / GQA_TILE_K);
+    const int max_splits = std::min(32, std::max(1, nsm / std::max(1, int(n_head_kv * n_seq))));
+    int n_splits = std::min(n_k_tiles, max_splits);
+    if (force_split && n_splits < 2) {
+        if (n_k_tiles < 2) {
+            return false;
+        }
+        n_splits = 2;
+    }
+    const int tiles_per_split = (n_k_tiles + n_splits - 1) / n_splits;
+    const int actual_splits = (n_k_tiles + tiles_per_split - 1) / tiles_per_split;
+    if (force_split && actual_splits < 2) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<float>  part_alloc(ctx.pool());
+    ggml_cuda_pool_alloc<float2> meta_alloc(ctx.pool());
+    float  * part_ptr = (float *) dst->data;
+    float2 * meta_ptr = nullptr;
+    if (actual_splits > 1) {
+        const size_t n_meta = size_t(n_seq) * size_t(actual_splits) * size_t(n_head_kv) * size_t(M_total);
+        part_alloc.alloc(n_meta * REL_DV);
+        meta_alloc.alloc(n_meta);
+        part_ptr = part_alloc.ptr;
+        meta_ptr = meta_alloc.ptr;
+    }
+
+    const dim3 grid((unsigned) n_head_kv, (unsigned) actual_splits, (unsigned) n_seq);
+    const dim3 block(32, 4, 1);
+    const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+    const float * sinks_d = sinks ? (const float *) sinks->data : nullptr;
+    const float * gate_d  = gate_mul ? (const float *) gate_mul->data : nullptr;
+
+    auto run_main = [&](auto mt_tag, auto hg_tag, auto gs_tag, auto bf_tag) {
+        constexpr int  MT = decltype(mt_tag)::value;
+        constexpr bool HG = decltype(hg_tag)::value;
+        constexpr bool GS = decltype(gs_tag)::value;
+        constexpr bool BF = decltype(bf_tag)::value;
+        ggml_cuda_kernel_launch(
+            flash_attn_ext_gqa_splitk_rel_f16<MT, HG, GS, BF>, lp,
+            (const char *) Q->data, (const char *) K->data, (const char *) V->data,
+            (const char *) mask->data, sinks_d, gate_d, part_ptr, meta_ptr,
+            scale, int32_t(T), int32_t(n_head), int32_t(n_kv), int32_t(n_head_kv),
+            int32_t(mask->ne[3]), actual_splits, tiles_per_split,
+            int32_t(Q->nb[1]), int32_t(Q->nb[2]), int64_t(Q->nb[3]),
+            int32_t(K->nb[1]), int32_t(K->nb[2]), int64_t(K->nb[3]),
+            int32_t(V->nb[1]), int32_t(V->nb[2]), int64_t(V->nb[3]),
+            int32_t(mask->nb[1]), int64_t(mask->nb[3]), rel);
+    };
+
+    const bool has_gate = (gate_mul != nullptr) && (actual_splits == 1);
+    const bool main_bf16 = bf16_out && (actual_splits == 1);
+    auto dispatch_main = [&](auto mt_tag) {
+        if (main_bf16) {
+            if (has_gate && gate_sigmoid) { run_main(mt_tag, std::true_type{},  std::true_type{},  std::true_type{}); }
+            else if (has_gate)            { run_main(mt_tag, std::true_type{},  std::false_type{}, std::true_type{}); }
+            else                          { run_main(mt_tag, std::false_type{}, std::false_type{}, std::true_type{}); }
+        } else {
+            if (has_gate && gate_sigmoid) { run_main(mt_tag, std::true_type{},  std::true_type{},  std::false_type{}); }
+            else if (has_gate)            { run_main(mt_tag, std::true_type{},  std::false_type{}, std::false_type{}); }
+            else                          { run_main(mt_tag, std::false_type{}, std::false_type{}, std::false_type{}); }
+        }
+    };
+    if (M_total <= 16) {
+        dispatch_main(std::integral_constant<int, 1>{});
+    } else {
+        dispatch_main(std::integral_constant<int, 2>{});
+    }
+
+    if (actual_splits > 1) {
+        const dim3 cgrid((unsigned) ((T + 1) / 2), (unsigned) n_head, (unsigned) n_seq);
+        const dim3 cblock(REL_DV, 2, 1);
+        const ggml_cuda_kernel_launch_params clp(cgrid, cblock, 0, stream);
+        if (bf16_out) {
+            if (gate_mul && gate_sigmoid) {
+                ggml_cuda_kernel_launch(flash_attn_ext_gqa_splitk_combine_f16<true, true, true>, clp,
+                    part_ptr, meta_ptr, sinks_d, gate_d, (float *) dst->data,
+                    int32_t(T), int32_t(n_head), int32_t(n_head_kv), actual_splits);
+            } else if (gate_mul) {
+                ggml_cuda_kernel_launch(flash_attn_ext_gqa_splitk_combine_f16<true, false, true>, clp,
+                    part_ptr, meta_ptr, sinks_d, gate_d, (float *) dst->data,
+                    int32_t(T), int32_t(n_head), int32_t(n_head_kv), actual_splits);
+            } else {
+                ggml_cuda_kernel_launch(flash_attn_ext_gqa_splitk_combine_f16<false, false, true>, clp,
+                    part_ptr, meta_ptr, sinks_d, nullptr, (float *) dst->data,
+                    int32_t(T), int32_t(n_head), int32_t(n_head_kv), actual_splits);
+            }
+        } else {
+            if (gate_mul && gate_sigmoid) {
+                ggml_cuda_kernel_launch(flash_attn_ext_gqa_splitk_combine_f16<true, true, false>, clp,
+                    part_ptr, meta_ptr, sinks_d, gate_d, (float *) dst->data,
+                    int32_t(T), int32_t(n_head), int32_t(n_head_kv), actual_splits);
+            } else if (gate_mul) {
+                ggml_cuda_kernel_launch(flash_attn_ext_gqa_splitk_combine_f16<true, false, false>, clp,
+                    part_ptr, meta_ptr, sinks_d, gate_d, (float *) dst->data,
+                    int32_t(T), int32_t(n_head), int32_t(n_head_kv), actual_splits);
+            } else {
+                ggml_cuda_kernel_launch(flash_attn_ext_gqa_splitk_combine_f16<false, false, false>, clp,
+                    part_ptr, meta_ptr, sinks_d, nullptr, (float *) dst->data,
+                    int32_t(T), int32_t(n_head), int32_t(n_head_kv), actual_splits);
+            }
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 } // namespace
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -1212,6 +1878,19 @@ bool ggml_cuda_flash_attn_ext_mma_f16_rel_supported(
     if (Q->ne[1] < 2 || K->ne[1] < 1 || K->ne[1] != V->ne[1] || K->ne[2] != V->ne[2] ||
             Q->ne[2] % K->ne[2] != 0 || Q->ne[3] != K->ne[3] || Q->ne[3] != V->ne[3]) {
         return false;
+    }
+    // For small multi-token batches (2 <= T <= 8, e.g. speculative verify):
+    // - Defer on-the-fly rel_bias to the small precomputed rel_bias_f32_d16 table (onfly == nullptr).
+    // - Use the Split-KV GQA Tensor-Core kernel when Ampere+ & gqa * T <= 32 & 16B-aligned Q/K/V.
+    if (Q->ne[1] <= 8) {
+        const int64_t gqa = Q->ne[2] / K->ne[2];
+        const bool gqa_splitk_ok = !onfly && cc >= GGML_CUDA_CC_AMPERE &&
+            gqa * Q->ne[1] <= 32 &&
+            (uintptr_t(Q->data) & 15) == 0 && (Q->nb[1] & 15) == 0 && (Q->nb[2] & 15) == 0 &&
+            (uintptr_t(K->data) & 15) == 0 && (uintptr_t(V->data) & 15) == 0;
+        if (!gqa_splitk_ok && K->ne[1] % FATTN_KQ_STRIDE == 0) {
+            return false;
+        }
     }
     if (mask->ne[0] != K->ne[1] || mask->ne[1] < Q->ne[1] || mask->ne[2] != 1 ||
             (mask->ne[3] != 1 && mask->ne[3] != Q->ne[3])) {
@@ -1280,9 +1959,12 @@ void ggml_cuda_flash_attn_ext_mma_f16_rel(
         const ggml_cuda_fattn_rel_bias_onfly * onfly,
         const ggml_tensor * gate_mul,
         ggml_tensor * out_dst,
-        ggml_cuda_fattn_kv_minmax_cache * kv_cache) {
+        ggml_cuda_fattn_kv_minmax_cache * kv_cache,
+        bool gate_sigmoid,
+        bool bf16_out,
+        bool force_split) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || !defined(FLASH_ATTN_AVAILABLE)
-    GGML_UNUSED_VARS(ctx, dst, onfly, gate_mul, out_dst, kv_cache);
+    GGML_UNUSED_VARS(ctx, dst, onfly, gate_mul, out_dst, kv_cache, gate_sigmoid, bf16_out, force_split);
     GGML_ABORT("fattn-mma-f16-rel is NVIDIA CUDA only");
 #else
     const ggml_tensor * Q          = dst->src[0];
@@ -1329,6 +2011,12 @@ void ggml_cuda_flash_attn_ext_mma_f16_rel(
     }
 
     const int64_t nq = Q->ne[1];
+    if (!onfly && nq <= 8) {
+        if (launch_gqa_splitk_rel_f16(ctx, Q, K, V, mask, sinks_attn, gate_mul, gate_sigmoid, bf16_out, force_split, write_dst, scale, rel)) {
+            return;
+        }
+    }
+    GGML_ASSERT(!gate_sigmoid && !bf16_out && !force_split && "gate_sigmoid/bf16_out/force_split are only supported by gqa_splitk_rel_f16");
     if (onfly) {
         if (nq > 32) {
             launch_rel_kernel_impl<64, 4, true>(ctx, Q, K, V, mask, sinks_attn, gate_mul, write_dst, scale, rel, has_clip, has_clip_w, has_clip_f, kv_cache);

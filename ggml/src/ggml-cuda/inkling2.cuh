@@ -171,6 +171,7 @@ struct ggml_cuda_pre_attn_args {
     const float * q_f;
     float       * q_dst;
     int64_t       q_w_s1;
+    int64_t       q_f_s2;
     int           q_n_head;
     float         q_eps;
     float         q_scale;
@@ -183,6 +184,7 @@ struct ggml_cuda_pre_attn_args {
     const float * r_clip_w;
     const float * r_clip_f;
     int64_t       r_clip_w_s1;
+    int64_t       r_clip_f_s2;
     int           rb_n_ext;
     int           rb_n_head;
     float         r_clip_eps;
@@ -198,3 +200,34 @@ struct ggml_cuda_pre_attn_args {
 void ggml_cuda_op_pre_attn(ggml_backend_cuda_context & ctx, const ggml_cuda_pre_attn_args & args);
 
 void ggml_cuda_op_kq_mask_pos(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// Vectorized BF16 K=256 GEMV + optional bias1 + optional bias2 + optional logit softcap
+// for DSpark folded Markov vocab projection (256 x 200058 BF16 -> 1650+ GB/s).
+bool ggml_cuda_op_dspark_fold_gemv_bf16_k256(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w, const ggml_tensor * x,
+        const ggml_tensor * b1, const ggml_tensor * b2,
+        float inv_cap, float cap, ggml_tensor * dst);
+
+// Fused DSpark folded BF16 K=256 GEMV + bias1 + bias2 + ARGMAX (skips writing 800KB logits to DRAM).
+bool ggml_cuda_op_dspark_fold_gemv_bf16_k256_argmax(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w, const ggml_tensor * x,
+        const ggml_tensor * b1, const ggml_tensor * b2,
+        ggml_tensor * dst_argmax);
+
+// Fused 1-kernel DSpark RNN step (GET_ROWS + CONCAT + proj_state GEMV + ctx_s ADD + gate/cand/latent + state blend).
+bool ggml_cuda_op_dspark_rnn_step(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w1, const ggml_tensor * prev,
+        const ggml_tensor * state_in, const ggml_tensor * proj_state,
+        const ggml_tensor * ctx_s,
+        ggml_tensor * latent_out, ggml_tensor * state_out);
+
+// 1-kernel BF16 m16n8k16 MMA GEMM for small multi-token batches (2 <= T <= 8):
+// reads F32 or retained BF16 activations directly, eliminates convert_unary + splitKreduce + split_bf16_to_f32.
+bool ggml_cuda_op_mul_mat_bf16_t8_mma(
+        ggml_backend_cuda_context & ctx,
+        const nv_bfloat16 * W, const void * X, bool x_is_bf16,
+        int64_t M, int64_t K, int64_t T, int64_t stride_x,
+        int n_outs, float * const * dsts, const int * row_ends);

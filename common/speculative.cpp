@@ -1346,7 +1346,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 llama_model_meta_val_str(model_dft, "dflash.has_confidence_head", buf, sizeof(buf)) < 0 ||
                 std::strcmp(buf, "true") == 0;
             if (!has_conf) {
-                throw std::runtime_error("DSpark draft has no confidence head: please set --spec-draft-p-min 0");
+                if (llama_model_dspark_has_rnn_markov(model_dft)) {
+                    LOG_WRN("%s: Inkling-2 DSpark has no confidence head; ignoring p_min %.2f\n",
+                            __func__, this->params.p_min);
+                    this->params.p_min = 0.0f;
+                } else {
+                    throw std::runtime_error("DSpark draft has no confidence head: please set --spec-draft-p-min 0");
+                }
             }
         }
 
@@ -1383,7 +1389,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // features and applies fc + enc-norm in-graph, replacing the per-chunk
         // llama_encode + readback round-trip. Kill switch: GGML_DFLASH_FUSE=0.
         {
-            fused_inject = env_on("GGML_DFLASH_FUSE");
+            fused_inject = llama_model_dspark_has_dflare(model_dft) || env_on("GGML_DFLASH_FUSE");
             if (fused_inject) {
                 llama_set_dflash_fused_inject(ctx_dft, true);
                 LOG_INF("%s: - fused encoder+injection enabled\n", __func__);
@@ -1483,8 +1489,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         // adaptive draft length controller. Kill switch: GGML_DFLASH_DRAFT_ADAPTIVE=0.
+        // Inkling-2 DSpark (RNN Markov head) has no confidence head and uses a fixed CUDA-graphed
+        // k-token block; disable adaptive shrinking by default unless explicitly opted in.
         {
-            adaptive = env_on("GGML_DFLASH_DRAFT_ADAPTIVE");
+            const char * adpt_env = std::getenv("GGML_DFLASH_DRAFT_ADAPTIVE");
+            if (adpt_env != nullptr) {
+                adaptive = env_on("GGML_DFLASH_DRAFT_ADAPTIVE");
+            } else {
+                adaptive = !llama_model_dspark_has_rnn_markov(model_dft);
+            }
         }
         adpt.resize(n_seq);
         dflash2_timings.resize(n_seq);
@@ -2308,7 +2321,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             g_ids = llama_get_logits_argmax(ctx_dft);
             g_lps = llama_get_logits_argmax_probs(ctx_dft);
             g_K   = llama_get_logits_argmax_k(ctx_dft);
-            if (!g_ids || (!is_dflash2 && !g_lps) || g_K <= 0 ||
+            if (!g_ids || (!is_dflash2 && !is_dspark && !g_lps) || g_K <= 0 ||
                     llama_get_logits_argmax_n(ctx_dft) != batch.n_tokens - out_off) {
                 // raw logits were skipped in favor of the in-graph tail, so there is no
                 // CPU fallback for THIS decode — produce no drafts (safe) and warn
@@ -2363,7 +2376,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     if (g_ids) {
                         const llama_token id = (llama_token) g_ids[(size_t) row * g_K];
                         LOG_DBG(" - seq_id %d, draft pos %3d: %6d (lp %8.3f) '%s'\n",
-                                seq_id, i, id, g_lps[(size_t) row * g_K],
+                                seq_id, i, id, g_lps ? g_lps[(size_t) row * g_K] : 0.0f,
                                 common_token_to_piece(ctx_dft, id).c_str());
                         result.push_back(id);
                         continue;
@@ -5555,7 +5568,8 @@ std::vector<common_speculative_type> common_speculative_types_from_model(const s
     }
 
     // the Markov head distinguishes draft-dspark from draft-dflash
-    const auto type = gguf_find_tensor(gguf_ctx.get(), "markov_w1.weight") >= 0
+    const auto type = (gguf_find_tensor(gguf_ctx.get(), "markov_w1.weight") >= 0 ||
+                       gguf_find_key(gguf_ctx.get(), "dspark.markov_rank") >= 0)
                     ? COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK
                     : COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
 
@@ -5875,7 +5889,7 @@ common_speculative_init_result::common_speculative_init_result(
             return;
         }
 
-        if (external_mtp_sidecar) {
+        if (external_mtp_sidecar || params.speculative.has_target_feature_drafter()) {
             // Normalize tensors omitted or borrowed by compact sidecars for the
             // drafter scheduler. Self-contained MTP models retain their own
             // embedding/head. Same-device target tensors stay shared;

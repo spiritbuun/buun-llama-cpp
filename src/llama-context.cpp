@@ -1344,6 +1344,30 @@ void llama_context::sched_reserve() {
     int n_inputs_tg        = -1;
     int n_input_tensors_tg = -1;
 
+    // Inkling-2 DSpark: allocate persistent per-sequence f_rnn state [n_embd, n_seq_max] F32
+    // on the drafter's primary backend before graph_reserve() builds the first draft graph.
+    if (model.dspark_markov_dflare_norm != nullptr && cparams.dspark_f_rnn == nullptr && !backend_buft.empty()) {
+        ggml_init_params fip = { 2 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * fctx = ggml_init(fip);
+        ggml_tensor * f_rnn = ggml_new_tensor_2d(fctx, GGML_TYPE_F32, model.hparams.n_embd, std::max<uint32_t>(1, cparams.n_seq_max));
+        ggml_format_name(f_rnn, "dspark_f_rnn");
+        ggml_backend_buffer_t fbuf = model.hparams.no_alloc
+            ? ggml_backend_buft_alloc_buffer(backend_buft[0], 0)
+            : ggml_backend_alloc_ctx_tensors_from_buft(fctx, backend_buft[0]);
+        if (fbuf) {
+            if (model.hparams.no_alloc) {
+                f_rnn->buffer = fbuf;
+            } else {
+                ggml_backend_buffer_clear(fbuf, 0);
+            }
+            dspark_f_rnn_ctx.reset(fctx);
+            dspark_f_rnn_buf.reset(fbuf);
+            cparams.dspark_f_rnn = f_rnn;
+        } else {
+            ggml_free(fctx);
+        }
+    }
+
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),

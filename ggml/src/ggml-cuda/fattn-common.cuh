@@ -2184,7 +2184,7 @@ void launch_fattn(
         // splitting across multiple blocks incurs a separate flash_attn_combine_results
         // kernel launch + global dst_tmp roundtrip that costs more than processing all
         // <= 4 tiles directly inside one block.
-        if (Q->ne[1] <= 4 && ntiles_KV <= 4) {
+        if (Q->ne[1] <= 8 && ntiles_KV <= 8) {
             parallel_blocks = 1;
         } else {
             // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.

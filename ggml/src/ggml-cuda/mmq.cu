@@ -829,7 +829,7 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
     }
 
     const int64_t ncols_expert = (ne_get_rows + E - 1) / E;
-    const int J = ncols_expert <= 20 ? 32 : (ncols_expert <= 64 ? 64 : 128);
+    const int J = T <= 8 ? 8 : (ncols_expert <= 20 ? 32 : (ncols_expert <= 64 ? 64 : 128));
     const int nty_gu = int(N_gu / 128);
     const int nty_dn = int(N_dn / 128);
     const uint3 nty_gu_fd = init_fastdiv_values(nty_gu);
@@ -837,7 +837,15 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
 
     ggml_cuda_pool_alloc<unsigned int> tile_prefix_gu(ctx.pool(), E + 1);
     ggml_cuda_pool_alloc<unsigned int> work_counter(ctx.pool(), 1);
-    if (J == 32) {
+    const bool j8_n64_active = (J == 8 && E <= 65535);
+    if (j8_n64_active) {
+        const int max_active = int(std::min<int64_t>(E, ne_get_rows));
+        build_active_experts_kernel<<<1, 128, 0, stream>>>(
+            expert_bounds.get(), reinterpret_cast<int32_t *>(tile_prefix_gu.get()), int(E), max_active);
+    } else if (J == 8) {
+        build_sparse_tile_prefix<8><<<1, 128, 0, stream>>>(
+            expert_bounds.get(), tile_prefix_gu.get(), work_counter.get(), int(E), nty_gu);
+    } else if (J == 32) {
         build_sparse_tile_prefix<32><<<1, 128, 0, stream>>>(
             expert_bounds.get(), tile_prefix_gu.get(), work_counter.get(), int(E), nty_gu);
     } else if (J == 64) {
@@ -867,23 +875,28 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
     }
 
     // 4. Sequential L2-resident BF16 SITU -> NVFP4 activation quantization for down.
+    // Also resets work_counter (when nty_dn == nty_gu) and zeros reduced_dst in-kernel to avoid cudaMemsetAsync stalls.
     const size_t nbytes_dn_fp4 = size_t(ne_get_rows) * size_t(K_dn_padded) * sizeof(block_fp4_mmq) / QK_FP4_MMQ +
         GGML_CUDA_MMQ_MAX_J * sizeof(block_q8_1_mmq);
     ggml_cuda_pool_alloc<char>  dn_fp4(ctx.pool(), nbytes_dn_fp4);
     ggml_cuda_pool_alloc<float> dn_scale(ctx.pool(), ne_get_rows + GGML_CUDA_MMQ_MAX_J);
     situ_quantize_mmq_nvfp4_bf16_cuda(compact_gu.get(), gu.s, gu.b, dn_fp4.get(), dn_scale.ptr,
-        K_dn, K_dn_padded, ne_get_rows, stream);
+        K_dn, K_dn_padded, ne_get_rows, stream,
+        (!j8_n64_active && nty_dn == nty_gu) ? work_counter.get() : nullptr,
+        reduced_dst,
+        reduced_dst != nullptr ? (N_dn * T) : 0);
     CUDA_CHECK(cudaGetLastError());
 
-    // 5. down (+ optional atomicAdd weighted reduction), reusing expert_bounds, ids_dst, and tile_prefix when N_dn == N_gu.
+    // 5. down (+ optional atomicAdd weighted reduction), reusing expert_bounds, ids_dst, and tile_prefix/active_experts.
     ggml_cuda_pool_alloc<unsigned int> tile_prefix_dn_buf(ctx.pool());
     const unsigned int * tile_prefix_dn = tile_prefix_gu.get();
-    if (nty_dn == nty_gu) {
-        CUDA_CHECK(cudaMemsetAsync(work_counter.get(), 0, sizeof(unsigned int), stream));
-    } else {
+    if (!j8_n64_active && nty_dn != nty_gu) {
         tile_prefix_dn_buf.alloc(E + 1);
         tile_prefix_dn = tile_prefix_dn_buf.get();
-        if (J == 32) {
+        if (J == 8) {
+            build_sparse_tile_prefix<8><<<1, 128, 0, stream>>>(
+                expert_bounds.get(), tile_prefix_dn_buf.get(), work_counter.get(), int(E), nty_dn);
+        } else if (J == 32) {
             build_sparse_tile_prefix<32><<<1, 128, 0, stream>>>(
                 expert_bounds.get(), tile_prefix_dn_buf.get(), work_counter.get(), int(E), nty_dn);
         } else if (J == 64) {
@@ -897,7 +910,6 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
 
     const int64_t s12_dn = n_expert_used * K_dn_padded * sizeof(block_fp4_mmq) / (QK_FP4_MMQ * sizeof(int));
     if (reduced_dst != nullptr) {
-        CUDA_CHECK(cudaMemsetAsync(reduced_dst, 0, size_t(N_dn) * size_t(T) * sizeof(float), stream));
         const mmq_args args_dn = {
             (const char *) down_w->data, down_w->type, (const int *) dn_fp4.get(),
             ids_dst.get(), expert_bounds.get(), reduced_dst, dn_scale.ptr,

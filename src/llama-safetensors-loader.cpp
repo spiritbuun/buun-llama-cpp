@@ -82,6 +82,14 @@ std::unique_ptr<llama_safetensors_importer> create_inkling2_importer(
 std::unique_ptr<llama_safetensors_importer> select_importer(
         const std::filesystem::path & model_dir,
         llama_safetensors_io_mode io_mode) {
+    if (std::filesystem::is_regular_file(model_dir) && model_dir.extension() == ".safetensors") {
+        const llama_safetensors_json config = llama_safetensors_read_model_config(model_dir.parent_path());
+        if (llama_safetensors_inkling2_dspark_importer::probe(config)) {
+            return std::make_unique<llama_safetensors_inkling2_dspark_importer>(model_dir, config, io_mode);
+        }
+        throw std::runtime_error(
+            "unsupported single-file safetensors draft model '" + model_dir.string() + "'");
+    }
     const llama_safetensors_json config = llama_safetensors_read_model_config(model_dir);
     static constexpr std::array<importer_registration, 6> importers = { {
         { "qwen3", llama_safetensors_qwen3_importer::probe, create_qwen3_importer },

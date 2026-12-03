@@ -45,4 +45,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_rel(
         const ggml_cuda_fattn_rel_bias_onfly * onfly = nullptr,
         const ggml_tensor * gate_mul = nullptr,
         ggml_tensor * out_dst = nullptr,
-        ggml_cuda_fattn_kv_minmax_cache * kv_cache = nullptr);
+        ggml_cuda_fattn_kv_minmax_cache * kv_cache = nullptr,
+        bool gate_sigmoid = false,
+        bool bf16_out = false,
+        bool force_split = false);
