@@ -211,3 +211,429 @@ bool ggml_cuda_mmq_nvfp4_tma(ggml_backend_cuda_context & ctx, const mmq_args & a
     return false;
 #endif
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+namespace {
+
+template <int J>
+struct nvfp4_tma_sparse_storage {
+    alignas(128) int ids[J];
+    alignas(16)  int task[4];
+    alignas(128) int x[2][128 * 36];
+    alignas(128) int y[2][J * 36];
+    alignas(16)  uint64_t full[2];
+};
+
+#ifdef BLACKWELL_MMA_AVAILABLE
+template <int J>
+static __device__ __forceinline__ void nvfp4_tma_copy_sparse(
+        int * x, int * y, const CUtensorMap * map, const int * activation,
+        int row, int stage, uint64_t * barrier) {
+    constexpr int bytes_x = 128 * 36 * sizeof(int);
+    constexpr int bytes_y = J   * 36 * sizeof(int);
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+        :: "r"(nvfp4_smem(barrier)), "r"(bytes_x + bytes_y) : "memory");
+    asm volatile(
+        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
+        "[%0], [%1, {%2, %3}], [%4];"
+        :: "r"(nvfp4_smem(x)), "l"(map), "r"(stage * 36), "r"(row),
+           "r"(nvfp4_smem(barrier)) : "memory");
+    asm volatile(
+        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+        :: "r"(nvfp4_smem(y)), "l"(activation), "r"(bytes_y), "r"(nvfp4_smem(barrier)) : "memory");
+}
+
+template <int J, int nfrags>
+static __device__ __forceinline__ void nvfp4_tma_dot_sparse(const int * x, const int * y, float * sum) {
+    using TA = tile<16, 8, int>;
+    using TB = tile<8, 8, int>;
+    using TC = tile<16, 8, float>;
+    constexpr int ntiles = 2;
+    y += (threadIdx.y % ntiles) * 8 * 36;
+    const int ia = threadIdx.x / 4 + (threadIdx.x % 2) * 8;
+    const int ib = threadIdx.x / 4;
+    const int i0 = (threadIdx.y / ntiles) * 32;
+    TA A[ntiles][nfrags];
+    uint32_t sa[ntiles][nfrags];
+#pragma unroll
+    for (int n = 0; n < ntiles; ++n) {
+#pragma unroll
+        for (int f = 0; f < nfrags; ++f) {
+#pragma unroll
+            for (int l = 0; l < TA::ne; ++l) {
+                const int row = threadIdx.x / 4 + (l % 2) * 8;
+                const int col = threadIdx.x % 4 + (l / 2) * 4;
+                A[n][f].x[l] = x[(i0 + n * 16 + row) * 36 + f * 9 + 1 + col];
+            }
+            sa[n][f] = x[(i0 + n * 16 + ia) * 36 + f * 9];
+        }
+    }
+#pragma unroll
+    for (int j0 = 0; j0 < J; j0 += 16) {
+        TB B[nfrags];
+        uint32_t sb[nfrags];
+#pragma unroll
+        for (int f = 0; f < nfrags; ++f) {
+            load_generic(B[f], y + 4 + j0 * 36 + f * 8, 36);
+            sb[f] = y[(j0 + ib) * 36 + f];
+        }
+#pragma unroll
+        for (int n = 0; n < ntiles; ++n) {
+            TC C;
+#pragma unroll
+            for (int l = 0; l < TC::ne; ++l) {
+                C.x[l] = sum[(j0 / 8 + n) * TC::ne + l];
+            }
+#pragma unroll
+            for (int f = 0; f < nfrags; ++f) {
+                mma_block_scaled_fp4<GGML_TYPE_NVFP4>(C, A[n][f], B[f], sa[n][f], sb[f]);
+            }
+#pragma unroll
+            for (int l = 0; l < TC::ne; ++l) {
+                sum[(j0 / 8 + n) * TC::ne + l] = C.x[l];
+            }
+        }
+    }
+}
+
+template <int J, int nfrags>
+static __device__ __forceinline__ void nvfp4_async_copy_stage(
+        int * sx, int * sy,
+        const int * gx, const int * gy,
+        const int stride_x_i32, const int tid) {
+    // Copy x: 128 rows x (nfrags * 9) int32 = 128 * (nfrags * 9 / 2) uint64 (8-byte aligned).
+    // For nfrags=4: 18 uint64/row -> 2304 copies; nfrags=2: 9 uint64/row -> 1152 copies.
+    constexpr int u64_per_row = (nfrags * 9) / 2;
+    constexpr int total_x_u64 = 128 * u64_per_row;
+    const unsigned sx_base = nvfp4_smem(sx);
+#pragma unroll
+    for (int idx = tid; idx < total_x_u64; idx += 256) {
+        const int r = idx / u64_per_row;
+        const int c = idx % u64_per_row;
+        const unsigned dst_addr = sx_base + unsigned((r * 36 + c * 2) * sizeof(int));
+        const void * src_ptr = gx + int64_t(r) * stride_x_i32 + c * 2;
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" :: "r"(dst_addr), "l"(src_ptr));
+    }
+    // Copy y: J rows x 36 int32 = J * 9 uint4 (16-byte aligned).
+    constexpr int total_y_u128 = J * 9;
+    const unsigned sy_base = nvfp4_smem(sy);
+#pragma unroll
+    for (int idx = tid; idx < total_y_u128; idx += 256) {
+        const unsigned dst_addr = sy_base + unsigned(idx * 16);
+        const void * src_ptr = gy + idx * 4;
+        asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;" :: "r"(dst_addr), "l"(src_ptr));
+    }
+    asm volatile("cp.async.commit_group;");
+}
+#endif
+
+template <int J>
+static __global__ __launch_bounds__(256, 1) void mul_mat_nvfp4_tma_sparse(
+#if defined(_MSC_VER)
+        const CUtensorMap * map,
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+        const __grid_constant__ CUtensorMap map,
+#else
+        const CUtensorMap map,
+#endif
+        const int * __restrict__ activation,
+        const int32_t * __restrict__ ids_dst,
+        const int32_t * __restrict__ expert_bounds,
+        const float * __restrict__ scale,
+        float * __restrict__ dst,
+        const unsigned int * __restrict__ tile_prefix,
+        unsigned int * __restrict__ work_counter,
+        const uint3 nty_fd,
+        const int n_experts,
+        const int n,
+        const int ncols_y,
+        const int k) {
+#ifdef BLACKWELL_MMA_AVAILABLE
+#if defined(_MSC_VER)
+    const CUtensorMap * map_ptr = map;
+    ggml_cuda_acquire_kernel_params(map_ptr);
+#else
+    const CUtensorMap * map_ptr = &map;
+#endif
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    extern __shared__ __align__(128) unsigned char shared[];
+    auto & s = *reinterpret_cast<nvfp4_tma_sparse_storage<J> *>(shared);
+    if (tid == 0) {
+        for (int i = 0; i < 2; ++i) {
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;"
+                :: "r"(nvfp4_smem(s.full + i)) : "memory");
+        }
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+
+    const unsigned int total_tasks = tile_prefix[n_experts];
+    const int n_stages = k / 256;
+    unsigned phase[2] = {0, 0};
+
+    while (true) {
+        if (tid == 0) {
+            const unsigned int task = atomicAdd(work_counter, 1U);
+            s.task[0] = int(task);
+            if (task < total_tasks) {
+                int lo = 0;
+                int hi = n_experts;
+                while (lo + 1 < hi) {
+                    const int mid = (lo + hi) / 2;
+                    if (tile_prefix[mid] <= task) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                const uint2 div = fast_div_modulo(task - tile_prefix[lo], nty_fd);
+                s.task[1] = lo;
+                s.task[2] = int(div.x);
+                s.task[3] = int(div.y);
+            }
+        }
+        __syncthreads();
+        if (unsigned(s.task[0]) >= total_tasks) {
+            return;
+        }
+
+        const int zt = s.task[1];
+        const int jt = s.task[2];
+        const int it = s.task[3];
+
+        const int col_low  = expert_bounds[zt + 0];
+        const int col_high = expert_bounds[zt + 1];
+        const int col_diff = col_high - col_low;
+        if (jt * J >= col_diff) {
+            __syncthreads();
+            continue;
+        }
+
+        if (tid < J) {
+            const int col = col_low + jt * J + tid;
+            s.ids[tid] = col < col_high ? ids_dst[col] : 0;
+        }
+
+        const int row_base = zt * n + it * 128;
+        const int * y_base = activation + int64_t(col_low + jt * J) * 36;
+        if (tid == 0) {
+            nvfp4_tma_copy_sparse<J>(s.x[0], s.y[0], map_ptr, y_base, row_base, 0, s.full);
+        }
+
+        float sum[J / 2] = {};
+        for (int h = 0; h < n_stages; ++h) {
+            const int slot = h & 1;
+            nvfp4_tma_wait(s.full + slot, phase[slot]);
+            phase[slot] ^= 1U;
+            if (tid == 0 && h + 1 < n_stages) {
+                nvfp4_tma_copy_sparse<J>(s.x[slot ^ 1], s.y[slot ^ 1], map_ptr,
+                    y_base + int64_t(ncols_y) * (h + 1) * 36, row_base, h + 1, s.full + (slot ^ 1));
+            }
+            nvfp4_tma_dot_sparse<J, 4>(s.x[slot], s.y[slot], sum);
+            __syncthreads();
+        }
+
+        ggml_cuda_mmq_write_back_mma<GGML_TYPE_NVFP4, J, false, GGML_PREC_Q4>(
+            sum, s.ids, dst + it * 128, scale + col_low + jt * J, n, n - it * 128 - 1, col_diff - jt * J - 1);
+        __syncthreads();
+    }
+#else
+    GGML_UNUSED_VARS(map, activation, ids_dst, expert_bounds, scale, dst, tile_prefix, work_counter, nty_fd, n_experts, n, ncols_y, k);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <int J>
+static __global__ __launch_bounds__(256, 1) void mul_mat_nvfp4_async_sparse(
+        const int * __restrict__ weights,
+        const int * __restrict__ activation,
+        const int32_t * __restrict__ ids_dst,
+        const int32_t * __restrict__ expert_bounds,
+        const float * __restrict__ scale,
+        float * __restrict__ dst,
+        const unsigned int * __restrict__ tile_prefix,
+        unsigned int * __restrict__ work_counter,
+        const uint3 nty_fd,
+        const int n_experts,
+        const int n,
+        const int ncols_y,
+        const int k) {
+#ifdef BLACKWELL_MMA_AVAILABLE
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    extern __shared__ __align__(128) unsigned char shared[];
+    auto & s = *reinterpret_cast<nvfp4_tma_sparse_storage<J> *>(shared);
+
+    const unsigned int total_tasks = tile_prefix[n_experts];
+    const int stride_x_i32 = (k / QK_NVFP4) * 9;
+    const int n_full = k / 256;
+    const bool has_half = (k % 256) == 128;
+    const int n_stages = n_full + (has_half ? 1 : 0);
+
+    while (true) {
+        if (tid == 0) {
+            const unsigned int task = atomicAdd(work_counter, 1U);
+            s.task[0] = int(task);
+            if (task < total_tasks) {
+                int lo = 0;
+                int hi = n_experts;
+                while (lo + 1 < hi) {
+                    const int mid = (lo + hi) / 2;
+                    if (tile_prefix[mid] <= task) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                const uint2 div = fast_div_modulo(task - tile_prefix[lo], nty_fd);
+                s.task[1] = lo;
+                s.task[2] = int(div.x);
+                s.task[3] = int(div.y);
+            }
+        }
+        __syncthreads();
+        if (unsigned(s.task[0]) >= total_tasks) {
+            return;
+        }
+
+        const int zt = s.task[1];
+        const int jt = s.task[2];
+        const int it = s.task[3];
+
+        const int col_low  = expert_bounds[zt + 0];
+        const int col_high = expert_bounds[zt + 1];
+        const int col_diff = col_high - col_low;
+        if (jt * J >= col_diff) {
+            __syncthreads();
+            continue;
+        }
+
+        if (tid < J) {
+            const int col = col_low + jt * J + tid;
+            s.ids[tid] = col < col_high ? ids_dst[col] : 0;
+        }
+
+        const int64_t row_base = int64_t(zt) * n + int64_t(it) * 128;
+        const int * gx_base = weights + row_base * stride_x_i32;
+        const int * gy_base = activation + int64_t(col_low + jt * J) * 36;
+
+        if (n_full > 0) {
+            nvfp4_async_copy_stage<J, 4>(s.x[0], s.y[0], gx_base, gy_base, stride_x_i32, tid);
+        } else {
+            nvfp4_async_copy_stage<J, 2>(s.x[0], s.y[0], gx_base, gy_base, stride_x_i32, tid);
+        }
+
+        float sum[J / 2] = {};
+        for (int h = 0; h < n_stages; ++h) {
+            const int slot = h & 1;
+            if (h + 1 < n_stages) {
+                const int nh = h + 1;
+                if (nh < n_full) {
+                    nvfp4_async_copy_stage<J, 4>(s.x[slot ^ 1], s.y[slot ^ 1],
+                        gx_base + nh * 36, gy_base + int64_t(ncols_y) * nh * 36, stride_x_i32, tid);
+                } else {
+                    nvfp4_async_copy_stage<J, 2>(s.x[slot ^ 1], s.y[slot ^ 1],
+                        gx_base + nh * 36, gy_base + int64_t(ncols_y) * nh * 36, stride_x_i32, tid);
+                }
+                asm volatile("cp.async.wait_group 1;");
+            } else {
+                asm volatile("cp.async.wait_group 0;");
+            }
+            __syncthreads();
+            if (h < n_full) {
+                nvfp4_tma_dot_sparse<J, 4>(s.x[slot], s.y[slot], sum);
+            } else {
+                nvfp4_tma_dot_sparse<J, 2>(s.x[slot], s.y[slot], sum);
+            }
+            __syncthreads();
+        }
+
+        ggml_cuda_mmq_write_back_mma<GGML_TYPE_NVFP4, J, false, GGML_PREC_Q4>(
+            sum, s.ids, dst + it * 128, scale + col_low + jt * J, n, n - it * 128 - 1, col_diff - jt * J - 1);
+        __syncthreads();
+    }
+#else
+    GGML_UNUSED_VARS(weights, activation, ids_dst, expert_bounds, scale, dst, tile_prefix, work_counter, nty_fd, n_experts, n, ncols_y, k);
+    NO_DEVICE_CODE;
+#endif
+}
+
+} // namespace
+#endif
+
+template <int J>
+static bool ggml_cuda_mmq_nvfp4_tma_sparse_impl(
+        ggml_backend_cuda_context & ctx,
+        const mmq_args & a,
+        const unsigned int * tile_prefix,
+        unsigned int * work_counter,
+        const uint3 nty_fd,
+        cudaStream_t stream) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+    static_assert(J == 64 || J == 128, "NVFP4 sparse TMA supports J=64 or J=128");
+    const auto & device = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    if (device.cc != GGML_CUDA_CC_BLACKWELL || !blackwell_mma_available(device.cc) ||
+        device.smpbo < sizeof(nvfp4_tma_sparse_storage<J>) ||
+        !a.ids_dst || !a.expert_bounds || !a.y_scale ||
+        a.ncols_x < 128 || (a.ncols_x % 128) != 0 ||
+        a.nrows_x % 128 != 0 || a.nrows_dst != a.nrows_x ||
+        a.stride_row_x != a.ncols_x / QK_NVFP4 ||
+        a.stride_channel_x != a.nrows_x * a.stride_row_x ||
+        a.nchannels_x != a.nchannels_y || a.nsamples_x != 1 || a.nsamples_y != 1 ||
+        uintptr_t(a.y) % 16 != 0) {
+        return false;
+    }
+
+    constexpr size_t bytes = sizeof(nvfp4_tma_sparse_storage<J>);
+    if ((a.ncols_x % 256) == 0 && uintptr_t(a.x) % 16 == 0) {
+        CUtensorMap map{};
+        const uint64_t dims[]    = {uint64_t(a.ncols_x / QK_NVFP4 * 9), uint64_t(a.nrows_x) * uint64_t(a.nchannels_x)};
+        const uint64_t strides[] = {uint64_t(a.ncols_x / QK_NVFP4 * sizeof(block_nvfp4))};
+        const uint32_t box[]     = {36, 128}, element[] = {1, 1};
+        CU_CHECK(cuTensorMapEncodeTiled(&map, CU_TENSOR_MAP_DATA_TYPE_UINT32, 2,
+            const_cast<char *>(a.x), dims, strides, box, element,
+            CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
+            CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
+        CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_nvfp4_tma_sparse<J>, bytes);
+#if defined(_MSC_VER)
+        ggml_cuda_pool_alloc<CUtensorMap> device_map(ctx.pool(ggml_cuda_get_device()), 1);
+        CUDA_CHECK(ggml_cuda_upload_kernel_params(map, device_map.get(), stream));
+        const auto launch_map = device_map.get();
+#else
+        GGML_UNUSED(ctx);
+        const auto & launch_map = map;
+#endif
+        mul_mat_nvfp4_tma_sparse<J><<<device.nsm, dim3(32, 8), bytes, stream>>>(
+            launch_map, a.y, a.ids_dst, a.expert_bounds, a.y_scale, a.dst,
+            tile_prefix, work_counter, nty_fd, int(a.nchannels_y),
+            int(a.nrows_x), int(a.ncols_y), int(a.ncols_x));
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+
+    if (uintptr_t(a.x) % 8 == 0) {
+        CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_nvfp4_async_sparse<J>, bytes);
+        mul_mat_nvfp4_async_sparse<J><<<device.nsm, dim3(32, 8), bytes, stream>>>(
+            reinterpret_cast<const int *>(a.x), a.y, a.ids_dst, a.expert_bounds, a.y_scale, a.dst,
+            tile_prefix, work_counter, nty_fd, int(a.nchannels_y),
+            int(a.nrows_x), int(a.ncols_y), int(a.ncols_x));
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    return false;
+#else
+    GGML_UNUSED_VARS(ctx, a, tile_prefix, work_counter, nty_fd, stream);
+    return false;
+#endif
+}
+
+bool ggml_cuda_mmq_nvfp4_tma_sparse(
+        ggml_backend_cuda_context & ctx, const mmq_args & args, const int J,
+        const unsigned int * tile_prefix, unsigned int * work_counter, const uint3 nty_fd, cudaStream_t stream) {
+    if (J == 128) {
+        return ggml_cuda_mmq_nvfp4_tma_sparse_impl<128>(ctx, args, tile_prefix, work_counter, nty_fd, stream);
+    }
+    if (J == 64) {
+        return ggml_cuda_mmq_nvfp4_tma_sparse_impl<64>(ctx, args, tile_prefix, work_counter, nty_fd, stream);
+    }
+    return false;
+}
