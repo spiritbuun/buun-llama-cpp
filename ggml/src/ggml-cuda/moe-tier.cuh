@@ -37,7 +37,7 @@ void ggml_moe_tier_log_stats(const ggml_moe_tier * tier, int device);
 
 // Where an expert's expert_size bytes lie in the mapping: expert_stride apart, each as n_seg
 // runs of expert_size / n_seg bytes, seg_stride apart (a slice of a wider bank); the RAM copy is packed.
-struct ggml_moe_tier_layout {
+struct ggml_moe_tier_span {
     size_t expert_size;
     size_t expert_stride;
     size_t seg_stride;
@@ -47,7 +47,7 @@ struct ggml_moe_tier_layout {
 // hold the minimum arena of these experts, when no slot class can hold them, or when they
 // lie outside a registered mapping. layer is the group route_link will join, -1 for none.
 ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier * tier, const void * host_base,
-        int64_t n_expert, const ggml_moe_tier_layout & layout, const void ** table, int layer);
+        int64_t n_expert, const ggml_moe_tier_span & layout, const void ** table, int layer);
 // Once the route's table is live: routes of one group (a layer) share ids, so a
 // resolve of one also prefetches the others.
 void ggml_moe_tier_route_link(ggml_moe_tier_route * route, int group);

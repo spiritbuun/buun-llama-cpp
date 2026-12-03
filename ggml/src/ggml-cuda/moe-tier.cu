@@ -29,7 +29,7 @@ void ggml_moe_tier_free(ggml_moe_tier *) {
 void ggml_moe_tier_log_stats(const ggml_moe_tier *, int) {
 }
 
-ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier *, const void *, int64_t, const ggml_moe_tier_layout &, const void **, int) {
+ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier *, const void *, int64_t, const ggml_moe_tier_span &, const void **, int) {
     return nullptr;
 }
 
@@ -2187,7 +2187,7 @@ void ggml_moe_tier_log_stats(const ggml_moe_tier * tier, int device) {
 }
 
 ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier * tier, const void * host_base,
-        int64_t n_expert, const ggml_moe_tier_layout & layout, const void ** table, int layer) {
+        int64_t n_expert, const ggml_moe_tier_span & layout, const void ** table, int layer) {
     char path[64];
     uint64_t file_id = 0;
     uint64_t offset = 0;

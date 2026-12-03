@@ -5573,7 +5573,7 @@ static void moe_cache_route_drain_locked(moe_cache_session & session, moe_cache_
 
 static bool moe_cache_route_register(
         moe_cache_session & session, moe_cache_device & device,
-        cudaStream_t stream, const ggml_tensor * op, const ggml_moe_tier_layout & layout) {
+        cudaStream_t stream, const ggml_tensor * op, const ggml_moe_tier_span & layout) {
     const ggml_tensor * weights = op->src[0];
     ggml_cuda_set_device(device.logical);
     // a file mapping is not device-accessible: its experts reach kernels through the RAM tier
@@ -5702,7 +5702,7 @@ static bool moe_cache_route_register(
 
 // Where a routed tensor's experts lie in its host bank. A slice of a wider bank (a tensor-split
 // shard) keeps the bank's strides; every copy of an expert, in VRAM or the RAM tier, is packed.
-static bool moe_cache_route_layout(const ggml_tensor * weights, ggml_moe_tier_layout & layout) {
+static bool moe_cache_route_layout(const ggml_tensor * weights, ggml_moe_tier_span & layout) {
     const size_t row = ggml_row_size(weights->type, weights->ne[0]);
     layout = {row * weights->ne[1], weights->nb[2], row * weights->ne[1], 1};
     if (weights->nb[1] == row) {
@@ -5718,7 +5718,7 @@ static bool moe_cache_route_layout(const ggml_tensor * weights, ggml_moe_tier_la
 }
 
 // Pinned host experts route directly; a file mapping's route through the RAM tier, as must a slice.
-static bool moe_cache_route_source_supported(const ggml_tensor * weights, const ggml_moe_tier_layout & layout) {
+static bool moe_cache_route_source_supported(const ggml_tensor * weights, const ggml_moe_tier_span & layout) {
     if (weights->buffer->buft == ggml_backend_cuda_host_buffer_type()) {
         return layout.expert_stride == layout.expert_size;
     }
@@ -5804,7 +5804,7 @@ static int moe_cache_route_supported_device(void * opaque, void * backend_opaque
     moe_cache_device & device = *owner;
     const ggml_tensor * weights = op->src[0];
     const ggml_tensor * ids = op->src[2];
-    ggml_moe_tier_layout layout = {};
+    ggml_moe_tier_span layout = {};
     if (ctx->external_capture || device.dead.load() ||
         !weights || weights->view_src || !weights->data || !weights->buffer ||
         ggml_backend_buffer_get_usage(weights->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
