@@ -260,6 +260,27 @@ static int generate_response(mtmd_cli_context & ctx, int n_predict) {
 static std::string chat_add_and_format(mtmd_cli_context & ctx, common_chat_msg & new_msg) {
     LOG_DBG("chat_add_and_format: new_msg.role='%s', new_msg.content='%s'\n",
         new_msg.role.c_str(), new_msg.content.c_str());
+    if (ctx.use_jinja && new_msg.role == "user" && !ctx.bitmaps.entries.empty() && new_msg.content_parts.empty()) {
+        const std::string marker = mtmd_default_marker();
+        if (new_msg.content.find(marker) != std::string::npos) {
+            size_t pos = 0;
+            while (pos <= new_msg.content.size()) {
+                const size_t found = new_msg.content.find(marker, pos);
+                if (found == std::string::npos) {
+                    if (pos < new_msg.content.size()) {
+                        new_msg.content_parts.push_back({ "text", new_msg.content.substr(pos) });
+                    }
+                    break;
+                }
+                if (found > pos) {
+                    new_msg.content_parts.push_back({ "text", new_msg.content.substr(pos, found - pos) });
+                }
+                new_msg.content_parts.push_back({ "media_marker", marker });
+                pos = found + marker.size();
+            }
+            new_msg.content.clear();
+        }
+    }
     auto formatted = common_chat_format_single(ctx.tmpls.get(), ctx.chat_history,
         new_msg, new_msg.role == "user",
         ctx.use_jinja);
@@ -279,18 +300,22 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
     // note: we replace the marker here instead of letting mtmd_tokenize() to do that
     //       because we want to demonstrate how to use mtmd_tokenize_from_parts()
 
-    // split the formatted chat on the media marker to get text segments
+    // split the formatted chat on the media marker only when media bitmaps are actually attached
     const std::string marker = mtmd_default_marker();
-    std::vector<std::string> segments;
-    size_t start = 0;
-    size_t pos;
-    while ((pos = formatted_chat.find(marker, start)) != std::string::npos) {
-        segments.push_back(formatted_chat.substr(start, pos - start));
-        start = pos + marker.size();
-    }
-    segments.push_back(formatted_chat.substr(start));
-
     auto bitmaps_c_ptr = ctx.bitmaps.c_ptr();
+    std::vector<std::string> segments;
+    if (bitmaps_c_ptr.empty()) {
+        segments.push_back(formatted_chat);
+    } else {
+        size_t start = 0;
+        size_t pos;
+        while ((pos = formatted_chat.find(marker, start)) != std::string::npos) {
+            segments.push_back(formatted_chat.substr(start, pos - start));
+            start = pos + marker.size();
+        }
+        segments.push_back(formatted_chat.substr(start));
+    }
+
     if (segments.size() - 1 != bitmaps_c_ptr.size()) {
         LOG_ERR("Number of media markers (%zu) does not match number of loaded media (%zu)\n",
                 segments.size() - 1, bitmaps_c_ptr.size());

@@ -36,6 +36,7 @@ class llama_safetensors_metadata_sink {
     void set_f32(std::string_view key, float value);
     void set_bool(std::string_view key, bool value);
     void set_f32_array(std::string_view key, const float * values, size_t count);
+    void set_bool_array(std::string_view key, const bool * values, size_t count);
     void set_i32_array(std::string_view key, const int32_t * values, size_t count);
     void set_u32_array(std::string_view key, const uint32_t * values, size_t count);
     void set_u64_array(std::string_view key, const uint64_t * values, size_t count);

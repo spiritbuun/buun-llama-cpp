@@ -719,7 +719,7 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
 
         switch (node->op) {
         case GGML_OP_FLASH_ATTN_EXT:
-            if (node->src[0] == nullptr || node->src[1] == nullptr) {
+            if (node->src[0] == nullptr || node->src[1] == nullptr || ggml_flash_attn_ext_has_bias(node)) {
                 return -1;
             }
             switch (node->src[1]->op) {

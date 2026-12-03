@@ -62,6 +62,10 @@ class recurrent_cursor {
         if (offset_ > size_ || size > size_ - offset_) {
             return false;
         }
+        if (size == 0) {
+            value.clear();
+            return true;
+        }
         value.resize(size);
         if (!source_.read(offset_, value.data(), size)) {
             value.clear();
@@ -126,26 +130,32 @@ class vbr_recurrent_prepared_image final :
         }
         const auto rows_compatible = [](
                 const std::vector<ggml_tensor *> & tensors,
-                const std::vector<recurrent_tensor_row> & rows) {
+                const std::vector<recurrent_tensor_row> & rows,
+                bool allow_zero_width) {
             for (size_t i = 0; i < tensors.size(); ++i) {
                 const auto * tensor = tensors[i];
                 const auto & row = rows[i];
                 if ((tensor != nullptr) != row.present) {
                     return false;
                 }
-                if (tensor && (row.type != tensor->type ||
-                    row.row_bytes != uint64_t(ggml_row_size(
-                        tensor->type, tensor->ne[0])) ||
-                    row.row_bytes == 0 ||
-                    row.bytes.size() != row.row_bytes)) {
-                    return false;
+                if (tensor) {
+                    const uint64_t expected_bytes = uint64_t(ggml_row_size(
+                        tensor->type, tensor->ne[0]));
+                    if (row.type != tensor->type ||
+                        row.row_bytes != expected_bytes ||
+                        (!allow_zero_width && row.row_bytes == 0) ||
+                        row.bytes.size() != row.row_bytes) {
+                        return false;
+                    }
                 }
             }
             return true;
         };
-        return rows_compatible(target.r_l, parsed.r) &&
-               rows_compatible(target.p_l, parsed.p) &&
-               rows_compatible(target.s_l, parsed.s);
+        // Short-conv-only architectures (e.g. Inkling 2) have a nonempty R
+        // history and genuinely zero-width S tensors (n_embd_s == 0).
+        return rows_compatible(target.r_l, parsed.r, false) &&
+               rows_compatible(target.p_l, parsed.p, false) &&
+               rows_compatible(target.s_l, parsed.s, true);
     }
 
     static bool live_location(
@@ -211,6 +221,9 @@ class vbr_recurrent_prepared_image final :
                     }
                     if (uint64_t(row) >= uint64_t(tensors[i]->ne[1])) {
                         return false;
+                    }
+                    if (rows[i].row_bytes == 0) {
+                        continue;
                     }
                     ggml_backend_tensor_set(
                         tensors[i], rows[i].bytes.data(),
@@ -2288,7 +2301,9 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             for (const auto & range : cell_ranges) {
                 const size_t range_size = range.second - range.first;
                 const size_t buf_size = range_size * s_size_row;
-                io.write_tensor(s_l[il], range.first * s_size_row, buf_size);
+                if (buf_size > 0) {
+                    io.write_tensor(s_l[il], range.first * s_size_row, buf_size);
+                }
             }
         }
     } else {
@@ -2511,7 +2526,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
                 return false;
             }
 
-            if (cell_count) {
+            if (cell_count && s_size_row > 0) {
                 // Read and set the values for the whole cell range
                 io.read_tensor(s_l[il], head * s_size_row, cell_count * s_size_row);
             }

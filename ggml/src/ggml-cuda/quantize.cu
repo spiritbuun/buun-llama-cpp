@@ -54,15 +54,16 @@ static __device__ __forceinline__ float nvfp4_native_scale_error(
 // 32-byte q8_1 block, element k is stored at byte 2*(k%16) + k/16 so that one 32-bit load
 // holds the four activations paired with the low and high nibbles of two IQ4_XS bytes.
 // ds is unchanged. Only the MMVQ path consumes this buffer, keyed on the weight type.
-template <bool swizzle_iq4>
+template <bool swizzle_iq4, bool has_mul = false>
 __launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
 static __global__ void quantize_q8_1(
-        const float * x_ptr, void * vy_ptr,
+        const float * x_ptr, const float * x_mul_ptr, void * vy_ptr,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne0, const uint32_t ne1, const uint3 ne2) {
     ggml_cuda_pdl_lc();
-    const float * GGML_CUDA_RESTRICT x  = x_ptr;
-    void        * GGML_CUDA_RESTRICT vy = vy_ptr;
+    const float * GGML_CUDA_RESTRICT x     = x_ptr;
+    const float * GGML_CUDA_RESTRICT x_mul = x_mul_ptr;
+    void        * GGML_CUDA_RESTRICT vy    = vy_ptr;
     const int64_t i0 = (int64_t)blockDim.x*blockIdx.x + threadIdx.x;
 
     if (i0 >= ne0) {
@@ -86,7 +87,13 @@ static __global__ void quantize_q8_1(
     const int64_t iqs = i_cont % QK8_1; // quant index
 
     ggml_cuda_pdl_sync();
-    const float xi = i0 < ne00 ? x[i03*s03 + i02*s02 + i01*s01 + i00] : 0.0f;
+    const int64_t idx = i03*s03 + i02*s02 + i01*s01 + i00;
+    float xi = i0 < ne00 ? x[idx] : 0.0f;
+    if constexpr (has_mul) {
+        if (i0 < ne00) {
+            xi *= x_mul[idx];
+        }
+    }
     float amax = fabsf(xi);
     float sum = xi;
 
@@ -107,6 +114,52 @@ static __global__ void quantize_q8_1(
     }
 
     y[ib].ds = make_half2(d, sum);
+}
+
+__launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
+static __global__ void quantize_q8_1_multi(
+        const quantize_q8_1_multi_args args,
+        const int64_t ne00, const int64_t ne0, const uint32_t ne1) {
+    ggml_cuda_pdl_lc();
+    const int64_t i0 = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (i0 >= ne0) {
+        return;
+    }
+    const int64_t i1 = blockIdx.y;
+    const int     v  = blockIdx.z;
+
+    const float * x = args.x[0];
+    void        * vy = args.vy[0];
+    int64_t       s01 = args.s01[0];
+#pragma unroll
+    for (int k = 1; k < CUDA_QUANTIZE_Q8_1_MULTI_MAX; ++k) {
+        if (v == k) {
+            x   = args.x[k];
+            vy  = args.vy[k];
+            s01 = args.s01[k];
+        }
+    }
+
+    const int64_t i_cont = i1 * ne0 + i0;
+    block_q8_1 * y = (block_q8_1 *) vy;
+    const int64_t ib  = i_cont / QK8_1;
+    const int64_t iqs = i_cont % QK8_1;
+
+    ggml_cuda_pdl_sync();
+    const float xi = i0 < ne00 ? x[i1 * s01 + i0] : 0.0f;
+    float amax = fabsf(xi);
+    float sum  = xi;
+
+    amax = warp_reduce_max<QK8_1>(amax);
+    sum  = warp_reduce_sum<QK8_1>(sum);
+
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+
+    y[ib].qs[iqs] = q;
+    if (iqs == 0) {
+        y[ib].ds = make_half2(d, sum);
+    }
 }
 
 #if !defined(GGML_USE_HIP)
@@ -670,10 +723,43 @@ void quantize_row_q8_1_cuda(
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
     if (type_src0 == GGML_TYPE_IQ4_XS) {
-        ggml_cuda_kernel_launch(quantize_q8_1<true>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+        ggml_cuda_kernel_launch(quantize_q8_1<true, false>, launch_params, x, (const float *) nullptr, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
     } else {
-        ggml_cuda_kernel_launch(quantize_q8_1<false>, launch_params, x, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+        ggml_cuda_kernel_launch(quantize_q8_1<false, false>, launch_params, x, (const float *) nullptr, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
     }
+}
+
+void quantize_row_q8_1_mul_cuda(
+        const float * x, const float * x_mul, void * vy, const ggml_type type_src0,
+        const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+    GGML_ASSERT(x_mul != nullptr);
+    GGML_ASSERT(ne0 % QK8_1 == 0);
+
+    const uint3 ne2_fastdiv = init_fastdiv_values(ne2);
+
+    const int64_t block_num_x = (ne0 + CUDA_QUANTIZE_BLOCK_SIZE - 1) / CUDA_QUANTIZE_BLOCK_SIZE;
+    const dim3 num_blocks(block_num_x, ne1, ne2*ne3);
+    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
+    if (type_src0 == GGML_TYPE_IQ4_XS) {
+        ggml_cuda_kernel_launch(quantize_q8_1<true, true>, launch_params, x, x_mul, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+    } else {
+        ggml_cuda_kernel_launch(quantize_q8_1<false, true>, launch_params, x, x_mul, vy, ne00, s01, s02, s03, ne0, ne1, ne2_fastdiv);
+    }
+}
+
+void quantize_row_q8_1_multi_cuda(
+        const quantize_q8_1_multi_args & args,
+        const int64_t ne00, const int64_t ne0, const int64_t ne1, cudaStream_t stream) {
+    GGML_ASSERT(args.n_vecs >= 1 && args.n_vecs <= CUDA_QUANTIZE_Q8_1_MULTI_MAX);
+    GGML_ASSERT(ne0 % QK8_1 == 0);
+
+    const int64_t block_num_x = (ne0 + CUDA_QUANTIZE_BLOCK_SIZE - 1) / CUDA_QUANTIZE_BLOCK_SIZE;
+    const dim3 num_blocks((unsigned) block_num_x, (unsigned) ne1, (unsigned) args.n_vecs);
+    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(num_blocks, block_size, 0, stream);
+    ggml_cuda_kernel_launch(quantize_q8_1_multi, launch_params, args, ne00, ne0, (uint32_t) ne1);
 }
 
 void quantize_mmq_q8_1_cuda(

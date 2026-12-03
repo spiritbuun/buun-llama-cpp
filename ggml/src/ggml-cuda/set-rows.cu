@@ -1984,6 +1984,30 @@ static int innerq_calibration_tokens() {
 }
 #define INNERQ_CALIBRATION_TOKENS innerq_calibration_tokens()
 
+static bool cert_dump_requested() {
+    static const bool requested = []() {
+        const char * e = getenv("TURBO_CERT_DUMP");
+        return e != nullptr && e[0] != '\0';
+    }();
+    return requested;
+}
+
+bool ggml_cuda_set_rows_direct_store_eligible(const ggml_tensor * dst, int64_t ne00) {
+    if (!dst) {
+        return false;
+    }
+    if (cert_dump_requested()) {
+        return false;
+    }
+    if (dst->type == GGML_TYPE_F16 && ragged_schedule_active()) {
+        int rg_layer = 0, rg_is_k = 0;
+        if (ragged_is_kv_cache(dst->name, &rg_layer, &rg_is_k) && (ne00 % 128 == 0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];

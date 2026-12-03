@@ -21,6 +21,25 @@ void quantize_row_q8_1_cuda(
         ggml_type type_src0, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
+void quantize_row_q8_1_mul_cuda(
+        const float * x, const float * x_mul, void * vy,
+        ggml_type type_src0, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
+
+constexpr int CUDA_QUANTIZE_Q8_1_MULTI_MAX = 8;
+
+struct quantize_q8_1_multi_args {
+    const float * x[CUDA_QUANTIZE_Q8_1_MULTI_MAX];
+    void        * vy[CUDA_QUANTIZE_Q8_1_MULTI_MAX];
+    int64_t       s01[CUDA_QUANTIZE_Q8_1_MULTI_MAX];
+    int           n_vecs;
+};
+
+// Batch up to CUDA_QUANTIZE_Q8_1_MULTI_MAX independent unswizzled Q8_1 quantizations (ne2 == ne3 == 1) in 1 PDL launch.
+void quantize_row_q8_1_multi_cuda(
+        const quantize_q8_1_multi_args & args,
+        int64_t ne00, int64_t ne0, int64_t ne1, cudaStream_t stream);
+
 #if !defined(GGML_USE_HIP)
 // Preserve dynamic E4M3 rounding before Q8_1 packing, without an F32 intermediate.
 void quantize_row_fp8_q8_1_cuda(

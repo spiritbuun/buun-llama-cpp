@@ -80,7 +80,7 @@ template <int n_expert_used_template>
 __launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mm_ids_helper(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
-        const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse) {
+        const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, const bool use_smem) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
     const int expert = blockIdx.x;
@@ -88,83 +88,117 @@ static __global__ void mm_ids_helper(
     extern __shared__ char data_mm_ids_helper[];
     mm_ids_helper_store * store = (mm_ids_helper_store *) data_mm_ids_helper;
 
-    int nex_prev   = 0; // Number of columns for experts with a lower index.
-    int it_compact = 0; // Running index for the compact slice of this expert.
+    const unsigned long long lane_lt_mask = (1ULL << threadIdx.x) - 1ULL;
+    auto warp_ballot = [](bool pred) -> unsigned long long {
+#if defined(GGML_USE_HIP)
+        return (unsigned long long) __ballot_sync(~0ULL, pred);
+#else
+        return (unsigned long long) __ballot_sync(0xFFFFFFFFU, pred);
+#endif
+    };
+
+    int nex_prev   = 0; // Number of columns for experts with a lower index (counting every slot, incl. duplicates).
+    int it_compact = 0; // Running index for the compact slice of this expert (counting every slot, incl. duplicates).
 
     if constexpr (n_expert_used_template == 0) {
-        // Generic implementation:
+        // Generic implementation: count and store every matching (it, iex) slot.
         for (int it = 0; it < n_tokens; ++it) {
-            int iex_used = -1; // The index at which the expert is used, if any.
-            for (int iex = threadIdx.x; iex < n_expert_used; iex += warp_size) {
-                int expert_used = ids[it*si1 + iex];
+            for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
+                const int iex = iex0 + threadIdx.x;
+                int expert_used = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
                 if (expert_used < 0) {
-                    expert_used = INT_MAX; // expert-parallel window: routed elsewhere, never matches
+                    expert_used = INT_MAX; // masked / expert-parallel window: routed elsewhere, never matches
                 }
                 nex_prev += expert_used < expert;
-                if (expert_used == expert) {
-                    iex_used = iex;
+                const bool match = (expert_used == expert);
+                const unsigned long long mask = warp_ballot(match);
+                if (use_smem && match) {
+                    const int rank = __popcll(mask & lane_lt_mask);
+                    store[it_compact + rank] = mm_ids_helper_store(it, iex);
                 }
-            }
-
-            if (iex_used != -1) {
-                store[it_compact] = mm_ids_helper_store(it, iex_used);
-            }
-
-            if (warp_reduce_any<warp_size>(iex_used != -1)) {
-                it_compact++;
+                it_compact += __popcll(mask);
             }
         }
     } else {
-        // Implementation optimized for specific numbers of experts used:
-        // a warp holds a whole number of token slots, so the slot count is padded to a power of 2
+        // Specialized path: a warp holds a whole number of token slots, padded to a power of 2.
         constexpr int neu_padded = mm_ids_pow2<n_expert_used_template>::value;
         static_assert(neu_padded <= warp_size && warp_size % neu_padded == 0, "bad n_expert_used");
         for (int it0 = 0; it0 < n_tokens; it0 += warp_size/neu_padded) {
-            const int it = it0 + threadIdx.x / neu_padded;
-
-            const int iex = threadIdx.x % neu_padded; // The index at which the expert is used, if any.
+            const int it  = it0 + threadIdx.x / neu_padded;
+            const int iex = threadIdx.x % neu_padded;
             int expert_used = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
                 ids[it*si1 + iex] : INT_MAX;
             if (expert_used < 0) {
-                expert_used = INT_MAX; // expert-parallel window: routed elsewhere, never matches
+                expert_used = INT_MAX; // masked / expert-parallel window: routed elsewhere, never matches
             }
-            const int iex_used = expert_used == expert ? iex : -1;
             nex_prev += expert_used < expert;
-
-            // Whether the threads at this token position have used the expert:
-            const int it_compact_add_self = warp_reduce_any<neu_padded>(iex_used != -1);
-
-            // Do a scan over threads at lower token positions in warp to get the correct index for writing data:
-            int it_compact_add_lower = 0;
-#pragma unroll
-            for (int offset = neu_padded; offset < warp_size; offset += neu_padded) {
-                const int tmp = __shfl_up_sync(0xFFFFFFFFULL, it_compact_add_self, offset, warp_size);
-                if (threadIdx.x >= static_cast<unsigned int>(offset)) {
-                    it_compact_add_lower += tmp;
-                }
+            const bool match = (expert_used == expert);
+            const unsigned long long mask = warp_ballot(match);
+            if (use_smem && match) {
+                const int rank = __popcll(mask & lane_lt_mask);
+                store[it_compact + rank] = mm_ids_helper_store(it, iex);
             }
-
-            if (iex_used != -1) {
-                store[it_compact + it_compact_add_lower] = mm_ids_helper_store(it, iex_used);
-            }
-
-            // The thread with the highest index in the warp always has the sum over the whole warp, use it to increment all threads:
-            it_compact += __shfl_sync(0xFFFFFFFFULL, it_compact_add_lower + it_compact_add_self, warp_size - 1, warp_size);
+            it_compact += __popcll(mask);
         }
     }
     nex_prev = warp_reduce_sum<warp_size>(nex_prev);
     ggml_cuda_syncwarp();
 
-    for (int itc = threadIdx.x; itc < it_compact; itc += warp_size) {
-        const mm_ids_helper_store store_it = store[itc];
-        const int it       = store_it.it();
-        const int iex_used = store_it.iex_used();
-        ids_dst[nex_prev + itc] = it*n_expert_used + iex_used;
-        // ids_src1 holds the forward map, or the inverse map (token slot -> compact row) for quant dedup
-        if (write_inverse) {
-            ids_src1[it*n_expert_used + iex_used] = nex_prev + itc;
+    if (use_smem) {
+        for (int itc = threadIdx.x; itc < it_compact; itc += warp_size) {
+            const mm_ids_helper_store store_it = store[itc];
+            const int it       = store_it.it();
+            const int iex_used = store_it.iex_used();
+            ids_dst[nex_prev + itc] = it*n_expert_used + iex_used;
+            // ids_src1 holds the forward map, or the inverse map (token slot -> compact row) for quant dedup
+            if (write_inverse) {
+                ids_src1[it*n_expert_used + iex_used] = nex_prev + itc;
+            } else {
+                ids_src1[nex_prev + itc] = it*sis1 + iex_used % nchannels_y;
+            }
+        }
+    } else if (it_compact > 0) {
+        // Large-batch fallback when n_tokens * n_expert_used * 4 exceeds smpbo: 2nd pass writes directly.
+        int it_out = 0;
+        if constexpr (n_expert_used_template == 0) {
+            for (int it = 0; it < n_tokens; ++it) {
+                for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
+                    const int iex = iex0 + threadIdx.x;
+                    int expert_used = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
+                    const bool match = (expert_used == expert);
+                    const unsigned long long mask = warp_ballot(match);
+                    if (match) {
+                        const int itc = it_out + __popcll(mask & lane_lt_mask);
+                        ids_dst[nex_prev + itc] = it*n_expert_used + iex;
+                        if (write_inverse) {
+                            ids_src1[it*n_expert_used + iex] = nex_prev + itc;
+                        } else {
+                            ids_src1[nex_prev + itc] = it*sis1 + iex % nchannels_y;
+                        }
+                    }
+                    it_out += __popcll(mask);
+                }
+            }
         } else {
-            ids_src1[nex_prev + itc] = it*sis1 + iex_used % nchannels_y;
+            constexpr int neu_padded = mm_ids_pow2<n_expert_used_template>::value;
+            for (int it0 = 0; it0 < n_tokens; it0 += warp_size/neu_padded) {
+                const int it  = it0 + threadIdx.x / neu_padded;
+                const int iex = threadIdx.x % neu_padded;
+                int expert_used = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
+                    ids[it*si1 + iex] : INT_MAX;
+                const bool match = (expert_used == expert);
+                const unsigned long long mask = warp_ballot(match);
+                if (match) {
+                    const int itc = it_out + __popcll(mask & lane_lt_mask);
+                    ids_dst[nex_prev + itc] = it*n_expert_used + iex;
+                    if (write_inverse) {
+                        ids_src1[it*n_expert_used + iex] = nex_prev + itc;
+                    } else {
+                        ids_src1[nex_prev + itc] = it*sis1 + iex % nchannels_y;
+                    }
+                }
+                it_out += __popcll(mask);
+            }
         }
     }
 
@@ -195,14 +229,15 @@ static void launch_mm_ids_helper(
 
     const dim3 num_blocks(n_experts, 1, 1);
     const dim3 block_size(warp_size, 1, 1);
-    const size_t nbytes_shared = n_tokens*sizeof(mm_ids_helper_store);
-    GGML_ASSERT(nbytes_shared <= smpbo);
+    const size_t max_store_bytes = size_t(n_tokens) * size_t(n_expert_used_var) * sizeof(mm_ids_helper_store);
+    const bool use_smem = max_store_bytes <= smpbo;
+    const size_t nbytes_shared = use_smem ? max_store_bytes : 0;
     // Slots routed to another device (expert-parallel window) produce no compact row, so the maps are not fully
     // written: the inverse map marks such slots -1, and the forward map's unused tail points at row 0 so the
     // consumers that walk all n_tokens*n_expert_used rows (the activation quantizers) gather a valid row.
     CUDA_CHECK(cudaMemsetAsync(ids_src1, write_inverse ? 0xFF : 0, (size_t) n_tokens*n_expert_used_var*sizeof(int32_t), stream));
     mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
-        (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse);
+        (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse, use_smem);
 }
 
 void ggml_cuda_launch_mm_ids_helper(

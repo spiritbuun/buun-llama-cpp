@@ -1298,7 +1298,118 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
         return common_chat_params_init_qwen3_coder(tmpl, params);
     }
 
+    // Inkling 1 and 2
+    if (is_inkling_template(src)) {
+        LOG_DBG("Using specialized template: Inkling\n");
+        return common_chat_params_init_inkling(tmpl, params);
+    }
+
     return std::nullopt;
+}
+
+static json render_message_to_json_inkling(
+        const std::vector<common_chat_msg> & messages,
+        bool                                 supports_typed_content,
+        const std::string &                  template_src,
+        const json &                         tools_json,
+        std::string &                        nonce_prefix,
+        std::vector<std::string> &           media_nonces,
+        std::vector<std::string> &           text_nonces) {
+    bool any_media_part = false;
+    for (const auto & msg : messages) {
+        for (const auto & part : msg.content_parts) {
+            if (part.type == "media_marker") {
+                any_media_part = true;
+                break;
+            }
+        }
+        if (any_media_part) {
+            break;
+        }
+    }
+    if (!any_media_part) {
+        json res = json::array();
+        for (const auto & msg : messages) {
+            res.push_back(msg.to_json_oaicompat(!supports_typed_content));
+        }
+        return res;
+    }
+
+    // Choose a placeholder prefix absent from every message field, tool declaration,
+    // and template source so both user text and typed media parts can be framed cleanly
+    // in O(N) time without colliding with tool schemas or user-quoted protocol delimiters.
+    const std::string tools_dump = tools_json.is_null() ? std::string() : tools_json.dump();
+    auto input_contains = [&](const std::string & needle) {
+        if (template_src.find(needle) != std::string::npos ||
+            tools_dump.find(needle) != std::string::npos) {
+            return true;
+        }
+        for (const auto & msg : messages) {
+            if (msg.content.find(needle) != std::string::npos ||
+                msg.reasoning_content.find(needle) != std::string::npos ||
+                msg.tool_name.find(needle) != std::string::npos) {
+                return true;
+            }
+            for (const auto & part : msg.content_parts) {
+                if (part.text.find(needle) != std::string::npos) {
+                    return true;
+                }
+            }
+            for (const auto & tc : msg.tool_calls) {
+                if (tc.name.find(needle) != std::string::npos ||
+                    tc.arguments.find(needle) != std::string::npos) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    std::string prefix = "__INKLING_PART_";
+    while (input_contains(prefix)) {
+        prefix += "X";
+    }
+    nonce_prefix = prefix;
+
+    auto shield_text = [&](const std::string & raw) -> std::string {
+        if (raw.empty()) {
+            return {};
+        }
+        std::string placeholder = prefix + "T" + std::to_string(text_nonces.size()) + "__";
+        text_nonces.push_back(raw);
+        return placeholder;
+    };
+
+    json res = json::array();
+    for (const auto & msg : messages) {
+        json jmsg = msg.to_json_oaicompat(!supports_typed_content && msg.content_parts.empty());
+        if (!msg.reasoning_content.empty()) {
+            jmsg["reasoning_content"] = shield_text(msg.reasoning_content);
+        }
+        if (!msg.content_parts.empty()) {
+            auto & parts = jmsg["content"] = json::array();
+            for (const auto & part : msg.content_parts) {
+                if (part.type == "text") {
+                    parts.push_back({
+                        {"type", "text"},
+                        {"text", shield_text(part.text)},
+                    });
+                } else if (part.type == "media_marker") {
+                    std::string nonce = prefix + "M" + std::to_string(media_nonces.size()) + "__";
+                    media_nonces.push_back(part.text);
+                    parts.push_back({
+                        {"type", supports_typed_content ? "text" : "media_marker"},
+                        {"text", nonce},
+                    });
+                } else {
+                    LOG_WRN("Ignoring content part type: %s\n", part.type.c_str());
+                }
+            }
+        } else if (jmsg.contains("content") && jmsg.at("content").is_string()) {
+            jmsg["content"] = shield_text(jmsg.at("content").get<std::string>());
+        }
+        res.push_back(std::move(jmsg));
+    }
+    return res;
 }
 
 static common_chat_params common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
@@ -1320,6 +1431,8 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     }
     params.messages              = src.find("｜DSML｜ calls>") != std::string::npos ?
                                        render_message_to_json_deepseek_v4_1(*messages_to_render, tmpl.original_caps()) :
+                                   is_inkling_template(src) ?
+                                       render_message_to_json_inkling(*messages_to_render, tmpl.original_caps().supports_typed_content, src, params.tools, params.inkling_nonce_prefix, params.media_nonces, params.inkling_text_nonces) :
                                        render_message_to_json(*messages_to_render, tmpl.original_caps());
     params.tool_choice           = inputs.tool_choice;
     params.reasoning_format      = inputs.reasoning_format;
@@ -1400,6 +1513,9 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         auto params_copy               = params;
         params_copy.reasoning_format   = COMMON_REASONING_FORMAT_NONE;
         data.prompt                    = common_chat_template_direct_apply_impl(tmpl, params_copy);
+        if (is_inkling_template(src)) {
+            inkling_finalize_media_prompt(data.prompt, params);
+        }
         data.generation_prompt         = common_chat_template_generation_prompt_impl(tmpl, params);
         data.format                    = COMMON_CHAT_FORMAT_PEG_NATIVE;
         auto parser                    = build_chat_peg_parser([&data](common_chat_peg_builder &p) {

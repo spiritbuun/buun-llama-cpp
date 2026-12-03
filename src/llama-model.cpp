@@ -310,6 +310,10 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_openai_moe(params);
         case LLM_ARCH_FALCON_H1:
             return new llama_model_falcon_h1(params);
+        case LLM_ARCH_INKLING2:
+            return new llama_model_inkling2(params);
+        case LLM_ARCH_INKLING2_LOOP:
+            return new llama_model_inkling2_loop(params);
         case LLM_ARCH_LFM2:
             return new llama_model_lfm2(params);
         case LLM_ARCH_LFM2MOE:
@@ -2132,8 +2136,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         splits[i] /= split_sum;
     }
 
-    const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
-    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
+    const int n_layer_w = n_layer_weight();
+    const int i_gpu_start = std::max(n_layer_w + 1 - n_gpu_layers, 0);
+    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_w + 1);
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
         const bool is_swa = il < n_layer_all && hparams.is_swa(il);
         if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
@@ -2151,13 +2156,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
 
     // assign the repeating layers to the devices according to the splits
+    // looped architectures share physical weights across later virtual visit slots
     pimpl->dev_layer.resize(n_layer_all);
-    for (int il = 0; il < n_layer_all; ++il) {
+    for (int il = 0; il < n_layer_w; ++il) {
         pimpl->dev_layer[il] = get_layer_buft_list(il);
+    }
+    for (int il = n_layer_w; il < n_layer_all; ++il) {
+        pimpl->dev_layer[il] = pimpl->dev_layer[layer_weight_idx(il)];
     }
 
     // assign the output layer
-    pimpl->dev_output = get_layer_buft_list(n_layer_all);
+    pimpl->dev_output = get_layer_buft_list(n_layer_w);
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 
@@ -2377,6 +2386,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (!layer.wkv_a_mqa_s && layer.wkv_a_mqa) {
                 layer.wkv_a_mqa_s = load_weight_scale(tn(LLM_TENSOR_ATTN_KV_A_MQA, "scale", i), layer.wkv_a_mqa);
             }
+            if (!layer.attn_rel_s && layer.attn_rel) {
+                layer.attn_rel_s = load_weight_scale(tn(LLM_TENSOR_ATTN_REL, "scale", i), layer.attn_rel);
+            }
 
             // dense FFN weight scales (per-tensor, shape {1})
             if (!layer.ffn_gate_s && layer.ffn_gate) {
@@ -2410,6 +2422,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             if (!layer.ffn_up_exps_s && layer.ffn_up_exps) {
                 layer.ffn_up_exps_s = create_expert_side(tn(LLM_TENSOR_FFN_UP_EXPS, "scale", i), n_expert);
+                if (layer.ffn_up_exps_s && layer.ffn_gate_up_exps) {
+                    throw std::runtime_error(format("ffn_up_exps.scale and ffn_gate_up_exps.weight both exist for layer %d", i));
+                }
+            }
+            if (!layer.ffn_up_exps_s && layer.ffn_gate_up_exps) {
+                layer.ffn_up_exps_s = create_expert_side(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "scale", i), n_expert);
             }
 
             // recurrent / linear-attention weight scales (per-tensor, shape {1})
@@ -2459,6 +2477,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             validate_weight_scale(layer.ffn_gate_exps, layer.ffn_gate_exps_s);
             validate_weight_scale(layer.ffn_down_exps, layer.ffn_down_exps_s);
             validate_weight_scale(layer.ffn_up_exps, layer.ffn_up_exps_s);
+            if (layer.ffn_gate_up_exps) {
+                validate_weight_scale(layer.ffn_gate_up_exps, layer.ffn_up_exps_s);
+            }
             validate_weight_scale(layer.ssm_in, layer.ssm_in_s);
             validate_weight_scale(layer.ssm_out, layer.ssm_out_s);
             validate_weight_scale(layer.ssm_alpha, layer.ssm_alpha_s);
@@ -2496,6 +2517,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (!layer.wkv_a_mqa_in_s && layer.wkv_a_mqa) {
                 layer.wkv_a_mqa_in_s = create_input_scale(tn(LLM_TENSOR_ATTN_KV_A_MQA, "input_scale", i), layer.wkv_a_mqa);
             }
+            if (!layer.attn_rel_in_s && layer.attn_rel) {
+                layer.attn_rel_in_s = create_input_scale(tn(LLM_TENSOR_ATTN_REL, "input_scale", i), layer.attn_rel);
+            }
             if (!layer.ffn_gate_in_s && layer.ffn_gate) {
                 layer.ffn_gate_in_s = create_input_scale(tn(LLM_TENSOR_FFN_GATE, "input_scale", i), layer.ffn_gate);
             }
@@ -2513,6 +2537,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             if (!layer.ffn_up_exps_in_s && layer.ffn_up_exps) {
                 layer.ffn_up_exps_in_s = create_expert_side(tn(LLM_TENSOR_FFN_UP_EXPS, "input_scale", i), n_expert);
+            }
+            if (!layer.ffn_up_exps_in_s && layer.ffn_gate_up_exps) {
+                layer.ffn_up_exps_in_s = create_expert_side(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "input_scale", i), n_expert);
             }
             if (!layer.ffn_gate_shexp_in_s && layer.ffn_gate_shexp) {
                 layer.ffn_gate_shexp_in_s = create_input_scale(tn(LLM_TENSOR_FFN_GATE_SHEXP, "input_scale", i), layer.ffn_gate_shexp);
@@ -2575,6 +2602,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
         validate_weight_scale(output, output_s);
+        post_arch_tensors(ml);
     }
 
     ml.done_getting_tensors();
@@ -3435,8 +3463,15 @@ bool llama_model::supports_turbo_vbr() const {
         const uint32_t head_v = hparams.n_embd_head_v(il);
         const uint32_t padded_k = ((head_k + 127u) / 128u) * 128u;
         const uint32_t padded_v = ((head_v + 127u) / 128u) * 128u;
-        if (padded_k != padded_v ||
-                (padded_k != 128u && padded_k != 256u && padded_k != 512u)) {
+        if (padded_k != padded_v) {
+            return false;
+        }
+        if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+            // Indexed FA on CUDA currently supports head width 128 only under Turbo padding.
+            if (padded_k != 128u) {
+                return false;
+            }
+        } else if (padded_k != 128u && padded_k != 256u && padded_k != 512u) {
             return false;
         }
     }
@@ -3809,7 +3844,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     // a null filter_idx means the GGUF has no indexer tensors
                     llama_memory_hybrid::layer_filter_cb filter_idx  = nullptr;
                     const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP);
-                    if (arch == LLM_ARCH_FALCON_H1) {
+                    if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
                         filter_attn = [&](uint32_t) { return true; };
                         filter_recr = [&](uint32_t) { return true; };
                     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
@@ -4298,6 +4333,8 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_GLM5_NEXT:
+        case LLM_ARCH_INKLING2:
+        case LLM_ARCH_INKLING2_LOOP:
             return LLAMA_ROPE_TYPE_NONE;
 
         // use what we call a normal RoPE, operating on pairs of consecutive head values

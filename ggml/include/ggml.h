@@ -2696,9 +2696,32 @@ extern "C" {
     GGML_API bool ggml_flash_attn_ext_get_sparse_mask(
             const struct ggml_tensor * a);
 
-    GGML_API void ggml_flash_attn_ext_add_sinks(
+    GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
+
+    GGML_DEPRECATED(GGML_API void ggml_flash_attn_ext_add_sinks(
+            struct ggml_tensor * a,
+            struct ggml_tensor * sinks),
+        "use ggml_flash_attn_ext_set_sinks() instead");
+
+    // Set an additive per-query-key bias on FLASH_ATTN_EXT, applied in F32 before the ALiBi slope.
+    // When bias_idxs is non-NULL, adds bias[bias_idxs[key, query], head, query] with queries
+    // from all streams flattened in stream order; indices must be in [0, bias->ne[0]).
+    GGML_API void ggml_flash_attn_ext_set_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * bias,
+            struct ggml_tensor * bias_idxs);
+
+    GGML_DEPRECATED(GGML_API bool ggml_flash_attn_ext_has_indexed_bias(
+            const struct ggml_tensor * a),
+        "internal helper; use ggml_flash_attn_ext_set_bias() instead");
+
+    GGML_DEPRECATED(GGML_API void ggml_flash_attn_ext_add_indexed_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * bias,
+            struct ggml_tensor * bias_idxs),
+        "use ggml_flash_attn_ext_set_bias() instead");
 
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(

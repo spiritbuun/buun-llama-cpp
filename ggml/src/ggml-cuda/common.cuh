@@ -1455,8 +1455,11 @@ struct ggml_cuda_graph {
     // owning backend context's fattn scratch-allocation epoch at last capture
     unsigned long long fattn_scratch_epoch_at_capture = 0;
 
-    // the last evaluation waited on a deferred input (see ggml_backend_cuda_context::deferred_input)
-    bool deferred_input_wait = false;
+    // identity of the deferred-input wait baked into the captured graph (see ggml_backend_cuda_context::deferred_input)
+    int         deferred_input_at    = -1;
+    cudaEvent_t deferred_input_event = nullptr;
+    // number of completed captures for this cache entry (distinguishes replay from in-place update)
+    uint64_t    capture_count        = 0;
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
@@ -1722,6 +1725,7 @@ struct ggml_backend_cuda_context {
         int                 dev  = -1;           // device the buffer was allocated on
         const ggml_tensor * src1 = nullptr;      // key: tensor identity ...
         const void *        data = nullptr;      // ... and its data pointer
+        size_t              src_bytes = 0;       // source byte extent captured by value (never dereference src1 later)
         uint64_t            epoch = 0;           // valid only within this graph eval
         size_t              size = 0;            // quantized bytes
         int64_t             ne10_padded = 0;     // layout keys
@@ -1851,11 +1855,11 @@ struct ggml_backend_cuda_context {
     ggml_cuda_graph * cuda_graph(uint64_t graph_key) {
         const int64_t time_now = ggml_time_us();
 
-        // sweep every 5s, evicting cuda graphs unused for >= cuda_graph_ttl_us
+        // sweep every 5s, evicting cuda graphs unused for >= cuda_graph_ttl_us (never the active graph_key)
         if (time_now - last_graph_eviction_sweep >= 5'000'000) {
             last_graph_eviction_sweep = time_now;
             for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
-                if (time_now - it->second->last_used_time >= cuda_graph_ttl_us) {
+                if (it->first != graph_key && time_now - it->second->last_used_time >= cuda_graph_ttl_us) {
                     graph_stats.n_evict_sweep++;
                     graph_stats.n_evict_inst += it->second->instance != nullptr;
                     it = cuda_graphs.erase(it);
@@ -1985,6 +1989,7 @@ struct ggml_backend_cuda_context {
 
     // EXL3 reductions can overlap across backend contexts and streams.
     int * exl3_int8_counter_storage[GGML_CUDA_MAX_STREAMS] = {};
+    bool  exl3_int8_counter_init[GGML_CUDA_MAX_STREAMS]    = {};
 
     // ggml_cuda_block_ticket counters, one per ggml_cuda_ticket_slot, so that launches on other
     // contexts and streams of the same device cannot take each other's tickets.

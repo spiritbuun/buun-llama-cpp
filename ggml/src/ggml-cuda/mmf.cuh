@@ -130,16 +130,22 @@ static __global__ void mul_mat_f(
     [[maybe_unused]] int * slot_map = (int *) shmem_base;
     char * compute_base = has_ids ? (shmem_base + GGML_PAD(cols_per_block, 16) * sizeof(int)) : shmem_base;
 
+    for (int dup_pass = 0; ; ++dup_pass) {
     tile_C C[ntA][ntB];
 
     T * tile_xy = (T *) compute_base + threadIdx.y*(tile_A::I * tile_k_padded);
 
+    int has_more = 0;
     if constexpr (has_ids) {
         int found = 0;
+        const unsigned long long lane_lt_mask = (1ULL << threadIdx.x) - 1ULL;
 
         for (int j0 = 0; j0 < cols_per_block; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
 
+            if (j >= cols_per_block) {
+                continue;
+            }
             if (threadIdx.x == 0) {
                 slot_map[j] = -1;
             }
@@ -151,19 +157,33 @@ static __global__ void mul_mat_f(
 
             const int32_t * __restrict__ id_row = ids + j*stride_row_id;
 
-            for (int k = threadIdx.x; k < nchannels_dst; k += warp_size) {
-                int match = id_row[k*stride_col_id] == expert_idx;
-
+            int seen = 0;
+            for (int k0 = 0; k0 < nchannels_dst; k0 += warp_size) {
+                const int k = k0 + threadIdx.x;
+                const bool match = (k < nchannels_dst) && (id_row[k*stride_col_id] == expert_idx);
+#if defined(GGML_USE_HIP)
+                const unsigned long long mask = (unsigned long long) __ballot_sync(~0ULL, match);
+#else
+                const unsigned long long mask = (unsigned long long) __ballot_sync(0xFFFFFFFFU, match);
+#endif
+                const int n_match = __popcll(mask);
                 if (match) {
-                    slot_map[j] = k;
-                    found = 1;
+                    const int occ = seen + __popcll(mask & lane_lt_mask);
+                    if (occ == dup_pass) {
+                        slot_map[j] = k;
+                        found = 1;
+                    }
+                }
+                seen += n_match;
+                if (seen > dup_pass + 1) {
+                    has_more = 1;
                     break;
                 }
             }
         }
 
         if (!__syncthreads_or(found)) {
-            return;
+            break;
         }
     }
 
@@ -261,40 +281,45 @@ static __global__ void mul_mat_f(
         const int j = j0 + threadIdx.y;
 
         if (j0 + nwarps > cols_per_block && j >= cols_per_block) {
-            return;
+            continue;
         }
 
-        if constexpr (rows_per_block < warp_size) {
-            if (threadIdx.x >= rows_per_block) {
-                return;
-            }
-        }
-        float sum[(rows_per_block + warp_size - 1)/warp_size] = {0.0f};
-        static_assert((rows_per_block % warp_size) == 0 || rows_per_block == 16);
+        if (rows_per_block >= warp_size || threadIdx.x < rows_per_block) {
+            float sum[(rows_per_block + warp_size - 1)/warp_size] = {0.0f};
+            static_assert((rows_per_block % warp_size) == 0 || rows_per_block == 16);
 #pragma unroll
-        for (int i0 = 0; i0 < nwarps*rows_per_block; i0 += rows_per_block) {
+            for (int i0 = 0; i0 < nwarps*rows_per_block; i0 += rows_per_block) {
 #pragma unroll
-            for (int i1 = 0; i1 < sizeof(sum)/sizeof(sum[0]); ++i1) {
-                const int i = i0 + i1*warp_size + threadIdx.x;
+                for (int i1 = 0; i1 < sizeof(sum)/sizeof(sum[0]); ++i1) {
+                    const int i = i0 + i1*warp_size + threadIdx.x;
 
-                sum[i1] += buf_iw[j*kiw + i];
+                    sum[i1] += buf_iw[j*kiw + i];
+                }
             }
-        }
 
-        if constexpr (!has_ids) {
-#pragma unroll
-            for (int i0 = 0; i0 < sizeof(sum)/sizeof(sum[0]); ++i0) {
-                dst[j*stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
-            }
-        } else {
-            const int slot = (j < cols_per_block) ? slot_map[j] : -1;
-            if (slot >= 0 && (col_base + j) < ncols_dst_total) {
+            if constexpr (!has_ids) {
 #pragma unroll
                 for (int i0 = 0; i0 < sizeof(sum)/sizeof(sum[0]); ++i0) {
-                    dst[slot*stride_channel_dst + j*stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
+                    dst[j*stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
+                }
+            } else {
+                const int slot = (j < cols_per_block) ? slot_map[j] : -1;
+                if (slot >= 0 && (col_base + j) < ncols_dst_total) {
+#pragma unroll
+                    for (int i0 = 0; i0 < sizeof(sum)/sizeof(sum[0]); ++i0) {
+                        dst[slot*stride_channel_dst + j*stride_col_dst + row0 + i0*warp_size + threadIdx.x] = sum[i0];
+                    }
                 }
             }
         }
+    }
+    if constexpr (!has_ids) {
+        break;
+    }
+    if (!__syncthreads_or(has_more)) {
+        break;
+    }
+    __syncthreads();
     }
     }
 #else
@@ -362,12 +387,9 @@ static __global__ void mul_mat_f_ids(
     const int ncols_expert = expert_end - expert_start;
 
     const int tiles_for_expert = (ncols_expert + cols_per_block - 1) / cols_per_block;
-    const int tile_idx = blockIdx.z;
-    if (tile_idx >= tiles_for_expert) {
+    if ((int) blockIdx.z >= tiles_for_expert) {
         return;
     }
-
-    const int col_base = tile_idx * cols_per_block;
 
     GGML_UNUSED(channel_ratio);
 
@@ -386,7 +408,10 @@ static __global__ void mul_mat_f_ids(
     extern __shared__ char data_mmv[];
     char * compute_base = data_mmv;
 
-    //const float2 * y2 = (const float2 *) y;
+    // Grid-stride over tiles_for_expert so concentrated duplicate routes (ncols_expert > ncols_dst_total)
+    // process every tile without inflating the common unique-ID launch grid.
+    for (int tile_idx = blockIdx.z; tile_idx < tiles_for_expert; tile_idx += gridDim.z) {
+    const int col_base = tile_idx * cols_per_block;
 
     tile_C C[ntA][ntB];
 
@@ -554,7 +579,7 @@ static __global__ void mul_mat_f_ids(
         const int j = j0 + threadIdx.y;
 
         if (j0 + nwarps > cols_per_block && j >= cols_per_block) {
-            return;
+            break;
         }
 
         float sum[rows_per_block/warp_size] = {0.0f};
@@ -582,6 +607,14 @@ static __global__ void mul_mat_f_ids(
                 }
             }
         }
+    }
+    if (tile_idx + (int) gridDim.z < tiles_for_expert) {
+        if (nwarps > 1) {
+            __syncthreads();
+        } else {
+            ggml_cuda_syncwarp();
+        }
+    }
     }
     }
 #else
