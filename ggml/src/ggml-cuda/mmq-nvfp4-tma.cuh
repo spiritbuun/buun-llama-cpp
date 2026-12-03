@@ -217,10 +217,11 @@ namespace {
 
 template <int J>
 struct nvfp4_tma_sparse_storage {
-    alignas(128) int ids[J];
-    alignas(16)  int task[4];
-    alignas(128) int x[2][128 * 36];
-    alignas(128) int y[2][J * 36];
+    alignas(128) int   ids[J];
+    alignas(128) float w_comb[J];
+    alignas(16)  int   task[4];
+    alignas(128) int   x[2][128 * 36];
+    alignas(128) int   y[2][J * 36];
     alignas(16)  uint64_t full[2];
 };
 
@@ -327,7 +328,7 @@ static __device__ __forceinline__ void nvfp4_async_copy_stage(
 }
 #endif
 
-template <int J>
+template <int J, bool fused_reduce = false>
 static __global__ __launch_bounds__(256, 1) void mul_mat_nvfp4_tma_sparse(
 #if defined(_MSC_VER)
         const CUtensorMap * map,
@@ -347,7 +348,11 @@ static __global__ __launch_bounds__(256, 1) void mul_mat_nvfp4_tma_sparse(
         const int n_experts,
         const int n,
         const int ncols_y,
-        const int k) {
+        const int k,
+        const float * __restrict__ scale_table = nullptr,
+        const float * __restrict__ expert_scale = nullptr,
+        const float * __restrict__ routing_weights = nullptr,
+        const int n_expert_used = 1) {
 #ifdef BLACKWELL_MMA_AVAILABLE
 #if defined(_MSC_VER)
     const CUtensorMap * map_ptr = map;
@@ -411,7 +416,19 @@ static __global__ __launch_bounds__(256, 1) void mul_mat_nvfp4_tma_sparse(
 
         if (tid < J) {
             const int col = col_low + jt * J + tid;
-            s.ids[tid] = col < col_high ? ids_dst[col] : 0;
+            if constexpr (fused_reduce) {
+                if (col < col_high) {
+                    const int slot_idx = ids_dst[col];
+                    s.ids[tid] = slot_idx / n_expert_used;
+                    const float exp_s = scale_table ? scale_table[zt] : (expert_scale ? expert_scale[slot_idx] : 1.0f);
+                    s.w_comb[tid] = scale[col] * exp_s * routing_weights[slot_idx];
+                } else {
+                    s.ids[tid] = 0;
+                    s.w_comb[tid] = 0.0f;
+                }
+            } else {
+                s.ids[tid] = col < col_high ? ids_dst[col] : 0;
+            }
         }
 
         const int row_base = zt * n + it * 128;
@@ -433,17 +450,41 @@ static __global__ __launch_bounds__(256, 1) void mul_mat_nvfp4_tma_sparse(
             __syncthreads();
         }
 
-        ggml_cuda_mmq_write_back_mma<GGML_TYPE_NVFP4, J, false, GGML_PREC_Q4>(
-            sum, s.ids, dst + it * 128, scale + col_low + jt * J, n, n - it * 128 - 1, col_diff - jt * J - 1);
+        if constexpr (fused_reduce) {
+            using TC = tile<16, 8, float>;
+            const int i0 = (threadIdx.y / 2) * 32;
+            const int j_warp = (threadIdx.y % 2) * 8;
+            const int j_max = col_diff - jt * J - 1;
+#pragma unroll
+            for (int j0 = 0; j0 < J; j0 += 16) {
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                    for (int l = 0; l < TC::ne; ++l) {
+                        const int j = j0 + j_warp + TC::get_j(l);
+                        if (j > j_max) {
+                            continue;
+                        }
+                        const int i = i0 + nt * 16 + TC::get_i(l);
+                        atomicAdd(dst + int64_t(s.ids[j]) * n + it * 128 + i,
+                                  s.w_comb[j] * sum[(j0 / 8 + nt) * TC::ne + l]);
+                    }
+                }
+            }
+        } else {
+            ggml_cuda_mmq_write_back_mma<GGML_TYPE_NVFP4, J, false, GGML_PREC_Q4>(
+                sum, s.ids, dst + it * 128, scale + col_low + jt * J, n, n - it * 128 - 1, col_diff - jt * J - 1);
+        }
         __syncthreads();
     }
 #else
-    GGML_UNUSED_VARS(map, activation, ids_dst, expert_bounds, scale, dst, tile_prefix, work_counter, nty_fd, n_experts, n, ncols_y, k);
+    GGML_UNUSED_VARS(map, activation, ids_dst, expert_bounds, scale, dst, tile_prefix, work_counter, nty_fd,
+        n_experts, n, ncols_y, k, scale_table, expert_scale, routing_weights, n_expert_used);
     NO_DEVICE_CODE;
 #endif
 }
 
-template <int J>
+template <int J, bool fused_reduce = false>
 static __global__ __launch_bounds__(256, 1) void mul_mat_nvfp4_async_sparse(
         const int * __restrict__ weights,
         const int * __restrict__ activation,
@@ -457,7 +498,11 @@ static __global__ __launch_bounds__(256, 1) void mul_mat_nvfp4_async_sparse(
         const int n_experts,
         const int n,
         const int ncols_y,
-        const int k) {
+        const int k,
+        const float * __restrict__ scale_table = nullptr,
+        const float * __restrict__ expert_scale = nullptr,
+        const float * __restrict__ routing_weights = nullptr,
+        const int n_expert_used = 1) {
 #ifdef BLACKWELL_MMA_AVAILABLE
     const int tid = threadIdx.y * 32 + threadIdx.x;
     extern __shared__ __align__(128) unsigned char shared[];
@@ -509,7 +554,19 @@ static __global__ __launch_bounds__(256, 1) void mul_mat_nvfp4_async_sparse(
 
         if (tid < J) {
             const int col = col_low + jt * J + tid;
-            s.ids[tid] = col < col_high ? ids_dst[col] : 0;
+            if constexpr (fused_reduce) {
+                if (col < col_high) {
+                    const int slot_idx = ids_dst[col];
+                    s.ids[tid] = slot_idx / n_expert_used;
+                    const float exp_s = scale_table ? scale_table[zt] : (expert_scale ? expert_scale[slot_idx] : 1.0f);
+                    s.w_comb[tid] = scale[col] * exp_s * routing_weights[slot_idx];
+                } else {
+                    s.ids[tid] = 0;
+                    s.w_comb[tid] = 0.0f;
+                }
+            } else {
+                s.ids[tid] = col < col_high ? ids_dst[col] : 0;
+            }
         }
 
         const int64_t row_base = int64_t(zt) * n + int64_t(it) * 128;
@@ -547,12 +604,36 @@ static __global__ __launch_bounds__(256, 1) void mul_mat_nvfp4_async_sparse(
             __syncthreads();
         }
 
-        ggml_cuda_mmq_write_back_mma<GGML_TYPE_NVFP4, J, false, GGML_PREC_Q4>(
-            sum, s.ids, dst + it * 128, scale + col_low + jt * J, n, n - it * 128 - 1, col_diff - jt * J - 1);
+        if constexpr (fused_reduce) {
+            using TC = tile<16, 8, float>;
+            const int i0 = (threadIdx.y / 2) * 32;
+            const int j_warp = (threadIdx.y % 2) * 8;
+            const int j_max = col_diff - jt * J - 1;
+#pragma unroll
+            for (int j0 = 0; j0 < J; j0 += 16) {
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                    for (int l = 0; l < TC::ne; ++l) {
+                        const int j = j0 + j_warp + TC::get_j(l);
+                        if (j > j_max) {
+                            continue;
+                        }
+                        const int i = i0 + nt * 16 + TC::get_i(l);
+                        atomicAdd(dst + int64_t(s.ids[j]) * n + it * 128 + i,
+                                  s.w_comb[j] * sum[(j0 / 8 + nt) * TC::ne + l]);
+                    }
+                }
+            }
+        } else {
+            ggml_cuda_mmq_write_back_mma<GGML_TYPE_NVFP4, J, false, GGML_PREC_Q4>(
+                sum, s.ids, dst + it * 128, scale + col_low + jt * J, n, n - it * 128 - 1, col_diff - jt * J - 1);
+        }
         __syncthreads();
     }
 #else
-    GGML_UNUSED_VARS(weights, activation, ids_dst, expert_bounds, scale, dst, tile_prefix, work_counter, nty_fd, n_experts, n, ncols_y, k);
+    GGML_UNUSED_VARS(weights, activation, ids_dst, expert_bounds, scale, dst, tile_prefix, work_counter, nty_fd,
+        n_experts, n, ncols_y, k, scale_table, expert_scale, routing_weights, n_expert_used);
     NO_DEVICE_CODE;
 #endif
 }
@@ -560,14 +641,18 @@ static __global__ __launch_bounds__(256, 1) void mul_mat_nvfp4_async_sparse(
 } // namespace
 #endif
 
-template <int J>
+template <int J, bool fused_reduce = false>
 static bool ggml_cuda_mmq_nvfp4_tma_sparse_impl(
         ggml_backend_cuda_context & ctx,
         const mmq_args & a,
         const unsigned int * tile_prefix,
         unsigned int * work_counter,
         const uint3 nty_fd,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const float * scale_table = nullptr,
+        const float * expert_scale = nullptr,
+        const float * routing_weights = nullptr,
+        int n_expert_used = 1) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
     static_assert(J == 64 || J == 128, "NVFP4 sparse TMA supports J=64 or J=128");
     const auto & device = ggml_cuda_info().devices[ggml_cuda_get_device()];
@@ -593,7 +678,7 @@ static bool ggml_cuda_mmq_nvfp4_tma_sparse_impl(
             const_cast<char *>(a.x), dims, strides, box, element,
             CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
             CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
-        CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_nvfp4_tma_sparse<J>, bytes);
+        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_nvfp4_tma_sparse<J, fused_reduce>), bytes);
 #if defined(_MSC_VER)
         ggml_cuda_pool_alloc<CUtensorMap> device_map(ctx.pool(ggml_cuda_get_device()), 1);
         CUDA_CHECK(ggml_cuda_upload_kernel_params(map, device_map.get(), stream));
@@ -602,26 +687,29 @@ static bool ggml_cuda_mmq_nvfp4_tma_sparse_impl(
         GGML_UNUSED(ctx);
         const auto & launch_map = map;
 #endif
-        mul_mat_nvfp4_tma_sparse<J><<<device.nsm, dim3(32, 8), bytes, stream>>>(
+        mul_mat_nvfp4_tma_sparse<J, fused_reduce><<<device.nsm, dim3(32, 8), bytes, stream>>>(
             launch_map, a.y, a.ids_dst, a.expert_bounds, a.y_scale, a.dst,
             tile_prefix, work_counter, nty_fd, int(a.nchannels_y),
-            int(a.nrows_x), int(a.ncols_y), int(a.ncols_x));
+            int(a.nrows_x), int(a.ncols_y), int(a.ncols_x),
+            scale_table, expert_scale, routing_weights, n_expert_used);
         CUDA_CHECK(cudaGetLastError());
         return true;
     }
 
     if (uintptr_t(a.x) % 8 == 0) {
-        CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_nvfp4_async_sparse<J>, bytes);
-        mul_mat_nvfp4_async_sparse<J><<<device.nsm, dim3(32, 8), bytes, stream>>>(
+        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_nvfp4_async_sparse<J, fused_reduce>), bytes);
+        mul_mat_nvfp4_async_sparse<J, fused_reduce><<<device.nsm, dim3(32, 8), bytes, stream>>>(
             reinterpret_cast<const int *>(a.x), a.y, a.ids_dst, a.expert_bounds, a.y_scale, a.dst,
             tile_prefix, work_counter, nty_fd, int(a.nchannels_y),
-            int(a.nrows_x), int(a.ncols_y), int(a.ncols_x));
+            int(a.nrows_x), int(a.ncols_y), int(a.ncols_x),
+            scale_table, expert_scale, routing_weights, n_expert_used);
         CUDA_CHECK(cudaGetLastError());
         return true;
     }
     return false;
 #else
-    GGML_UNUSED_VARS(ctx, a, tile_prefix, work_counter, nty_fd, stream);
+    GGML_UNUSED_VARS(ctx, a, tile_prefix, work_counter, nty_fd, stream,
+        scale_table, expert_scale, routing_weights, n_expert_used);
     return false;
 #endif
 }
@@ -630,10 +718,25 @@ bool ggml_cuda_mmq_nvfp4_tma_sparse(
         ggml_backend_cuda_context & ctx, const mmq_args & args, const int J,
         const unsigned int * tile_prefix, unsigned int * work_counter, const uint3 nty_fd, cudaStream_t stream) {
     if (J == 128) {
-        return ggml_cuda_mmq_nvfp4_tma_sparse_impl<128>(ctx, args, tile_prefix, work_counter, nty_fd, stream);
+        return ggml_cuda_mmq_nvfp4_tma_sparse_impl<128, false>(ctx, args, tile_prefix, work_counter, nty_fd, stream);
     }
     if (J == 64) {
-        return ggml_cuda_mmq_nvfp4_tma_sparse_impl<64>(ctx, args, tile_prefix, work_counter, nty_fd, stream);
+        return ggml_cuda_mmq_nvfp4_tma_sparse_impl<64, false>(ctx, args, tile_prefix, work_counter, nty_fd, stream);
+    }
+    return false;
+}
+
+static bool ggml_cuda_mmq_nvfp4_tma_sparse_reduce(
+        ggml_backend_cuda_context & ctx, const mmq_args & args, const int J,
+        const unsigned int * tile_prefix, unsigned int * work_counter, const uint3 nty_fd, cudaStream_t stream,
+        const float * scale_table, const float * expert_scale, const float * routing_weights, const int n_expert_used) {
+    if (J == 128) {
+        return ggml_cuda_mmq_nvfp4_tma_sparse_impl<128, true>(ctx, args, tile_prefix, work_counter, nty_fd, stream,
+            scale_table, expert_scale, routing_weights, n_expert_used);
+    }
+    if (J == 64) {
+        return ggml_cuda_mmq_nvfp4_tma_sparse_impl<64, true>(ctx, args, tile_prefix, work_counter, nty_fd, stream,
+            scale_table, expert_scale, routing_weights, n_expert_used);
     }
     return false;
 }
