@@ -1784,7 +1784,20 @@ static __global__ void mul_mat_vec_q(
     channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
     if (ncols_dst == 1 && ids && (int32_t) channel_x < 0) {
-        return; // expert on another device (expert-parallel window): the row is zeroed by the caller
+        if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block &&
+                (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
+            float val = 0.0f;
+            if constexpr (has_fusion) {
+                if (fusion.gate != nullptr && fusion.use_situ) {
+                    const float act = fusion.situ_s[1] * tanhf(fusion.situ_b[0]) + fusion.situ_b[1];
+                    const float sig = 0.5f;
+                    const float lin = fusion.situ_s[3] * tanhf(fusion.situ_b[2]) + fusion.situ_b[3];
+                    val = __fmul_rn(__fmul_rn(act, sig), lin);
+                }
+            }
+            dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + threadIdx.x] = val;
+        }
+        return; // masked / expert-parallel foreign slot: write exact 0.0f (or SITU(0, 0))
     }
 
     const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
@@ -2205,7 +2218,23 @@ static __global__ void mul_mat_vec_q_moe(
         }
     }
     if ((int32_t) channel_x < 0) {
-        return; // expert on another device (expert-parallel window): the row is zeroed by the caller
+        if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+            float val = 0.0f;
+            if constexpr (has_fusion) {
+                if (use_gate && !use_cache_gate && fusion.use_situ) {
+                    const float act = fusion.situ_s[1] * tanhf(fusion.situ_b[0]) + fusion.situ_b[1];
+                    const float sig = 0.5f;
+                    const float lin = fusion.situ_s[3] * tanhf(fusion.situ_b[2]) + fusion.situ_b[3];
+                    val = __fmul_rn(__fmul_rn(act, sig), lin);
+                }
+            }
+            if constexpr (flat_hits) {
+                dst[route_idx*stride_channel_dst + row0 + threadIdx.x] = val;
+            } else {
+                dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = val;
+            }
+        }
+        return; // masked / expert-parallel foreign slot: write exact 0.0f (or SITU(0, 0))
     }
     if (fusion.share.skip && fusion.share.skip[route_idx]) {
         return; // the host computes this entry; the weighted reduction reads its rows
@@ -2981,6 +3010,36 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+size_t ggml_cuda_tensor_span_bytes(const ggml_tensor * t) {
+    if (t == nullptr || ggml_is_empty(t)) {
+        return 0;
+    }
+    size_t span = ggml_nbytes(t);
+    if (t->buffer != nullptr) {
+        span = std::max(span, ggml_backend_buffer_get_alloc_size(t->buffer, const_cast<ggml_tensor *>(t)));
+    }
+    const size_t ts  = ggml_type_size(t->type);
+    const int64_t bs = ggml_blck_size(t->type);
+    if (bs == 1) {
+        size_t s = ts;
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            if (t->ne[d] > 1) {
+                s += size_t(t->ne[d] - 1) * t->nb[d];
+            }
+        }
+        span = std::max(span, s);
+    } else if (t->ne[0] > 0) {
+        size_t s = ggml_row_size(t->type, t->ne[0]);
+        for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+            if (t->ne[d] > 1) {
+                s += size_t(t->ne[d] - 1) * t->nb[d];
+            }
+        }
+        span = std::max(span, s);
+    }
+    return span;
+}
+
 bool ggml_cuda_q8_cacheable(const ggml_backend_cuda_context & ctx, size_t q8_bytes) {
     static const bool q8_cache_disabled = getenv("GGML_CUDA_Q8CACHE") != nullptr && atoi(getenv("GGML_CUDA_Q8CACHE")) == 0;
     // Main stream only: a sibling stream could consume the buffer with no cross-stream ordering.
@@ -3038,7 +3097,7 @@ char * ggml_cuda_q8_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tens
     }
     qe->src1        = src1;
     qe->data        = src1->data;
-    qe->src_bytes   = ggml_nbytes(src1);
+    qe->src_bytes   = ggml_cuda_tensor_span_bytes(src1);
     qe->epoch       = ctx.graph_epoch;
     qe->size        = q8_bytes;
     qe->ne10_padded = ne10_padded;
@@ -3091,6 +3150,16 @@ static __global__ void nvfp4_moe_gemv_f32(
     }
     const int32_t expert = ids_ptr[ch];
     if (expert < 0) {
+        if (lane == 0) {
+            float res = 0.0f;
+            if constexpr (has_situ) {
+                const float act = s1 * tanhf(b0) + b1;
+                const float sig = 0.5f;
+                const float lin = s3 * tanhf(b2) + b3;
+                res = __fmul_rn(__fmul_rn(act, sig), lin);
+            }
+            dst_ptr[(int64_t) ch * stride_channel_dst + row] = res;
+        }
         return;
     }
 
@@ -3913,6 +3982,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
 
 #if !defined(GGML_USE_HIP)
     if (!fp8_marker && !situ_s && !src1_mul && ggml_cuda_mul_mat_humming_fp8(ctx, src0, src1, ids, dst, fusion)) {
+        ggml_cuda_q8_cache_invalidate_range(ctx, dst->data, ggml_cuda_tensor_span_bytes(dst));
         return;
     }
 #endif
@@ -4117,6 +4187,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
                 launch_nvfp4(std::integral_constant<int, 4>{}, std::false_type{});
             }
         }
+        ggml_cuda_q8_cache_invalidate_range(ctx, dst->data, ggml_cuda_tensor_span_bytes(dst));
         return;
     }
 #endif
@@ -4174,7 +4245,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
     }
     char * const act_q8 = src1_q8_1_d != nullptr ? src1_q8_1_d : src1_q8_1.get();
     // If dst overwrites any live q8_cache source range (e.g. in-place / reused dead buffer), invalidate it now.
-    ggml_cuda_q8_cache_invalidate_range(ctx, dst->data, ggml_nbytes(dst));
+    ggml_cuda_q8_cache_invalidate_range(ctx, dst->data, ggml_cuda_tensor_span_bytes(dst));
 
     int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;
@@ -4657,10 +4728,10 @@ void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     // Invalidate any live q8_cache entry whose source buffer will be overwritten by this launch's outputs.
     for (int k = 0; k < n_mats; ++k) {
-        ggml_cuda_q8_cache_invalidate_range(ctx, mms[k]->data, ggml_nbytes(mms[k]));
+        ggml_cuda_q8_cache_invalidate_range(ctx, mms[k]->data, ggml_cuda_tensor_span_bytes(mms[k]));
     }
     if (sigmoid) {
-        ggml_cuda_q8_cache_invalidate_range(ctx, sigmoid->data, ggml_nbytes(sigmoid));
+        ggml_cuda_q8_cache_invalidate_range(ctx, sigmoid->data, ggml_cuda_tensor_span_bytes(sigmoid));
     }
 
     mmvq_multi_args args = {};

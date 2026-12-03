@@ -442,9 +442,20 @@ __global__ void __launch_bounds__(THREADS) gemv_int8_kernel(const uint8_t * B,
             ga.route_log[1 + pair] = expert;
             if (pair == 0) ga.route_log[0] = gridDim.z;
         }
-        // Expert windows use -1 for pairs owned by another device. The whole
-        // block skips them; the window dispatcher zeroes their output rows.
-        if (expert < 0) return;
+        // Negative expert IDs (masked / expert-parallel foreign slots) must produce exact 0.0f
+        // even on non-windowed executions with uninitialized scratch output storage.
+        if (expert < 0) {
+            if (k_block == 0) {
+                float * yp = y + size_t(pair) * n;
+                const int col0 = column_block * COLS;
+                for (int c = threadIdx.x; c < COLS; c += THREADS) {
+                    if (col0 + c < n) {
+                        yp[col0 + c] = 0.0f;
+                    }
+                }
+            }
+            return;
+        }
         B = ga.table ? static_cast<const uint8_t *>(ga.table[expert]) : B + size_t(expert) * ga.expert_stride;
         svh += size_t(expert) * n;
         suh += size_t(expert) * k;

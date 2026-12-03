@@ -23,6 +23,13 @@ static inline int ggml_cuda_exl3_codebook(ggml_type type) {
 bool ggml_cuda_exl3_supports_mul_mat(const ggml_tensor * dst);
 // Also admits a batched MUL_MAT: w [k, n, planes] against src1/dst planes, svh [n, planes], suh [k, planes].
 bool ggml_cuda_exl3_supports_mul_mat_batched(const ggml_tensor * dst);
+// Validates EXL3 MUL_MAT_ID weights, activations, routing IDs, and F16 svh/suh scale banks.
+// When allow_bare_probe is true, admits a loader support probe with both svh == nullptr && suh == nullptr.
+bool ggml_cuda_exl3_supports_mul_mat_id(const ggml_tensor * dst, bool allow_bare_probe = false);
+// Pre-allocate and zero persistent EXL3 int8 counters outside graph capture for any EXL3 graph.
+void ggml_cuda_exl3_prepare_capture(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
+// Production INT8 activation row cutoff for the given device and EXL3 bit-width (0 if INT8 disabled).
+int  ggml_cuda_exl3_int8_max_m(int device, int bits);
 
 // Only admit the measured Turing image: older PTX may have no tiled GEMM body.
 static inline bool ggml_cuda_exl3_turing_gemm_supported(int cc, int compiled_cc, int m, int n, int k) {
