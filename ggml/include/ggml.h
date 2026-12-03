@@ -738,6 +738,7 @@ extern "C" {
         GGML_OP_GATED_DELTA_NET_TREE,
         GGML_OP_SSM_CONV_TREE,
         GGML_OP_TURBO_WHT,
+        GGML_OP_KQ_MASK_POS,
 
         GGML_OP_UNARY,
 
@@ -2896,6 +2897,28 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             int                   direction);
+
+    // Build causal / SWA KQ attention mask [n_kv, n_tokens, 1, 1] (F16 or F32) directly from
+    // 1D I32 key positions k_pos[n_kv] (-1 = empty/masked) and query positions q_pos[n_tokens].
+    // swa_type matches llama_swa_type: 0=NONE, 1=STANDARD, 2=CHUNKED, 3=SYMMETRIC.
+    GGML_API struct ggml_tensor * ggml_kq_mask_pos(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * k_pos,
+            struct ggml_tensor  * q_pos,
+            enum ggml_type        type,
+            int32_t               n_swa,
+            int32_t               swa_type,
+            int32_t               causal);
+
+    // Build relative position distance index matrix [n_kv, n_tokens] (I32) directly from
+    // 1D I32 key positions k_pos[n_kv] (-1 = empty) and query positions q_pos[n_tokens]:
+    // dst[i, j] = (k_pos[j] >= 0 && q_pos[i] >= k_pos[j] && q_pos[i] - k_pos[j] < extent)
+    //           ? (q_pos[i] - k_pos[j]) : extent.
+    GGML_API struct ggml_tensor * ggml_rel_pos_matrix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * k_pos,
+            struct ggml_tensor  * q_pos,
+            int32_t               extent);
 
     // DSA lightning indexer
     //

@@ -3446,6 +3446,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_turbo_wht(params, tensor);
             } break;
+        case GGML_OP_KQ_MASK_POS:
+            {
+                ggml_compute_forward_kq_mask_pos(params, tensor);
+            } break;
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -3618,6 +3622,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_GATED_DELTA_NET_TREE:
         case GGML_OP_TURBO_WHT:
+        case GGML_OP_KQ_MASK_POS:
         case GGML_OP_DSV4_HC_PARAMS:
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:
@@ -4381,6 +4386,7 @@ struct ggml_cplan ggml_graph_plan(
                         cur = S_v * sizeof(float) * n_tasks;
                     } break;
                 case GGML_OP_TURBO_WHT:
+        case GGML_OP_KQ_MASK_POS:
                     {
                         cur = 0;  // no extra workspace needed
                     } break;

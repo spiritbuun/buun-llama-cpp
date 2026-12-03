@@ -34,6 +34,7 @@ void ggml_moe_cache_unregister(const void * owner) {
 #include <string.h>
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1009,6 +1010,7 @@ struct ggml_backend_sched_split {
     int i_start;
     int i_end;
     struct ggml_tensor ** inputs;
+    bool * inputs_compute;
     int n_inputs;
     int inputs_capacity;
     int prefetch_input;
@@ -1162,7 +1164,13 @@ static void ggml_backend_sched_split_inputs_grow(struct ggml_backend_sched_split
         GGML_LOG_ERROR("%s: failed to allocate %zu bytes\n", __func__, new_cap * sizeof(struct ggml_tensor *));
         GGML_ABORT("failed to grow split inputs container");
     }
+    auto * cnew = (bool *) realloc((void *) split->inputs_compute, new_cap * sizeof(bool));
+    if (cnew == NULL) {
+        GGML_LOG_ERROR("%s: failed to allocate %zu bytes\n", __func__, new_cap * sizeof(bool));
+        GGML_ABORT("failed to grow split inputs_compute container");
+    }
     split->inputs = pnew;
+    split->inputs_compute = cnew;
     split->inputs_capacity = new_cap;
 }
 
@@ -1793,6 +1801,35 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         sched->n_splits = i_split + 1;
     }
 
+    // Track which split inputs are consumed by at least one COMPUTE node so disabled
+    // ggml_build_forward_select branches keep their buffer layout without wasting H2D copies.
+    {
+        std::unordered_set<const struct ggml_tensor *> active_tensors;
+        active_tensors.reserve(graph->n_nodes);
+        for (int i = 0; i < graph->n_nodes; i++) {
+            const struct ggml_tensor * node = graph->nodes[i];
+            if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                continue;
+            }
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                const struct ggml_tensor * t = node->src[j];
+                while (t != NULL) {
+                    active_tensors.insert(t);
+                    t = t->view_src;
+                }
+            }
+        }
+        for (int s = 0; s < sched->n_splits; s++) {
+            struct ggml_backend_sched_split * sp = &sched->splits[s];
+            for (int j = 0; j < sp->n_inputs; j++) {
+                struct ggml_tensor * src = sp->inputs[j];
+                struct ggml_tensor * cpy = tensor_copy(src, sp->backend_id, sched->cur_copy);
+                sp->inputs_compute[j] =
+                    active_tensors.count(cpy) != 0 || active_tensors.count(src) != 0;
+            }
+        }
+    }
+
     if (sched->debug) {
         ggml_backend_sched_print_assignments(sched, graph);
     }
@@ -2184,6 +2221,9 @@ static size_t ggml_backend_sched_stage_layout(ggml_backend_sched_t sched,
         }
         const size_t align = ggml_backend_buft_get_alignment(host_buft);
         for (int i = 0; i < split->n_inputs; i++) {
+            if (!split->inputs_compute[i]) {
+                continue;
+            }
             const ggml_tensor * input = split->inputs[i];
             // views of user inputs (e.g. a reshaped mask) hold user data too, but lack the flag
             const ggml_tensor * owner = input->view_src ? input->view_src : input;
@@ -2400,6 +2440,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // (and with them the whole previous split on the other device) before the split launches
         for (int input_n = 0; input_n < 2*split->n_inputs; input_n++) {
             const int input_id = input_n % split->n_inputs;
+            if (!split->inputs_compute[input_id]) continue;
             const bool host_src = ggml_backend_buffer_is_host(split->inputs[input_id]->buffer);
             if (host_src != (input_n < split->n_inputs)) continue;
             if (prefetched && input_id == split->prefetch_input) continue;
@@ -2706,6 +2747,7 @@ static void ggml_backend_sched_free_graph_state(ggml_backend_sched_t sched) {
     ggml_hash_set_free(&sched->hash_set);
     for (int i = 0; i < sched->splits_capacity; i++) {
         free(sched->splits[i].inputs);
+        free(sched->splits[i].inputs_compute);
     }
     free(sched->splits);
     free(sched->graph_inputs);

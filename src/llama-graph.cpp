@@ -1564,6 +1564,41 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     return res;
 }
 
+static bool can_use_kq_mask_pos_op(
+        const llama_ubatch  & ubatch,
+        const llama_cparams & cparams,
+        const llama_hparams & hparams,
+        uint32_t              extent,
+        uint32_t              extent_swa) {
+    if (ubatch.n_tokens < 32 || !cparams.causal_attn || hparams.use_alibi || ubatch.is_pos_2d()) {
+        return false;
+    }
+    if (extent > (uint32_t) INT32_MAX || extent_swa > (uint32_t) INT32_MAX || hparams.n_swa > (uint32_t) INT32_MAX) {
+        return false;
+    }
+    const int64_t n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+    if (n_stream != 1 || ubatch.n_seqs_unq != 1 || !ubatch.seq_id) {
+        return false;
+    }
+    if (!ubatch.equal_seqs()) {
+        const llama_seq_id s0 = ubatch.seq_id[0][0];
+        for (uint32_t i = 1; i < ubatch.n_tokens; ++i) {
+            if (ubatch.seq_id[i][0] != s0) {
+                return false;
+            }
+        }
+    }
+    switch (hparams.swa_type) {
+        case LLAMA_SWA_TYPE_NONE:
+        case LLAMA_SWA_TYPE_STANDARD:
+        case LLAMA_SWA_TYPE_CHUNKED:
+        case LLAMA_SWA_TYPE_SYMMETRIC:
+            return true;
+        default:
+            return false;
+    }
+}
+
 void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch) {
     const auto * attn_ctx = mctx->get_attn();
 
@@ -1573,26 +1608,44 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_base()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
     }
 
-    if (inp_attn->self_kq_mask && inp_attn->self_kq_mask->buffer) {
-        attn_ctx->get_base()->set_input_kq_mask(inp_attn->self_kq_mask, ubatch, cparams.causal_attn);
-    }
-
-    if (self_rel_pos && self_rel_pos->buffer) {
-        attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
-    }
-
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
         attn_ctx->get_swa()->set_input_k_idxs(inp_attn->self_k_idxs_swa, ubatch);
         attn_ctx->get_swa()->set_input_v_idxs(inp_attn->self_v_idxs_swa, ubatch);
     }
 
-    if (inp_attn->self_kq_mask_swa && inp_attn->self_kq_mask_swa->buffer) {
-        attn_ctx->get_swa()->set_input_kq_mask(inp_attn->self_kq_mask_swa, ubatch, cparams.causal_attn);
-    }
+    if (use_pos_op) {
+        const llama_seq_id seq_id = ubatch->seq_id[0][0];
+        if (self_q_pos && self_q_pos->buffer) {
+            static_assert(sizeof(llama_pos) == sizeof(int32_t), "llama_pos must be 32-bit");
+            if (ggml_backend_buffer_is_host(self_q_pos->buffer)) {
+                memcpy(self_q_pos->data, ubatch->pos, ubatch->n_tokens * sizeof(int32_t));
+            } else {
+                ggml_backend_tensor_set(self_q_pos, ubatch->pos, 0, ubatch->n_tokens * sizeof(int32_t));
+            }
+        }
+        if (self_k_pos && self_k_pos->buffer) {
+            attn_ctx->get_base()->set_input_k_pos(self_k_pos, seq_id);
+        }
+        if (self_k_pos_swa && self_k_pos_swa->buffer) {
+            attn_ctx->get_swa()->set_input_k_pos(self_k_pos_swa, seq_id);
+        }
+    } else {
+        if (inp_attn->self_kq_mask && inp_attn->self_kq_mask->buffer) {
+            attn_ctx->get_base()->set_input_kq_mask(inp_attn->self_kq_mask, ubatch, cparams.causal_attn);
+        }
 
-    if (self_rel_pos_swa && self_rel_pos_swa->buffer) {
-        attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+        if (self_rel_pos && self_rel_pos->buffer) {
+            attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
+        }
+
+        if (inp_attn->self_kq_mask_swa && inp_attn->self_kq_mask_swa->buffer) {
+            attn_ctx->get_swa()->set_input_kq_mask(inp_attn->self_kq_mask_swa, ubatch, cparams.causal_attn);
+        }
+
+        if (self_rel_pos_swa && self_rel_pos_swa->buffer) {
+            attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+        }
     }
 
     if (inp_attn->self_k_rot && inp_attn->self_k_rot->buffer) {
@@ -1656,6 +1709,13 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
 
     res &= can_reuse_rs(inp_rs.get(), mctx->get_recr(), params.ubatch);
+
+    res &= (use_pos_op == can_use_kq_mask_pos_op(params.ubatch, params.cparams, params.hparams, extent, extent_swa));
+    if (use_pos_op) {
+        res &= self_q_pos && self_q_pos->ne[0] == params.ubatch.n_tokens;
+        res &= self_k_pos && self_k_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
+        res &= self_k_pos_swa && self_k_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
+    }
 
     return res;
 }
@@ -4735,11 +4795,37 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
 
     auto inp_attn = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, attn_ctx);
 
+    const bool use_pos_op = can_use_kq_mask_pos_op(ubatch, cparams, hparams, extent, extent_swa);
+    const ggml_type mask_type = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    ggml_tensor * self_q_pos     = nullptr;
+    ggml_tensor * self_k_pos     = nullptr;
+    ggml_tensor * self_k_pos_swa = nullptr;
+
+    if (use_pos_op) {
+        self_q_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(self_q_pos);
+        cb(self_q_pos, "self_q_pos", -1);
+
+        self_k_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv());
+        ggml_set_input(self_k_pos);
+        cb(self_k_pos, "self_k_pos", -1);
+
+        self_k_pos_swa = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv());
+        ggml_set_input(self_k_pos_swa);
+        cb(self_k_pos_swa, "self_k_pos_swa", -1);
+    }
+
     {
         inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp_attn->self_kq_mask = build_attn_inp_kq_mask(ctx0, attn_ctx->get_base(), ubatch, cparams);
+        if (use_pos_op) {
+            inp_attn->self_kq_mask = ggml_kq_mask_pos(ctx0, self_k_pos, self_q_pos, mask_type, 0, LLAMA_SWA_TYPE_NONE, 1);
+            ggml_set_name(inp_attn->self_kq_mask, "attn_inp_kq_mask");
+        } else {
+            inp_attn->self_kq_mask = build_attn_inp_kq_mask(ctx0, attn_ctx->get_base(), ubatch, cparams);
+        }
         inp_attn->self_kq_mask_cnv = inp_attn->self_kq_mask;
     }
 
@@ -4747,7 +4833,13 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
         inp_attn->self_k_idxs_swa = attn_ctx->get_swa()->build_input_k_idxs(ctx0, ubatch);
         inp_attn->self_v_idxs_swa = attn_ctx->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
-        inp_attn->self_kq_mask_swa = build_attn_inp_kq_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams);
+        if (use_pos_op) {
+            inp_attn->self_kq_mask_swa = ggml_kq_mask_pos(ctx0, self_k_pos_swa, self_q_pos, mask_type,
+                    (int32_t) hparams.n_swa, (int32_t) hparams.swa_type, 1);
+            ggml_set_name(inp_attn->self_kq_mask_swa, "attn_inp_kq_mask");
+        } else {
+            inp_attn->self_kq_mask_swa = build_attn_inp_kq_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams);
+        }
         inp_attn->self_kq_mask_swa_cnv = inp_attn->self_kq_mask_swa;
     }
 
@@ -4770,13 +4862,36 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(
             cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
 
-    inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), n_tokens);
-    ggml_set_input(inp->self_rel_pos);
-    cb(inp->self_rel_pos, "self_rel_pos", -1);
+    inp->use_pos_op     = use_pos_op;
+    inp->self_q_pos     = self_q_pos;
+    inp->self_k_pos     = self_k_pos;
+    inp->self_k_pos_swa = self_k_pos_swa;
 
-    inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), n_tokens);
-    ggml_set_input(inp->self_rel_pos_swa);
-    cb(inp->self_rel_pos_swa, "self_rel_pos_swa", -1);
+    if (use_pos_op) {
+        inp->self_rel_pos = ggml_rel_pos_matrix(ctx0, self_k_pos, self_q_pos, (int32_t) extent);
+        cb(inp->self_rel_pos, "self_rel_pos", -1);
+
+        inp->self_rel_pos_swa = ggml_rel_pos_matrix(ctx0, self_k_pos_swa, self_q_pos, (int32_t) extent_swa);
+        cb(inp->self_rel_pos_swa, "self_rel_pos_swa", -1);
+
+        // Emit mask and rel_pos ops up front so they never split layer 0's attention fusion chain.
+        if (inp->inp_attn->self_kq_mask && attn_ctx->get_base()->get_n_kv() > 0) {
+            ggml_build_forward_expand(gf, inp->inp_attn->self_kq_mask);
+            ggml_build_forward_expand(gf, inp->self_rel_pos);
+        }
+        if (inp->inp_attn->self_kq_mask_swa && attn_ctx->get_swa()->get_n_kv() > 0) {
+            ggml_build_forward_expand(gf, inp->inp_attn->self_kq_mask_swa);
+            ggml_build_forward_expand(gf, inp->self_rel_pos_swa);
+        }
+    } else {
+        inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), n_tokens);
+        ggml_set_input(inp->self_rel_pos);
+        cb(inp->self_rel_pos, "self_rel_pos", -1);
+
+        inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), n_tokens);
+        ggml_set_input(inp->self_rel_pos_swa);
+        cb(inp->self_rel_pos_swa, "self_rel_pos_swa", -1);
+    }
 
     return (llm_graph_input_mem_hybrid_iswa_rel *) res->add_input(std::move(inp));
 }

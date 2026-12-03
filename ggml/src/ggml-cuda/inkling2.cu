@@ -3940,3 +3940,228 @@ void ggml_cuda_op_pre_attn(ggml_backend_cuda_context & ctx, const ggml_cuda_pre_
         }
     }
 }
+
+// ============================================================================
+// GGML_OP_KQ_MASK_POS: GPU-side causal/SWA KQ mask & relative-pos index matrix
+// ============================================================================
+
+static __device__ __forceinline__ bool kq_pos_is_masked(
+        int32_t p0, int32_t p1, int32_t n_swa, int32_t swa_type, int32_t causal) {
+    if (p0 < 0 || p1 < 0) {
+        return true;
+    }
+    if (causal && p0 > p1) {
+        return true;
+    }
+    if (swa_type == 1) { // STANDARD
+        return int64_t(p1) - int64_t(p0) >= int64_t(n_swa);
+    } else if (swa_type == 2) { // CHUNKED
+        return n_swa > 0 && p0 < (p1 / n_swa) * n_swa;
+    } else if (swa_type == 3) { // SYMMETRIC
+        const int64_t half_swa = int64_t(n_swa / 2);
+        const int64_t diff = int64_t(p1) - int64_t(p0);
+        return diff < -half_swa || diff > half_swa;
+    }
+    return false;
+}
+
+static __device__ __forceinline__ int32_t rel_pos_val(int32_t p0, int32_t p1, int32_t extent) {
+    if (p0 < 0 || p1 < 0) {
+        return extent;
+    }
+    const int64_t d = int64_t(p1) - int64_t(p0);
+    return (d >= 0 && d < int64_t(extent)) ? int32_t(d) : extent;
+}
+
+static __global__ void kq_mask_pos_f16_vec8_kernel(
+        const int32_t * __restrict__ k_pos,
+        const int32_t * __restrict__ q_pos,
+        uint4         * __restrict__ dst_vec,
+        int64_t n_kv_vec, int64_t n_q, int32_t n_swa, int32_t swa_type, int32_t causal) {
+    ggml_cuda_pdl_sync();
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = n_kv_vec * n_q;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t row = idx / n_kv_vec;
+    const int64_t col = idx - row * n_kv_vec;
+    const int32_t p1  = q_pos[row];
+    const int4 k0 = ((const int4 *) k_pos)[col * 2 + 0];
+    const int4 k1 = ((const int4 *) k_pos)[col * 2 + 1];
+
+    uint4 out;
+    out.x = (kq_pos_is_masked(k0.x, p1, n_swa, swa_type, causal) ? 0xFC00u : 0u) |
+            (kq_pos_is_masked(k0.y, p1, n_swa, swa_type, causal) ? 0xFC000000u : 0u);
+    out.y = (kq_pos_is_masked(k0.z, p1, n_swa, swa_type, causal) ? 0xFC00u : 0u) |
+            (kq_pos_is_masked(k0.w, p1, n_swa, swa_type, causal) ? 0xFC000000u : 0u);
+    out.z = (kq_pos_is_masked(k1.x, p1, n_swa, swa_type, causal) ? 0xFC00u : 0u) |
+            (kq_pos_is_masked(k1.y, p1, n_swa, swa_type, causal) ? 0xFC000000u : 0u);
+    out.w = (kq_pos_is_masked(k1.z, p1, n_swa, swa_type, causal) ? 0xFC00u : 0u) |
+            (kq_pos_is_masked(k1.w, p1, n_swa, swa_type, causal) ? 0xFC000000u : 0u);
+    dst_vec[idx] = out;
+}
+
+static __global__ void kq_mask_pos_f16_scalar_kernel(
+        const int32_t * __restrict__ k_pos,
+        const int32_t * __restrict__ q_pos,
+        uint16_t      * __restrict__ dst,
+        int64_t n_kv, int64_t n_q, int32_t n_swa, int32_t swa_type, int32_t causal) {
+    ggml_cuda_pdl_sync();
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = n_kv * n_q;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t row = idx / n_kv;
+    const int64_t col = idx - row * n_kv;
+    dst[idx] = kq_pos_is_masked(k_pos[col], q_pos[row], n_swa, swa_type, causal) ? uint16_t(0xFC00u) : uint16_t(0u);
+}
+
+static __global__ void kq_mask_pos_f32_vec4_kernel(
+        const int32_t * __restrict__ k_pos,
+        const int32_t * __restrict__ q_pos,
+        float4        * __restrict__ dst_vec,
+        int64_t n_kv_vec, int64_t n_q, int32_t n_swa, int32_t swa_type, int32_t causal) {
+    ggml_cuda_pdl_sync();
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = n_kv_vec * n_q;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t row = idx / n_kv_vec;
+    const int64_t col = idx - row * n_kv_vec;
+    const int32_t p1  = q_pos[row];
+    const int4 k0 = ((const int4 *) k_pos)[col];
+    float4 out;
+    out.x = kq_pos_is_masked(k0.x, p1, n_swa, swa_type, causal) ? -INFINITY : 0.0f;
+    out.y = kq_pos_is_masked(k0.y, p1, n_swa, swa_type, causal) ? -INFINITY : 0.0f;
+    out.z = kq_pos_is_masked(k0.z, p1, n_swa, swa_type, causal) ? -INFINITY : 0.0f;
+    out.w = kq_pos_is_masked(k0.w, p1, n_swa, swa_type, causal) ? -INFINITY : 0.0f;
+    dst_vec[idx] = out;
+}
+
+static __global__ void kq_mask_pos_f32_scalar_kernel(
+        const int32_t * __restrict__ k_pos,
+        const int32_t * __restrict__ q_pos,
+        float         * __restrict__ dst,
+        int64_t n_kv, int64_t n_q, int32_t n_swa, int32_t swa_type, int32_t causal) {
+    ggml_cuda_pdl_sync();
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = n_kv * n_q;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t row = idx / n_kv;
+    const int64_t col = idx - row * n_kv;
+    dst[idx] = kq_pos_is_masked(k_pos[col], q_pos[row], n_swa, swa_type, causal) ? -INFINITY : 0.0f;
+}
+
+static __global__ void rel_pos_i32_vec4_kernel(
+        const int32_t * __restrict__ k_pos,
+        const int32_t * __restrict__ q_pos,
+        int4          * __restrict__ dst_vec,
+        int64_t n_kv_vec, int64_t n_q, int32_t extent) {
+    ggml_cuda_pdl_sync();
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = n_kv_vec * n_q;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t row = idx / n_kv_vec;
+    const int64_t col = idx - row * n_kv_vec;
+    const int32_t p1  = q_pos[row];
+    const int4 k0 = ((const int4 *) k_pos)[col];
+    int4 out;
+    out.x = rel_pos_val(k0.x, p1, extent);
+    out.y = rel_pos_val(k0.y, p1, extent);
+    out.z = rel_pos_val(k0.z, p1, extent);
+    out.w = rel_pos_val(k0.w, p1, extent);
+    dst_vec[idx] = out;
+}
+
+static __global__ void rel_pos_i32_scalar_kernel(
+        const int32_t * __restrict__ k_pos,
+        const int32_t * __restrict__ q_pos,
+        int32_t       * __restrict__ dst,
+        int64_t n_kv, int64_t n_q, int32_t extent) {
+    ggml_cuda_pdl_sync();
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = n_kv * n_q;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t row = idx / n_kv;
+    const int64_t col = idx - row * n_kv;
+    dst[idx] = rel_pos_val(k_pos[col], q_pos[row], extent);
+}
+
+void ggml_cuda_op_kq_mask_pos(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int32_t * k_pos = (const int32_t *) dst->src[0]->data;
+    const int32_t * q_pos = (const int32_t *) dst->src[1]->data;
+    const int64_t n_kv = dst->ne[0];
+    const int64_t n_q  = dst->ne[1];
+    if (n_kv <= 0 || n_q <= 0) {
+        return;
+    }
+
+    constexpr int BLOCK = 256;
+    cudaStream_t stream = ctx.stream();
+
+    if (dst->type == GGML_TYPE_I32) {
+        const int32_t extent = ggml_get_op_params_i32(dst, 0);
+        if ((n_kv % 4) == 0 && (uintptr_t(k_pos) & 15) == 0 && (uintptr_t(dst->data) & 15) == 0) {
+            const int64_t n_kv_vec = n_kv / 4;
+            const int64_t total = n_kv_vec * n_q;
+            const int blocks = (int) ((total + BLOCK - 1) / BLOCK);
+            const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(BLOCK), 0, stream);
+            ggml_cuda_kernel_launch(rel_pos_i32_vec4_kernel, lp,
+                    k_pos, q_pos, (int4 *) dst->data, n_kv_vec, n_q, extent);
+        } else {
+            const int64_t total = n_kv * n_q;
+            const int blocks = (int) ((total + BLOCK - 1) / BLOCK);
+            const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(BLOCK), 0, stream);
+            ggml_cuda_kernel_launch(rel_pos_i32_scalar_kernel, lp,
+                    k_pos, q_pos, (int32_t *) dst->data, n_kv, n_q, extent);
+        }
+        return;
+    }
+
+    const int32_t n_swa    = ggml_get_op_params_i32(dst, 0);
+    const int32_t swa_type = ggml_get_op_params_i32(dst, 1);
+    const int32_t causal   = ggml_get_op_params_i32(dst, 2);
+
+    if (dst->type == GGML_TYPE_F16) {
+        if ((n_kv % 8) == 0 && (uintptr_t(k_pos) & 15) == 0 && (uintptr_t(dst->data) & 15) == 0) {
+            const int64_t n_kv_vec = n_kv / 8;
+            const int64_t total = n_kv_vec * n_q;
+            const int blocks = (int) ((total + BLOCK - 1) / BLOCK);
+            const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(BLOCK), 0, stream);
+            ggml_cuda_kernel_launch(kq_mask_pos_f16_vec8_kernel, lp,
+                    k_pos, q_pos, (uint4 *) dst->data, n_kv_vec, n_q, n_swa, swa_type, causal);
+        } else {
+            const int64_t total = n_kv * n_q;
+            const int blocks = (int) ((total + BLOCK - 1) / BLOCK);
+            const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(BLOCK), 0, stream);
+            ggml_cuda_kernel_launch(kq_mask_pos_f16_scalar_kernel, lp,
+                    k_pos, q_pos, (uint16_t *) dst->data, n_kv, n_q, n_swa, swa_type, causal);
+        }
+    } else if (dst->type == GGML_TYPE_F32) {
+        if ((n_kv % 4) == 0 && (uintptr_t(k_pos) & 15) == 0 && (uintptr_t(dst->data) & 15) == 0) {
+            const int64_t n_kv_vec = n_kv / 4;
+            const int64_t total = n_kv_vec * n_q;
+            const int blocks = (int) ((total + BLOCK - 1) / BLOCK);
+            const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(BLOCK), 0, stream);
+            ggml_cuda_kernel_launch(kq_mask_pos_f32_vec4_kernel, lp,
+                    k_pos, q_pos, (float4 *) dst->data, n_kv_vec, n_q, n_swa, swa_type, causal);
+        } else {
+            const int64_t total = n_kv * n_q;
+            const int blocks = (int) ((total + BLOCK - 1) / BLOCK);
+            const ggml_cuda_kernel_launch_params lp(dim3(blocks), dim3(BLOCK), 0, stream);
+            ggml_cuda_kernel_launch(kq_mask_pos_f32_scalar_kernel, lp,
+                    k_pos, q_pos, (float *) dst->data, n_kv, n_q, n_swa, swa_type, causal);
+        }
+    } else {
+        GGML_ABORT("unsupported type for GGML_OP_KQ_MASK_POS");
+    }
+}

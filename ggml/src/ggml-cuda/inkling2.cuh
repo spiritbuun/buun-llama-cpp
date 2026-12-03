@@ -180,3 +180,5 @@ struct ggml_cuda_pre_attn_args {
 };
 
 void ggml_cuda_op_pre_attn(ggml_backend_cuda_context & ctx, const ggml_cuda_pre_attn_args & args);
+
+void ggml_cuda_op_kq_mask_pos(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

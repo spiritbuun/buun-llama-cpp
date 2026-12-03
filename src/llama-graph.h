@@ -896,6 +896,12 @@ public:
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
+    // compact 1D position inputs when masks and rel_pos matrices are generated via GGML_OP_KQ_MASK_POS
+    ggml_tensor * self_q_pos     = nullptr; // I32 [n_tokens]
+    ggml_tensor * self_k_pos     = nullptr; // I32 [n_kv]
+    ggml_tensor * self_k_pos_swa = nullptr; // I32 [n_kv_swa]
+    bool          use_pos_op     = false;
+
     const uint32_t extent;
     const uint32_t extent_swa;
 

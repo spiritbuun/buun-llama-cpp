@@ -1031,8 +1031,10 @@ static void launch_rel_kernel_impl(
     const bool k_aligned = (K->ne[1] % REL_NBATCH_FA == 0);
     const int n_mm = iter_j * int(mask->ne[3]);
 
-    const bool mask_immutable = (mask->op == GGML_OP_NONE) ||
-        (mask->view_src != nullptr && mask->view_src->op == GGML_OP_NONE);
+    const bool mask_immutable =
+        (mask->op == GGML_OP_NONE || mask->op == GGML_OP_KQ_MASK_POS) ||
+        (mask->view_src != nullptr &&
+         (mask->view_src->op == GGML_OP_NONE || mask->view_src->op == GGML_OP_KQ_MASK_POS));
 
     ggml_cuda_pool_alloc<int2> kv_minmax_local(ctx.pool());
     int2 * kv_minmax_ptr = nullptr;

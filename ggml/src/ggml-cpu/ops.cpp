@@ -13143,3 +13143,85 @@ void ggml_compute_forward_lightning_indexer(
         }
     }
 }
+
+void ggml_compute_forward_kq_mask_pos(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * k_pos_t = dst->src[0];
+    const struct ggml_tensor * q_pos_t = dst->src[1];
+    const int32_t * k_pos = (const int32_t *) k_pos_t->data;
+    const int32_t * q_pos = (const int32_t *) q_pos_t->data;
+
+    const int64_t n_kv = dst->ne[0];
+    const int64_t n_q  = dst->ne[1];
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t dr  = (n_q + nth - 1) / nth;
+    const int64_t ir0 = dr * ith;
+    const int64_t ir1 = MIN(ir0 + dr, n_q);
+
+    if (dst->type == GGML_TYPE_I32) {
+        const int32_t extent = ggml_get_op_params_i32(dst, 0);
+        int32_t * out = (int32_t *) dst->data;
+        for (int64_t i = ir0; i < ir1; ++i) {
+            const int32_t p1 = q_pos[i];
+            int32_t * row = out + i * n_kv;
+            for (int64_t j = 0; j < n_kv; ++j) {
+                const int32_t p0 = k_pos[j];
+                const int64_t d = (p0 < 0 || p1 < 0) ? -1 : int64_t(p1) - int64_t(p0);
+                row[j] = (d >= 0 && d < int64_t(extent)) ? int32_t(d) : extent;
+            }
+        }
+        return;
+    }
+
+    const int32_t n_swa    = ggml_get_op_params_i32(dst, 0);
+    const int32_t swa_type = ggml_get_op_params_i32(dst, 1);
+    const int32_t causal   = ggml_get_op_params_i32(dst, 2);
+    const int32_t half_swa = n_swa / 2;
+
+    auto is_masked = [&](int32_t p0, int32_t p1) -> bool {
+        if (p0 < 0 || p1 < 0) {
+            return true;
+        }
+        if (causal && p0 > p1) {
+            return true;
+        }
+        if (swa_type == 1) { // STANDARD
+            if (int64_t(p1) - int64_t(p0) >= int64_t(n_swa)) {
+                return true;
+            }
+        } else if (swa_type == 2) { // CHUNKED
+            if (n_swa > 0 && p0 < (p1 / n_swa) * n_swa) {
+                return true;
+            }
+        } else if (swa_type == 3) { // SYMMETRIC
+            const int64_t diff = int64_t(p1) - int64_t(p0);
+            if (diff < -int64_t(half_swa) || diff > int64_t(half_swa)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (dst->type == GGML_TYPE_F16) {
+        const ggml_fp16_t keep = GGML_CPU_FP32_TO_FP16(0.0f);
+        const ggml_fp16_t drop = GGML_CPU_FP32_TO_FP16(-INFINITY);
+        ggml_fp16_t * out = (ggml_fp16_t *) dst->data;
+        for (int64_t i = ir0; i < ir1; ++i) {
+            const int32_t p1 = q_pos[i];
+            ggml_fp16_t * row = out + i * n_kv;
+            for (int64_t j = 0; j < n_kv; ++j) {
+                row[j] = is_masked(k_pos[j], p1) ? drop : keep;
+            }
+        }
+    } else {
+        float * out = (float *) dst->data;
+        for (int64_t i = ir0; i < ir1; ++i) {
+            const int32_t p1 = q_pos[i];
+            float * row = out + i * n_kv;
+            for (int64_t j = 0; j < n_kv; ++j) {
+                row[j] = is_masked(k_pos[j], p1) ? -INFINITY : 0.0f;
+            }
+        }
+    }
+}

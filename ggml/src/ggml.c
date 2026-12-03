@@ -1446,6 +1446,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GATED_DELTA_NET_TREE",
     "SSM_CONV_TREE",
     "TURBO_WHT",
+    "KQ_MASK_POS",
 
     "UNARY",
 
@@ -1463,7 +1464,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1567,6 +1568,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "gated_delta_net_tree(q, k, v, g, beta, s)",
     "ssm_conv_tree(x)",
     "turbo_wht(a)",
+    "kq_mask_pos(k_pos, q_pos)",
 
     "unary(x)",
 
@@ -1584,7 +1586,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -7075,6 +7077,52 @@ struct ggml_tensor * ggml_turbo_wht(
 
     // Store direction in op_params: 0 = forward, 1 = inverse
     memcpy(result->op_params, &direction, sizeof(int));
+
+    return result;
+}
+
+// ggml_kq_mask_pos / ggml_rel_pos_matrix
+
+struct ggml_tensor * ggml_kq_mask_pos(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * k_pos,
+        struct ggml_tensor  * q_pos,
+        enum ggml_type        type,
+        int32_t               n_swa,
+        int32_t               swa_type,
+        int32_t               causal) {
+    GGML_ASSERT(k_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(k_pos));
+    GGML_ASSERT(q_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(q_pos));
+    GGML_ASSERT(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, type, k_pos->ne[0], q_pos->ne[0], 1, 1);
+
+    ggml_set_op_params_i32(result, 0, n_swa);
+    ggml_set_op_params_i32(result, 1, swa_type);
+    ggml_set_op_params_i32(result, 2, causal);
+
+    result->op     = GGML_OP_KQ_MASK_POS;
+    result->src[0] = k_pos;
+    result->src[1] = q_pos;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_rel_pos_matrix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * k_pos,
+        struct ggml_tensor  * q_pos,
+        int32_t               extent) {
+    GGML_ASSERT(k_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(k_pos));
+    GGML_ASSERT(q_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(q_pos));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k_pos->ne[0], q_pos->ne[0]);
+
+    ggml_set_op_params_i32(result, 0, extent);
+
+    result->op     = GGML_OP_KQ_MASK_POS;
+    result->src[0] = k_pos;
+    result->src[1] = q_pos;
 
     return result;
 }
