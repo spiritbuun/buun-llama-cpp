@@ -2686,6 +2686,371 @@ void ggml_cuda_op_loop_ctrl_batch3(ggml_backend_cuda_context & ctx,
     }
 }
 
+// Prefill (T > 8) fused pair RMSNorm: block (t, 0) normalizes cur[:, t] -> dst[0..n-1, t];
+// block (t, 1) normalizes msg[:, t] -> dst[n..2*n-1, t]. Keeps values in registers for n4 <= 768 (1-pass!).
+template <int MAX_V4>
+static __global__ void loop_ctrl_pair_rms_norm_f32_vec4(
+        const float * __restrict__ cur, const float * __restrict__ msg, float * __restrict__ normed,
+        const int n, const int64_t cur_s1, const int64_t msg_s1, const float eps) {
+    ggml_cuda_pdl_lc();
+    const int t   = blockIdx.x;
+    const int src = blockIdx.y; // 0 = cur, 1 = msg
+    const int tid = threadIdx.x;
+    const int n4  = n / 4;
+
+    ggml_cuda_pdl_sync();
+
+    const float4 * in4  = reinterpret_cast<const float4 *>(src == 0 ? (cur + int64_t(t) * cur_s1) : (msg + int64_t(t) * msg_s1));
+    float4       * out4 = reinterpret_cast<float4 *>(normed + int64_t(t) * (2 * n) + (src == 0 ? 0 : n));
+
+    float4 cached[MAX_V4];
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < MAX_V4; ++k) {
+        const int i4 = tid + k * 256;
+        if (i4 < n4) {
+            const float4 v = in4[i4];
+            cached[k] = v;
+            ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    }
+
+    ss = warp_reduce_sum<WARP_SIZE>(ss);
+    __shared__ float s_sum[8];
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    if (lane == 0) {
+        s_sum[warp] = ss;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float tot = lane < 8 ? s_sum[lane] : 0.0f;
+        tot = warp_reduce_sum<WARP_SIZE>(tot);
+        if (lane == 0) {
+            s_sum[0] = rsqrtf(tot / float(n) + eps);
+        }
+    }
+    __syncthreads();
+    const float rstd = s_sum[0];
+
+#pragma unroll
+    for (int k = 0; k < MAX_V4; ++k) {
+        const int i4 = tid + k * 256;
+        if (i4 < n4) {
+            const float4 v = cached[k];
+            out4[i4] = make_float4(v.x * rstd, v.y * rstd, v.z * rstd, v.w * rstd);
+        }
+    }
+}
+
+static __global__ void loop_ctrl_pair_rms_norm_f32_scalar(
+        const float * __restrict__ cur, const float * __restrict__ msg, float * __restrict__ normed,
+        const int n, const int64_t cur_s1, const int64_t msg_s1, const float eps) {
+    ggml_cuda_pdl_lc();
+    const int t   = blockIdx.x;
+    const int src = blockIdx.y;
+    const int tid = threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+
+    const float * in  = src == 0 ? (cur + int64_t(t) * cur_s1) : (msg + int64_t(t) * msg_s1);
+    float       * out = normed + int64_t(t) * (2 * n) + (src == 0 ? 0 : n);
+
+    float ss = 0.0f;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const float v = in[i];
+        ss += v * v;
+    }
+    ss = warp_reduce_sum<WARP_SIZE>(ss);
+    __shared__ float s_sum[8];
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    if (lane == 0) {
+        s_sum[warp] = ss;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float tot = lane < 8 ? s_sum[lane] : 0.0f;
+        tot = warp_reduce_sum<WARP_SIZE>(tot);
+        if (lane == 0) {
+            s_sum[0] = rsqrtf(tot / float(n) + eps);
+        }
+    }
+    __syncthreads();
+    const float rstd = s_sum[0];
+    for (int i = tid; i < n; i += blockDim.x) {
+        out[i] = in[i] * rstd;
+    }
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __device__ __forceinline__ uint32_t f32_to_tf32(float x) {
+    uint32_t r;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+#else
+    r = __float_as_uint(x);
+#endif
+    return r;
+}
+
+// Prefill fused loop_ctrl up + tanh + blend using TF32 mma.m16n8k8.
+// Tile: BT=64 tokens x BD=64 channels, BK=32 rank per step, 4 warps (128 threads), 27 KiB SMEM.
+// Coalesced float2 reads/writes for cur, msg, dst; zero intermediate gain/forget VRAM buffers.
+__launch_bounds__(128, 3)
+static __global__ void loop_ctrl_up_blend_tf32_kernel(
+        const float * __restrict__ gate,
+        const float * __restrict__ wg,
+        const float * __restrict__ wf,
+        const float * __restrict__ cur,
+        const float * __restrict__ msg,
+        float       * __restrict__ dst,
+        const int n, const int T, const int rank,
+        const int64_t gate_s1, const int64_t wg_s1, const int64_t wf_s1,
+        const int64_t cur_s1, const int64_t msg_s1, const int64_t dst_s1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    const int d0   = blockIdx.x * 64;
+    const int t0   = blockIdx.y * 64;
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid  = warp * 32 + lane;
+
+    __shared__ uint32_t s_gate[64][36];
+    __shared__ uint32_t s_wg[64][36];
+    __shared__ uint32_t s_wf[64][36];
+
+    float acc_g[8][4] = {};
+    float acc_f[8][4] = {};
+
+    const bool gate_vec4 = (rank % 4 == 0) && (gate_s1 % 4 == 0) && ((uintptr_t(gate) & 15) == 0);
+    const bool w_vec4    = (rank % 4 == 0) && (wg_s1 % 4 == 0) && (wf_s1 % 4 == 0) &&
+                           (((uintptr_t(wg) | uintptr_t(wf)) & 15) == 0);
+
+    for (int k0 = 0; k0 < rank; k0 += 32) {
+        // Load 64x32 tiles into SMEM (512 float4s = 4 per thread across 128 threads).
+#pragma unroll
+        for (int iter = 0; iter < 4; ++iter) {
+            const int idx = iter * 128 + tid;
+            const int r   = idx >> 3;       // 0..63
+            const int c4  = (idx & 7) << 2; // 0,4,...,28
+            const int k   = k0 + c4;
+
+            if (gate_vec4 && t0 + r < T && k + 3 < rank) {
+                const float4 v = *reinterpret_cast<const float4 *>(gate + int64_t(t0 + r) * gate_s1 + k);
+                s_gate[r][c4 + 0] = f32_to_tf32(v.x);
+                s_gate[r][c4 + 1] = f32_to_tf32(v.y);
+                s_gate[r][c4 + 2] = f32_to_tf32(v.z);
+                s_gate[r][c4 + 3] = f32_to_tf32(v.w);
+            } else {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float v = (t0 + r < T && k + u < rank) ? gate[int64_t(t0 + r) * gate_s1 + k + u] : 0.0f;
+                    s_gate[r][c4 + u] = f32_to_tf32(v);
+                }
+            }
+
+            if (w_vec4 && d0 + r < n && k + 3 < rank) {
+                const float4 vg = *reinterpret_cast<const float4 *>(wg + int64_t(d0 + r) * wg_s1 + k);
+                const float4 vf = *reinterpret_cast<const float4 *>(wf + int64_t(d0 + r) * wf_s1 + k);
+                s_wg[r][c4 + 0] = f32_to_tf32(vg.x);
+                s_wg[r][c4 + 1] = f32_to_tf32(vg.y);
+                s_wg[r][c4 + 2] = f32_to_tf32(vg.z);
+                s_wg[r][c4 + 3] = f32_to_tf32(vg.w);
+                s_wf[r][c4 + 0] = f32_to_tf32(vf.x);
+                s_wf[r][c4 + 1] = f32_to_tf32(vf.y);
+                s_wf[r][c4 + 2] = f32_to_tf32(vf.z);
+                s_wf[r][c4 + 3] = f32_to_tf32(vf.w);
+            } else {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float vg = (d0 + r < n && k + u < rank) ? wg[int64_t(d0 + r) * wg_s1 + k + u] : 0.0f;
+                    const float vf = (d0 + r < n && k + u < rank) ? wf[int64_t(d0 + r) * wf_s1 + k + u] : 0.0f;
+                    s_wg[r][c4 + u] = f32_to_tf32(vg);
+                    s_wf[r][c4 + u] = f32_to_tf32(vf);
+                }
+            }
+        }
+        __syncthreads();
+
+        const int r0 = warp * 16 + (lane >> 2);
+        const int r1 = r0 + 8;
+        const int l_k = lane & 3;
+        const int l_n = lane >> 2;
+
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 8) {
+            const int c0 = kk + l_k;
+            const int c1 = c0 + 4;
+            const uint32_t a0 = s_gate[r0][c0];
+            const uint32_t a1 = s_gate[r1][c0];
+            const uint32_t a2 = s_gate[r0][c1];
+            const uint32_t a3 = s_gate[r1][c1];
+
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                const int dn = nt * 8 + l_n;
+                const uint32_t bg0 = s_wg[dn][c0];
+                const uint32_t bg1 = s_wg[dn][c1];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+f"(acc_g[nt][0]), "+f"(acc_g[nt][1]), "+f"(acc_g[nt][2]), "+f"(acc_g[nt][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bg0), "r"(bg1));
+
+                const uint32_t bf0 = s_wf[dn][c0];
+                const uint32_t bf1 = s_wf[dn][c1];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+f"(acc_f[nt][0]), "+f"(acc_f[nt][1]), "+f"(acc_f[nt][2]), "+f"(acc_f[nt][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bf0), "r"(bf1));
+            }
+        }
+        __syncthreads();
+    }
+
+    const int tr0 = t0 + warp * 16 + (lane >> 2);
+    const int tr1 = tr0 + 8;
+    const bool vec2_ok = ((cur_s1 | msg_s1 | dst_s1) & 1) == 0 &&
+                         (((uintptr_t(cur) | uintptr_t(msg) | uintptr_t(dst)) & 7) == 0);
+
+    auto blend = [] __device__ (float c, float m, float f, float g) -> float {
+        const float a = __fsub_rn(c, __fmul_rn(tanhf(f), c));
+        return __fadd_rn(a, __fmul_rn(tanhf(g), m));
+    };
+
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        const int dc0 = d0 + nt * 8 + (lane & 3) * 2;
+        if (tr0 < T) {
+            if (vec2_ok && dc0 + 1 < n) {
+                const float2 c = *reinterpret_cast<const float2 *>(cur + int64_t(tr0) * cur_s1 + dc0);
+                const float2 m = *reinterpret_cast<const float2 *>(msg + int64_t(tr0) * msg_s1 + dc0);
+                *reinterpret_cast<float2 *>(dst + int64_t(tr0) * dst_s1 + dc0) = make_float2(
+                    blend(c.x, m.x, acc_f[nt][0], acc_g[nt][0]),
+                    blend(c.y, m.y, acc_f[nt][1], acc_g[nt][1]));
+            } else {
+                if (dc0 < n) {
+                    dst[int64_t(tr0) * dst_s1 + dc0] = blend(
+                        cur[int64_t(tr0) * cur_s1 + dc0], msg[int64_t(tr0) * msg_s1 + dc0], acc_f[nt][0], acc_g[nt][0]);
+                }
+                if (dc0 + 1 < n) {
+                    dst[int64_t(tr0) * dst_s1 + dc0 + 1] = blend(
+                        cur[int64_t(tr0) * cur_s1 + dc0 + 1], msg[int64_t(tr0) * msg_s1 + dc0 + 1], acc_f[nt][1], acc_g[nt][1]);
+                }
+            }
+        }
+        if (tr1 < T) {
+            if (vec2_ok && dc0 + 1 < n) {
+                const float2 c = *reinterpret_cast<const float2 *>(cur + int64_t(tr1) * cur_s1 + dc0);
+                const float2 m = *reinterpret_cast<const float2 *>(msg + int64_t(tr1) * msg_s1 + dc0);
+                *reinterpret_cast<float2 *>(dst + int64_t(tr1) * dst_s1 + dc0) = make_float2(
+                    blend(c.x, m.x, acc_f[nt][2], acc_g[nt][2]),
+                    blend(c.y, m.y, acc_f[nt][3], acc_g[nt][3]));
+            } else {
+                if (dc0 < n) {
+                    dst[int64_t(tr1) * dst_s1 + dc0] = blend(
+                        cur[int64_t(tr1) * cur_s1 + dc0], msg[int64_t(tr1) * msg_s1 + dc0], acc_f[nt][2], acc_g[nt][2]);
+                }
+                if (dc0 + 1 < n) {
+                    dst[int64_t(tr1) * dst_s1 + dc0 + 1] = blend(
+                        cur[int64_t(tr1) * cur_s1 + dc0 + 1], msg[int64_t(tr1) * msg_s1 + dc0 + 1], acc_f[nt][3], acc_g[nt][3]);
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(gate, wg, wf, cur, msg, dst, n, T, rank, gate_s1, wg_s1, wf_s1, cur_s1, msg_s1, dst_s1);
+    NO_DEVICE_CODE;
+#endif
+}
+#endif // !GGML_USE_HIP && !GGML_USE_MUSA
+
+void ggml_cuda_op_loop_ctrl_prefill(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg, float eps,
+        const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * gate, ggml_tensor * dst) {
+    const int64_t n    = cur->ne[0];
+    const int64_t T    = cur->ne[1];
+    const int64_t rank = w_down->ne[1];
+
+    GGML_ASSERT(cur->nb[0] == sizeof(float) && msg->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
+    GGML_ASSERT(w_down->ne[0] == 2*n && w_gain->ne[0] == rank && w_forget->ne[0] == rank && w_gain->ne[1] == n && w_forget->ne[1] == n);
+
+    cudaStream_t stream = ctx.stream();
+    const int64_t cur_s1 = cur->nb[1] / sizeof(float);
+    const int64_t msg_s1 = msg->nb[1] / sizeof(float);
+    const int64_t wd_s1  = w_down->nb[1] / sizeof(float);
+    const int64_t wg_s1  = w_gain->nb[1] / sizeof(float);
+    const int64_t wf_s1  = w_forget->nb[1] / sizeof(float);
+    const int64_t dst_s1 = dst->nb[1] / sizeof(float);
+
+    // 1. Fused pair RMSNorm into pool buffer [2*n, T] F32.
+    ggml_cuda_pool_alloc<float> normed_alloc(ctx.pool(), size_t(2 * n) * size_t(T));
+    const bool vec4_ok = (n % 4 == 0) && (cur_s1 % 4 == 0) && (msg_s1 % 4 == 0) &&
+        (((uintptr_t(cur->data) | uintptr_t(msg->data) | uintptr_t(normed_alloc.ptr)) & 15) == 0);
+    const dim3 norm_grid((unsigned) T, 2, 1);
+    const ggml_cuda_kernel_launch_params norm_params(norm_grid, dim3(256, 1, 1), 0, stream);
+    if (vec4_ok && n / 4 <= 768) {
+        ggml_cuda_kernel_launch(loop_ctrl_pair_rms_norm_f32_vec4<3>, norm_params,
+            (const float *) cur->data, (const float *) msg->data, normed_alloc.ptr,
+            (int) n, cur_s1, msg_s1, eps);
+    } else {
+        ggml_cuda_kernel_launch(loop_ctrl_pair_rms_norm_f32_scalar, norm_params,
+            (const float *) cur->data, (const float *) msg->data, normed_alloc.ptr,
+            (int) n, cur_s1, msg_s1, eps);
+    }
+
+    // 2. Down projection via cuBLAS TF32: gate[rank, T] = w_down^T * normed.
+    ggml_cuda_pool_alloc<float> gate_alloc(ctx.pool());
+    float * gate_ptr = nullptr;
+    int64_t gate_s1  = rank;
+    if (gate != nullptr) {
+        gate_ptr = (float *) gate->data;
+        gate_s1  = gate->nb[1] / sizeof(float);
+    } else {
+        gate_alloc.alloc(size_t(rank) * size_t(T));
+        gate_ptr = gate_alloc.ptr;
+        gate_s1  = rank;
+    }
+
+    const float alpha = 1.0f;
+    const float beta  = 0.0f;
+    cublasHandle_t cublas_h = ctx.cublas_handle();
+    CUBLAS_CHECK(cublasSetStream(cublas_h, stream));
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (cc >= GGML_CUDA_CC_AMPERE) {
+        CUBLAS_CHECK(cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+            (int) rank, (int) T, (int) (2 * n),
+            &alpha, w_down->data, CUDA_R_32F, (int) wd_s1,
+                    normed_alloc.ptr, CUDA_R_32F, (int) (2 * n),
+            &beta,  gate_ptr, CUDA_R_32F, (int) gate_s1,
+            CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    } else
+#endif
+    {
+        CUBLAS_CHECK(cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+            (int) rank, (int) T, (int) (2 * n),
+            &alpha, (const float *) w_down->data, (int) wd_s1,
+                    normed_alloc.ptr, (int) (2 * n),
+            &beta,  gate_ptr, (int) gate_s1));
+    }
+
+    // 3. Fused TF32 MMA up + tanh + blend (zero gain/forget VRAM buffers).
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (cc >= GGML_CUDA_CC_AMPERE) {
+        const dim3 up_grid((unsigned) ((n + 63) / 64), (unsigned) ((T + 63) / 64), 1);
+        const ggml_cuda_kernel_launch_params up_params(up_grid, dim3(32, 4, 1), 0, stream);
+        ggml_cuda_kernel_launch(loop_ctrl_up_blend_tf32_kernel, up_params,
+            gate_ptr, (const float *) w_gain->data, (const float *) w_forget->data,
+            (const float *) cur->data, (const float *) msg->data, (float *) dst->data,
+            (int) n, (int) T, (int) rank,
+            gate_s1, wg_s1, wf_s1, cur_s1, msg_s1, dst_s1);
+        return;
+    }
+#endif
+    GGML_ABORT("ggml_cuda_op_loop_ctrl_prefill requires SM >= 80");
+}
+
 // Fused T == 1, S == 1 parallel pre-attention chain:
 // Runs [optional Q l2_clip (d=128)], [K short_conv_kv (d=128)], [V short_conv_kv (d=128)], and
 // [R l2_clip + rel_bias_f32_d16] concurrently across SMs in a single 128-thread/CTA launch.

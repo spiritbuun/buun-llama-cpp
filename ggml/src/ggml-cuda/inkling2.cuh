@@ -123,6 +123,12 @@ void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg, float eps,
         const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * gate, ggml_tensor * dst);
 
+// Prefill (T > GGML_CUDA_LOOP_CTRL_MAX_TOKENS) fused loop controller:
+//   pair_rms_norm -> cuBLAS TF32 down -> fused TF32 MMA up + tanh + blend (zero gain/forget VRAM buffers).
+// `gate` may be nullptr when the intermediate down projection has no external readers (allocated from ctx.pool()).
+void ggml_cuda_op_loop_ctrl_prefill(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg, float eps,
+        const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * gate, ggml_tensor * dst);
+
 // Batched 3x loop controller (Q, K, V) with optional fused trailing rms_norm(out, norm_eps) * norm_w[j].
 // Uses ctx.pool() for internal gate/ctrl scratch when norm_w[0] != nullptr so aliased intermediates cannot collide.
 void ggml_cuda_op_loop_ctrl_batch3(ggml_backend_cuda_context & ctx,

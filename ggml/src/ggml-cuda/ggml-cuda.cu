@@ -3756,25 +3756,51 @@ static __global__ void k_gather_mmid_src1_f32(
 }
 
 // Zero rows routed to masked (< lo) or out-of-range (>= lo + n_local) expert slots.
+// Each warp scans 32 rows in parallel via ballot and only writes rows that are actually foreign.
 static __global__ void k_mmid_zero_foreign_rows(const int32_t * __restrict__ ids, float * __restrict__ dst,
         const int64_t ne0, const int64_t n_used, const int64_t n_tokens,
         const size_t ids_nb0, const size_t ids_nb1,
         const size_t dst_nb1, const size_t dst_nb2, const int32_t lo, const int32_t n_local) {
-    const int64_t row = blockIdx.x; // (token, slot)
-    const int64_t t = row / n_used;
-    const int64_t u = row - t * n_used;
-    if (t >= n_tokens) {
+    const int64_t n_rows = n_used * n_tokens;
+    const int lane       = threadIdx.x & 31;
+    const int64_t tid    = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t base = tid - lane; base < n_rows; base += stride) {
+        const int64_t row = base + lane;
+        bool is_foreign = false;
+        if (row < n_rows) {
+            const int64_t t = row / n_used;
+            const int64_t u = row - t * n_used;
+            const int32_t id = *(const int32_t *) ((const char *) ids + t * ids_nb1 + u * ids_nb0);
+            const int32_t local = id - lo;
+            is_foreign = (local < 0 || local >= n_local);
+        }
+        unsigned mask = __ballot_sync(0xFFFFFFFFu, is_foreign);
+        while (mask) {
+            const int b = __ffs(mask) - 1;
+            mask &= mask - 1;
+            const int64_t frow = base + b;
+            const int64_t t = frow / n_used;
+            const int64_t u = frow - t * n_used;
+            float * d = (float *) ((char *) dst + t * dst_nb2 + u * dst_nb1);
+            for (int64_t i = lane; i < ne0; i += 32) {
+                d[i] = 0.0f;
+            }
+        }
+    }
+}
+
+static inline void ggml_cuda_launch_zero_foreign_rows(
+        const ggml_tensor * ids, ggml_tensor * dst, int32_t lo, int32_t n_local, cudaStream_t stream) {
+    const int64_t n_rows = ids->ne[0] * ids->ne[1];
+    if (n_rows <= 0) {
         return;
     }
-    const int32_t id = *(const int32_t *) ((const char *) ids + t * ids_nb1 + u * ids_nb0);
-    const int32_t local = id - lo;
-    if (local >= 0 && local < n_local) {
-        return;
-    }
-    float * d = (float *) ((char *) dst + t * dst_nb2 + u * dst_nb1);
-    for (int64_t i = threadIdx.x; i < ne0; i += blockDim.x) {
-        d[i] = 0.0f;
-    }
+    const unsigned nblocks = (unsigned) std::min<int64_t>(256, (n_rows + 255) / 256);
+    k_mmid_zero_foreign_rows<<<nblocks, 256, 0, stream>>>(
+        (const int32_t *) ids->data, (float *) dst->data, dst->ne[0], ids->ne[0], ids->ne[1],
+        ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2], lo, n_local);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool zero_foreign = true) {
@@ -3807,25 +3833,13 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         case ggml_cuda_mmid_dispatch::MMQ:
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
             if (zero_foreign) {
-                const int64_t n_rows = ids->ne[0] * ids->ne[1];
-                if (n_rows > 0) {
-                    k_mmid_zero_foreign_rows<<<(unsigned) n_rows, 256, 0, ctx.stream()>>>(
-                        (const int32_t *) ids->data, (float *) dst->data, dst->ne[0], ids->ne[0], ids->ne[1],
-                        ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2], 0, (int32_t) ne02);
-                    CUDA_CHECK(cudaGetLastError());
-                }
+                ggml_cuda_launch_zero_foreign_rows(ids, dst, 0, (int32_t) ne02, ctx.stream());
             }
             return;
         case ggml_cuda_mmid_dispatch::MMF:
             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
             if (zero_foreign) {
-                const int64_t n_rows = ids->ne[0] * ids->ne[1];
-                if (n_rows > 0) {
-                    k_mmid_zero_foreign_rows<<<(unsigned) n_rows, 256, 0, ctx.stream()>>>(
-                        (const int32_t *) ids->data, (float *) dst->data, dst->ne[0], ids->ne[0], ids->ne[1],
-                        ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2], 0, (int32_t) ne02);
-                    CUDA_CHECK(cudaGetLastError());
-                }
+                ggml_cuda_launch_zero_foreign_rows(ids, dst, 0, (int32_t) ne02, ctx.stream());
             }
             return;
         case ggml_cuda_mmid_dispatch::SORTED:
@@ -4072,13 +4086,7 @@ static void ggml_cuda_mul_mat_id_windowed(ggml_backend_cuda_context & ctx, ggml_
     // Windowed wrapper owns the foreign-row zeroing pass below; skip duplicate inner cleanup on MMQ/MMF.
     ggml_cuda_mul_mat_id(ctx, &shadow, /*zero_foreign=*/false);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
-    const int64_t n_rows = ids->ne[0] * ids->ne[1];
-    if (n_rows > 0) {
-        k_mmid_zero_foreign_rows<<<(unsigned) n_rows, 256, 0, ctx.stream()>>>(
-            (const int32_t *) ids->data, (float *) dst->data, dst->ne[0], ids->ne[0], ids->ne[1],
-            ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2], ggml_mmid_window_lo(dst), ggml_mmid_window_n_local(dst));
-        CUDA_CHECK(cudaGetLastError());
-    }
+    ggml_cuda_launch_zero_foreign_rows(ids, dst, ggml_mmid_window_lo(dst), ggml_mmid_window_n_local(dst), ctx.stream());
 }
 
 struct ggml_cuda_deferred_rel_bias_staging {
@@ -8548,7 +8556,7 @@ static bool ggml_cuda_match_one_loop_ctrl(const ggml_cgraph * cgraph, int i, int
     const int64_t T    = cur->ne[1];
     const int64_t rank = wd->ne[1];
 
-    if (T > GGML_CUDA_LOOP_CTRL_MAX_TOKENS || !ggml_is_contiguous(cur) || !ggml_is_contiguous(msg) || !ggml_are_same_shape(cur, msg) ||
+    if (!ggml_is_contiguous(cur) || !ggml_is_contiguous(msg) || !ggml_are_same_shape(cur, msg) ||
         cur->ne[2] != 1 || cur->ne[3] != 1 || !ggml_are_same_shape(cur, dst) || !ggml_is_contiguous(dst) ||
         cc->src[0]->ne[0] != ne || cc->src[0]->ne[1] != 1 || cc->src[0]->ne[2] != T || cc->src[0]->ne[3] != 1 ||
         cc->src[1]->ne[0] != ne || cc->src[1]->ne[1] != 1 || cc->src[1]->ne[2] != T || cc->src[1]->ne[3] != 1 ||
@@ -8614,6 +8622,59 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
     loop_ctrl_match_info m0;
     if (!ggml_cuda_match_one_loop_ctrl(cgraph, i, fuse_end, m0, true)) {
         return 0;
+    }
+
+    // Prefill path (T > GGML_CUDA_LOOP_CTRL_MAX_TOKENS): fuse the 12-node loop controller via
+    // pair_rms_norm -> cuBLAS TF32 down -> fused TF32 MMA up+tanh+blend (leaving trailing RMS_NORM+MUL
+    // separate so rms_norm_mul_bcast_f32 preserves retain_bf16 for downstream BF16 projections).
+    if (m0.T > GGML_CUDA_LOOP_CTRL_MAX_TOKENS) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
+            return 0;
+        }
+        static constexpr ggml_op prefill_ops[12] = {
+            GGML_OP_CONCAT, GGML_OP_RMS_NORM, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB,
+            GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD,
+        };
+        if (ggml_cuda_tensor_produced_in_range(cgraph, i, 12, m0.cur) ||
+                ggml_cuda_tensor_produced_in_range(cgraph, i, 12, m0.msg) ||
+                ggml_cuda_tensor_produced_in_range(cgraph, i, 12, m0.wd) ||
+                ggml_cuda_tensor_produced_in_range(cgraph, i, 12, m0.wg) ||
+                ggml_cuda_tensor_produced_in_range(cgraph, i, 12, m0.wf)) {
+            return 0;
+        }
+        const int out_dst = i + 11;
+        const int outs_both[2] = { i + 3, i + 11 };
+        const bool down_is_internal = ggml_can_fuse_subgraph(cgraph, i, 12, prefill_ops, &out_dst, 1);
+        if (!down_is_internal && !ggml_can_fuse_subgraph(cgraph, i, 12, prefill_ops, outs_both, 2)) {
+            return 0;
+        }
+        // ctrl_d may alias cur or msg in-place (exact same address, since pair_rms_norm finishes before up_blend
+        // and each thread reads cur/msg before writing the exact same element in dst), but must not partially overlap
+        // cur/msg or overlap weights.
+        const bool cur_ip = m0.ctrl_d->data == m0.cur->data;
+        const bool msg_ip = m0.ctrl_d->data == m0.msg->data;
+        if ((!cur_ip && ggml_cuda_tensors_overlap(m0.ctrl_d, m0.cur)) ||
+                (!msg_ip && ggml_cuda_tensors_overlap(m0.ctrl_d, m0.msg)) ||
+                ggml_cuda_tensors_overlap(m0.ctrl_d, m0.wd) ||
+                ggml_cuda_tensors_overlap(m0.ctrl_d, m0.wg) ||
+                ggml_cuda_tensors_overlap(m0.ctrl_d, m0.wf)) {
+            return 0;
+        }
+        if (!down_is_internal) {
+            if (ggml_cuda_tensors_overlap(m0.down, m0.cur) || ggml_cuda_tensors_overlap(m0.down, m0.msg) ||
+                    ggml_cuda_tensors_overlap(m0.down, m0.wd) || ggml_cuda_tensors_overlap(m0.down, m0.wg) ||
+                    ggml_cuda_tensors_overlap(m0.down, m0.wf) || ggml_cuda_tensors_overlap(m0.down, m0.ctrl_d)) {
+                return 0;
+            }
+        }
+        ggml_cuda_op_loop_ctrl_prefill(*cuda_ctx, m0.cur, m0.msg, m0.eps, m0.wd, m0.wg, m0.wf,
+            down_is_internal ? nullptr : m0.down, m0.ctrl_d);
+        return 11;
+#else
+        return 0;
+#endif
     }
 
     // Try batching 3 consecutive independent controllers (skipping only view/reshape ops between them).
