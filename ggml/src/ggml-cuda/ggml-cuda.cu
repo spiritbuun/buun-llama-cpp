@@ -8005,11 +8005,24 @@ extern bool ggml_cuda_mul_mat_q_nvfp4_situ(
         const ggml_tensor * src0, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_situ_quant_args & situ_quant);
 
+extern bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
+        ggml_backend_cuda_context & ctx,
+        const ggml_cuda_nvfp4_moe_gu_args & gu,
+        const ggml_tensor * down_w,
+        ggml_tensor * down_dst,
+        const float * down_scale_table,
+        const float * down_expert_scale,
+        const float * routing_weights,
+        int n_expert_used,
+        float * reduced_dst);
+
 static int ggml_cuda_try_fuse_moe_reduce_short_conv(
         ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i, int fuse_end,
         const ggml_cuda_situ_quant_args * situ_quant = nullptr,
         const ggml_tensor * situ_gate = nullptr, const ggml_tensor * situ_up = nullptr,
-        const ggml_tensor * situ_row_scale = nullptr);
+        const ggml_tensor * situ_row_scale = nullptr,
+        const ggml_cuda_nvfp4_moe_gu_args * nvfp4_gu = nullptr,
+        const ggml_tensor * gu_scale_tbl = nullptr);
 
 // Try fusing a matched (scaled) SITU activation directly into the following NVFP4 MoE down_exps
 // MUL_MAT_ID (and when T >= 1024, further into the fused atomicAdd weighted reduction + short_conv).
@@ -9395,7 +9408,9 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(
         ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i, int fuse_end,
         const ggml_cuda_situ_quant_args * situ_quant,
         const ggml_tensor * situ_gate, const ggml_tensor * situ_up,
-        const ggml_tensor * situ_row_scale) {
+        const ggml_tensor * situ_row_scale,
+        const ggml_cuda_nvfp4_moe_gu_args * nvfp4_gu,
+        const ggml_tensor * gu_scale_tbl) {
     const ggml_tensor * down_node = nullptr;
     bool is_nvfp4_prefill = false;
     int red_i = i;
@@ -9734,7 +9749,10 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(
     const ggml_tensor * down_suh_src  = down_node ? down_node->src[4] : nullptr;
     const ggml_tensor * experts_src   = down_node ? nullptr : match.experts;
     const int total_n = k - i;
-    for (const ggml_tensor * ext : { experts_src, down_w_src, down_x_src, down_ids_src, down_svh_src, down_suh_src, match.weights, exp_scale_src, scale_table, scale_ids, past, w, resid, situ_gate, situ_up, situ_row_scale }) {
+    const ggml_tensor * gu_w_src = nvfp4_gu ? nvfp4_gu->gate_up_w : nullptr;
+    const ggml_tensor * gu_x_src = nvfp4_gu ? nvfp4_gu->x_in : nullptr;
+    const ggml_tensor * gu_i_src = nvfp4_gu ? nvfp4_gu->ids : nullptr;
+    for (const ggml_tensor * ext : { experts_src, down_w_src, down_x_src, down_ids_src, down_svh_src, down_suh_src, match.weights, exp_scale_src, scale_table, scale_ids, past, w, resid, situ_gate, situ_up, situ_row_scale, gu_w_src, gu_x_src, gu_i_src, gu_scale_tbl }) {
         if (ext && ggml_cuda_tensor_produced_in_range(cgraph, i, total_n, ext)) {
             return 0;
         }
@@ -9747,7 +9765,7 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(
     const ggml_tensor * non_past_reads[] = {
         experts_src, down_w_src, down_x_src, down_ids_src, down_svh_src, down_suh_src,
         match.weights, exp_scale_src, scale_table, scale_ids, w, resid,
-        situ_gate, situ_up, situ_row_scale
+        situ_gate, situ_up, situ_row_scale, gu_w_src, gu_x_src, gu_i_src, gu_scale_tbl
     };
     for (const ggml_tensor * src_t : non_past_reads) {
         if (src_t && ggml_cuda_tensors_overlap(cell, src_t)) {
@@ -9804,9 +9822,13 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(
     if (down_node) {
         if (is_nvfp4_prefill) {
             ggml_cuda_pool_alloc<float> reduced_buf(cuda_ctx->pool(), size_t(C) * size_t(Ts));
-            if (!ggml_cuda_mul_mat_q_nvfp4_reduce(*cuda_ctx, down_w_src, down_x_src, down_ids_src,
-                    args.scale_table, args.expert_scale, args.weights, args.n_expert_used, reduced_buf.ptr,
-                    situ_quant)) {
+            const bool ok = nvfp4_gu != nullptr
+                ? ggml_cuda_mul_mat_q_nvfp4_moe_prefill(*cuda_ctx, *nvfp4_gu, down_w_src, nullptr,
+                        args.scale_table, args.expert_scale, args.weights, args.n_expert_used, reduced_buf.ptr)
+                : ggml_cuda_mul_mat_q_nvfp4_reduce(*cuda_ctx, down_w_src, down_x_src, down_ids_src,
+                        args.scale_table, args.expert_scale, args.weights, args.n_expert_used, reduced_buf.ptr,
+                        situ_quant);
+            if (!ok) {
                 return 0;
             }
             args.sc.cur = reduced_buf.ptr;
@@ -9814,7 +9836,7 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(
             ggml_cuda_op_short_conv(*cuda_ctx, args.sc);
             return k - i - 1;
         }
-        if (situ_quant != nullptr) {
+        if (situ_quant != nullptr || nvfp4_gu != nullptr) {
             return 0;
         }
         if (down_w_src->type == GGML_TYPE_NVFP4) {
@@ -9917,12 +9939,21 @@ static int ggml_cuda_try_fuse_gate_up_situ(ggml_backend_cuda_context * cuda_ctx,
     const ggml_tensor * src0 = mm->src[0];
     const ggml_tensor * src1 = mm->src[1];
     const ggml_tensor * ids  = mm->src[2];
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
     const bool is_mmvf = (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F16) &&
         mm->ne[2] == 1 && mm->ne[3] == 1 && ggml_mmid_window_n_local(mm) == 0 &&
         src1->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && mm->type == GGML_TYPE_F32 &&
         src1->nb[0] == sizeof(float) && mm->nb[0] == sizeof(float) && ids->nb[0] == sizeof(int32_t);
     const bool is_mmvq = !is_mmvf && ggml_cuda_should_fuse_mul_mat_vec_q(mm);
-    if (!is_mmvf && !is_mmvq) {
+    const bool is_nvfp4_prefill = !is_mmvf && !is_mmvq &&
+        src0->type == GGML_TYPE_NVFP4 && cc == GGML_CUDA_CC_BLACKWELL && blackwell_mma_available(cc) &&
+        mm->ne[2] >= 64 && mm->ne[3] == 1 && ggml_mmid_window_n_local(mm) == 0 &&
+        src1->type == GGML_TYPE_F32 && src1->ne[1] == 1 && src1->ne[3] == 1 &&
+        ids->type == GGML_TYPE_I32 && mm->type == GGML_TYPE_F32 &&
+        src0->ne[0] >= 256 && (src0->ne[0] % 256) == 0 &&
+        src0->ne[1] >= 256 && (src0->ne[1] % 256) == 0 &&
+        ggml_cuda_select_mmid_dispatch(mm, cc) == ggml_cuda_mmid_dispatch::MMQ;
+    if (!is_mmvf && !is_mmvq && !is_nvfp4_prefill) {
         return 0;
     }
     if (src0->type == GGML_TYPE_F8_E4M3 || mm->ne[0] % 2 != 0 || (mm->ne[0] / 2) % 4 != 0 ||
@@ -10026,10 +10057,10 @@ static int ggml_cuda_try_fuse_gate_up_situ(ggml_backend_cuda_context * cuda_ctx,
             return 0;
         }
     }
-    if (ggml_cuda_tensors_overlap(dst, src0) || ggml_cuda_tensors_overlap(dst, ids) ||
+    if (!is_nvfp4_prefill && (ggml_cuda_tensors_overlap(dst, src0) || ggml_cuda_tensors_overlap(dst, ids) ||
             (scale_table && ggml_cuda_tensors_overlap(dst, scale_table)) ||
             (is_mmvf && ggml_cuda_tensors_overlap(dst, src1)) ||
-            (!is_mmvf && ggml_cuda_tensors_overlap(dst, src1) && !ggml_is_contiguous(src1))) {
+            (!is_mmvf && ggml_cuda_tensors_overlap(dst, src1) && !ggml_is_contiguous(src1)))) {
         return 0;
     }
 
@@ -10041,6 +10072,54 @@ static int ggml_cuda_try_fuse_gate_up_situ(ggml_backend_cuda_context * cuda_ctx,
         ggml_get_op_params_f32(nd[1], 1), ggml_get_op_params_f32(nd[3], 1),
         ggml_get_op_params_f32(nd[7], 1), ggml_get_op_params_f32(nd[9], 1),
     };
+
+    if (is_nvfp4_prefill) {
+        // Full L2-resident compact BF16 NVFP4 MoE pipeline:
+        // gate_up (compact BF16 + expert_scale) -> situ_quantize_mmq_nvfp4_bf16 -> down (+ optional reduce + short_conv)
+        if ((dst->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                ggml_node_get_use_count(cgraph, out_idx) != 1) {
+            return 0;
+        }
+        const int down_i = ggml_cuda_next_non_view(cgraph, i + n_total, fuse_end);
+        if (down_i >= fuse_end) {
+            return 0;
+        }
+        for (int v = i + n_total; v < down_i; ++v) {
+            const ggml_tensor * vn = cgraph->nodes[v];
+            if ((vn->src[0] && ggml_cuda_tensor_produced_in_range(cgraph, i, n_total, vn->src[0])) ||
+                (vn->view_src && ggml_cuda_tensor_produced_in_range(cgraph, i, n_total, vn->view_src))) {
+                return 0;
+            }
+        }
+        ggml_tensor * dn = cgraph->nodes[down_i];
+        if (dn->op != GGML_OP_MUL_MAT_ID || !dn->src[0] || !dn->src[1] || !dn->src[2] ||
+                dn->src[1] != dst || dn->src[2] != ids || dn->src[0]->type != GGML_TYPE_NVFP4 ||
+                dn->type != GGML_TYPE_F32 || dn->ne[3] != 1 || ggml_mmid_window_n_local(dn) != 0 ||
+                dn->src[0]->ne[0] != n_ff || dn->src[0]->ne[2] != src0->ne[2] ||
+                ggml_cuda_tensor_produced_in_range(cgraph, i, n_total, dn->src[0])) {
+            return 0;
+        }
+
+        ggml_cuda_nvfp4_moe_gu_args gu = {};
+        gu.gate_up_w      = src0;
+        gu.x_in           = src1;
+        gu.ids            = ids;
+        gu.gu_scale_table = scale_table ? (const float *) scale_table->data : nullptr;
+        for (int m = 0; m < 4; ++m) {
+            gu.s[m] = situ_s[m];
+            gu.b[m] = situ_b[m];
+        }
+
+        if (const int n_moe = ggml_cuda_try_fuse_moe_reduce_short_conv(
+                cuda_ctx, cgraph, down_i, fuse_end, nullptr, nullptr, nullptr, nullptr, &gu, scale_table)) {
+            return (down_i - i) + n_moe;
+        }
+        if (ggml_cuda_mul_mat_q_nvfp4_moe_prefill(*cuda_ctx, gu, dn->src[0], dn,
+                nullptr, nullptr, nullptr, int(ids->ne[0]), nullptr)) {
+            return down_i - i;
+        }
+        return 0;
+    }
 
     if (is_mmvf) {
         if (scale_table != nullptr || !ggml_cuda_mmvf_moe_gate_up_situ(*cuda_ctx, src0, src1, ids, situ_s, situ_b, dst)) {

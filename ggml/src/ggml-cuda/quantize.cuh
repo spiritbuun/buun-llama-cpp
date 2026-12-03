@@ -120,3 +120,24 @@ void situ_quantize_mmq_nvfp4_cuda(
         int64_t         ne0,
         int64_t         ne1,
         cudaStream_t    stream);
+
+// Fused SITU + NVFP4 MMQ activation quantization reading sequential compact BF16 [2*ne00, ne1] from L2.
+void situ_quantize_mmq_nvfp4_bf16_cuda(
+        const nv_bfloat16 * compact_gu,
+        const float         s[4],
+        const float         b[4],
+        void *              vy,
+        float *             scale,
+        int64_t             ne00,
+        int64_t             ne0,
+        int64_t             ne1,
+        cudaStream_t        stream);
+
+struct ggml_cuda_nvfp4_moe_gu_args {
+    const ggml_tensor * gate_up_w;
+    const ggml_tensor * x_in;
+    const ggml_tensor * ids;
+    const float       * gu_scale_table; // nullable
+    float               s[4];
+    float               b[4];
+};
