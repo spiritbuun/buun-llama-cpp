@@ -3554,41 +3554,93 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 
-// returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
+enum class ggml_cuda_mmid_dispatch {
+    EXL3_FAST,
+    MMVQ,
+    MMVF,
+    MMQ,
+    MMF,
+    SORTED,
+};
+
+static bool ggml_cuda_ptr_aligned_plan(const ggml_tensor * t, size_t align) {
+    if (t == nullptr) {
+        return false;
+    }
+    if (t->data != nullptr) {
+        return (((uintptr_t) t->data) & (align - 1)) == 0;
+    }
+    size_t off = 0;
+    for (const ggml_tensor * cur = t; cur != nullptr; cur = cur->view_src) {
+        off += cur->view_offs;
+        if (cur->view_src == nullptr && cur->data != nullptr) {
+            return ((((uintptr_t) cur->data) + off) & (align - 1)) == 0;
+        }
+    }
+    return (off & (align - 1)) == 0;
+}
+
+// Single shared direct-kernel admission predicate for BOTH CUDA graph capture scheduling
+// (ggml_cuda_mul_mat_id_needs_sync) and execution (ggml_cuda_mul_mat_id).
 // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+static ggml_cuda_mmid_dispatch ggml_cuda_select_mmid_dispatch(const ggml_tensor * dst, const int cc) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
 
     if (ggml_cuda_is_exl3(src0->type)) {
-        return !ggml_cuda_exl3_mul_mat_id_fast(dst);
+        return ggml_cuda_exl3_mul_mat_id_fast(dst) ? ggml_cuda_mmid_dispatch::EXL3_FAST : ggml_cuda_mmid_dispatch::SORTED;
     }
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
-        return true;
+        return ggml_cuda_mmid_dispatch::SORTED;
+    }
+    // Direct non-EXL3 executors require contiguous dim-0 floats in src1/dst and dense dim-0 I32 IDs.
+    if (src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) ||
+            ids == nullptr || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t)) {
+        return ggml_cuda_mmid_dispatch::SORTED;
     }
 
+    static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
-        if (ggml_is_quantized(src0->type)) {
+        const bool host_experts = ggml_is_quantized(src0->type) && src0->buffer &&
+            ggml_backend_buffer_is_host(src0->buffer);
+        if (host_experts || (ggml_is_quantized(src0->type) && ggml_cuda_should_use_mmvq(src0->type, cc, dst->ne[2]))) {
             if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
-                return false;
+                return ggml_cuda_mmid_dispatch::MMVQ;
             }
-        } else if (GGML_CUDA_CC_IS_AMD(cc)) {
-            return false;
+        } else if (!ggml_is_quantized(src0->type) && GGML_CUDA_CC_IS_AMD(cc)) {
+            return ggml_cuda_mmid_dispatch::MMVF;
         }
     }
 
-    if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
-        return false;
+    const bool slab_divisible = src1->nb[1] > 0 && (src1->nb[2] % src1->nb[1] == 0) &&
+                                dst->nb[1]  > 0 && (dst->nb[2]  % dst->nb[1]  == 0);
+    if (slab_divisible && src1->ne[3] == 1 &&
+            ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
+        return ggml_cuda_mmid_dispatch::MMQ;
     }
 
     // Small-batch MMF (ncols_dst <= 16) uses channel_y = channel_dst with only 1->n_used broadcast;
     // intermediate repeats (1 < ne11 < ids->ne[0]) must fall through to the sorted path.
-    const bool mmf_repeat_ok = src1->ne[2] > 16 || src1->ne[1] == 1 || src1->ne[1] == dst->src[2]->ne[0];
-    if (mmf_repeat_ok && ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
-        return false;
+    // Large-batch MMF (ncols_dst > 16) computes sis1 = nb12 / nb11 and requires slab divisibility.
+    // BF16/F16 MMF issues 8B float2 loads from src1.
+    const bool mmf_align_ok = src0->type == GGML_TYPE_F32 ||
+        (ggml_cuda_ptr_aligned_plan(src1, 8) && (src1->nb[1] & 7) == 0 && (src1->nb[2] & 7) == 0);
+    const bool mmf_layout_ok = mmf_align_ok && src1->ne[3] == dst->ne[3] &&
+        (src1->ne[2] > 16
+            ? (slab_divisible && src1->nb[2] >= src1->nb[1])
+            : (src1->ne[1] == 1 || src1->ne[1] == ids->ne[0]));
+    if (mmf_layout_ok && ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+        return ggml_cuda_mmid_dispatch::MMF;
     }
 
-    return true;
+    return ggml_cuda_mmid_dispatch::SORTED;
+}
+
+// returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
+// [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
+    return ggml_cuda_select_mmid_dispatch(dst, cc) == ggml_cuda_mmid_dispatch::SORTED;
 }
 
 // Stride-aware direct gather from a [ne10, ne11, ne12] F32 activation view into contiguous
@@ -3635,7 +3687,7 @@ static __global__ void k_mmid_zero_foreign_rows(const int32_t * __restrict__ ids
     }
 }
 
-static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool zero_foreign = true) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
@@ -3649,59 +3701,45 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     if (ggml_cuda_is_exl3(src0->type)) {
         GGML_ASSERT(ggml_cuda_exl3_supports_mul_mat_id(dst, /*allow_bare_probe=*/false));
-        if (ggml_cuda_exl3_mul_mat_id_fast(dst)) {
-            ggml_cuda_mul_mat_id_exl3(ctx, dst);
-            return;
-        }
     }
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-    if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && !ggml_cuda_is_exl3(src0->type)) {
-        static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
-        if (ne2 <= MMVQ_MAX_BATCH_SIZE) {
-            // experts in host memory (pinned, or tiered from a file mapping) are read by MMVQ
-            // (through the moe-cache table when routed) at any batch it takes: MMQ's crossover
-            // is tuned for VRAM-resident weights
-            const bool host_experts = ggml_is_quantized(src0->type) && src0->buffer &&
-                ggml_backend_buffer_is_host(src0->buffer);
-            if (host_experts || ggml_cuda_should_use_mmvq(src0->type, cc, ne2)) {
-                const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
-                if (ne2 <= mmvq_mmid_max) {
-                    ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
-                    return;
-                }
-            } else {
-                if (GGML_CUDA_CC_IS_AMD(cc)) {
-                    ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
-                    return;
-                }
-            }
-        }
-
-        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+    switch (ggml_cuda_select_mmid_dispatch(dst, cc)) {
+        case ggml_cuda_mmid_dispatch::EXL3_FAST:
+            ggml_cuda_mul_mat_id_exl3(ctx, dst);
+            return;
+        case ggml_cuda_mmid_dispatch::MMVQ:
+            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
+            return;
+        case ggml_cuda_mmid_dispatch::MMVF:
+            ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
+            return;
+        case ggml_cuda_mmid_dispatch::MMQ:
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
-            const int64_t n_rows = ids->ne[0] * ids->ne[1];
-            if (n_rows > 0) {
-                k_mmid_zero_foreign_rows<<<(unsigned) n_rows, 256, 0, ctx.stream()>>>(
-                    (const int32_t *) ids->data, (float *) dst->data, dst->ne[0], ids->ne[0], ids->ne[1],
-                    ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2], 0, (int32_t) ne02);
-                CUDA_CHECK(cudaGetLastError());
+            if (zero_foreign) {
+                const int64_t n_rows = ids->ne[0] * ids->ne[1];
+                if (n_rows > 0) {
+                    k_mmid_zero_foreign_rows<<<(unsigned) n_rows, 256, 0, ctx.stream()>>>(
+                        (const int32_t *) ids->data, (float *) dst->data, dst->ne[0], ids->ne[0], ids->ne[1],
+                        ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2], 0, (int32_t) ne02);
+                    CUDA_CHECK(cudaGetLastError());
+                }
             }
             return;
-        }
-
-        const bool mmf_repeat_ok = src1->ne[2] > 16 || src1->ne[1] == 1 || src1->ne[1] == ids->ne[0];
-        if (mmf_repeat_ok && ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+        case ggml_cuda_mmid_dispatch::MMF:
             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
-            const int64_t n_rows = ids->ne[0] * ids->ne[1];
-            if (n_rows > 0) {
-                k_mmid_zero_foreign_rows<<<(unsigned) n_rows, 256, 0, ctx.stream()>>>(
-                    (const int32_t *) ids->data, (float *) dst->data, dst->ne[0], ids->ne[0], ids->ne[1],
-                    ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2], 0, (int32_t) ne02);
-                CUDA_CHECK(cudaGetLastError());
+            if (zero_foreign) {
+                const int64_t n_rows = ids->ne[0] * ids->ne[1];
+                if (n_rows > 0) {
+                    k_mmid_zero_foreign_rows<<<(unsigned) n_rows, 256, 0, ctx.stream()>>>(
+                        (const int32_t *) ids->data, (float *) dst->data, dst->ne[0], ids->ne[0], ids->ne[1],
+                        ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2], 0, (int32_t) ne02);
+                    CUDA_CHECK(cudaGetLastError());
+                }
             }
             return;
-        }
+        case ggml_cuda_mmid_dispatch::SORTED:
+            break;
     }
 
     // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
@@ -3939,7 +3977,8 @@ static void ggml_cuda_mul_mat_id_windowed(ggml_backend_cuda_context & ctx, ggml_
     ggml_tensor shadow = *dst;
     shadow.src[2] = &ids_local;
     ggml_mul_mat_id_set_expert_window(&shadow, 0, 0);
-    ggml_cuda_mul_mat_id(ctx, &shadow);
+    // Windowed wrapper owns the foreign-row zeroing pass below; skip duplicate inner cleanup on MMQ/MMF.
+    ggml_cuda_mul_mat_id(ctx, &shadow, /*zero_foreign=*/false);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     const int64_t n_rows = ids->ne[0] * ids->ne[1];
     if (n_rows > 0) {
@@ -12929,6 +12968,16 @@ static int ggml_cuda_find_deferred_at(const ggml_cgraph * cgraph, const ggml_ten
 
 static void ggml_cuda_q8_cache_invalidate_node(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
     if (node == nullptr || ggml_cuda_is_view_or_noop(node)) {
+        return;
+    }
+    bool any_live = false;
+    for (const auto & e : ctx.q8_cache.entries) {
+        if (e.epoch == ctx.graph_epoch && e.data != nullptr && e.src_bytes > 0) {
+            any_live = true;
+            break;
+        }
+    }
+    if (!any_live) {
         return;
     }
     if (node->op == GGML_OP_OPT_STEP_ADAMW || node->op == GGML_OP_OPT_STEP_SGD || node->op == GGML_OP_CUSTOM) {

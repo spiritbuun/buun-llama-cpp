@@ -337,8 +337,8 @@ static void exl3_warpk_launch(ggml_backend_cuda_context & ctx, const uint8_t * w
     const int max_rows = PAIR ? std::max(rows, pair.rows) : rows;
     const int max_n = PAIR ? std::max(n, pair.n) : n;
     if constexpr (M == 16) {
-        static bool attributes[GGML_CUDA_MAX_DEVICES] = {};
-        if (!attributes[ctx.device]) {
+        static std::once_flag attr_once[GGML_CUDA_MAX_DEVICES];
+        std::call_once(attr_once[ctx.device], [&]() {
             // The K6 consumer also owns a 4.5 KiB static weight stage.
             const int cap = int(ggml_cuda_info().devices[ctx.device].smpbo) - 8192;
             ggml_cuda_set_max_dynamic_smem(exl3_int8::prepare_warpk<RESID, PAIR, M>, cap);
@@ -350,8 +350,7 @@ static void exl3_warpk_launch(ggml_backend_cuda_context & ctx, const uint8_t * w
                 ggml_cuda_set_max_dynamic_smem(exl3_int8::gemv_warpk<5, BITS, RESID, PAIR, M>, cap);
                 ggml_cuda_set_max_dynamic_smem(exl3_int8::gemv_warpk<6, BITS, RESID, PAIR, M>, cap);
             }
-            attributes[ctx.device] = true;
-        }
+        });
     }
     exl3_int8::prepare_warpk<RESID, PAIR, M><<<dim3(1, max_splits, PAIR ? 2 : 1), M * 32, size_t(max_rows) * 16 * (NACC + 2 * M), stream>>>(
             x, suh, prepared.get(), k, rows, m, pair);
@@ -449,12 +448,11 @@ void exl3_gemv_int8_launch(ggml_backend_cuda_context & ctx, const uint8_t * B, c
         if (exl3_sm86_available(ggml_cuda_info().devices[ctx.device].cc)) {
             const auto prepare = exl3_int8::gemv_int8_kernel<bits, cb, M, RESID, false, false, exl3_int8::input_mode::prepare>;
             const auto consume = exl3_int8::gemv_int8_kernel<bits, cb, M, RESID, false, false, exl3_int8::input_mode::consume>;
-            static bool prep_attr[GGML_CUDA_MAX_DEVICES] = {};
-            if (!prep_attr[ctx.device]) {
+            static std::once_flag prep_attr_once[GGML_CUDA_MAX_DEVICES];
+            std::call_once(prep_attr_once[ctx.device], [&]() {
                 ggml_cuda_set_max_dynamic_smem(prepare, int(cap));
                 ggml_cuda_set_max_dynamic_smem(consume, int(cap));
-                prep_attr[ctx.device] = true;
-            }
+            });
             ggml_cuda_pool_alloc<uint8_t> prepared(ctx.pool(), size_t(ksplit) * (2 * nacc * sizeof(uint32_t) + nacc * nrows * 16));
             prepare<<<dim3(1, ksplit), exl3_int8::THREADS, smem, stream>>>(
                 B, x, suh, svh, y, partials.get(), counters, k, n, nrows, ga, {}, prepared.get(), {}, {});
@@ -916,8 +914,17 @@ void ggml_cuda_exl3_prepare_capture(ggml_backend_cuda_context & ctx, const ggml_
     max_stream = std::min(max_stream, GGML_CUDA_MAX_STREAMS - 1);
     const int saved_stream_no = ctx.curr_stream_no;
     for (int s = 0; s <= max_stream; ++s) {
+        const bool needed_init = ctx.exl3_int8_counter_storage[s] == nullptr || !ctx.exl3_int8_counter_init[s];
+        if (!needed_init) {
+            continue;
+        }
         ctx.curr_stream_no = s;
         (void) exl3_int8_counters(ctx);
+        if (s > 0) {
+            // Order newly initialized sibling counter resets before capture begins on stream 0:
+            // an in-graph fork/join orders graph nodes only, not external work queued prior to capture.
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream(ctx.device, s)));
+        }
     }
     ctx.curr_stream_no = saved_stream_no;
 }
@@ -990,7 +997,8 @@ bool ggml_cuda_exl3_supports_mul_mat_id(const ggml_tensor * dst, bool allow_bare
             dst->type != GGML_TYPE_F32 || dst->ne[0] != w->ne[1] || dst->ne[3] != 1) {
         return false;
     }
-    if (ids != nullptr && (ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t))) {
+    // Dense ids->nb[0] == sizeof(int32_t) is checked by fast-path kernels; sorted fallback reads both ID strides.
+    if (ids != nullptr && ids->type != GGML_TYPE_I32) {
         return false;
     }
     if (svh == nullptr && suh == nullptr) {
