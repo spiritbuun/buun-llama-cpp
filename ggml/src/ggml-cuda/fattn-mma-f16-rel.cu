@@ -425,7 +425,7 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
 
     __syncthreads();
 
-    T_C_VKQ VKQ_C[REL_DV / (2 * T_C_VKQ::J)]; // 8 tiles (zero-initialized by tile ctor)
+    T_C_VKQ VKQ_C[REL_DV / (2 * T_C_VKQ::J)]; // 8 tiles (normalized running-mean half2; bounded by max|V|, zero overflow)
     float KQ_rowsum[2] = {0.0f, 0.0f};
     float KQ_max[2]    = {-FLT_MAX / 2.0f, -FLT_MAX / 2.0f};
 
@@ -496,15 +496,15 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
                 const int q_w1_loc = min(q_w0_loc + 15, ne01 - 1);
                 const int q_w0     = sequence * ne01 + min(q_w0_loc, ne01 - 1);
                 const int q_w1     = sequence * ne01 + q_w1_loc;
-                const int dq_span  = q_w1 - q_w0;
 
 #pragma unroll
                 for (int half_idx = 0; half_idx < 2; ++half_idx) {
                     const int k_sub0 = half_idx * 32;
                     const int k_w0   = min(k_VKQ_0 + k_sub0, ne11 - 1);
                     const int k_w1   = min(k_VKQ_0 + k_sub0 + 31, ne11 - 1);
-                    const int dk_span = k_w1 - k_w0;
 
+                    // Four corners serve purely as a cache window hint for s_B; every entry still
+                    // reads its actual bias_idxs[q, k] and falls back to exact dot16 on a cache miss.
                     const int b00 = rel.bias_idxs[int64_t(q_w0) * rel.n_keys + k_w0];
                     const int b01 = rel.bias_idxs[int64_t(q_w0) * rel.n_keys + k_w1];
                     const int b10 = rel.bias_idxs[int64_t(q_w1) * rel.n_keys + k_w0];
@@ -523,9 +523,6 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
                                             (b01 >= rel.n_ext || b01 < 0) && (b10 >= rel.n_ext || b10 < 0) &&
                                             (b11 >= rel.n_ext || b11 < 0) && (bin_lo_valid >= rel.n_ext);
                     const int warp_bin_base = (bin_hi_valid >= 0) ? max(0, bin_hi_valid - (REL_SB_ROWS - 1)) : 0;
-                    const bool fast_toeplitz = k_aligned && (q_w0_loc + 15 < ne01) &&
-                        (b00 >= 0 && b01 >= 0 && b10 >= 0 && b11 >= 0 && b10 < rel.n_ext) &&
-                        (b10 - b00 == dq_span) && (b00 - b01 == dk_span) && (b11 == b10 - dk_span);
 
                     if (!all_beyond) {
 #pragma unroll
@@ -559,56 +556,102 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
                         __syncwarp();
                     }
 
-                    if (fast_toeplitz) {
-                        const float * s_Ba = s_B + l_n * REL_SB_STRIDE - warp_bin_base;
-                        const float * s_Bb = s_B + (l_n + 8) * REL_SB_STRIDE - warp_bin_base;
-#pragma unroll
-                        for (int sub_tc = 0; sub_tc < 2; ++sub_tc) {
-                            const int tc   = half_idx * 2 + sub_tc;
-                            const int i0   = tc * T_C_KQ::J;
-                            const int i2_0 = (i0 + l_k * 2) / 2;
-                            const int i2_1 = i2_0 + 4;
+                    const uint32_t sb_valid = (!all_beyond && warp_bin_base < rel.n_ext)
+                        ? uint32_t(min(REL_SB_ROWS, rel.n_ext - warp_bin_base))
+                        : 0u;
+                    const uint32_t ext_span = (rel.n_bins > rel.n_ext) ? uint32_t(rel.n_bins - rel.n_ext) : 0u;
+                    const bool full_warp_q  = k_aligned && (q_w0_loc + 15 < ne01);
 
-                            const int ba0 = b00 + l_n - (2 * i2_0 - k_sub0);
-                            const int ba1 = ba0 - 8;
+                    auto eval_bin = [&] __device__ (int row_in_warp, int j_smem, float sink_v, int bin) -> float {
+                        if (bin < 0 || bin >= rel.n_bins) {
+                            return 0.0f;
+                        }
+                        if (bin >= rel.n_ext) {
+                            return -sink_v;
+                        }
+                        const uint32_t off = uint32_t(bin) - uint32_t(warp_bin_base);
+                        if (off < sb_valid) {
+                            return s_B[row_in_warp * REL_SB_STRIDE + off];
+                        }
+                        return rel_dot16_ldg_smem_r(rel, tile_R + j_smem * 4, sink_v, bin);
+                    };
+
+#pragma unroll
+                    for (int sub_tc = 0; sub_tc < 2; ++sub_tc) {
+                        const int tc   = half_idx * 2 + sub_tc;
+                        const int i0   = tc * T_C_KQ::J;
+                        const int i2_0 = (i0 + l_k * 2) / 2;
+                        const int i2_1 = i2_0 + 4;
+
+                        if (full_warp_q) {
+                            // Read every entry's actual bias_idxs[q, k] and take the branchless shared-cache
+                            // path only when all 256 entries in this 16x16 sub-tile are proven to hit s_B
+                            // (or all fall in the beyond-extent [n_ext, n_bins) range).
+                            const int2 ba0 = __ldg(reinterpret_cast<const int2 *>(bidx_a + 2 * i2_0));
+                            const int2 ba1 = __ldg(reinterpret_cast<const int2 *>(bidx_a + 2 * i2_1));
+                            const int2 bb0 = __ldg(reinterpret_cast<const int2 *>(bidx_b + 2 * i2_0));
+                            const int2 bb1 = __ldg(reinterpret_cast<const int2 *>(bidx_b + 2 * i2_1));
                             const float2 ma0 = __half22float2(mask_a[i2_0]);
                             const float2 ma1 = __half22float2(mask_a[i2_1]);
-                            KQ_C[tc].x[0] += ma0.x + s_Ba[ba0];
-                            KQ_C[tc].x[1] += ma0.y + s_Ba[ba0 - 1];
-                            KQ_C[tc].x[4] += ma1.x + s_Ba[ba1];
-                            KQ_C[tc].x[5] += ma1.y + s_Ba[ba1 - 1];
-
-                            const int bb0 = ba0 + 8;
-                            const int bb1 = ba0;
                             const float2 mb0 = __half22float2(mask_b[i2_0]);
                             const float2 mb1 = __half22float2(mask_b[i2_1]);
-                            KQ_C[tc].x[2] += mb0.x + s_Bb[bb0];
-                            KQ_C[tc].x[3] += mb0.y + s_Bb[bb0 - 1];
-                            KQ_C[tc].x[6] += mb1.x + s_Bb[bb1];
-                            KQ_C[tc].x[7] += mb1.y + s_Bb[bb1 - 1];
-                        }
-                    } else {
-                        auto eval_bin = [&] __device__ (int row_in_warp, int j_smem, float sink_v, int bin) -> float {
-                            if (bin < 0 || bin >= rel.n_bins) {
-                                return 0.0f;
-                            }
-                            if (bin >= rel.n_ext) {
-                                return -sink_v;
-                            }
-                            const int off = bin - warp_bin_base;
-                            if (!all_beyond && unsigned(off) < unsigned(REL_SB_ROWS)) {
-                                return s_B[row_in_warp * REL_SB_STRIDE + off];
-                            }
-                            return rel_dot16_ldg_smem_r(rel, tile_R + j_smem * 4, sink_v, bin);
-                        };
 
-#pragma unroll
-                        for (int sub_tc = 0; sub_tc < 2; ++sub_tc) {
-                            const int tc   = half_idx * 2 + sub_tc;
-                            const int i0   = tc * T_C_KQ::J;
-                            const int i2_0 = (i0 + l_k * 2) / 2;
-                            const int i2_1 = i2_0 + 4;
+                            const uint32_t oa0x = uint32_t(ba0.x) - uint32_t(warp_bin_base);
+                            const uint32_t oa0y = uint32_t(ba0.y) - uint32_t(warp_bin_base);
+                            const uint32_t oa1x = uint32_t(ba1.x) - uint32_t(warp_bin_base);
+                            const uint32_t oa1y = uint32_t(ba1.y) - uint32_t(warp_bin_base);
+                            const uint32_t ob0x = uint32_t(bb0.x) - uint32_t(warp_bin_base);
+                            const uint32_t ob0y = uint32_t(bb0.y) - uint32_t(warp_bin_base);
+                            const uint32_t ob1x = uint32_t(bb1.x) - uint32_t(warp_bin_base);
+                            const uint32_t ob1y = uint32_t(bb1.y) - uint32_t(warp_bin_base);
 
+                            const bool ok_sb =
+                                (oa0x < sb_valid) && (oa0y < sb_valid) &&
+                                (oa1x < sb_valid) && (oa1y < sb_valid) &&
+                                (ob0x < sb_valid) && (ob0y < sb_valid) &&
+                                (ob1x < sb_valid) && (ob1y < sb_valid);
+                            if (__all_sync(0xFFFFFFFFu, ok_sb)) {
+                                const float * s_Ba = s_B + l_n * REL_SB_STRIDE;
+                                const float * s_Bb = s_B + (l_n + 8) * REL_SB_STRIDE;
+                                KQ_C[tc].x[0] += ma0.x + s_Ba[oa0x];
+                                KQ_C[tc].x[1] += ma0.y + s_Ba[oa0y];
+                                KQ_C[tc].x[4] += ma1.x + s_Ba[oa1x];
+                                KQ_C[tc].x[5] += ma1.y + s_Ba[oa1y];
+                                KQ_C[tc].x[2] += mb0.x + s_Bb[ob0x];
+                                KQ_C[tc].x[3] += mb0.y + s_Bb[ob0y];
+                                KQ_C[tc].x[6] += mb1.x + s_Bb[ob1x];
+                                KQ_C[tc].x[7] += mb1.y + s_Bb[ob1y];
+                            } else {
+                                const bool ok_ext =
+                                    ((uint32_t(ba0.x) - uint32_t(rel.n_ext)) < ext_span) &&
+                                    ((uint32_t(ba0.y) - uint32_t(rel.n_ext)) < ext_span) &&
+                                    ((uint32_t(ba1.x) - uint32_t(rel.n_ext)) < ext_span) &&
+                                    ((uint32_t(ba1.y) - uint32_t(rel.n_ext)) < ext_span) &&
+                                    ((uint32_t(bb0.x) - uint32_t(rel.n_ext)) < ext_span) &&
+                                    ((uint32_t(bb0.y) - uint32_t(rel.n_ext)) < ext_span) &&
+                                    ((uint32_t(bb1.x) - uint32_t(rel.n_ext)) < ext_span) &&
+                                    ((uint32_t(bb1.y) - uint32_t(rel.n_ext)) < ext_span);
+                                if (__all_sync(0xFFFFFFFFu, ok_ext)) {
+                                    KQ_C[tc].x[0] += ma0.x - sa;
+                                    KQ_C[tc].x[1] += ma0.y - sa;
+                                    KQ_C[tc].x[4] += ma1.x - sa;
+                                    KQ_C[tc].x[5] += ma1.y - sa;
+                                    KQ_C[tc].x[2] += mb0.x - sb;
+                                    KQ_C[tc].x[3] += mb0.y - sb;
+                                    KQ_C[tc].x[6] += mb1.x - sb;
+                                    KQ_C[tc].x[7] += mb1.y - sb;
+                                } else {
+                                    KQ_C[tc].x[0] += ma0.x + (isfinite(ma0.x) ? eval_bin(l_n,     j_a, sa, ba0.x) : 0.0f);
+                                    KQ_C[tc].x[1] += ma0.y + (isfinite(ma0.y) ? eval_bin(l_n,     j_a, sa, ba0.y) : 0.0f);
+                                    KQ_C[tc].x[4] += ma1.x + (isfinite(ma1.x) ? eval_bin(l_n,     j_a, sa, ba1.x) : 0.0f);
+                                    KQ_C[tc].x[5] += ma1.y + (isfinite(ma1.y) ? eval_bin(l_n,     j_a, sa, ba1.y) : 0.0f);
+                                    KQ_C[tc].x[2] += mb0.x + (isfinite(mb0.x) ? eval_bin(l_n + 8, j_b, sb, bb0.x) : 0.0f);
+                                    KQ_C[tc].x[3] += mb0.y + (isfinite(mb0.y) ? eval_bin(l_n + 8, j_b, sb, bb0.y) : 0.0f);
+                                    KQ_C[tc].x[6] += mb1.x + (isfinite(mb1.x) ? eval_bin(l_n + 8, j_b, sb, bb1.x) : 0.0f);
+                                    KQ_C[tc].x[7] += mb1.y + (isfinite(mb1.y) ? eval_bin(l_n + 8, j_b, sb, bb1.y) : 0.0f);
+                                }
+                            }
+                        } else {
                             // Row j_a (row_in_warp = l_n)
                             {
                                 const float2 m0 = __half22float2(mask_a[i2_0]);
@@ -881,18 +924,37 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
                 }
             }
 
-            float KQ_max_scale[2];
+            // Reduce tile rowsums across the 4 lanes sharing each query row so VKQ_C can stay
+            // normalized as a convex combination (|VKQ_C| <= max|V| <= 65504 -> zero FP16 overflow for any K).
+#pragma unroll
+            for (int col = 0; col < 2; ++col) {
+                KQ_rowsum_add[col] += __shfl_xor_sync(0xFFFFFFFFu, KQ_rowsum_add[col], 2);
+                KQ_rowsum_add[col] += __shfl_xor_sync(0xFFFFFFFFu, KQ_rowsum_add[col], 1);
+            }
+
+            float vkq_scale[2];
+            float p_scale[2];
 #pragma unroll
             for (int col = 0; col < 2; ++col) {
                 const float diff = KQ_max[col] - KQ_max_new[col];
-                KQ_max_scale[col] = __expf(diff);
+                float alpha = __expf(diff);
+                *reinterpret_cast<uint32_t *>(&alpha) *= (diff >= SOFTMAX_FTZ_THRESHOLD);
                 KQ_max[col] = KQ_max_new[col];
-                *reinterpret_cast<uint32_t *>(&KQ_max_scale[col]) *= (diff >= SOFTMAX_FTZ_THRESHOLD);
-                KQ_rowsum[col] = KQ_max_scale[col] * KQ_rowsum[col] + KQ_rowsum_add[col];
+                const float old_scaled = alpha * KQ_rowsum[col];
+                const float new_rowsum = old_scaled + KQ_rowsum_add[col];
+                KQ_rowsum[col] = new_rowsum;
+                if (new_rowsum > 0.0f) {
+                    const float inv_new = 1.0f / new_rowsum;
+                    vkq_scale[col] = old_scaled * inv_new;
+                    p_scale[col]   = inv_new;
+                } else {
+                    vkq_scale[col] = 0.0f;
+                    p_scale[col]   = 0.0f;
+                }
             }
 #pragma unroll
             for (int col = 0; col < 2; ++col) {
-                const half2 s_h2 = make_half2(KQ_max_scale[col], KQ_max_scale[col]);
+                const half2 s_h2 = make_half2(vkq_scale[col], vkq_scale[col]);
 #pragma unroll
                 for (int i = 0; i < (REL_DV / 2) / T_C_VKQ::J; ++i) {
 #pragma unroll
@@ -905,6 +967,11 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
             T_B_VKQ B[REL_NBATCH_FA / (2 * T_B_VKQ::J)]; // 4 tiles
 #pragma unroll
             for (int k = 0; k < REL_NBATCH_FA / (2 * T_B_VKQ::J); ++k) {
+#pragma unroll
+                for (int l = 0; l < T_C_KQ::ne; ++l) {
+                    const int KQ_idx = (l / 2) % 2;
+                    KQ_C[k].x[l] *= p_scale[KQ_idx];
+                }
                 B[k] = get_half2(KQ_C[k]);
             }
 
@@ -943,29 +1010,25 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
 
     __syncthreads();
 
-    // Finalize rowsums.
-#pragma unroll
-    for (int col = 0; col < 2; ++col) {
-        KQ_rowsum[col] += __shfl_xor_sync(0xFFFFFFFFu, KQ_rowsum[col], 2);
-        KQ_rowsum[col] += __shfl_xor_sync(0xFFFFFFFFu, KQ_rowsum[col], 1);
-    }
-
-    // Apply attention sinks (e.g. Inkling-2 zero_sinks = 0.0f).
+    // Apply attention sinks (e.g. Inkling-2 zero_sinks = 0.0f). KQ_rowsum is already warp-reduced.
     if (sinks_attn_ptr) {
         const float sink = sinks_attn_ptr[head];
-        float KQ_max_scale[2];
+        float vkq_sink_scale[2];
 #pragma unroll
         for (int col = 0; col < 2; ++col) {
             const float KQ_max_new = fmaxf(KQ_max[col], sink);
             const float diff       = KQ_max[col] - KQ_max_new;
-            KQ_max_scale[col] = __expf(diff);
-            KQ_max[col]       = KQ_max_new;
-            *reinterpret_cast<uint32_t *>(&KQ_max_scale[col]) *= (diff >= SOFTMAX_FTZ_THRESHOLD);
-            KQ_rowsum[col] = KQ_max_scale[col] * KQ_rowsum[col] + __expf(sink - KQ_max_new);
+            float alpha = __expf(diff);
+            *reinterpret_cast<uint32_t *>(&alpha) *= (diff >= SOFTMAX_FTZ_THRESHOLD);
+            KQ_max[col] = KQ_max_new;
+            const float old_scaled = alpha * KQ_rowsum[col];
+            const float new_rowsum = old_scaled + __expf(sink - KQ_max_new);
+            KQ_rowsum[col] = new_rowsum;
+            vkq_sink_scale[col] = (new_rowsum > 0.0f) ? (old_scaled / new_rowsum) : 0.0f;
         }
 #pragma unroll
         for (int col = 0; col < 2; ++col) {
-            const half2 s_h2 = make_half2(KQ_max_scale[col], KQ_max_scale[col]);
+            const half2 s_h2 = make_half2(vkq_sink_scale[col], vkq_sink_scale[col]);
 #pragma unroll
             for (int i = 0; i < (REL_DV / 2) / T_C_VKQ::J; ++i) {
 #pragma unroll
@@ -976,7 +1039,7 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
         }
     }
 
-    // Stage VKQ_C + rowsums into tile_Q (68 half2 stride: [0..63] data, [64..65] float rowsum).
+    // Stage already-normalized VKQ_C into tile_Q (68 half2 stride).
     {
         const int j0 = threadIdx.y * 16;
 #pragma unroll
@@ -987,12 +1050,6 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
                 const int k = k1 + T_C_VKQ::get_j(l);
                 tile_Q[j * REL_STRIDE_Q + k] = VKQ_C[k1 / T_C_VKQ::J].x[l];
             }
-        }
-        if ((threadIdx.x & 3) == 0) {
-            const int j_a = j0 + (threadIdx.x >> 2);
-            const int j_b = j_a + 8;
-            *reinterpret_cast<float *>(tile_Q + j_a * REL_STRIDE_Q + REL_DV / 2) = KQ_rowsum[0];
-            *reinterpret_cast<float *>(tile_Q + j_b * REL_STRIDE_Q + REL_DV / 2) = KQ_rowsum[1];
         }
     }
 
@@ -1005,14 +1062,7 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
             const int j = idx / (REL_DV / 2);
             const int k = idx % (REL_DV / 2);
             if (jt * ncols1 + j < ne01) {
-                const float rowsum = *reinterpret_cast<const float *>(tile_Q + j * REL_STRIDE_Q + REL_DV / 2);
-                float2 val = make_float2(0.0f, 0.0f);
-                if (rowsum != 0.0f) {
-                    const float inv = 1.0f / rowsum;
-                    const float2 raw = __half22float2(tile_Q[j * REL_STRIDE_Q + k]);
-                    val.x = raw.x * inv;
-                    val.y = raw.y * inv;
-                }
+                float2 val = __half22float2(tile_Q[j * REL_STRIDE_Q + k]);
                 const int64_t out_off = int64_t(jt * ncols1 + j) * ne02 * (REL_DV / 2) + k;
                 if (gate_mul) {
                     const float2 gv = gate_mul[out_off];
@@ -1040,22 +1090,29 @@ static void launch_rel_kernel_impl(
         const bool has_clip, const bool has_clip_w, const bool has_clip_f,
         ggml_cuda_fattn_kv_minmax_cache * kv_cache) {
     cudaStream_t stream = ctx.stream();
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const int iter_j = int((Q->ne[1] + ncols1 - 1) / ncols1);
     const int iter_k = int((K->ne[1] + REL_NBATCH_FA - 1) / REL_NBATCH_FA);
-    const bool k_aligned = (K->ne[1] % REL_NBATCH_FA == 0);
+    // k_aligned uses cp.async which requires Ampere (SM80+); Turing (SM75) must use synchronous loads.
+    const bool k_aligned = (cc >= GGML_CUDA_CC_AMPERE) && (K->ne[1] % REL_NBATCH_FA == 0);
     const int n_mm = iter_j * int(mask->ne[3]);
 
     const bool mask_immutable =
         (mask->op == GGML_OP_NONE || mask->op == GGML_OP_KQ_MASK_POS) ||
         (mask->view_src != nullptr &&
          (mask->view_src->op == GGML_OP_NONE || mask->view_src->op == GGML_OP_KQ_MASK_POS));
+    const size_t mask_bytes =
+        size_t(mask->ne[3] > 0 ? mask->ne[3] - 1 : 0) * mask->nb[3] +
+        size_t(Q->ne[1] > 0 ? Q->ne[1] - 1 : 0) * mask->nb[1] +
+        size_t(K->ne[1]) * sizeof(half);
 
     ggml_cuda_pool_alloc<int2> kv_minmax_local(ctx.pool());
     int2 * kv_minmax_ptr = nullptr;
     if (kv_cache && mask_immutable) {
         for (int e_i = 0; e_i < kv_cache->n_entries; ++e_i) {
             const auto & e = kv_cache->entries[e_i];
-            if (e.mask_data == mask->data && e.ne01 == Q->ne[1] && e.ne11 == K->ne[1] &&
+            if (e.mask_data == mask->data && e.stream == stream &&
+                    e.ne01 == Q->ne[1] && e.ne11 == K->ne[1] &&
                     e.ne33 == mask->ne[3] && e.nb1 == mask->nb[1] && e.nb3 == mask->nb[3] &&
                     e.ncols1 == ncols1) {
                 kv_minmax_ptr = e.ptr;
@@ -1069,14 +1126,16 @@ static void launch_rel_kernel_impl(
                 n_mm <= kv_cache->slot_cap_elems &&
                 kv_cache->slot_ptrs[kv_cache->n_entries] != nullptr) {
             auto & e = kv_cache->entries[kv_cache->n_entries];
-            e.mask_data = mask->data;
-            e.ne01      = Q->ne[1];
-            e.ne11      = K->ne[1];
-            e.ne33      = mask->ne[3];
-            e.nb1       = mask->nb[1];
-            e.nb3       = mask->nb[3];
-            e.ncols1    = ncols1;
-            e.ptr       = kv_cache->slot_ptrs[kv_cache->n_entries];
+            e.mask_data  = mask->data;
+            e.mask_bytes = mask_bytes;
+            e.ne01       = Q->ne[1];
+            e.ne11       = K->ne[1];
+            e.ne33       = mask->ne[3];
+            e.nb1        = mask->nb[1];
+            e.nb3        = mask->nb[3];
+            e.ncols1     = ncols1;
+            e.stream     = stream;
+            e.ptr        = kv_cache->slot_ptrs[kv_cache->n_entries];
             kv_cache->n_entries++;
             kv_minmax_ptr = e.ptr;
         } else {
@@ -2168,14 +2227,17 @@ bool ggml_cuda_flash_attn_ext_mma_f16_rel_supported(
         return false;
     }
     if (Q->nb[0] != sizeof(float) || (Q->nb[1] % sizeof(float2)) != 0 || (Q->nb[2] % sizeof(float2)) != 0 || (Q->nb[3] % sizeof(float2)) != 0 ||
+            (uintptr_t(Q->data) & 7) != 0 || (uintptr_t(dst->data) & 7) != 0 ||
             K->nb[0] != sizeof(half) || (K->nb[1] % 16) != 0 || (K->nb[2] % 16) != 0 || (K->nb[3] % 16) != 0 ||
+            (uintptr_t(K->data) & 15) != 0 ||
             V->nb[0] != sizeof(half) || (V->nb[1] % 16) != 0 || (V->nb[2] % 16) != 0 || (V->nb[3] % 16) != 0 ||
-            mask->nb[0] != sizeof(half) || (mask->nb[1] % 16) != 0 || (mask->nb[3] % 16) != 0) {
+            (uintptr_t(V->data) & 15) != 0 ||
+            mask->nb[0] != sizeof(half) || (mask->nb[1] % 16) != 0 || (mask->nb[3] % 16) != 0 ||
+            (uintptr_t(mask->data) & 3) != 0) {
         return false;
     }
-    if (K->ne[1] % REL_NBATCH_FA == 0) {
-        if ((uintptr_t(K->data) & 15) != 0 || (uintptr_t(V->data) & 15) != 0 ||
-                (uintptr_t(mask->data) & 15) != 0 || (uintptr_t(bias_idxs->data) & 7) != 0) {
+    if (cc >= GGML_CUDA_CC_AMPERE && K->ne[1] % REL_NBATCH_FA == 0) {
+        if ((uintptr_t(mask->data) & 15) != 0 || (uintptr_t(bias_idxs->data) & 7) != 0) {
             return false;
         }
     }

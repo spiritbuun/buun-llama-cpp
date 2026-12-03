@@ -120,10 +120,10 @@ void ggml_cuda_op_mul_sigmoid(ggml_backend_cuda_context & ctx, const ggml_tensor
         const ggml_tensor * bf16_activation = nullptr);
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-// Vectorized split + BF16->F32 convert from a single packed [M_total, T] BF16 GEMM output
+// Vectorized split from a single packed [M_total, T] F32 GEMM output
 // directly into K <= 8 contiguous F32 output tensors dst[0..K-1] (each M_k % 4 == 0).
-void ggml_cuda_split_bf16_to_f32_multi(
-        const nv_bfloat16 * src_bf16, float * const * dsts, const int * row_ends,
+void ggml_cuda_split_f32_multi(
+        const float * src_f32, float * const * dsts, const int * row_ends,
         int n_mats, int M_total, int T, cudaStream_t stream);
 #endif
 

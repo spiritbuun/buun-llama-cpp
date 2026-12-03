@@ -2027,58 +2027,91 @@ void ggml_cuda_op_mul_sigmoid(ggml_backend_cuda_context & ctx, const ggml_tensor
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-struct split_bf16_multi_args {
-    float4 * dst[8];
-    int      row_start4[8];
-    int      row_end4[8];
-    int      n_mats;
+struct split_f32_multi_args {
+    float * dst[8];
+    int     row_start[8];
+    int     row_end[8];
+    int     n_mats;
 };
 
-static __global__ void split_bf16_to_f32_multi_vec4(
-        const uint2 * src_bf16, const split_bf16_multi_args args, const int M4, const int T) {
-    ggml_cuda_pdl_lc();
+static __global__ void split_f32_multi_vec4(
+        const float4 * __restrict__ src_f32, const split_f32_multi_args args, const int M4, const int T) {
     const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
-    const int t  = blockIdx.y;
-    if (c4 >= M4 || t >= T) {
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+    if (c4 >= M4) {
         return;
     }
     int k = 0;
-    while (k + 1 < args.n_mats && c4 >= args.row_end4[k]) {
+    while (k + 1 < args.n_mats && c4 >= args.row_end[k]) {
         ++k;
     }
-    const int local_c4 = c4 - args.row_start4[k];
-    const int dst_m4   = args.row_end4[k] - args.row_start4[k];
-    ggml_cuda_pdl_sync();
+    const int local_c4 = c4 - args.row_start[k];
+    const int dst_m4   = args.row_end[k] - args.row_start[k];
+    float4 * dst4      = reinterpret_cast<float4 *>(args.dst[k]);
 
-    const uint2 packed = src_bf16[int64_t(t) * M4 + c4];
-    const nv_bfloat162 b0 = *reinterpret_cast<const nv_bfloat162 *>(&packed.x);
-    const nv_bfloat162 b1 = *reinterpret_cast<const nv_bfloat162 *>(&packed.y);
-    const float2 f0 = __bfloat1622float2(b0);
-    const float2 f1 = __bfloat1622float2(b1);
-    args.dst[k][int64_t(t) * dst_m4 + local_c4] = make_float4(f0.x, f0.y, f1.x, f1.y);
+    for (int t = blockIdx.y; t < T; t += gridDim.y) {
+        dst4[int64_t(t) * dst_m4 + local_c4] = src_f32[int64_t(t) * M4 + c4];
+    }
 }
 
-void ggml_cuda_split_bf16_to_f32_multi(
-        const nv_bfloat16 * src_bf16, float * const * dsts, const int * row_ends,
+static __global__ void split_f32_multi_scalar(
+        const float * __restrict__ src_f32, const split_f32_multi_args args, const int M_total, const int T) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+    if (c >= M_total) {
+        return;
+    }
+    int k = 0;
+    while (k + 1 < args.n_mats && c >= args.row_end[k]) {
+        ++k;
+    }
+    const int local_c = c - args.row_start[k];
+    const int dst_m   = args.row_end[k] - args.row_start[k];
+    float * dst       = args.dst[k];
+
+    for (int t = blockIdx.y; t < T; t += gridDim.y) {
+        dst[int64_t(t) * dst_m + local_c] = src_f32[int64_t(t) * M_total + c];
+    }
+}
+
+void ggml_cuda_split_f32_multi(
+        const float * src_f32, float * const * dsts, const int * row_ends,
         const int n_mats, const int M_total, const int T, cudaStream_t stream) {
     GGML_ASSERT(n_mats >= 2 && n_mats <= 8 && (M_total % 4) == 0);
-    split_bf16_multi_args args = {};
+    bool aligned16 = ((uintptr_t(src_f32) & 15) == 0);
+    for (int k = 0; k < n_mats; ++k) {
+        if ((uintptr_t(dsts[k]) & 15) != 0) {
+            aligned16 = false;
+        }
+    }
+    split_f32_multi_args args = {};
     args.n_mats = n_mats;
     int prev = 0;
+    const int div = aligned16 ? 4 : 1;
     for (int k = 0; k < n_mats; ++k) {
         GGML_ASSERT((row_ends[k] % 4) == 0 && row_ends[k] > prev);
-        args.dst[k]        = reinterpret_cast<float4 *>(dsts[k]);
-        args.row_start4[k] = prev / 4;
-        args.row_end4[k]   = row_ends[k] / 4;
+        args.dst[k]       = dsts[k];
+        args.row_start[k] = prev / div;
+        args.row_end[k]   = row_ends[k] / div;
         prev = row_ends[k];
     }
     GGML_ASSERT(prev == M_total);
-    const int M4 = M_total / 4;
     const int block_size = 256;
-    const dim3 grid((unsigned) ((M4 + block_size - 1) / block_size), (unsigned) T, 1);
-    const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, stream);
-    ggml_cuda_kernel_launch(split_bf16_to_f32_multi_vec4, params,
-        reinterpret_cast<const uint2 *>(src_bf16), args, M4, T);
+    const unsigned gy = (unsigned) std::min<int>(T, 65535);
+    if (aligned16) {
+        const int M4 = M_total / 4;
+        const dim3 grid((unsigned) ((M4 + block_size - 1) / block_size), gy, 1);
+        const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, stream);
+        ggml_cuda_kernel_launch(split_f32_multi_vec4, params,
+            reinterpret_cast<const float4 *>(src_f32), args, M4, T);
+    } else {
+        const dim3 grid((unsigned) ((M_total + block_size - 1) / block_size), gy, 1);
+        const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, stream);
+        ggml_cuda_kernel_launch(split_f32_multi_scalar, params,
+            src_f32, args, M_total, T);
+    }
 }
 #endif
 
@@ -2443,12 +2476,19 @@ static __global__ void loop_ctrl_down_r4_f32_vec4(
     }
 }
 
-static __global__ void loop_ctrl_wd_f32_to_f16_kernel(const float * src, half * dst, const int64_t ne);
+static __global__ void loop_ctrl_wd_f32_to_f16_check_kernel(
+        const float * __restrict__ src, half * __restrict__ dst, const int64_t ne, uint32_t * __restrict__ out_of_range);
 
-static __global__ void loop_ctrl_w_f32_to_bf16_kernel(const float * src, nv_bfloat16 * dst, const int64_t ne) {
+static __global__ void loop_ctrl_w_f32_to_bf16_check_kernel(
+        const float * __restrict__ src, nv_bfloat16 * __restrict__ dst, const int64_t ne, uint32_t * __restrict__ non_exact) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < ne) {
-        dst[i] = __float2bfloat16(src[i]);
+        const float v = src[i];
+        const uint32_t bits = __float_as_uint(v);
+        if ((bits & 0xFFFFu) != 0u) {
+            *non_exact = 1u;
+        }
+        dst[i] = __float2bfloat16(v);
     }
 }
 
@@ -2459,8 +2499,8 @@ static __device__ __forceinline__ float4 loop_ctrl_unpack_bf16x4(const uint2 raw
     return make_float4(lo.x, lo.y, hi.x, hi.y);
 }
 
-// Cache immutable F32 loop_ctrl weights in BF16 (0 ULP vs Inkling-2's native BF16 checkpoint, 2x less DRAM!).
-// Key uses (uintptr_t(w->data) | 2ULL) so it is disjoint from prefill FP16 (| 0) and batch3 packed FP16 (| 1).
+// Cache immutable F32 loop_ctrl weights in BF16 ONLY when every element is bit-exact BF16 (0 ULP),
+// cutting DRAM bandwidth 2x on native-BF16 checkpoints (e.g. Inkling-2) with zero precision loss.
 static nv_bfloat16 * ggml_cuda_loop_ctrl_get_bf16_weight(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * w,
@@ -2474,24 +2514,39 @@ static nv_bfloat16 * ggml_cuda_loop_ctrl_get_bf16_weight(
         ctx.clear_weight_caches();
         ctx.cached_weight_epoch = cur_epoch;
     }
-    const void * key = reinterpret_cast<const void *>(uintptr_t(w->data) | 2ULL);
+    const ggml_backend_cuda_context::cached_weight_key key{w->data, nullptr, nullptr, ne, 2};
     auto it = ctx.loop_ctrl_wd_f16_cache.find(key);
     if (it != ctx.loop_ctrl_wd_f16_cache.end()) {
-        return reinterpret_cast<nv_bfloat16 *>(it->second);
+        ggml_backend_cuda_context::wait_cached_weight_ready(it->second.producer_stream, it->second.ready_event, stream);
+        return reinterpret_cast<nv_bfloat16 *>(it->second.dev_ptr);
     }
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
             cap_status == cudaStreamCaptureStatusNone) {
         nv_bfloat16 * dev_w = nullptr;
-        if (cudaMalloc(&dev_w, size_t(ne) * sizeof(nv_bfloat16)) == cudaSuccess) {
+        uint32_t * d_flag = nullptr;
+        if (cudaMalloc(&dev_w, size_t(ne) * sizeof(nv_bfloat16)) == cudaSuccess &&
+                cudaMalloc(&d_flag, sizeof(uint32_t)) == cudaSuccess) {
+            CUDA_CHECK(cudaMemsetAsync(d_flag, 0, sizeof(uint32_t), stream));
             const int threads = 256;
             const int blocks  = int((ne + threads - 1) / threads);
-            loop_ctrl_w_f32_to_bf16_kernel<<<blocks, threads, 0, stream>>>(
-                (const float *) w->data, dev_w, ne);
+            loop_ctrl_w_f32_to_bf16_check_kernel<<<blocks, threads, 0, stream>>>(
+                (const float *) w->data, dev_w, ne, d_flag);
             CUDA_CHECK(cudaGetLastError());
-            ctx.loop_ctrl_wd_f16_cache.emplace(key, reinterpret_cast<half *>(dev_w));
-            return dev_w;
+            uint32_t h_flag = 1u;
+            CUDA_CHECK(cudaMemcpyAsync(&h_flag, d_flag, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaFree(d_flag));
+            if (h_flag == 0u) {
+                ctx.loop_ctrl_wd_f16_cache.emplace(key, ggml_backend_cuda_context::cached_weight_entry{dev_w, nullptr, nullptr});
+                return dev_w;
+            }
+            CUDA_CHECK(cudaFree(dev_w));
+            ctx.loop_ctrl_wd_f16_cache.emplace(key, ggml_backend_cuda_context::cached_weight_entry{nullptr, nullptr, nullptr});
+            return nullptr;
         }
+        if (dev_w) { (void) cudaFree(dev_w); }
+        if (d_flag) { (void) cudaFree(d_flag); }
     }
     return nullptr;
 }
@@ -4286,10 +4341,16 @@ static __global__ void loop_ctrl_pair_rms_norm_f16_vec4(
     }
 }
 
-static __global__ void loop_ctrl_wd_f32_to_f16_kernel(const float * src, half * dst, const int64_t ne) {
+static __global__ void loop_ctrl_wd_f32_to_f16_check_kernel(
+        const float * __restrict__ src, half * __restrict__ dst, const int64_t ne, uint32_t * __restrict__ out_of_range) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < ne) {
-        dst[i] = __float2half_rn(src[i]);
+        const float v = src[i];
+        // Reject values outside finite FP16 range (or NaN/Inf) so packing never introduces infinities.
+        if (!(fabsf(v) <= 65504.0f)) {
+            *out_of_range = 1u;
+        }
+        dst[i] = __float2half_rn(v);
     }
 }
 
@@ -4867,23 +4928,40 @@ void ggml_cuda_op_loop_ctrl_prefill(ggml_backend_cuda_context & ctx, const ggml_
             ctx.clear_weight_caches();
             ctx.cached_weight_epoch = cur_epoch;
         }
-        auto it = ctx.loop_ctrl_wd_f16_cache.find(w_down->data);
+        const int64_t ne_wd = 2 * n * rank;
+        const ggml_backend_cuda_context::cached_weight_key key{w_down->data, nullptr, nullptr, ne_wd, 0};
+        auto it = ctx.loop_ctrl_wd_f16_cache.find(key);
         if (it != ctx.loop_ctrl_wd_f16_cache.end()) {
-            wd_f16 = it->second;
+            ggml_backend_cuda_context::wait_cached_weight_ready(it->second.producer_stream, it->second.ready_event, stream);
+            wd_f16 = reinterpret_cast<half *>(it->second.dev_ptr);
         } else {
             cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
             if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
                     cap_status == cudaStreamCaptureStatusNone) {
-                const int64_t ne_wd = 2 * n * rank;
                 half * dev_wd = nullptr;
-                if (cudaMalloc(&dev_wd, size_t(ne_wd) * sizeof(half)) == cudaSuccess) {
+                uint32_t * d_flag = nullptr;
+                if (cudaMalloc(&dev_wd, size_t(ne_wd) * sizeof(half)) == cudaSuccess &&
+                        cudaMalloc(&d_flag, sizeof(uint32_t)) == cudaSuccess) {
+                    CUDA_CHECK(cudaMemsetAsync(d_flag, 0, sizeof(uint32_t), stream));
                     const int threads = 256;
                     const int blocks  = int((ne_wd + threads - 1) / threads);
-                    loop_ctrl_wd_f32_to_f16_kernel<<<blocks, threads, 0, stream>>>(
-                        (const float *) w_down->data, dev_wd, ne_wd);
+                    loop_ctrl_wd_f32_to_f16_check_kernel<<<blocks, threads, 0, stream>>>(
+                        (const float *) w_down->data, dev_wd, ne_wd, d_flag);
                     CUDA_CHECK(cudaGetLastError());
-                    ctx.loop_ctrl_wd_f16_cache.emplace(w_down->data, dev_wd);
-                    wd_f16 = dev_wd;
+                    uint32_t h_flag = 1u;
+                    CUDA_CHECK(cudaMemcpyAsync(&h_flag, d_flag, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    CUDA_CHECK(cudaFree(d_flag));
+                    if (h_flag == 0u) {
+                        ctx.loop_ctrl_wd_f16_cache.emplace(key, ggml_backend_cuda_context::cached_weight_entry{dev_wd, nullptr, nullptr});
+                        wd_f16 = dev_wd;
+                    } else {
+                        CUDA_CHECK(cudaFree(dev_wd));
+                        ctx.loop_ctrl_wd_f16_cache.emplace(key, ggml_backend_cuda_context::cached_weight_entry{nullptr, nullptr, nullptr});
+                    }
+                } else {
+                    if (dev_wd) { (void) cudaFree(dev_wd); }
+                    if (d_flag) { (void) cudaFree(d_flag); }
                 }
             }
         }
@@ -5003,29 +5081,43 @@ void ggml_cuda_op_loop_ctrl_prefill_batch3(ggml_backend_cuda_context & ctx,
             ctx.clear_weight_caches();
             ctx.cached_weight_epoch = cur_epoch;
         }
-        const uintptr_t h = (uintptr_t(w_down[0]->data) * 11400714819323198485ULL) ^
-                            (uintptr_t(w_down[1]->data) * 14029467366897019727ULL) ^
-                            (uintptr_t(w_down[2]->data) * 1609587929392839161ULL);
-        const void * key = reinterpret_cast<const void *>(h | 1ULL);
+        const int64_t ne_one = 2 * n * rank;
+        const ggml_backend_cuda_context::cached_weight_key key{
+            w_down[0]->data, w_down[1]->data, w_down[2]->data, ne_one, 1};
         auto it = ctx.loop_ctrl_wd_f16_cache.find(key);
         if (it != ctx.loop_ctrl_wd_f16_cache.end()) {
-            wd3_f16 = it->second;
+            ggml_backend_cuda_context::wait_cached_weight_ready(it->second.producer_stream, it->second.ready_event, stream);
+            wd3_f16 = reinterpret_cast<half *>(it->second.dev_ptr);
         } else {
             cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
             if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
                     cap_status == cudaStreamCaptureStatusNone) {
-                const int64_t ne_one = 2 * n * rank;
                 half * dev_wd = nullptr;
-                if (cudaMalloc(&dev_wd, size_t(3 * ne_one) * sizeof(half)) == cudaSuccess) {
+                uint32_t * d_flag = nullptr;
+                if (cudaMalloc(&dev_wd, size_t(3 * ne_one) * sizeof(half)) == cudaSuccess &&
+                        cudaMalloc(&d_flag, sizeof(uint32_t)) == cudaSuccess) {
+                    CUDA_CHECK(cudaMemsetAsync(d_flag, 0, sizeof(uint32_t), stream));
                     const int threads = 256;
                     const int blocks  = int((ne_one + threads - 1) / threads);
                     for (int j = 0; j < 3; ++j) {
-                        loop_ctrl_wd_f32_to_f16_kernel<<<blocks, threads, 0, stream>>>(
-                            (const float *) w_down[j]->data, dev_wd + j * ne_one, ne_one);
+                        loop_ctrl_wd_f32_to_f16_check_kernel<<<blocks, threads, 0, stream>>>(
+                            (const float *) w_down[j]->data, dev_wd + j * ne_one, ne_one, d_flag);
                     }
                     CUDA_CHECK(cudaGetLastError());
-                    ctx.loop_ctrl_wd_f16_cache.emplace(key, dev_wd);
-                    wd3_f16 = dev_wd;
+                    uint32_t h_flag = 1u;
+                    CUDA_CHECK(cudaMemcpyAsync(&h_flag, d_flag, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    CUDA_CHECK(cudaFree(d_flag));
+                    if (h_flag == 0u) {
+                        ctx.loop_ctrl_wd_f16_cache.emplace(key, ggml_backend_cuda_context::cached_weight_entry{dev_wd, nullptr, nullptr});
+                        wd3_f16 = dev_wd;
+                    } else {
+                        CUDA_CHECK(cudaFree(dev_wd));
+                        ctx.loop_ctrl_wd_f16_cache.emplace(key, ggml_backend_cuda_context::cached_weight_entry{nullptr, nullptr, nullptr});
+                    }
+                } else {
+                    if (dev_wd) { (void) cudaFree(dev_wd); }
+                    if (d_flag) { (void) cudaFree(d_flag); }
                 }
             }
         }

@@ -262,6 +262,9 @@ bool ggml_cuda_mul_mat_marlin_q4_a32(
     }
 
     nv_bfloat16 * input = ggml_cuda_humming_get_input(ctx, src1, size_t(m) * k, stream);
+    if (input == nullptr) {
+        return false;
+    }
     ggml_cuda_pool_alloc<nv_bfloat16> output_scratch(ctx.pool());
     nv_bfloat16 * output = output_scratch.alloc(size_t(m) * n * (pair_launch ? 2 : 1));
     ggml_cuda_pool_alloc<nv_bfloat16> gate_output(ctx.pool());
@@ -426,6 +429,9 @@ bool ggml_cuda_mul_mat_marlin_q8_g128(
     }
 
     nv_bfloat16 * input = ggml_cuda_humming_get_input(ctx, src1, size_t(m) * k, stream);
+    if (input == nullptr) {
+        return false;
+    }
     const size_t output_count = size_t(m) * n;
     ggml_cuda_pool_alloc<nv_bfloat16> output_scratch(ctx.pool(), output_count * (gate != nullptr ? 2 : 1));
     nv_bfloat16 * output = output_scratch.get();
@@ -688,6 +694,9 @@ bool ggml_cuda_mul_mat_humming_fp8(
         gate_output.alloc(m * n);
     }
     nv_bfloat16 * input = ggml_cuda_humming_get_input(ctx, src1, m * k, stream);
+    if (input == nullptr) {
+        return false;
+    }
 
     const int sms = ggml_cuda_info().devices[ctx.device].nsm;
     ggml_cuda_humming_fp8_launch(
@@ -775,6 +784,9 @@ static bool ggml_cuda_mul_mat_humming_fp8_block_impl(
         gate_output.alloc(m * n);
     }
     nv_bfloat16 * input = ggml_cuda_humming_get_input(ctx, src1, m * k, stream);
+    if (input == nullptr) {
+        return false;
+    }
     const int sms = ggml_cuda_info().devices[ctx.device].nsm;
     ggml_cuda_humming_fp8_block_launch(
         input, src0->data, static_cast<const float *>(scale->data), output.get(),

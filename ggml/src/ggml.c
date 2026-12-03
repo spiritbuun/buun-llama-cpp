@@ -1446,8 +1446,6 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GATED_DELTA_NET_TREE",
     "SSM_CONV_TREE",
     "TURBO_WHT",
-    "KQ_MASK_POS",
-    "HOST_FEED",
 
     "UNARY",
 
@@ -1463,6 +1461,9 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "OPT_STEP_SGD",
 
     "GLU",
+
+    "KQ_MASK_POS",
+    "HOST_FEED",
 };
 
 static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
@@ -1569,8 +1570,6 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "gated_delta_net_tree(q, k, v, g, beta, s)",
     "ssm_conv_tree(x)",
     "turbo_wht(a)",
-    "kq_mask_pos(k_pos, q_pos)",
-    "host_feed(seq)",
 
     "unary(x)",
 
@@ -1586,6 +1585,9 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sgd(x)",
 
     "glu(x)",
+
+    "kq_mask_pos(k_pos, q_pos)",
+    "host_feed(seq)",
 };
 
 static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");

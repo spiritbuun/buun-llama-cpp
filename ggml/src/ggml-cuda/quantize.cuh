@@ -140,6 +140,7 @@ void situ_quantize_mmq_nvfp4_bf16_cuda(
         bool                emit_pdl_lc = false);
 
 struct ggml_cuda_nvfp4_moe_gu_args {
+    const ggml_tensor * gate_up_node;
     const ggml_tensor * gate_up_w;
     const ggml_tensor * x_in;
     const ggml_tensor * ids;

@@ -539,6 +539,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 
 bool ggml_cuda_mul_mat_q_nvfp4_reduce(
         ggml_backend_cuda_context & ctx,
+        const ggml_tensor * down_node,
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         const float * scale_table, const float * expert_scale, const float * routing_weights,
         int n_expert_used, float * reduced_dst,
@@ -552,6 +553,7 @@ bool ggml_cuda_mul_mat_q_nvfp4_situ(
 bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
         ggml_backend_cuda_context & ctx,
         const ggml_cuda_nvfp4_moe_gu_args & gu,
+        const ggml_tensor * down_node,
         const ggml_tensor * down_w,
         ggml_tensor * down_dst,
         const float * down_scale_table,
@@ -562,14 +564,18 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
 
 bool ggml_cuda_mul_mat_q_nvfp4_reduce(
         ggml_backend_cuda_context & ctx,
+        const ggml_tensor * down_node,
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         const float * scale_table, const float * expert_scale, const float * routing_weights,
         const int n_expert_used, float * reduced_dst,
         const ggml_cuda_situ_quant_args * situ_quant) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (cc != GGML_CUDA_CC_BLACKWELL || !blackwell_mma_available(cc) ||
-            src0->type != GGML_TYPE_NVFP4 || src1->type != GGML_TYPE_F32 ||
+            !down_node || src0->type != GGML_TYPE_NVFP4 || src1->type != GGML_TYPE_F32 ||
             ids->type != GGML_TYPE_I32 || src1->ne[3] != 1 || src0->ne[3] != 1) {
+        return false;
+    }
+    if (ggml_cuda_mmq_get_prec_src1(src0, down_node, cc) != GGML_PREC_Q4) {
         return false;
     }
 
@@ -581,6 +587,7 @@ bool ggml_cuda_mul_mat_q_nvfp4_reduce(
     const int64_t ne12 = src1->ne[2];
     if (ne00 < 128 || (ne00 % 128) != 0 || (ne01 % 128) != 0 || ne10 != ne00 ||
             ids->ne[0] != n_expert_used || ids->ne[1] != ne12 ||
+            (situ_quant == nullptr && src1->nb[0] != sizeof(float)) ||
             src1->nb[2] % src1->nb[1] != 0 || ids->nb[0] != sizeof(int32_t)) {
         return false;
     }
@@ -848,6 +855,7 @@ static __global__ void build_moe_ids_and_active_t8_kernel(
 bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
         ggml_backend_cuda_context & ctx,
         const ggml_cuda_nvfp4_moe_gu_args & gu,
+        const ggml_tensor * down_node,
         const ggml_tensor * down_w,
         ggml_tensor * down_dst,
         const float * down_scale_table,
@@ -860,11 +868,15 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
     const ggml_tensor * x_in = gu.x_in;
     const ggml_tensor * ids  = gu.ids;
     if (cc != GGML_CUDA_CC_BLACKWELL || !blackwell_mma_available(cc) ||
-            !gu_w || !x_in || !ids || !down_w ||
+            !gu.gate_up_node || !down_node || !gu_w || !x_in || !ids || !down_w ||
             gu_w->type != GGML_TYPE_NVFP4 || down_w->type != GGML_TYPE_NVFP4 ||
             x_in->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
             gu_w->ne[3] != 1 || down_w->ne[3] != 1 || x_in->ne[3] != 1 ||
             x_in->ne[1] != 1 || n_expert_used < 2) {
+        return false;
+    }
+    if (ggml_cuda_mmq_get_prec_src1(gu_w, gu.gate_up_node, cc) != GGML_PREC_Q4 ||
+            ggml_cuda_mmq_get_prec_src1(down_w, down_node, cc) != GGML_PREC_Q4) {
         return false;
     }
 
@@ -878,7 +890,7 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
             K_dn < 128 || (K_dn % 128) != 0 || K_dn > 4096 || (N_dn % 128) != 0 ||
             down_w->ne[2] != E || x_in->ne[0] != K_gu ||
             ids->ne[0] != n_expert_used || ids->ne[1] != T ||
-            ids->nb[0] != sizeof(int32_t) || x_in->nb[2] % x_in->nb[1] != 0) {
+            ids->nb[0] != sizeof(int32_t) || x_in->nb[0] != sizeof(float) || x_in->nb[2] % x_in->nb[1] != 0) {
         return false;
     }
 

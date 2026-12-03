@@ -1997,21 +1997,68 @@ struct ggml_backend_cuda_context {
     unsigned int * ticket_counter_storage[GGML_CUDA_MAX_STREAMS] = {};
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    // Context-owned packed BF16 multi-GEMM weight slices and FP16 loop_ctrl w_down cache.
-    // Invalidated automatically whenever ggml_cuda_weight_buffer_epoch() advances.
+    // Context-owned packed BF16 multi-GEMM weight slices and cached converted weights (FP16/BF16).
+    // Invalidated automatically (together with live captured CUDA graphs) whenever
+    // ggml_cuda_weight_buffer_epoch() advances.
     struct bf16_packed_weight_entry {
         std::vector<const void *> ptrs;
         std::vector<int64_t>      rows;
-        int64_t                   cols    = 0;
-        nv_bfloat16 *             dev_ptr = nullptr;
-        size_t                    nbytes  = 0;
+        int64_t                   cols            = 0;
+        nv_bfloat16 *             dev_ptr         = nullptr;
+        size_t                    nbytes          = 0;
+        cudaStream_t              producer_stream = nullptr;
+        cudaEvent_t               ready_event     = nullptr;
     };
-    std::vector<bf16_packed_weight_entry>   bf16_packed_weights;
-    size_t                                  bf16_packed_weights_bytes = 0;
-    std::unordered_map<const void *, half *> loop_ctrl_wd_f16_cache;
-    uint64_t                                cached_weight_epoch = 0;
+    struct cached_weight_key {
+        const void * p0   = nullptr;
+        const void * p1   = nullptr;
+        const void * p2   = nullptr;
+        int64_t      ne   = 0;
+        uint8_t      kind = 0; // 0=f16_wd, 1=f16_wd_batch3, 2=bf16_loop_ctrl, 3=bf16_router
+        bool operator==(const cached_weight_key & o) const {
+            return p0 == o.p0 && p1 == o.p1 && p2 == o.p2 && ne == o.ne && kind == o.kind;
+        }
+    };
+    struct cached_weight_key_hash {
+        size_t operator()(const cached_weight_key & k) const noexcept {
+            size_t h = std::hash<const void *>{}(k.p0);
+            h ^= std::hash<const void *>{}(k.p1) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<const void *>{}(k.p2) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<int64_t>{}(k.ne)      + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<uint8_t>{}(k.kind)    + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    struct cached_weight_entry {
+        void *       dev_ptr         = nullptr; // nullptr = verified incompatible (skip retry)
+        cudaStream_t producer_stream = nullptr;
+        cudaEvent_t  ready_event     = nullptr;
+    };
+    std::vector<bf16_packed_weight_entry>                                              bf16_packed_weights;
+    size_t                                                                             bf16_packed_weights_bytes = 0;
+    std::unordered_map<cached_weight_key, cached_weight_entry, cached_weight_key_hash> loop_ctrl_wd_f16_cache;
+    uint64_t                                                                           cached_weight_epoch = 0;
 
     void clear_weight_caches();
+
+    static inline void wait_cached_weight_ready(
+            cudaStream_t & producer_stream, cudaEvent_t ready_event, cudaStream_t consumer_stream) {
+        if (producer_stream == nullptr || producer_stream == consumer_stream || ready_event == nullptr) {
+            return;
+        }
+        const cudaError_t q = cudaEventQuery(ready_event);
+        if (q == cudaSuccess) {
+            producer_stream = nullptr;
+            return;
+        }
+        if (q != cudaErrorNotReady) {
+            CUDA_CHECK(q);
+        }
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool capturing = (cudaStreamIsCapturing(consumer_stream, &cap_status) == cudaSuccess &&
+                                cap_status != cudaStreamCaptureStatusNone);
+        CUDA_CHECK(cudaStreamWaitEvent(consumer_stream, ready_event, capturing ? cudaEventWaitExternal : 0));
+    }
 #endif
 };
 

@@ -738,8 +738,6 @@ extern "C" {
         GGML_OP_GATED_DELTA_NET_TREE,
         GGML_OP_SSM_CONV_TREE,
         GGML_OP_TURBO_WHT,
-        GGML_OP_KQ_MASK_POS,
-        GGML_OP_HOST_FEED,
 
         GGML_OP_UNARY,
 
@@ -755,6 +753,9 @@ extern "C" {
         GGML_OP_OPT_STEP_SGD,
 
         GGML_OP_GLU,
+
+        GGML_OP_KQ_MASK_POS,
+        GGML_OP_HOST_FEED,
 
         GGML_OP_COUNT,
     };

@@ -891,16 +891,17 @@ static const nv_bfloat16 * ggml_cuda_router_get_exact_bf16_weight(
         ctx.clear_weight_caches();
         ctx.cached_weight_epoch = cur_epoch;
     }
-    const void * key = reinterpret_cast<const void *>(uintptr_t(w->data) | 2ULL);
+    const int64_t ne = w->ne[0] * w->ne[1];
+    const ggml_backend_cuda_context::cached_weight_key key{w->data, nullptr, nullptr, ne, 3};
     auto it = ctx.loop_ctrl_wd_f16_cache.find(key);
     if (it != ctx.loop_ctrl_wd_f16_cache.end()) {
-        return reinterpret_cast<const nv_bfloat16 *>(it->second);
+        ggml_backend_cuda_context::wait_cached_weight_ready(it->second.producer_stream, it->second.ready_event, ctx.stream());
+        return reinterpret_cast<const nv_bfloat16 *>(it->second.dev_ptr);
     }
     cudaStream_t stream = ctx.stream();
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
             cap_status == cudaStreamCaptureStatusNone) {
-        const int64_t ne = w->ne[0] * w->ne[1];
         nv_bfloat16 * dev_w = nullptr;
         uint32_t * d_flag = nullptr;
         if (cudaMalloc(&dev_w, size_t(ne) * sizeof(nv_bfloat16)) == cudaSuccess &&
@@ -916,11 +917,12 @@ static const nv_bfloat16 * ggml_cuda_router_get_exact_bf16_weight(
             CUDA_CHECK(cudaStreamSynchronize(stream));
             CUDA_CHECK(cudaFree(d_flag));
             if (h_flag == 0u) {
-                ctx.loop_ctrl_wd_f16_cache.emplace(key, reinterpret_cast<half *>(dev_w));
+                // Already stream-synchronized above, so dev_w is globally visible on all streams.
+                ctx.loop_ctrl_wd_f16_cache.emplace(key, ggml_backend_cuda_context::cached_weight_entry{dev_w, nullptr, nullptr});
                 return dev_w;
             }
             CUDA_CHECK(cudaFree(dev_w));
-            ctx.loop_ctrl_wd_f16_cache.emplace(key, nullptr);
+            ctx.loop_ctrl_wd_f16_cache.emplace(key, ggml_backend_cuda_context::cached_weight_entry{nullptr, nullptr, nullptr});
             return nullptr;
         }
         if (dev_w) { (void) cudaFree(dev_w); }
