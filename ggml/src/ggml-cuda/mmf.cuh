@@ -387,12 +387,9 @@ static __global__ void mul_mat_f_ids(
     const int ncols_expert = expert_end - expert_start;
 
     const int tiles_for_expert = (ncols_expert + cols_per_block - 1) / cols_per_block;
-    const int tile_idx = blockIdx.z;
-    if (tile_idx >= tiles_for_expert) {
+    if ((int) blockIdx.z >= tiles_for_expert) {
         return;
     }
-
-    const int col_base = tile_idx * cols_per_block;
 
     GGML_UNUSED(channel_ratio);
 
@@ -411,7 +408,10 @@ static __global__ void mul_mat_f_ids(
     extern __shared__ char data_mmv[];
     char * compute_base = data_mmv;
 
-    //const float2 * y2 = (const float2 *) y;
+    // Grid-stride over tiles_for_expert so concentrated duplicate routes (ncols_expert > ncols_dst_total)
+    // process every tile without inflating the common unique-ID launch grid.
+    for (int tile_idx = blockIdx.z; tile_idx < tiles_for_expert; tile_idx += gridDim.z) {
+    const int col_base = tile_idx * cols_per_block;
 
     tile_C C[ntA][ntB];
 
@@ -579,7 +579,7 @@ static __global__ void mul_mat_f_ids(
         const int j = j0 + threadIdx.y;
 
         if (j0 + nwarps > cols_per_block && j >= cols_per_block) {
-            return;
+            break;
         }
 
         float sum[rows_per_block/warp_size] = {0.0f};
@@ -607,6 +607,14 @@ static __global__ void mul_mat_f_ids(
                 }
             }
         }
+    }
+    if (tile_idx + (int) gridDim.z < tiles_for_expert) {
+        if (nwarps > 1) {
+            __syncthreads();
+        } else {
+            ggml_cuda_syncwarp();
+        }
+    }
     }
     }
 #else

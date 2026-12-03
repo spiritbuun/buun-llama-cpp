@@ -1185,38 +1185,39 @@ static __global__ void mul_mat_q(
         const uint2 tmp2 = fast_div_modulo(blockIdx.z, nchannels_y);
         const int wt = tmp2.x;
         const int zt = tmp2.y;
-        const int jt = blockIdx.y;
         const int it = blockIdx.x;
 
-        // Defaults for regular matrix multiplication:
-        int col_low    = 0;
-        int col_high   = ncols_dst;
-        int col_diff   = ncols_dst;
-        int offset_y       = wt*stride_sample_y   + zt*stride_channel_y;
-        int offset_dst     = wt*stride_sample_dst + zt*stride_channel_dst + jt*J*stride_col_dst;
-        int offset_y_scale;
-        if constexpr (type == GGML_TYPE_NVFP4) {
-            offset_y_scale = wt*nchannels_y.z*ncols_y + zt*ncols_y;
-        } else {
-            GGML_UNUSED(offset_y_scale);
+        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+        const int tile_x_max_i = nrows_x - it*I - 1;
+
+        if (!ids_dst) {
+            const int jt = blockIdx.y;
+            const int offset_y   = wt*stride_sample_y   + zt*stride_channel_y   + jt*J*(sizeof(block_q8_1_mmq)/sizeof(int));
+            const int offset_dst = wt*stride_sample_dst + zt*stride_channel_dst + jt*J*stride_col_dst + it*I;
+            const float * y_scale_tile = nullptr;
+            if constexpr (type == GGML_TYPE_NVFP4) {
+                const int offset_y_scale = wt*nchannels_y.z*ncols_y + zt*ncols_y + jt*J;
+                y_scale_tile = y_scale ? y_scale + offset_y_scale : nullptr;
+            }
+            const int tile_y_max_j = ncols_dst - jt*J - 1;
+            constexpr bool fixup = false;
+            mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1>
+                (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+                 stride_row_x, ncols_y, stride_col_dst,
+                 tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z);
+            return;
         }
 
-        if (ids_dst) {
-            col_low  = expert_bounds[zt + 0];
-            col_high = expert_bounds[zt + 1];
-            col_diff = col_high - col_low;
+        const int col_low  = expert_bounds[zt + 0];
+        const int col_high = expert_bounds[zt + 1];
+        const int col_diff = col_high - col_low;
 
-            offset_y   = 0;
-            offset_dst = 0;
-            if constexpr (type == GGML_TYPE_NVFP4) {
-                offset_y_scale = 0;
+        // Grid-stride over jt so concentrated duplicate routes (col_diff > ncols_max)
+        // cover every tile without inflating the common unique-ID launch grid.
+        for (int jt = blockIdx.y; jt*J < col_diff; jt += gridDim.y) {
+            if (jt != (int) blockIdx.y) {
+                __syncthreads();
             }
-
-            if (jt*J >= col_diff) {
-                return;
-            }
-
-            // __syncthreads(); // There is no previous tile that could cause a race condition.
 #pragma unroll
             for (int j0 = 0; j0 < J; j0 += nwarps*warp_size) {
                 const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
@@ -1229,28 +1230,54 @@ static __global__ void mul_mat_q(
                 ids_dst_shared[j] = col < col_high ? ids_dst[col] : 0;
             }
             __syncthreads();
+
+            const int offset_y = (col_low + jt*J)*(sizeof(block_q8_1_mmq)/sizeof(int));
+            const float * y_scale_tile = nullptr;
+            if constexpr (type == GGML_TYPE_NVFP4) {
+                y_scale_tile = y_scale ? y_scale + (col_low + jt*J) : nullptr;
+            }
+            const int tile_y_max_j = col_diff - jt*J - 1;
+
+            constexpr bool fixup = false;
+            mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1>
+                (x, offset_x, y + offset_y, ids_dst_shared, dst + it*I, tmp_fixup, y_scale_tile,
+                 stride_row_x, ncols_y, stride_col_dst,
+                 tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z);
         }
-
-        offset_y   += (col_low + jt*J)*(sizeof(block_q8_1_mmq)/sizeof(int));
-        offset_dst += it*I;
-        const float * y_scale_tile = nullptr;
-        if constexpr (type == GGML_TYPE_NVFP4) {
-            offset_y_scale += col_low + jt*J;
-            y_scale_tile = y_scale ? y_scale + offset_y_scale : nullptr;
-        }
-
-        const int tile_x_max_i = nrows_x  - it*I - 1;
-        const int tile_y_max_j = col_diff - jt*J - 1;
-
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
-
-        constexpr bool fixup = false;
-        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1>
-            (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
-             stride_row_x, ncols_y, stride_col_dst,
-             tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z);
         return;
     }
+
+    auto process_ids_overflow_tiles = [&](int jt_base, int zt, int wt, int it, int col_low, int col_high, int col_diff) {
+        if ((jt_base + int(ntx.z)) * J >= col_diff) {
+            return;
+        }
+        const int offset_x_ext = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+        const int tile_x_max_i_ext = nrows_x - it*I - 1;
+        for (int jt_ext = jt_base + int(ntx.z); jt_ext * J < col_diff; jt_ext += int(ntx.z)) {
+            __syncthreads();
+#pragma unroll
+            for (int j0 = 0; j0 < J; j0 += nwarps*warp_size) {
+                const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
+                if (j0 + nwarps*warp_size > J && j >= J) {
+                    break;
+                }
+                const int col = col_low + jt_ext*J + j;
+                ids_dst_shared[j] = col < col_high ? ids_dst[col] : 0;
+            }
+            __syncthreads();
+            const int offset_y_ext = (col_low + jt_ext * J) * (sizeof(block_q8_1_mmq) / sizeof(int));
+            const float * y_scale_ext = nullptr;
+            if constexpr (type == GGML_TYPE_NVFP4) {
+                y_scale_ext = y_scale ? y_scale + (col_low + jt_ext * J) : nullptr;
+            }
+            const int tile_y_max_j_ext = col_diff - jt_ext*J - 1;
+            constexpr bool fixup_ext = false;
+            mul_mat_q_process_tile<type, J, fallback, fixup_ext, prec_src1>
+                (x, offset_x_ext, y + offset_y_ext, ids_dst_shared, dst + it*I, tmp_fixup, y_scale_ext,
+                 stride_row_x, ncols_y, stride_col_dst,
+                 tile_x_max_i_ext, tile_y_max_j_ext, 0, blocks_per_ne00.z);
+        }
+    };
 
     constexpr int ITER_K          = ggml_cuda_mmq_get_K_vram(type, J, fallback, prec_src1);
     constexpr int blocks_per_iter = ITER_K / qk;
@@ -1361,6 +1388,10 @@ static __global__ void mul_mat_q(
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop);
 
+        if (ids_dst && kb0_start == 0) {
+            process_ids_overflow_tiles(jt, zt, wt, it, col_low, col_high, col_diff);
+        }
+
         kbc += blocks_per_ne00.z;
         kbc -= fastmodulo(kbc, blocks_per_ne00);
 
@@ -1444,6 +1475,10 @@ static __global__ void mul_mat_q(
         (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
          stride_row_x, ncols_y, stride_col_dst,
          tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop);
+
+    if (ids_dst && kb0_start == 0) {
+        process_ids_overflow_tiles(jt, zt, wt, it, col_low, col_high, col_diff);
+    }
 }
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_Q8>

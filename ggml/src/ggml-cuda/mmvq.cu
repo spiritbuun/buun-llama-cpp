@@ -3700,9 +3700,11 @@ bool ggml_cuda_mul_mat_vec_q_mul_in_sc(ggml_backend_cuda_context & ctx,
 }
 
 // Fused T==1 quantized MoE down_exps + deterministic weighted expert combine + static short_conv [+ residual add].
-// 8 warps = 1 warp/expert compute ROWS_PER_CTA output channels in parallel, then lane 0..ROWS_PER_CTA-1 reduces
-// experts 0..n_expert_used-1 in exact unfused order and applies short_conv directly without intermediate DRAM traffic.
-template <ggml_type type, bool has_scale_table, bool has_scale_flat, bool has_res>
+// 8 warps = 1 warp/expert compute ROWS_PER_CTA output channels in parallel, preserving the exact per-warp
+// FP32 accumulation order (BASE_NWARPS accumulators combined 0..BASE_NWARPS-1 before warp_reduce_sum) of
+// unfused mul_mat_vec_q, then lane 0..ROWS_PER_CTA-1 reduces experts 0..n_expert_used-1 in exact unfused order
+// and applies short_conv directly without intermediate DRAM traffic.
+template <ggml_type type, int BASE_NWARPS, bool has_scale_table, bool has_scale_flat, bool has_res>
 static __global__ void __launch_bounds__(256, 2) mmvq_moe_down_reduce_short_conv_f32(
         const void * vx_ptr, const block_q8_1 * y_q8_ptr, const int32_t * down_ids,
         const int ncols_x, const int nrows_x, const int ne11,
@@ -3717,6 +3719,12 @@ static __global__ void __launch_bounds__(256, 2) mmvq_moe_down_reduce_short_conv
     constexpr int warp_size       = 32;
     constexpr int kqs_per_block   = qi / vdr;
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+    if constexpr ((BASE_NWARPS * warp_size) % kqs_per_block != 0) {
+        NO_DEVICE_CODE;
+        return;
+    } else {
+    constexpr int blocks_per_iter = (BASE_NWARPS * warp_size) / kqs_per_block;
 
     ggml_cuda_pdl_lc();
 
@@ -3743,32 +3751,22 @@ static __global__ void __launch_bounds__(256, 2) mmvq_moe_down_reduce_short_conv
             const block_q8_1 * y_e = y_q8_ptr + (int64_t) y_row * stride_col_y;
             const char * w_e = (const char *) vx_ptr + (int64_t) expert * stride_channel_x_bytes;
 
-            float tmp[ROWS_PER_CTA] = { 0.0f };
-            if constexpr (warp_size >= kqs_per_block) {
-                constexpr int blocks_per_iter = warp_size / kqs_per_block;
-                const int kqs = vdr * (lane % kqs_per_block);
-                for (int kbx = lane / kqs_per_block; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
-                    const int kby = kbx * (qk / QK8_1);
+            float tmp_w[BASE_NWARPS][ROWS_PER_CTA] = {};
+            const int n_iters = (blocks_per_row_x + blocks_per_iter - 1) / blocks_per_iter;
+            for (int iter = 0; iter < n_iters; ++iter) {
+                const int kbx_base = iter * blocks_per_iter;
 #pragma unroll
-                    for (int r = 0; r < ROWS_PER_CTA; ++r) {
-                        if (row0 + r < nrows_x) {
-                            const char * w_r = w_e + (int64_t) (row0 + r) * stride_row_x_bytes;
-                            tmp[r] += vec_dot_q_cuda(w_r, &y_e[kby], kbx, kqs);
-                        }
-                    }
-                }
-            } else {
-                constexpr int sub_iters = kqs_per_block / warp_size;
-                for (int kbx = 0; kbx < blocks_per_row_x; ++kbx) {
-                    const int kby = kbx * (qk / QK8_1);
-#pragma unroll
-                    for (int s = 0; s < sub_iters; ++s) {
-                        const int kqs = vdr * (s * warp_size + lane);
+                for (int w = 0; w < BASE_NWARPS; ++w) {
+                    const int tid = w * warp_size + lane;
+                    const int kbx = kbx_base + tid / kqs_per_block;
+                    if (kbx < blocks_per_row_x) {
+                        const int kby = kbx * (qk / QK8_1);
+                        const int kqs = vdr * (tid % kqs_per_block);
 #pragma unroll
                         for (int r = 0; r < ROWS_PER_CTA; ++r) {
                             if (row0 + r < nrows_x) {
                                 const char * w_r = w_e + (int64_t) (row0 + r) * stride_row_x_bytes;
-                                tmp[r] += vec_dot_q_cuda(w_r, &y_e[kby], kbx, kqs);
+                                tmp_w[w][r] += vec_dot_q_cuda(w_r, &y_e[kby], kbx, kqs);
                             }
                         }
                     }
@@ -3776,7 +3774,12 @@ static __global__ void __launch_bounds__(256, 2) mmvq_moe_down_reduce_short_conv
             }
 #pragma unroll
             for (int r = 0; r < ROWS_PER_CTA; ++r) {
-                const float s = warp_reduce_sum<warp_size>(tmp[r]);
+                float acc = tmp_w[0][r];
+#pragma unroll
+                for (int w = 1; w < BASE_NWARPS; ++w) {
+                    acc += tmp_w[w][r];
+                }
+                const float s = warp_reduce_sum<warp_size>(acc);
                 if (lane == 0) {
                     s_exp[warp][r] = s;
                 }
@@ -3838,6 +3841,7 @@ static __global__ void __launch_bounds__(256, 2) mmvq_moe_down_reduce_short_conv
                 }
             }
         }
+    }
     }
 #else
     GGML_UNUSED_VARS(vx_ptr, y_q8_ptr, down_ids, ncols_x, nrows_x, ne11,
@@ -3901,6 +3905,20 @@ bool ggml_cuda_mmvq_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
         return false;
     }
 
+    const int cc = dev_info.cc;
+    int base_nwarps = calc_nwarps(down_w->type, /*ncols_dst=*/1, get_device_table_id(cc),
+        /*small_k=*/false, /*halve_iters=*/false);
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_BLACKWELL && args.n_expert_used >= 8) {
+        if (down_w->type == GGML_TYPE_Q3_K || down_w->type == GGML_TYPE_Q4_K) {
+            base_nwarps = 1;
+        } else if (down_w->type == GGML_TYPE_Q6_K) {
+            base_nwarps = 2;
+        }
+    }
+    if (base_nwarps != 1 && base_nwarps != 2 && base_nwarps != 4) {
+        return false;
+    }
+
     cudaStream_t stream = ctx.stream();
     const int64_t ne11 = down_x->ne[1];
     const int64_t ne10_padded = GGML_PAD(ncols_x, MATRIX_ROW_PADDING);
@@ -3922,26 +3940,43 @@ bool ggml_cuda_mmvq_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
 
     auto dispatch_type = [&](auto type_tag) -> bool {
         constexpr ggml_type T = decltype(type_tag)::value;
-        auto launch = [&](auto st_tag, auto sf_tag, auto r_tag) {
-            constexpr bool ST = decltype(st_tag)::value;
-            constexpr bool SF = decltype(sf_tag)::value;
-            constexpr bool R  = decltype(r_tag)::value;
-            ggml_cuda_kernel_launch(mmvq_moe_down_reduce_short_conv_f32<T, ST, SF, R>, lp,
-                down_w->data, (const block_q8_1 *) src1_q8_1.get(), (const int32_t *) down_ids->data,
-                (int) ncols_x, (int) nrows_x, (int) ne11,
-                stride_row_x_bytes, stride_channel_x_bytes, stride_col_y, args);
-        };
-        if (has_st) {
-            if (has_r) { launch(std::true_type{}, std::false_type{}, std::true_type{}); }
-            else       { launch(std::true_type{}, std::false_type{}, std::false_type{}); }
-        } else if (has_sf) {
-            if (has_r) { launch(std::false_type{}, std::true_type{}, std::true_type{}); }
-            else       { launch(std::false_type{}, std::true_type{}, std::false_type{}); }
-        } else {
-            if (has_r) { launch(std::false_type{}, std::false_type{}, std::true_type{}); }
-            else       { launch(std::false_type{}, std::false_type{}, std::false_type{}); }
+        constexpr int kqs_per_block = ggml_cuda_type_traits<T>::qi / get_vdr_mmvq(T);
+        if ((base_nwarps * 32) % kqs_per_block != 0) {
+            return false;
         }
-        return true;
+        auto launch_nw = [&](auto nw_tag) -> bool {
+            constexpr int NW = decltype(nw_tag)::value;
+            if constexpr ((NW * 32) % kqs_per_block != 0) {
+                return false;
+            } else {
+                auto launch = [&](auto st_tag, auto sf_tag, auto r_tag) {
+                    constexpr bool ST = decltype(st_tag)::value;
+                    constexpr bool SF = decltype(sf_tag)::value;
+                    constexpr bool R  = decltype(r_tag)::value;
+                    ggml_cuda_kernel_launch(mmvq_moe_down_reduce_short_conv_f32<T, NW, ST, SF, R>, lp,
+                        down_w->data, (const block_q8_1 *) src1_q8_1.get(), (const int32_t *) down_ids->data,
+                        (int) ncols_x, (int) nrows_x, (int) ne11,
+                        stride_row_x_bytes, stride_channel_x_bytes, stride_col_y, args);
+                };
+                if (has_st) {
+                    if (has_r) { launch(std::true_type{}, std::false_type{}, std::true_type{}); }
+                    else       { launch(std::true_type{}, std::false_type{}, std::false_type{}); }
+                } else if (has_sf) {
+                    if (has_r) { launch(std::false_type{}, std::true_type{}, std::true_type{}); }
+                    else       { launch(std::false_type{}, std::true_type{}, std::false_type{}); }
+                } else {
+                    if (has_r) { launch(std::false_type{}, std::false_type{}, std::true_type{}); }
+                    else       { launch(std::false_type{}, std::false_type{}, std::false_type{}); }
+                }
+                return true;
+            }
+        };
+        switch (base_nwarps) {
+            case 1: return launch_nw(std::integral_constant<int, 1>{});
+            case 2: return launch_nw(std::integral_constant<int, 2>{});
+            case 4: return launch_nw(std::integral_constant<int, 4>{});
+            default: return false;
+        }
     };
 
     switch (down_w->type) {
