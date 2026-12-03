@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -206,6 +207,10 @@ static bool prepared_mapping(const ggml_tensor * tensor) {
 }
 
 int main(int argc, char ** argv) try {
+#if defined(__linux__)
+    // resident lookup tables move the PLE table out of the file mapping this test inspects
+    setenv("LLAMA_RESIDENT_TABLES", "0", 1);
+#endif
     ggml_backend_load_all();
     if (!llama_mmap::SUPPORTED || !llama_file::TEMP_SUPPORTED) return 77;
     const int ngl = argc > 1 && std::string(argv[1]) == "--gpu" ? 99 : 0;
