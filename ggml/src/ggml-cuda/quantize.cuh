@@ -99,3 +99,24 @@ void quantize_scatter_mmq_q8_1_cuda(const float *   x,
                                     int64_t         nrows_dst,
                                     int             n_expert_used,
                                     cudaStream_t    stream);
+
+struct ggml_cuda_situ_quant_args {
+    const float * gate;
+    const float * up;
+    const float * row_scale; // nullable
+    int64_t       g_s1;      // row stride in floats (flat 2D: s2 == ne1 * s1)
+    int64_t       u_s1;
+    float         s[4];
+    float         b[4];
+};
+
+// Fused (scaled) SITU activation + NVFP4 MMQ activation quantization (reads gate/up once, avoids F32 intermediate).
+void situ_quantize_mmq_nvfp4_cuda(
+        const ggml_cuda_situ_quant_args & situ,
+        const int32_t * ids,
+        void *          vy,
+        float *         scale,
+        int64_t         ne00,
+        int64_t         ne0,
+        int64_t         ne1,
+        cudaStream_t    stream);

@@ -12441,15 +12441,89 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
 void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     const int64_t n_kv = dst->ne[0];
-    std::vector<int32_t> data(n_kv * ubatch->n_tokens);
-    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
-        const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
-        for (int64_t j = 0; j < n_kv; ++j) {
-            const int64_t distance = cells.is_empty(j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(j);
-            data[i*n_kv + j] = distance >= 0 && distance < extent ? distance : extent;
+    const uint32_t n_tokens = ubatch->n_tokens;
+    const size_t n_elems = (size_t) n_kv * n_tokens;
+
+    const bool direct_host = dst->buffer && ggml_backend_buffer_is_host(dst->buffer);
+    thread_local std::vector<int32_t> scratch;
+    int32_t * out = nullptr;
+    if (direct_host) {
+        out = (int32_t *) dst->data;
+    } else {
+        if (scratch.size() < n_elems) {
+            scratch.resize(n_elems);
+        }
+        out = scratch.data();
+    }
+
+    // Fast path for contiguous single-stream prefix (matches set_input_kq_mask_contiguous):
+    // avoids O(n_tokens * n_kv) cell metadata lookups and lets the compiler vectorize row fills.
+    bool fast_ok = n_tokens >= 32 && n_kv > 0 && extent <= (uint32_t) INT32_MAX;
+    uint32_t common_strm = 0;
+    if (fast_ok) {
+        common_strm = seq_to_stream.at(ubatch->seq_id[0][0]);
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            if (seq_to_stream.at(ubatch->seq_id[i][0]) != common_strm || ubatch->pos[i] < 0) {
+                fast_ok = false;
+                break;
+            }
         }
     }
-    ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
+    if (fast_ok) {
+        const auto & cells = v_cells.at(common_strm);
+        if (cells.is_empty(0) || cells.pos_get(0) < 0) {
+            fast_ok = false;
+        } else {
+            const int64_t first = cells.pos_get(0);
+            int64_t used = 0;
+            while (used < n_kv && !cells.is_empty(used)) {
+                if (cells.pos_get(used) != first + used) {
+                    fast_ok = false;
+                    break;
+                }
+                ++used;
+            }
+            if (fast_ok) {
+                for (int64_t j = used; j < n_kv; ++j) {
+                    if (!cells.is_empty(j)) {
+                        fast_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (fast_ok) {
+                const int32_t ext_i32 = (int32_t) extent;
+                for (uint32_t i = 0; i < n_tokens; ++i) {
+                    const int64_t q     = ubatch->pos[i];
+                    const int64_t end   = std::clamp(q + 1 - first, int64_t(0), used);
+                    const int64_t begin = std::clamp(q - int64_t(extent) + 1 - first, int64_t(0), end);
+                    int32_t * row = out + (int64_t) i * n_kv;
+                    std::fill_n(row, begin, ext_i32);
+                    int32_t d = (int32_t) (q - first - begin);
+                    for (int64_t j = begin; j < end; ++j) {
+                        row[j] = d--;
+                    }
+                    std::fill_n(row + end, n_kv - end, ext_i32);
+                }
+            }
+        }
+    }
+
+    if (!fast_ok) {
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
+            int32_t * row = out + (int64_t) i * n_kv;
+            const int64_t pi = int64_t(ubatch->pos[i]);
+            for (int64_t j = 0; j < n_kv; ++j) {
+                const int64_t distance = cells.is_empty(j) ? -1 : pi - cells.pos_get(j);
+                row[j] = distance >= 0 && distance < int64_t(extent) ? (int32_t) distance : (int32_t) extent;
+            }
+        }
+    }
+
+    if (!direct_host) {
+        ggml_backend_tensor_set(dst, out, 0, ggml_nbytes(dst));
+    }
 }
 
 void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

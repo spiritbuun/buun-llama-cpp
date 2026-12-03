@@ -7993,6 +7993,101 @@ static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml
     return 0;
 }
 
+extern bool ggml_cuda_mul_mat_q_nvfp4_reduce(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
+        const float * scale_table, const float * expert_scale, const float * routing_weights,
+        int n_expert_used, float * reduced_dst,
+        const ggml_cuda_situ_quant_args * situ_quant);
+
+extern bool ggml_cuda_mul_mat_q_nvfp4_situ(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * ids, ggml_tensor * dst,
+        const ggml_cuda_situ_quant_args & situ_quant);
+
+static int ggml_cuda_try_fuse_moe_reduce_short_conv(
+        ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i, int fuse_end,
+        const ggml_cuda_situ_quant_args * situ_quant = nullptr,
+        const ggml_tensor * situ_gate = nullptr, const ggml_tensor * situ_up = nullptr,
+        const ggml_tensor * situ_row_scale = nullptr);
+
+// Try fusing a matched (scaled) SITU activation directly into the following NVFP4 MoE down_exps
+// MUL_MAT_ID (and when T >= 1024, further into the fused atomicAdd weighted reduction + short_conv).
+// Eliminates writing and re-reading the F32 SITU intermediate tensor.
+static int ggml_cuda_try_fuse_situ_nvfp4_down(
+        ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph,
+        const int situ_start, const int situ_end, ggml_tensor * situ_dst,
+        const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * row_scale,
+        const float s[4], const float b[4], const int fuse_end) {
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    if (cc != GGML_CUDA_CC_BLACKWELL || !blackwell_mma_available(cc)) {
+        return 0;
+    }
+    if ((situ_dst->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+            ggml_node_get_use_count(cgraph, situ_end - 1) != 1) {
+        return 0;
+    }
+    const int64_t ne0 = gate->ne[0];
+    if (ne0 < QK_NVFP4 || ne0 > 4096 || (ne0 % QK_NVFP4) != 0 ||
+            gate->ne[3] != 1 || up->ne[3] != 1 ||
+            gate->nb[2] != gate->nb[1] * gate->ne[1] ||
+            up->nb[2]   != up->nb[1]   * up->ne[1] ||
+            ((uintptr_t(gate->data) | uintptr_t(up->data)) & 15) != 0 ||
+            (gate->nb[1] & 15) != 0 || (up->nb[1] & 15) != 0 ||
+            (row_scale && (!ggml_is_contiguous(row_scale) || row_scale->ne[0] != 1 ||
+                row_scale->ne[1] != gate->ne[1] || row_scale->ne[2] != gate->ne[2] || row_scale->ne[3] != 1))) {
+        return 0;
+    }
+
+    const int down_i = ggml_cuda_next_non_view(cgraph, situ_end, fuse_end);
+    if (down_i >= fuse_end) {
+        return 0;
+    }
+    for (int v = situ_end; v < down_i; ++v) {
+        const ggml_tensor * vn = cgraph->nodes[v];
+        if ((vn->src[0] && ggml_cuda_tensor_produced_in_range(cgraph, situ_start, situ_end - situ_start, vn->src[0])) ||
+            (vn->view_src && ggml_cuda_tensor_produced_in_range(cgraph, situ_start, situ_end - situ_start, vn->view_src))) {
+            return 0;
+        }
+    }
+
+    ggml_tensor * dn = cgraph->nodes[down_i];
+    if (dn->op != GGML_OP_MUL_MAT_ID || !dn->src[0] || !dn->src[1] || !dn->src[2] ||
+            dn->src[1] != situ_dst || dn->src[0]->type != GGML_TYPE_NVFP4 ||
+            dn->src[2]->type != GGML_TYPE_I32 || dn->type != GGML_TYPE_F32 ||
+            dn->ne[2] < 64 || dn->ne[3] != 1 ||
+            dn->ne[1] != gate->ne[1] || dn->ne[2] != gate->ne[2] ||
+            ggml_mmid_window_n_local(dn) != 0 ||
+            ggml_cuda_select_mmid_dispatch(dn, cc) != ggml_cuda_mmid_dispatch::MMQ ||
+            ggml_cuda_tensor_produced_in_range(cgraph, situ_start, situ_end - situ_start, dn->src[0]) ||
+            ggml_cuda_tensor_produced_in_range(cgraph, situ_start, situ_end - situ_start, dn->src[2])) {
+        return 0;
+    }
+
+    ggml_cuda_situ_quant_args sq = {};
+    sq.gate      = (const float *) gate->data;
+    sq.up        = (const float *) up->data;
+    sq.row_scale = row_scale ? (const float *) row_scale->data : nullptr;
+    sq.g_s1      = gate->nb[1] / sizeof(float);
+    sq.u_s1      = up->nb[1]   / sizeof(float);
+    for (int k = 0; k < 4; ++k) {
+        sq.s[k] = s[k];
+        sq.b[k] = b[k];
+    }
+
+    // First try chaining into fused NVFP4 down + atomicAdd weighted reduction + short_conv (T >= 1024).
+    if (const int n_moe = ggml_cuda_try_fuse_moe_reduce_short_conv(
+            cuda_ctx, cgraph, down_i, fuse_end, &sq, gate, up, row_scale)) {
+        return (down_i - situ_start) + n_moe;
+    }
+
+    // Otherwise (e.g. T = 512), fuse SITU directly into down's NVFP4 activation quantizer.
+    if (ggml_cuda_mul_mat_q_nvfp4_situ(*cuda_ctx, dn->src[0], dn->src[2], dn, sq)) {
+        return down_i - situ_start;
+    }
+    return 0;
+}
+
 // situ on merged gate_up (with up VIEW at slot 5, 10 nodes) or separate gate/up (9 nodes):
 // SCALE -> TANH -> SCALE, SIGMOID, MUL, [VIEW(up),] SCALE -> TANH -> SCALE, MUL
 static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, int fuse_end) {
@@ -8062,6 +8157,11 @@ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cg
     const float b[4] = {
         ggml_get_op_params_f32(nd[0], 1), ggml_get_op_params_f32(nd[2], 1), ggml_get_op_params_f32(nd[5], 1), ggml_get_op_params_f32(nd[7], 1),
     };
+
+    if (const int n_fused = ggml_cuda_try_fuse_situ_nvfp4_down(
+            cuda_ctx, cgraph, i, i + n, nd[8], gate, up, nullptr, s, b, fuse_end)) {
+        return n_fused;
+    }
 
     ggml_cuda_op_situ(*cuda_ctx, gate, up, s, b, nd[8]);
     return n - 1;
@@ -8165,6 +8265,11 @@ static int ggml_cuda_try_fuse_scaled_situ(ggml_backend_cuda_context * cuda_ctx, 
     };
 
     ggml_tensor * dst = nd[11];
+    if (const int n_fused = ggml_cuda_try_fuse_situ_nvfp4_down(
+            cuda_ctx, cgraph, i, i + 12, dst, &gate_raw, &up_raw, row_scale, s, b, fuse_end)) {
+        return n_fused;
+    }
+
     if (ggml_cuda_tensors_overlap(dst, raw) || ggml_cuda_tensors_overlap(dst, row_scale)) {
         ggml_cuda_pool_alloc<float> tmp(cuda_ctx->pool(), ggml_nelements(dst));
         ggml_tensor dst_tmp = *dst;
@@ -9210,14 +9315,12 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     return n - 1;
 }
 
-extern bool ggml_cuda_mul_mat_q_nvfp4_reduce(
-        ggml_backend_cuda_context & ctx,
-        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
-        const float * scale_table, const float * expert_scale, const float * routing_weights,
-        int n_expert_used, float * reduced_dst);
-
 // Fused [REPEAT->GET_ROWS(nvfp4 expert scale)] -> moe_weighted_reduction -> static short_conv -> [ADD(res)]
-static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i, int fuse_end) {
+static int ggml_cuda_try_fuse_moe_reduce_short_conv(
+        ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i, int fuse_end,
+        const ggml_cuda_situ_quant_args * situ_quant,
+        const ggml_tensor * situ_gate, const ggml_tensor * situ_up,
+        const ggml_tensor * situ_row_scale) {
     const ggml_tensor * down_node = nullptr;
     bool is_nvfp4_prefill = false;
     int red_i = i;
@@ -9556,7 +9659,7 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
     const ggml_tensor * down_suh_src  = down_node ? down_node->src[4] : nullptr;
     const ggml_tensor * experts_src   = down_node ? nullptr : match.experts;
     const int total_n = k - i;
-    for (const ggml_tensor * ext : { experts_src, down_w_src, down_x_src, down_ids_src, down_svh_src, down_suh_src, match.weights, exp_scale_src, scale_table, scale_ids, past, w, resid }) {
+    for (const ggml_tensor * ext : { experts_src, down_w_src, down_x_src, down_ids_src, down_svh_src, down_suh_src, match.weights, exp_scale_src, scale_table, scale_ids, past, w, resid, situ_gate, situ_up, situ_row_scale }) {
         if (ext && ggml_cuda_tensor_produced_in_range(cgraph, i, total_n, ext)) {
             return 0;
         }
@@ -9568,7 +9671,8 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
     // and only the resid role may alias dst (when resid->data == dst->data).
     const ggml_tensor * non_past_reads[] = {
         experts_src, down_w_src, down_x_src, down_ids_src, down_svh_src, down_suh_src,
-        match.weights, exp_scale_src, scale_table, scale_ids, w, resid
+        match.weights, exp_scale_src, scale_table, scale_ids, w, resid,
+        situ_gate, situ_up, situ_row_scale
     };
     for (const ggml_tensor * src_t : non_past_reads) {
         if (src_t && ggml_cuda_tensors_overlap(cell, src_t)) {
@@ -9626,13 +9730,17 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
         if (is_nvfp4_prefill) {
             ggml_cuda_pool_alloc<float> reduced_buf(cuda_ctx->pool(), size_t(C) * size_t(Ts));
             if (!ggml_cuda_mul_mat_q_nvfp4_reduce(*cuda_ctx, down_w_src, down_x_src, down_ids_src,
-                    args.scale_table, args.expert_scale, args.weights, args.n_expert_used, reduced_buf.ptr)) {
+                    args.scale_table, args.expert_scale, args.weights, args.n_expert_used, reduced_buf.ptr,
+                    situ_quant)) {
                 return 0;
             }
             args.sc.cur = reduced_buf.ptr;
             args.sc.run = Ts <= 8 ? (int) Ts : 1;
             ggml_cuda_op_short_conv(*cuda_ctx, args.sc);
             return k - i - 1;
+        }
+        if (situ_quant != nullptr) {
+            return 0;
         }
         if (down_w_src->type == GGML_TYPE_NVFP4) {
             if (!ggml_cuda_nvfp4_moe_down_reduce_short_conv(*cuda_ctx, down_w_src, down_x_src, down_ids_src, args)) {
