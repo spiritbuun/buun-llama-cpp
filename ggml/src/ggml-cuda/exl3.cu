@@ -1113,6 +1113,14 @@ void ggml_cuda_mul_mat_exl3(ggml_backend_cuda_context & ctx, const ggml_tensor *
     }
 }
 
+#if !defined(GGML_USE_HIP)
+// Whether exl3_mul_mat_plane runs a K4 mul1 product of m FP16-activation rows on the tiled GEMM.
+static bool exl3_tile_gemm_applicable(int cc, int m, int n, int k) {
+    return (exl3_sm86_available(cc) && m >= 17) ||
+        ggml_cuda_exl3_turing_gemm_supported(cc, ggml_cuda_highest_compiled_arch(cc), m, n, k);
+}
+#endif
+
 static void exl3_mul_mat_plane(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(ggml_cuda_exl3_supports_mul_mat(dst));
     if (dst->src[2] == nullptr || dst->src[3] == nullptr) {
@@ -1245,11 +1253,7 @@ static void exl3_mul_mat_plane(ggml_backend_cuda_context & ctx, const ggml_tenso
     // Consume decoded shared tiles instead of reconstructing the entire
     // projection. SM75 wins at short batches, and up to 128 rows on wide
     // outputs; its narrower shapes favor cuBLAS sooner than SM86's do.
-    const int cc_gemm = ggml_cuda_info().devices[ctx.device].cc;
-    const bool turing_gemm = ggml_cuda_exl3_turing_gemm_supported(
-        cc_gemm, ggml_cuda_highest_compiled_arch(cc_gemm), m, n, k);
-    if (bits == 4 && cb == 2 &&
-            ((exl3_sm86_available(cc_gemm) && m >= 17) || turing_gemm)) {
+    if (bits == 4 && cb == 2 && exl3_tile_gemm_applicable(ggml_cuda_info().devices[ctx.device].cc, m, n, k)) {
         const uint8_t * weights = static_cast<const uint8_t *>(src0->data);
         const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
         // Short batches benefit from smaller row tiles. Keep enough blocks for
@@ -1712,14 +1716,18 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
     }
 
     // Partition active experts by the exact per-expert arithmetic policy of exl3_mul_mat_plane:
-    // experts eligible for exl3_int8_applicable(4, m_e, k, n, cc) keep the INT8 activation path,
-    // while larger FP16-activation experts run in one grouped tensor-core launch.
+    // the FP16-activation experts it would run on the tiled GEMM run in one grouped tensor-core
+    // launch, and every other expert (INT8 activation or not) runs through it.
+    auto grouped = [&](int32_t m_e) {
+        return m_e > 0 && !exl3_int8_applicable(4, m_e, int(k), int(n), cc) &&
+            exl3_tile_gemm_applicable(cc, m_e, int(n), int(k));
+    };
     int64_t fp16_experts = 0;
     int64_t fp16_rows    = 0;
     int64_t fp16_max_m   = 0;
     for (int64_t e = 0; e < n_experts; ++e) {
         const int32_t m_e = tokens_per_expert[e];
-        if (m_e > 0 && !exl3_int8_applicable(4, m_e, int(k), int(n), cc)) {
+        if (grouped(m_e)) {
             ++fp16_experts;
             fp16_rows += m_e;
             if (m_e > fp16_max_m) {
@@ -1740,7 +1748,7 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
         int32_t cur_row = 0;
         for (int64_t e = 0; e < n_experts; ++e) {
             const int32_t m_e = tokens_per_expert[e];
-            if (m_e > 0 && !exl3_int8_applicable(4, m_e, int(k), int(n), cc)) {
+            if (grouped(m_e)) {
                 for (int32_t r = 0; r < m_e; ++r) {
                     meta_host.push_back(cur_row + r);
                 }
@@ -1750,7 +1758,7 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
         cur_row = 0;
         for (int64_t e = 0; e < n_experts; ++e) {
             const int32_t m_e = tokens_per_expert[e];
-            if (m_e > 0 && !exl3_int8_applicable(4, m_e, int(k), int(n), cc)) {
+            if (grouped(m_e)) {
                 for (int32_t r = 0; r < m_e; ++r) {
                     meta_host.push_back(int32_t(e));
                 }
@@ -1761,7 +1769,7 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
         cur_row = 0;
         for (int64_t e = 0; e < n_experts; ++e) {
             const int32_t m_e = tokens_per_expert[e];
-            if (m_e > 0 && !exl3_int8_applicable(4, m_e, int(k), int(n), cc)) {
+            if (grouped(m_e)) {
                 for (int32_t off = 0; off < m_e; off += bm) {
                     meta_host.push_back(int32_t(e));
                     meta_host.push_back(cur_row + off);
@@ -1808,11 +1816,11 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
             int(n), int(fp16_rows));
     }
 
-    // Dispatch remaining INT8-activation-eligible small-count experts via the exact exl3_mul_mat_plane path.
+    // Dispatch the remaining experts via the exact exl3_mul_mat_plane path.
     int32_t cur_row = 0;
     for (int64_t e = 0; e < n_experts; ++e) {
         const int32_t m_e = tokens_per_expert[e];
-        if (m_e > 0 && exl3_int8_applicable(4, m_e, int(k), int(n), cc)) {
+        if (m_e > 0 && !grouped(m_e)) {
             ggml_tensor src0_slice = *src0;
             src0_slice.ne[2] = 1; src0_slice.nb[3] = src0_slice.nb[2];
             src0_slice.op = GGML_OP_VIEW; src0_slice.view_src = dst->src[0];
