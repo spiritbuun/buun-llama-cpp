@@ -349,17 +349,18 @@ static bool test_bf16_f16_moe_fusions(ggml_backend_t cuda, ggml_backend_t cpu) {
                     snprintf(l0, sizeof(l0), "%s_moe_r%d_st%d_ip%d.hid_vs_cuda", ggml_type_name(wtype), int(ne11), int(use_scale_table), int(past_inplace));
                     snprintf(l1, sizeof(l1), "%s_moe_r%d_st%d_ip%d.out_vs_cuda", ggml_type_name(wtype), int(ne11), int(use_scale_table), int(past_inplace));
                     snprintf(l2, sizeof(l2), "%s_moe_r%d_st%d_ip%d.st_vs_cuda",  ggml_type_name(wtype), int(ne11), int(use_scale_table), int(past_inplace));
-                    // Finding 4: ne11==1 matches NVIDIA mmf (T-rounded activations, F32 accum; ~1e-6..1e-5 vs mma.sync);
+                    // Owner-approved FP32 reduction-order tolerance contract (<= 1e-4, measured <= 2.63e-5):
+                    // ne11==1 matches NVIDIA mmf (T-rounded activations, F32 accum; scalar/subwarp vs MMA reduction order);
                     // ne11==2 declines mmvf_moe_gate_up_situ -> hid is bit-exact (0 ULP) vs unfused CUDA!
                     // (down_exps receives hid with ne11==n_used==8, which legitimately fuses via mmvf_moe_down_sc.)
                     if (ne11 == 2) {
                         ok &= check_bit_exact(l0, fh, uh);
-                        ok &= check_close(l1, fo, uo, 2e-4f, 2e-4f);
-                        ok &= check_close(l2, fs, us, 2e-4f, 2e-4f);
+                        ok &= check_close(l1, fo, uo, 1e-4f, 1e-4f);
+                        ok &= check_close(l2, fs, us, 1e-4f, 1e-4f);
                     } else {
-                        ok &= check_close(l0, fh, uh, 2e-4f, 2e-4f);
-                        ok &= check_close(l1, fo, uo, 2e-4f, 2e-4f);
-                        ok &= check_close(l2, fs, us, 2e-4f, 2e-4f);
+                        ok &= check_close(l0, fh, uh, 1e-4f, 1e-4f);
+                        ok &= check_close(l1, fo, uo, 1e-4f, 1e-4f);
+                        ok &= check_close(l2, fs, us, 1e-4f, 1e-4f);
                     }
                     if (ne11 == 1 && !use_scale_table && !past_inplace) {
                         std::vector<float> ch, co, cs;
@@ -759,6 +760,137 @@ static bool test_q8_cache_transient_and_invalidate(ggml_backend_t cuda) {
             const char * lbl = with_sigmoid ? "q8_cache_cross_exl3_multi_sig_overwrite" : "q8_cache_cross_exl3_multi_raw_overwrite";
             ok &= check_bit_exact(lbl, run_cross(true), run_cross(false));
         }
+    }
+
+    // 4d. R3 Finding 3: Real in-place short-conv residual add_inplace(x, sc) between two Q4_K projections
+    //     from the SAME x descriptor on stream 0 — no fabricated alias!
+    {
+        const int64_t n_exp = 8, n_used = 8, K_conv = 4;
+        std::vector<float> h_wd(K * K * n_exp), h_dnx(K * n_used), h_probs(n_used), h_past((K_conv - 1) * K), h_cw(K_conv * K);
+        std::vector<int32_t> h_ids = { 0, 1, 2, 3, 4, 5, 6, 7 };
+        fill_f32(h_wd,    4161, 0.2f);
+        fill_f32(h_dnx,   4162, 0.4f);
+        fill_f32(h_probs, 4163, 0.25f);
+        fill_f32(h_past,  4164, 0.5f);
+        fill_f32(h_cw,    4165, 0.3f);
+
+        auto run_inplace_sc = [&](bool fused_inplace) {
+            ggml_context * wctx = ggml_init({ 32 * 1024 * 1024, nullptr, true });
+            ggml_context * gctx = ggml_init({ 32 * 1024 * 1024, nullptr, true });
+            ggml_tensor * w0 = ggml_new_tensor_2d(wctx, GGML_TYPE_Q4_K, K, N);
+            ggml_tensor * w1 = ggml_new_tensor_2d(wctx, GGML_TYPE_Q4_K, K, N);
+            ggml_tensor * wd = ggml_new_tensor_3d(wctx, GGML_TYPE_Q4_K, K, K, n_exp);
+            ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, cuda);
+            ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            set_tensor_f32(w0, h_w0);
+            set_tensor_f32(w1, h_w3);
+            set_tensor_f32(wd, h_wd);
+
+            ggml_tensor * x     = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, 1);
+            ggml_tensor * dnx   = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, K, n_used, 1);
+            ggml_tensor * ids   = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, n_used, 1);
+            ggml_tensor * probs = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, 1, n_used, 1);
+            ggml_tensor * past0 = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, (K_conv - 1) * K, 1);
+            ggml_tensor * cw    = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K_conv, K);
+
+            // Step 1: Warm q8_cache for x on stream 0
+            ggml_tensor * y0 = ggml_mul_mat(gctx, w0, x);
+            ggml_tensor * s0 = ggml_scale(gctx, y0, 1.0f);
+            // Step 2: Matched moe_reduce_short_conv with in-place state (past==cell) AND in-place residual (add_inplace(x, sc))!
+            ggml_tensor * dn = ggml_mul_mat_id(gctx, wd, dnx, ids);
+            ggml_tensor * weighted = ggml_mul(gctx, dn, probs);
+            ggml_tensor * acc = ggml_view_2d(gctx, weighted, K, 1, weighted->nb[2], 0);
+            for (int e = 1; e < n_used; ++e) {
+                acc = ggml_add(gctx, acc, ggml_view_2d(gctx, weighted, K, 1, weighted->nb[2], e * weighted->nb[1]));
+            }
+            ggml_tensor * pv   = ggml_view_3d(gctx, past0, K_conv - 1, K, 1, (K_conv - 1) * sizeof(float), (K_conv - 1) * K * sizeof(float), 0);
+            ggml_tensor * cat  = ggml_concat(gctx, pv, ggml_transpose(gctx, ggml_reshape_3d(gctx, acc, K, 1, 1)), 0);
+            ggml_tensor * tail = ggml_view_3d(gctx, cat, K_conv - 1, K, 1, cat->nb[1], cat->nb[2], sizeof(float));
+            ggml_tensor * cell = ggml_view_2d(gctx, past0, (K_conv - 1) * K, 1, past0->nb[1], 0);
+            ggml_tensor * cpy  = ggml_cpy(gctx, tail, cell);
+            ggml_tensor * conv = ggml_reshape_2d(gctx, ggml_ssm_conv(gctx, cat, cw), K, 1);
+            ggml_tensor * sc   = ggml_scale(gctx, ggml_add(gctx, acc, conv), 0.5f);
+            // When fused_inplace: add_inplace mutates x in-place, then y1 reads SAME descriptor `x`!
+            // Reference: out-of-place add into fresh tensor `x_new`, then y1 reads `x_new` (fresh requantization).
+            ggml_tensor * upd  = fused_inplace ? ggml_add_inplace(gctx, x, sc) : ggml_add(gctx, x, sc);
+            ggml_tensor * y1   = ggml_mul_mat(gctx, w1, fused_inplace ? x : upd);
+            ggml_set_output(y0); ggml_set_output(s0); ggml_set_output(cpy); ggml_set_output(upd); ggml_set_output(y1);
+
+            ggml_cgraph * gf = ggml_new_graph(gctx);
+            ggml_build_forward_expand(gf, s0);
+            ggml_build_forward_expand(gf, cpy);
+            ggml_build_forward_expand(gf, upd);
+            ggml_build_forward_expand(gf, y1);
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(gctx, cuda);
+            set_tensor_f32(x, h_x);
+            set_tensor_f32(dnx, h_dnx);
+            ggml_backend_tensor_set(ids, h_ids.data(), 0, ggml_nbytes(ids));
+            set_tensor_f32(probs, h_probs);
+            set_tensor_f32(past0, h_past);
+            set_tensor_f32(cw, h_cw);
+            GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(cuda);
+            auto out = get_tensor_f32(y1);
+            ggml_backend_buffer_free(buf);
+            ggml_backend_buffer_free(wbuf);
+            ggml_free(gctx);
+            ggml_free(wctx);
+            return out;
+        };
+        ok &= check_bit_exact("q8_cache_inplace_short_conv_resid", run_inplace_sc(true), run_inplace_sc(false));
+    }
+
+    // 4e. R3 Finding 3: Direct Blackwell NVFP4 MMID early return overwriting a warmed Q8 buffer on stream 0
+    {
+        const int64_t n_exp = 4, n_used = 1;
+        std::vector<float> h_wnv(K * K * n_exp);
+        fill_f32(h_wnv, 4171, 0.25f);
+        std::vector<int32_t> h_id0 = { 2 };
+
+        auto run_nvfp4_ovw = [&](bool alias_overwrite) {
+            ggml_context * wctx = ggml_init({ 32 * 1024 * 1024, nullptr, true });
+            ggml_context * gctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+            ggml_tensor * w0  = ggml_new_tensor_2d(wctx, GGML_TYPE_Q4_K, K, N);
+            ggml_tensor * w1  = ggml_new_tensor_2d(wctx, GGML_TYPE_Q4_K, K, N);
+            ggml_tensor * wnv = ggml_new_tensor_3d(wctx, GGML_TYPE_NVFP4, K, K, n_exp);
+            ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, cuda);
+            ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            set_tensor_f32(w0, h_w0);
+            set_tensor_f32(w1, h_w3);
+            set_tensor_f32(wnv, h_wnv);
+
+            ggml_tensor * x   = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, 1);
+            ggml_tensor * ids = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, n_used, 1);
+            ggml_tensor * y0  = ggml_mul_mat(gctx, w0, x); // warms q8_cache for x
+            ggml_tensor * s0  = ggml_scale(gctx, y0, 1.0f);
+            ggml_tensor * x3d = ggml_reshape_3d(gctx, x, K, 1, 1);
+            ggml_tensor * nv  = ggml_mul_mat_id(gctx, wnv, x3d, ids); // Blackwell direct NVFP4 MMID early return!
+            ggml_tensor * nv2 = ggml_reshape_2d(gctx, nv, K, 1);
+            ggml_tensor * y1  = ggml_mul_mat(gctx, w1, alias_overwrite ? x : nv2);
+            ggml_set_output(y0); ggml_set_output(s0); ggml_set_output(nv); ggml_set_output(y1);
+
+            ggml_cgraph * gf = ggml_new_graph(gctx);
+            ggml_build_forward_expand(gf, s0);
+            ggml_build_forward_expand(gf, nv);
+            ggml_build_forward_expand(gf, y1);
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(gctx, cuda);
+            set_tensor_f32(x, h_x);
+            ggml_backend_tensor_set(ids, h_id0.data(), 0, ggml_nbytes(ids));
+            if (alias_overwrite) {
+                nv->data = x->data; // overlapping dst: Blackwell NVFP4 stages x, writes nv into x->data, returns early!
+            }
+            GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(cuda);
+            auto out = get_tensor_f32(y1);
+            ggml_backend_buffer_free(buf);
+            ggml_backend_buffer_free(wbuf);
+            ggml_free(gctx);
+            ggml_free(wctx);
+            return out;
+        };
+        ok &= check_bit_exact("q8_cache_nvfp4_mmid_early_return_overwrite", run_nvfp4_ovw(true), run_nvfp4_ovw(false));
     }
     return ok;
 }
@@ -1368,13 +1500,12 @@ static bool test_neg_ids_and_scale_ids(ggml_backend_t cuda) {
                 ggml_backend_tensor_set(sids, scale_ids_vec.data(), 0, ggml_nbytes(sids));
                 set_tensor_f32(stbl, h_stbl); set_tensor_f32(probs, h_probs);
                 set_tensor_f32(past0, h_past); set_tensor_f32(cw, h_cw); set_tensor_f32(res, h_res);
-                if (block_fusion) {
-                    // Unfused mmf/mmvq return early on expert < 0; zero intermediates as mmid_window does.
-                    TEST_CUDA_CHECK(cudaMemset(gu->data, 0, ggml_nbytes(gu)));
-                    TEST_CUDA_CHECK(cudaMemset(dn->data, 0, ggml_nbytes(dn)));
-                } else {
-                    // Poison outputs to prove fused kernels deterministically overwrite negative slots (SITU(0,0)=0.5).
+                // R3 Finding 5: Poison intermediate & output storage IDENTICALLY on both fused and unfused paths!
+                // Neither path pre-zeros intermediates; both must deterministically write 0.0f / SITU(0,0)=0.5f.
+                {
+                    std::vector<float> pgu(ggml_nelements(gu), -777.0f), pdn(ggml_nelements(dn), -777.0f);
                     std::vector<float> ph(ggml_nelements(hid), -777.0f), po(ggml_nelements(out), -777.0f);
+                    set_tensor_f32(gu, pgu); set_tensor_f32(dn, pdn);
                     set_tensor_f32(hid, ph); set_tensor_f32(out, po);
                 }
                 GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
@@ -1389,13 +1520,18 @@ static bool test_neg_ids_and_scale_ids(ggml_backend_t cuda) {
             std::vector<float> fh, fo, uh, uo;
             run_mmvf(false, h_valid_ids, fh, fo);
             run_mmvf(true,  h_valid_ids, uh, uo);
-            // Explicitly verify that negative slots in hid == 0.5f (SITU(0,0)), NOT 0.0f!
-            GGML_ASSERT(fabsf(fh[1 * N + 0] - 0.5f) < 1e-5f);
+            // Explicitly verify that EVERY negative slot in BOTH fused & unfused hid == 0.5f (SITU(0,0)), NOT poison/0!
+            for (int neg_s : { 1, 3, 6 }) {
+                for (int64_t r = 0; r < N; ++r) {
+                    GGML_ASSERT(fabsf(fh[neg_s * N + r] - 0.5f) < 1e-5f);
+                    GGML_ASSERT(fabsf(uh[neg_s * N + r] - 0.5f) < 1e-5f);
+                }
+            }
             char l0[96], l1[96];
             snprintf(l0, sizeof(l0), "negid_%s_sc%d.situ", ggml_type_name(wtype), sc_mode);
             snprintf(l1, sizeof(l1), "negid_%s_sc%d.out",  ggml_type_name(wtype), sc_mode);
-            ok &= check_close(l0, fh, uh, 2e-4f, 2e-4f);
-            ok &= check_close(l1, fo, uo, 2e-4f, 2e-4f);
+            ok &= check_close(l0, fh, uh, 1e-4f, 1e-4f);
+            ok &= check_close(l1, fo, uo, 1e-4f, 1e-4f);
         }
     }
 
@@ -1452,14 +1588,23 @@ static bool test_neg_ids_and_scale_ids(ggml_backend_t cuda) {
                 ggml_backend_tensor_set(sids, scale_ids_vec.data(), 0, ggml_nbytes(sids));
                 set_tensor_f32(stbl, h_stbl); set_tensor_f32(probs, h_probs);
                 set_tensor_f32(past0, h_past); set_tensor_f32(cw, h_cw); set_tensor_f32(res, h_res);
-                if (block_fusion) {
-                    TEST_CUDA_CHECK(cudaMemset(dn->data, 0, ggml_nbytes(dn)));
-                } else {
-                    std::vector<float> po(ggml_nelements(out), -777.0f);
+                // Identically poison dn & out on both fused and unfused paths (no pre-zeroing!)
+                {
+                    std::vector<float> pdn(ggml_nelements(dn), -777.0f), po(ggml_nelements(out), -777.0f);
+                    set_tensor_f32(dn, pdn);
                     set_tensor_f32(out, po);
                 }
                 GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
                 ggml_backend_synchronize(cuda);
+                if (block_fusion) {
+                    // Explicitly check masked slots of unfused Q4_K MMVQ output are exact 0.0f from poisoned storage!
+                    auto dn_v = get_tensor_f32(dn);
+                    for (int neg_s : { 1, 3, 6 }) {
+                        for (int64_t r = 0; r < K; ++r) {
+                            GGML_ASSERT(dn_v[neg_s * K + r] == 0.0f);
+                        }
+                    }
+                }
                 auto out_v = get_tensor_f32(out);
                 ggml_backend_buffer_free(buf);
                 ggml_free(ctx);
@@ -1553,18 +1698,28 @@ static bool test_neg_ids_and_scale_ids(ggml_backend_t cuda) {
                 ggml_backend_tensor_set(sids, scale_ids_vec.data(), 0, ggml_nbytes(sids));
                 set_tensor_f32(stbl, h_stbl); set_tensor_f32(probs, h_probs);
                 set_tensor_f32(past0, h_past); set_tensor_f32(cw, h_cw); set_tensor_f32(res, h_res);
-                if (block_fusion) {
-                    // Unfused EXL3 MUL_MAT_ID returns early on expert < 0; zero intermediates as mmid_window does.
-                    TEST_CUDA_CHECK(cudaMemset(gm->data, 0, ggml_nbytes(gm)));
-                    TEST_CUDA_CHECK(cudaMemset(um->data, 0, ggml_nbytes(um)));
-                    TEST_CUDA_CHECK(cudaMemset(dn->data, 0, ggml_nbytes(dn)));
-                } else {
-                    // Poison outputs to prove fused kernels deterministically overwrite negative slots (SITU(0,0)=0.5).
+                // Identically poison gm, um, dn, hid, out on both fused and unfused paths (no pre-zeroing!)
+                {
+                    std::vector<float> pgm(ggml_nelements(gm), -777.0f), pum(ggml_nelements(um), -777.0f);
+                    std::vector<float> pdn(ggml_nelements(dn), -777.0f);
                     std::vector<float> ph(ggml_nelements(hid), -777.0f), po(ggml_nelements(out), -777.0f);
+                    set_tensor_f32(gm, pgm); set_tensor_f32(um, pum); set_tensor_f32(dn, pdn);
                     set_tensor_f32(hid, ph); set_tensor_f32(out, po);
                 }
                 GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
                 ggml_backend_synchronize(cuda);
+                if (block_fusion) {
+                    auto gm_v = get_tensor_f32(gm), um_v = get_tensor_f32(um), dn_v = get_tensor_f32(dn);
+                    for (int neg_s : { 1, 3, 6 }) {
+                        for (int64_t r = 0; r < N; ++r) {
+                            GGML_ASSERT(gm_v[neg_s * N + r] == 0.0f);
+                            GGML_ASSERT(um_v[neg_s * N + r] == 0.0f);
+                        }
+                        for (int64_t r = 0; r < K; ++r) {
+                            GGML_ASSERT(dn_v[neg_s * K + r] == 0.0f);
+                        }
+                    }
+                }
                 hid_v = get_tensor_f32(hid);
                 out_v = get_tensor_f32(out);
                 ggml_backend_buffer_free(buf);
@@ -1573,7 +1728,12 @@ static bool test_neg_ids_and_scale_ids(ggml_backend_t cuda) {
             std::vector<float> fh, fo, uh, uo;
             run_exl3(false, h_valid_ids, fh, fo);
             run_exl3(true,  h_valid_ids, uh, uo);
-            GGML_ASSERT(fabsf(fh[1 * N + 0] - 0.5f) < 1e-5f);
+            for (int neg_s : { 1, 3, 6 }) {
+                for (int64_t r = 0; r < N; ++r) {
+                    GGML_ASSERT(fabsf(fh[neg_s * N + r] - 0.5f) < 1e-5f);
+                    GGML_ASSERT(fabsf(uh[neg_s * N + r] - 0.5f) < 1e-5f);
+                }
+            }
             char l0[64], l1[64];
             snprintf(l0, sizeof(l0), "negid_exl3_sc%d.situ", sc_mode);
             snprintf(l1, sizeof(l1), "negid_exl3_sc%d.out",  sc_mode);
@@ -1583,12 +1743,54 @@ static bool test_neg_ids_and_scale_ids(ggml_backend_t cuda) {
         ggml_backend_buffer_free(wbuf);
         ggml_free(wctx);
     }
+
+    // 8d. R3 Finding 5: Direct non-windowed negative-ID NVFP4 MMID (Blackwell direct + multi-token MMVQ MoE) from poisoned dst!
+    {
+        for (int64_t n_tok : { int64_t(1), int64_t(2) }) {
+            ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+            ggml_tensor * w   = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, N, K, n_exp);
+            ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, N, 1, n_tok);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+            ggml_tensor * y   = ggml_mul_mat_id(ctx, w, x, ids);
+            ggml_cgraph * gf  = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, y);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+            set_tensor_f32(w, h_wd);
+            std::vector<float> hx(N * n_tok); fill_f32(hx, 8250 + uint32_t(n_tok), 0.5f);
+            set_tensor_f32(x, hx);
+            std::vector<int32_t> hids(n_used * n_tok);
+            for (int64_t t = 0; t < n_tok; ++t) {
+                for (int64_t s = 0; s < n_used; ++s) hids[t * n_used + s] = h_neg_ids[s];
+            }
+            ggml_backend_tensor_set(ids, hids.data(), 0, ggml_nbytes(ids));
+            std::vector<float> py(ggml_nelements(y), -777.0f);
+            set_tensor_f32(y, py);
+            GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(cuda);
+            auto yv = get_tensor_f32(y);
+            std::vector<float> got_masked, ref_masked;
+            for (int64_t t = 0; t < n_tok; ++t) {
+                for (int neg_s : { 1, 3, 6 }) {
+                    for (int64_t r = 0; r < K; ++r) {
+                        got_masked.push_back(yv[(t * n_used + neg_s) * K + r]);
+                        ref_masked.push_back(0.0f);
+                    }
+                }
+            }
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "negid_nvfp4_direct_t%d_masked_zero", int(n_tok));
+            ok &= check_bit_exact(lbl, got_masked, ref_masked);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+    }
     return ok;
 }
 
 // ----------------------------------------------------------------------------
-// 9. Findings 5 & 8: Sort-only host counting sort (F32 K=65 declines MMF!)
-//    Tests out-of-range positive IDs, negative IDs, duplicates, poisoned dst -> exact 0.0f sentinel,
+// 9. R3 Finding 1 & R2 Findings 5/8: Sort-only host counting sort (F32 K=65 declines MMF!)
+//    Tests valid duplicate expert IDs for BOTH ne11=1 (broadcast) AND ne11=2 (distinct rows!),
+//    out-of-range positive IDs, negative IDs, poisoned dst -> exact 0.0f sentinel ONLY on masked slots,
 //    AND an all-masked batch (ne_active_rows == 0) on both F32 K=65 and EXL3 pairs > 2048.
 // ----------------------------------------------------------------------------
 static bool test_mmid_sort_bounds_and_dups(ggml_backend_t cuda) {
@@ -1596,76 +1798,89 @@ static bool test_mmid_sort_bounds_and_dups(ggml_backend_t cuda) {
     bool ok = true;
     // K = 65 fails mmf.cu:163 (65 % 32 != 0), guaranteeing ggml_cuda_mul_mat_id enters the host counting sort!
     const int64_t K = 65, N = 64, n_exp = 16, n_used = 4, n_tok = 64;
-    std::vector<float> h_w(K * N * n_exp), h_x(K * n_tok);
+    std::vector<float> h_w(K * N * n_exp);
     fill_f32(h_w, 9501, 0.3f);
-    fill_f32(h_x, 9502, 0.6f);
 
-    for (bool all_masked : { false, true }) {
-        std::vector<int32_t> h_ids(n_used * n_tok, -1);
-        if (!all_masked) {
+    for (int64_t ne11 : { int64_t(1), int64_t(2) }) {
+        std::vector<float> h_x(K * ne11 * n_tok);
+        fill_f32(h_x, 9502 + uint32_t(ne11), 0.6f);
+        if (ne11 == 2) {
+            // Make activation row 1 strongly distinct from row 0 so [W3*x0, W3*x1] is distinguishable!
             for (int64_t t = 0; t < n_tok; ++t) {
-                if (t == 0) {
-                    h_ids[0] = 3; h_ids[1] = 3; h_ids[2] = 5; h_ids[3] = 3;         // duplicates within row
-                } else if (t == 1) {
-                    h_ids[4] = 16; h_ids[5] = 999999; h_ids[6] = -1; h_ids[7] = 2; // out-of-range positive + negative + valid
-                } else if (t == 2) {
-                    h_ids[8] = -7; h_ids[9] = 17; h_ids[10] = 4; h_ids[11] = 4;    // mixed invalid + dup
-                } else {
-                    for (int64_t s = 0; s < n_used; ++s) {
-                        h_ids[t * n_used + s] = int32_t((t + s * 3) % n_exp);
-                    }
+                for (int64_t c = 0; c < K; ++c) {
+                    h_x[(t * 2 + 1) * K + c] += 1.25f;
                 }
             }
         }
+        for (bool all_masked : { false, true }) {
+            if (ne11 == 2 && all_masked) continue;
+            std::vector<int32_t> h_ids(n_used * n_tok, -1);
+            if (!all_masked) {
+                for (int64_t t = 0; t < n_tok; ++t) {
+                    if (t == 0) {
+                        h_ids[0] = 3; h_ids[1] = 3; h_ids[2] = 5; h_ids[3] = 3;         // duplicates within row!
+                    } else if (t == 1) {
+                        h_ids[4] = 16; h_ids[5] = 999999; h_ids[6] = -1; h_ids[7] = 2; // out-of-range positive + negative + valid
+                    } else if (t == 2) {
+                        h_ids[8] = -7; h_ids[9] = 17; h_ids[10] = 4; h_ids[11] = 4;    // mixed invalid + dup
+                    } else {
+                        for (int64_t s = 0; s < n_used; ++s) {
+                            h_ids[t * n_used + s] = int32_t((t + s * 3) % n_exp);
+                        }
+                    }
+                }
+            }
 
-        ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
-        ggml_tensor * w   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, N, n_exp);
-        ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, n_tok);
-        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
-        ggml_tensor * y   = ggml_mul_mat_id(ctx, w, x, ids);
-        ggml_cgraph * gf  = ggml_new_graph(ctx);
-        ggml_build_forward_expand(gf, y);
-        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
-        set_tensor_f32(w, h_w);
-        set_tensor_f32(x, h_x);
-        ggml_backend_tensor_set(ids, h_ids.data(), 0, ggml_nbytes(ids));
-        // Poison destination storage to prove masked/skipped/all-masked slots deterministically scatter 0.0f!
-        std::vector<float> poison(ggml_nelements(y), -777.0f);
-        set_tensor_f32(y, poison);
-        GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
-        ggml_backend_synchronize(cuda);
-        auto got = get_tensor_f32(y);
-        ggml_backend_buffer_free(buf);
-        ggml_free(ctx);
+            ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+            ggml_tensor * w   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, N, n_exp);
+            ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, ne11, n_tok);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+            ggml_tensor * y   = ggml_mul_mat_id(ctx, w, x, ids);
+            ggml_cgraph * gf  = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, y);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+            set_tensor_f32(w, h_w);
+            set_tensor_f32(x, h_x);
+            ggml_backend_tensor_set(ids, h_ids.data(), 0, ggml_nbytes(ids));
+            std::vector<float> poison(ggml_nelements(y), -777.0f);
+            set_tensor_f32(y, poison);
+            GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(cuda);
+            auto got = get_tensor_f32(y);
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
 
-        std::vector<float> got_valid, ref_valid, got_masked, ref_masked;
-        for (int64_t t = 0; t < n_tok; ++t) {
-            std::vector<bool> seen(n_exp, false);
-            for (int64_t s = 0; s < n_used; ++s) {
-                const int32_t e = h_ids[t * n_used + s];
-                if (e < 0 || e >= n_exp || seen[e]) {
+            std::vector<float> got_valid, ref_valid, got_masked, ref_masked;
+            for (int64_t t = 0; t < n_tok; ++t) {
+                for (int64_t s = 0; s < n_used; ++s) {
+                    const int32_t e = h_ids[t * n_used + s];
+                    if (e < 0 || e >= n_exp) {
+                        for (int64_t r = 0; r < N; ++r) {
+                            got_masked.push_back(got[(t * n_used + s) * N + r]);
+                            ref_masked.push_back(0.0f);
+                        }
+                        continue;
+                    }
+                    const int64_t xrow = t * ne11 + (s % ne11);
                     for (int64_t r = 0; r < N; ++r) {
-                        got_masked.push_back(got[(t * n_used + s) * N + r]);
-                        ref_masked.push_back(0.0f);
+                        float acc = 0.0f;
+                        for (int64_t c = 0; c < K; ++c) {
+                            acc += h_w[(e * N + r) * K + c] * h_x[xrow * K + c];
+                        }
+                        got_valid.push_back(got[(t * n_used + s) * N + r]);
+                        ref_valid.push_back(acc);
                     }
-                    continue;
-                }
-                seen[e] = true;
-                for (int64_t r = 0; r < N; ++r) {
-                    float acc = 0.0f;
-                    for (int64_t c = 0; c < K; ++c) {
-                        acc += h_w[(e * N + r) * K + c] * h_x[t * K + c];
-                    }
-                    got_valid.push_back(got[(t * n_used + s) * N + r]);
-                    ref_valid.push_back(acc);
                 }
             }
-        }
-        if (!all_masked) {
-            ok &= check_close("mmid_sort_k65_valid", got_valid, ref_valid, 5e-3f, 5e-3f);
-            ok &= check_bit_exact("mmid_sort_k65_masked_zero", got_masked, ref_masked);
-        } else {
-            ok &= check_bit_exact("mmid_sort_k65_all_masked_zero", got_masked, ref_masked);
+            char lv[64], lm[64];
+            snprintf(lv, sizeof(lv), "mmid_sort_k65_ne11_%d_valid_incl_dups", int(ne11));
+            snprintf(lm, sizeof(lm), "mmid_sort_k65_ne11_%d_masked_zero", int(ne11));
+            if (!all_masked) {
+                ok &= check_close(lv, got_valid, ref_valid, 5e-3f, 5e-3f);
+                ok &= check_bit_exact(lm, got_masked, ref_masked);
+            } else {
+                ok &= check_bit_exact("mmid_sort_k65_all_masked_zero", got_masked, ref_masked);
+            }
         }
     }
 
@@ -1702,7 +1917,7 @@ static bool test_mmid_sort_bounds_and_dups(ggml_backend_t cuda) {
 // ----------------------------------------------------------------------------
 // 10. Finding 6: Skewed EXL3 grouped prefill (pairs > 2048) preserving per-expert INT8 vs FP16 arithmetic
 // ----------------------------------------------------------------------------
-static bool test_exl3_grouped_prefill(ggml_backend_t cuda) {
+static bool test_exl3_grouped_prefill(ggml_backend_t cuda, ggml_backend_dev_t gpu_dev) {
     printf("[exl3_grouped_prefill]\n");
     if (!exl3_gpu_supported(cuda)) {
         printf("  SKIP [exl3_grouped_prefill]: EXL3 unsupported on device\n");
@@ -1759,24 +1974,24 @@ static bool test_exl3_grouped_prefill(ggml_backend_t cuda) {
         ggml_free(gctx);
     }
 
-    // Query real device INT8 cutoff: exact SM86 uses 16, all other architectures (incl. SM120) use MAX_M = 8.
-    cudaDeviceProp prop = {};
-    TEST_CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
-    const int64_t max_int8_m = (prop.major == 8 && prop.minor == 6) ? 16 : 8;
+    // Query production INT8 cutoff for the active backend device (respects compiled arch & GGML_CUDA_EXL3_INT8 policy).
+    using int8_max_m_fn_t = int (*)(ggml_backend_dev_t, int);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(gpu_dev);
+    auto max_m_fn = reinterpret_cast<int8_max_m_fn_t>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_exl3_int8_max_m"));
+    GGML_ASSERT(max_m_fn != nullptr);
+    const int64_t max_int8_m = max_m_fn(gpu_dev, 4);
 
-    // Exact per-expert sorted oracle (respecting first-occurrence duplicate semantics + masked zero sentinel)
+    // Exact per-expert sorted oracle (every valid slot computes its own dot; only negative slots are masked to 0.0f)
     std::vector<std::vector<std::pair<int64_t, int64_t>>> exp_toks(n_exp);
     std::vector<float> got_masked, ref_masked;
     for (int64_t t = 0; t < n_tok; ++t) {
-        std::vector<bool> seen(n_exp, false);
         for (int64_t s = 0; s < n_used; ++s) {
             const int32_t e = hids[t * n_used + s];
-            if (e < 0 || seen[e]) {
+            if (e < 0) {
                 const size_t goff = size_t(t * n_used + s) * N;
                 got_masked.insert(got_masked.end(), grouped_out.begin() + goff, grouped_out.begin() + goff + N);
                 ref_masked.insert(ref_masked.end(), N, 0.0f);
             } else {
-                seen[e] = true;
                 exp_toks[e].push_back({ t, s });
             }
         }
@@ -2542,14 +2757,103 @@ static bool test_mmid_strided_tokens(ggml_backend_t cuda) {
         ggml_backend_buffer_free(wbuf);
         ggml_free(wctx);
     }
+
+    // 14c. R3 Finding 2: Permuted non-unit feature stride [2, K, T] -> [K, 2, T] (nb10=8, nb11=4)
+    //      Tested for BOTH T=1 AND T=2 on EXL3 AND BF16 vs explicitly packed contiguous copy with distinguishable channels!
+    for (int64_t t_cnt : { int64_t(1), int64_t(2) }) {
+        // Backing layout [2, K, T]: channel 0 and channel 1 interleaved at stride 2 floats (nb10=8, nb11=4)
+        std::vector<float> h_perm_raw(2 * K * t_cnt);
+        std::vector<float> h_packed_ref(K * 2 * t_cnt);
+        fill_f32(h_packed_ref, 9450 + uint32_t(t_cnt), 0.7f);
+        for (int64_t t = 0; t < t_cnt; ++t) {
+            for (int64_t c = 0; c < K; ++c) {
+                h_packed_ref[(t * 2 + 1) * K + c] += 1.75f; // strongly distinct channel 1 vs channel 0
+                h_perm_raw[(t * K + c) * 2 + 0] = h_packed_ref[(t * 2 + 0) * K + c];
+                h_perm_raw[(t * K + c) * 2 + 1] = h_packed_ref[(t * 2 + 1) * K + c];
+            }
+        }
+        std::vector<int32_t> h_tids(h_ids.begin(), h_ids.begin() + n_used * t_cnt);
+
+        // BF16 (ne11=2 < n_used=8 declines mmf -> enters sorted fallback with stride-aware k_gather_mmid_src1_f32!)
+        {
+            std::vector<float> h_w(K * N * n_exp);
+            fill_f32(h_w, 9460, 0.25f);
+            auto run_perm_bf16 = [&](bool permuted) {
+                ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+                ggml_tensor * w   = ggml_new_tensor_3d(ctx, GGML_TYPE_BF16, K, N, n_exp);
+                ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, t_cnt);
+                ggml_tensor * xb  = permuted
+                    ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, K, t_cnt)
+                    : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 2, t_cnt);
+                ggml_tensor * x   = permuted ? ggml_permute(ctx, xb, 1, 0, 2, 3) : xb;
+                GGML_ASSERT(!permuted || (x->nb[0] == 8 && x->nb[1] == 4));
+                ggml_tensor * y   = ggml_mul_mat_id(ctx, w, x, ids);
+                ggml_cgraph * gf  = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, y);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+                set_tensor_f32(w, h_w);
+                set_tensor_f32(xb, permuted ? h_perm_raw : h_packed_ref);
+                ggml_backend_tensor_set(ids, h_tids.data(), 0, ggml_nbytes(ids));
+                GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(cuda);
+                auto out = get_tensor_f32(y);
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                return out;
+            };
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "mmid_permuted_nb10_bf16_t%d", int(t_cnt));
+            ok &= check_bit_exact(lbl, run_perm_bf16(true), run_perm_bf16(false));
+        }
+
+        // EXL3 (nb10=8 refuses exl3 fast path -> enters sorted fallback with stride-aware k_gather_mmid_src1_f32!)
+        if (exl3_gpu_supported(cuda)) {
+            const ggml_type t4 = ggml_exl3_type(4, 2);
+            ggml_context * wctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+            ggml_tensor * w   = ggml_new_tensor_3d(wctx, t4, K, N, n_exp);
+            ggml_tensor * svh = ggml_new_tensor_2d(wctx, GGML_TYPE_F16, N, n_exp);
+            ggml_tensor * suh = ggml_new_tensor_2d(wctx, GGML_TYPE_F16, K, n_exp);
+            ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, cuda);
+            ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            fill_exl3_random(w, svh, suh, 9470);
+
+            auto run_perm_exl3 = [&](bool permuted) {
+                ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+                ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, t_cnt);
+                ggml_tensor * xb  = permuted
+                    ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, K, t_cnt)
+                    : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 2, t_cnt);
+                ggml_tensor * x   = permuted ? ggml_permute(ctx, xb, 1, 0, 2, 3) : xb;
+                GGML_ASSERT(!permuted || (x->nb[0] == 8 && x->nb[1] == 4));
+                ggml_tensor * y   = ggml_mul_mat_id(ctx, w, x, ids);
+                y->src[3] = svh; y->src[4] = suh;
+                ggml_cgraph * gf  = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, y);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+                set_tensor_f32(xb, permuted ? h_perm_raw : h_packed_ref);
+                ggml_backend_tensor_set(ids, h_tids.data(), 0, ggml_nbytes(ids));
+                GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(cuda);
+                auto out = get_tensor_f32(y);
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                return out;
+            };
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "mmid_permuted_nb10_exl3_t%d", int(t_cnt));
+            ok &= check_close(lbl, run_perm_exl3(true), run_perm_exl3(false), 1e-5f, 1e-5f);
+            ggml_backend_buffer_free(wbuf);
+            ggml_free(wctx);
+        }
+    }
     return ok;
 }
 
 // ----------------------------------------------------------------------------
-// 15. Finding 2: EXL3 scale views — independently 2B-offset suh/svh + padded expert pitch
-//     Tested across dense decode, routed decode (MUL_MAT_ID), and grouped prefill (pairs > 2048).
+// 15. R2 Finding 2 & R3 Findings 4/Medium: EXL3 scale views, invalid-bank host rejection,
+//     and clamped SWIGLU -> EXL3 alignment fallback (2B-shifted suh/svh + 4B-shifted residual/out).
 // ----------------------------------------------------------------------------
-static bool test_exl3_scale_views(ggml_backend_t cuda) {
+static bool test_exl3_scale_views(ggml_backend_t cuda, ggml_backend_dev_t gpu_dev) {
     printf("[exl3_scale_views]\n");
     if (!exl3_gpu_supported(cuda)) {
         printf("  SKIP [exl3_scale_views]: EXL3 unsupported on device\n");
@@ -2665,6 +2969,106 @@ static bool test_exl3_scale_views(ggml_backend_t cuda) {
         ok &= check_close((std::string(pfx) + "_2B_off_svh").c_str(),     run_mmid(1, 0, 0), ref, 1e-5f, 1e-5f);
         ok &= check_close((std::string(pfx) + "_pad4B_pitch").c_str(),    run_mmid(0, 0, 2), ref, 1e-5f, 1e-5f);
         ok &= check_close((std::string(pfx) + "_pad2B_pitch").c_str(),    run_mmid(0, 0, 1), ref, 1e-5f, 1e-5f);
+    }
+
+    // 15c. R3 Finding 4: Host-side ggml_backend_dev_supports_op rejection of invalid EXL3 scale banks
+    {
+        ggml_context * sctx = ggml_init({ 4 * 1024 * 1024, nullptr, true });
+        ggml_tensor * sw    = ggml_new_tensor_3d(sctx, t4, K, N, n_exp);
+        ggml_tensor * sx    = ggml_new_tensor_3d(sctx, GGML_TYPE_F32, K, 1, 1);
+        ggml_tensor * sids  = ggml_new_tensor_2d(sctx, GGML_TYPE_I32, 4, 1);
+        ggml_tensor * sv_ok = ggml_new_tensor_2d(sctx, GGML_TYPE_F16, N, n_exp);
+        ggml_tensor * su_ok = ggml_new_tensor_2d(sctx, GGML_TYPE_F16, K, n_exp);
+        ggml_tensor * su_short = ggml_new_tensor_2d(sctx, GGML_TYPE_F16, K, n_exp - 1); // short bank!
+        ggml_tensor * sv_short = ggml_new_tensor_2d(sctx, GGML_TYPE_F16, N, n_exp - 1);
+        ggml_tensor * su_f32   = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, K, n_exp);     // wrong dtype!
+        ggml_tensor * su_raw   = ggml_new_tensor_1d(sctx, GGML_TYPE_F16, (K + 1) * n_exp + 4);
+        ggml_tensor * su_pad   = ggml_view_2d(sctx, su_raw, K, n_exp, size_t(K + 1) * sizeof(ggml_fp16_t), sizeof(ggml_fp16_t));
+
+        // Valid full bank -> admitted
+        ggml_tensor * op_ok = ggml_mul_mat_id(sctx, sw, sx, sids);
+        op_ok->src[3] = sv_ok; op_ok->src[4] = su_ok;
+        GGML_ASSERT(ggml_backend_dev_supports_op(gpu_dev, op_ok));
+        // Valid shifted/padded bank -> admitted (staged safely at execution)
+        ggml_tensor * op_pad = ggml_mul_mat_id(sctx, sw, sx, sids);
+        op_pad->src[3] = sv_ok; op_pad->src[4] = su_pad;
+        GGML_ASSERT(ggml_backend_dev_supports_op(gpu_dev, op_pad));
+        // Bare support probe (both scales null) -> admitted for loader probe
+        ggml_tensor * op_bare = ggml_mul_mat_id(sctx, sw, sx, sids);
+        GGML_ASSERT(ggml_backend_dev_supports_op(gpu_dev, op_bare));
+        // Short suh bank [K, E-1] -> MUST be rejected!
+        ggml_tensor * op_short_su = ggml_mul_mat_id(sctx, sw, sx, sids);
+        op_short_su->src[3] = sv_ok; op_short_su->src[4] = su_short;
+        GGML_ASSERT(!ggml_backend_dev_supports_op(gpu_dev, op_short_su));
+        // Short svh bank [N, E-1] -> MUST be rejected!
+        ggml_tensor * op_short_sv = ggml_mul_mat_id(sctx, sw, sx, sids);
+        op_short_sv->src[3] = sv_short; op_short_sv->src[4] = su_ok;
+        GGML_ASSERT(!ggml_backend_dev_supports_op(gpu_dev, op_short_sv));
+        // Wrong dtype suh (F32) -> MUST be rejected!
+        ggml_tensor * op_f32 = ggml_mul_mat_id(sctx, sw, sx, sids);
+        op_f32->src[3] = sv_ok; op_f32->src[4] = su_f32;
+        GGML_ASSERT(!ggml_backend_dev_supports_op(gpu_dev, op_f32));
+        // Half-missing companion (svh present, suh null) -> MUST be rejected!
+        ggml_tensor * op_half = ggml_mul_mat_id(sctx, sw, sx, sids);
+        op_half->src[3] = sv_ok; op_half->src[4] = nullptr;
+        GGML_ASSERT(!ggml_backend_dev_supports_op(gpu_dev, op_half));
+        ggml_free(sctx);
+        printf("  PASS [exl3_invalid_scale_bank_host_reject]\n");
+    }
+
+    // 15d. R3 Medium: Clamped SWIGLU -> EXL3 MUL_MAT (+ optional ADD) with 2B-shifted suh/svh & 4B-shifted residual/out
+    {
+        std::vector<float> hg(K), hu(K), hres(N);
+        fill_f32(hg, 9651, 0.9f);
+        fill_f32(hu, 9652, 0.9f);
+        fill_f32(hres, 9653, 0.5f);
+        for (bool with_add : { false, true }) {
+            auto run_glu = [&](int64_t scale_off, int64_t f32_off) {
+                ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+                ggml_tensor * w0 = ggml_view_2d(ctx, w, K, N, w->nb[1], 0);
+                ggml_tensor * raw_svh = nullptr, * raw_suh = nullptr;
+                std::vector<ggml_fp16_t> h_rsvh, h_rsuh;
+                std::vector<ggml_fp16_t> sv0(h_svh.begin(), h_svh.begin() + N);
+                std::vector<ggml_fp16_t> su0(h_suh.begin(), h_suh.begin() + K);
+                ggml_tensor * sv = make_scale_view(ctx, sv0, N, 1, scale_off, 0, raw_svh, h_rsvh);
+                ggml_tensor * su = make_scale_view(ctx, su0, K, 1, scale_off, 0, raw_suh, h_rsuh);
+
+                ggml_tensor * g_raw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K + f32_off);
+                ggml_tensor * u_raw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K + f32_off);
+                ggml_tensor * r_raw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N + f32_off);
+                ggml_tensor * gate  = ggml_view_2d(ctx, g_raw, K, 1, K * sizeof(float), size_t(f32_off) * sizeof(float));
+                ggml_tensor * up    = ggml_view_2d(ctx, u_raw, K, 1, K * sizeof(float), size_t(f32_off) * sizeof(float));
+                ggml_tensor * res   = ggml_view_2d(ctx, r_raw, N, 1, N * sizeof(float), size_t(f32_off) * sizeof(float));
+
+                ggml_tensor * glu = ggml_swiglu_clamp(ctx, gate, up, 7.0f);
+                ggml_tensor * mm  = ggml_mul_mat(ctx, w0, glu);
+                mm->src[2] = sv; mm->src[3] = su;
+                ggml_tensor * out = with_add ? ggml_add_inplace(ctx, res, mm) : mm;
+
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+                std::vector<float> bg(K + f32_off, -99.0f), bu(K + f32_off, -99.0f), br(N + f32_off, -99.0f);
+                memcpy(bg.data() + f32_off, hg.data(), K * sizeof(float));
+                memcpy(bu.data() + f32_off, hu.data(), K * sizeof(float));
+                memcpy(br.data() + f32_off, hres.data(), N * sizeof(float));
+                set_tensor_f32(g_raw, bg); set_tensor_f32(u_raw, bu); set_tensor_f32(r_raw, br);
+                ggml_backend_tensor_set(raw_svh, h_rsvh.data(), 0, ggml_nbytes(raw_svh));
+                ggml_backend_tensor_set(raw_suh, h_rsuh.data(), 0, ggml_nbytes(raw_suh));
+                GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(cuda);
+                auto res_v = get_tensor_f32(out);
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                return res_v;
+            };
+            auto ref = run_glu(0, 0);
+            char l1[64], l2[64];
+            snprintf(l1, sizeof(l1), "exl3_swiglu_clamp_add%d_2B_scale", int(with_add));
+            snprintf(l2, sizeof(l2), "exl3_swiglu_clamp_add%d_4B_f32",   int(with_add));
+            ok &= check_bit_exact(l1, run_glu(1, 0), ref);
+            ok &= check_bit_exact(l2, run_glu(0, 1), ref);
+        }
     }
 
     ggml_backend_buffer_free(wbuf);
@@ -2817,14 +3221,16 @@ static bool test_exl3_fit_estimate(ggml_backend_dev_t gpu_dev) {
     // Small prompt (pairs = 8 <= 2048): fast path -> 0 sorted bytes
     const size_t small_b = fn(gpu_dev, t4, n_in, n_out, n_expert, n_used, 1);
     GGML_ASSERT(small_b == 0);
-    // Large prefill (T = 2048, pairs = 16384): must include src1_sorted + dst_sorted + sentinel + F16 xh (>= 72 MiB) + metadata!
+    // Large prefill (T = 2048, pairs = 16384): must include ids_buf_dev + src1_sorted + dst_sorted + sentinel + F16 xh + metadata!
     const size_t prefill_b = fn(gpu_dev, t4, n_in, n_out, n_expert, n_used, 2048);
     const size_t pairs = 2048ull * 8ull;
-    const size_t base_sorted = pairs * (n_in * sizeof(float) + n_out * sizeof(float));
+    const size_t ids_bytes = 2 * pairs * sizeof(int32_t);
+    const size_t base_sorted = pairs * (n_in * sizeof(float) + n_out * sizeof(float)) + size_t(n_out) * sizeof(float);
     const size_t xh_bytes = pairs * n_in * sizeof(ggml_fp16_t); // 75,497,472 bytes (~72 MiB)
-    GGML_ASSERT(prefill_b >= base_sorted + xh_bytes);
-    printf("  PASS [exl3_fit_estimate]: small=%zu B, prefill2048=%zu B (includes +%zu B xh+meta over %zu B base)\n",
-        small_b, prefill_b, prefill_b - base_sorted, base_sorted);
+    const size_t meta_bytes = (2 * pairs + 3 * (pairs / 32 + size_t(n_expert) + 1)) * sizeof(int32_t);
+    GGML_ASSERT(prefill_b >= ids_bytes + base_sorted + xh_bytes + meta_bytes);
+    printf("  PASS [exl3_fit_estimate]: small=%zu B, prefill2048=%zu B (ids=%zu + base+sentinel=%zu + xh+meta=%zu)\n",
+        small_b, prefill_b, ids_bytes, base_sorted, prefill_b - ids_bytes - base_sorted);
     return true;
 }
 
@@ -2867,12 +3273,12 @@ int main(int argc, char ** argv) {
     if (want("exl3_moe_decode_fusions"))   ok &= test_exl3_moe_decode_fusions(cuda);
     if (want("neg_ids_and_scale_ids"))     ok &= test_neg_ids_and_scale_ids(cuda);
     if (want("mmid_sort_bounds_and_dups")) ok &= test_mmid_sort_bounds_and_dups(cuda);
-    if (want("exl3_grouped_prefill"))      ok &= test_exl3_grouped_prefill(cuda);
+    if (want("exl3_grouped_prefill"))      ok &= test_exl3_grouped_prefill(cuda, gpu_dev);
     if (want("loop_ctrl_split3"))          ok &= test_loop_ctrl_split3(cuda, cpu);
     if (want("prefill_short_conv"))        ok &= test_prefill_short_conv_parallel(cuda, cpu);
     if (want("exl3_capture_abort_retry"))  ok &= test_exl3_capture_abort_retry(gpu_dev);
     if (want("mmid_strided_tokens"))       ok &= test_mmid_strided_tokens(cuda);
-    if (want("exl3_scale_views"))          ok &= test_exl3_scale_views(cuda);
+    if (want("exl3_scale_views"))          ok &= test_exl3_scale_views(cuda, gpu_dev);
     if (want("exl3_host_route_offset"))    ok &= test_exl3_host_route_offset_view(cuda, cpu);
     if (want("exl3_fit_estimate"))         ok &= test_exl3_fit_estimate(gpu_dev);
 
