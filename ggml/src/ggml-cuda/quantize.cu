@@ -470,7 +470,17 @@ static __global__ void quantize_mmq_nvfp4(
 
 }
 
-template <bool has_scale>
+static __device__ __forceinline__ float ggml_cuda_fast_tanhf(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    float y;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+#else
+    return tanhf(x);
+#endif
+}
+
+template <bool has_scale, int BLOCK_SIZE>
 static __global__ void situ_quantize_mmq_nvfp4(
         const float * __restrict__ gate, const float * __restrict__ up,
         const float * __restrict__ row_scale, const int32_t * __restrict__ ids,
@@ -482,7 +492,7 @@ static __global__ void situ_quantize_mmq_nvfp4(
 #if defined(BLACKWELL_MMA_AVAILABLE)
     ggml_cuda_pdl_lc();
     extern __shared__ float s_situ[];
-    __shared__ float warp_amax[CUDA_QUANTIZE_BLOCK_SIZE_MMQ / WARP_SIZE];
+    __shared__ float warp_amax[BLOCK_SIZE / WARP_SIZE];
 
     const int tid  = threadIdx.x;
     const int lane = tid % WARP_SIZE;
@@ -502,15 +512,15 @@ static __global__ void situ_quantize_mmq_nvfp4(
             g = __fmul_rn(g, rs);
             u = __fmul_rn(u, rs);
         }
-        const float act = s1 * tanhf(s0 * g + b0) + b1;
-        const float sig = 1.0f / (1.0f + expf(-g));
-        const float lin = s3 * tanhf(s2 * u + b2) + b3;
+        const float act = s1 * ggml_cuda_fast_tanhf(s0 * g + b0) + b1;
+        const float sig = __fdividef(1.0f, 1.0f + __expf(-g));
+        const float lin = s3 * ggml_cuda_fast_tanhf(s2 * u + b2) + b3;
         return __fmul_rn(__fmul_rn(act, sig), lin);
     };
 
     const int n4 = int(ne00 / 4);
     float amax = 0.0f;
-    for (int i4 = tid; i4 < n4; i4 += CUDA_QUANTIZE_BLOCK_SIZE_MMQ) {
+    for (int i4 = tid; i4 < n4; i4 += BLOCK_SIZE) {
         const float4 gv = gate4[i4];
         const float4 uv = up4[i4];
         const float4 sv = make_float4(
@@ -529,7 +539,7 @@ static __global__ void situ_quantize_mmq_nvfp4(
     __syncthreads();
 
     if (warp == 0) {
-        amax = tid < int(CUDA_QUANTIZE_BLOCK_SIZE_MMQ / WARP_SIZE) ? warp_amax[lane] : 0.0f;
+        amax = tid < int(BLOCK_SIZE / WARP_SIZE) ? warp_amax[lane] : 0.0f;
         amax = warp_reduce_max<WARP_SIZE>(amax);
         if (lane == 0) {
             const float rscale = amax / (6.0f * 448.0f);
@@ -544,7 +554,7 @@ static __global__ void situ_quantize_mmq_nvfp4(
     const float col_scale = warp_amax[0];
     const float inv_col_scale = col_scale > 0.0f ? 1.0f / col_scale : 0.0f;
 
-    for (int64_t isb = tid; isb < n_subblocks; isb += CUDA_QUANTIZE_BLOCK_SIZE_MMQ) {
+    for (int64_t isb = tid; isb < n_subblocks; isb += BLOCK_SIZE) {
         const int64_t i0_base = isb * QK_NVFP4_SUB;
         const int64_t k_block = i0_base / QK_FP4_MMQ;
         const int sub = int((i0_base % QK_FP4_MMQ) / QK_NVFP4_SUB);
@@ -1103,17 +1113,32 @@ void situ_quantize_mmq_nvfp4_cuda(
         cudaStream_t    stream) {
     GGML_ASSERT(scale);
     GGML_ASSERT(ne0 > 0 && ne00 > 0 && ne00 % QK_NVFP4 == 0);
-    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+    const int64_t n4 = ne00 / 4;
+    const int64_t n_subblocks = (ne0 + QK_NVFP4_SUB - 1) / QK_NVFP4_SUB;
+    const bool use_96 = (n4 % 96 == 0) && (n_subblocks <= 96);
+    const dim3 block_size(use_96 ? 96 : CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
     const dim3 num_blocks((unsigned int) ne1, 1, 1);
     const size_t smem = (size_t) ne00 * sizeof(float);
     const ggml_cuda_kernel_launch_params params(num_blocks, block_size, smem, stream);
-    if (situ.row_scale) {
-        ggml_cuda_kernel_launch(situ_quantize_mmq_nvfp4<true>, params,
+    if (use_96) {
+        if (situ.row_scale) {
+            ggml_cuda_kernel_launch(situ_quantize_mmq_nvfp4<true, 96>, params,
+                situ.gate, situ.up, situ.row_scale, ids, vy, scale,
+                ne00, situ.g_s1, situ.u_s1, ne0, ne1,
+                situ.s[0], situ.b[0], situ.s[1], situ.b[1], situ.s[2], situ.b[2], situ.s[3], situ.b[3]);
+        } else {
+            ggml_cuda_kernel_launch(situ_quantize_mmq_nvfp4<false, 96>, params,
+                situ.gate, situ.up, (const float *) nullptr, ids, vy, scale,
+                ne00, situ.g_s1, situ.u_s1, ne0, ne1,
+                situ.s[0], situ.b[0], situ.s[1], situ.b[1], situ.s[2], situ.b[2], situ.s[3], situ.b[3]);
+        }
+    } else if (situ.row_scale) {
+        ggml_cuda_kernel_launch(situ_quantize_mmq_nvfp4<true, CUDA_QUANTIZE_BLOCK_SIZE_MMQ>, params,
             situ.gate, situ.up, situ.row_scale, ids, vy, scale,
             ne00, situ.g_s1, situ.u_s1, ne0, ne1,
             situ.s[0], situ.b[0], situ.s[1], situ.b[1], situ.s[2], situ.b[2], situ.s[3], situ.b[3]);
     } else {
-        ggml_cuda_kernel_launch(situ_quantize_mmq_nvfp4<false>, params,
+        ggml_cuda_kernel_launch(situ_quantize_mmq_nvfp4<false, CUDA_QUANTIZE_BLOCK_SIZE_MMQ>, params,
             situ.gate, situ.up, (const float *) nullptr, ids, vy, scale,
             ne00, situ.g_s1, situ.u_s1, ne0, ne1,
             situ.s[0], situ.b[0], situ.s[1], situ.b[1], situ.s[2], situ.b[2], situ.s[3], situ.b[3]);

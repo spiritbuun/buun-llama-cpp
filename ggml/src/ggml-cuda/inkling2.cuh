@@ -110,6 +110,14 @@ void ggml_cuda_op_depth_mix_post3(ggml_backend_cuda_context & ctx, const ggml_te
         bool norm_cur, float eps, const ggml_tensor * query, float scale,
         ggml_tensor * const dsts[3], const ggml_tensor * const post_norm_w[3], float post_norm_eps);
 
+// Fused Q in {3, 4} depth_mix directly writing Q separate contiguous [n, T] outputs (eliminates Qx VIEW->CONT copies).
+void ggml_cuda_op_depth_mix_split(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
+        bool norm_cur, float eps, const ggml_tensor * query, float scale,
+        ggml_tensor * const * dsts, int Q);
+
+// Fused elementwise dst[i] = a[i] * sigmoid(b[i]) for contiguous same-shape F32 tensors.
+void ggml_cuda_op_mul_sigmoid(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * dst);
+
 // relative-position bias: dst[d, h, t] = (d < n_ext ? dot(w[d, :], r[:, h, t]) : 0) - sinks[h, t]
 // fuses PAD(w, 0, 1, 0, 0) -> MUL_MAT(pad, r) -> [RESHAPE(sinks)] -> SUB
 // When has_clip is true (d_rel == 16): fuses leading l2_clip(r, clip_w, clip_eps, clip_scale, clip_bias, clip_f) into r.

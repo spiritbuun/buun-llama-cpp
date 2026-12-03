@@ -321,10 +321,21 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     const int64_t n_embd_k_gqa = n_embd_head*n_head_kv;
 
     // the message of controller ctrl, [n_embd, n_tokens]
+    // For prefill (n_tokens > 1), materialize all 4 controller slices immediately after `messages = mix(...)`
+    // so backends can fuse depth_mix + 4x (VIEW -> CONT) into a single pass without 4x strided D2D copies.
+    ggml_tensor * msg_cont[LOOP_CTRL_COUNT] = {};
+    if (messages && n_tokens > 1) {
+        for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
+            ggml_tensor * v = ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], c * messages->nb[1]);
+            msg_cont[c] = ggml_cont(ctx0, v);
+            ggml_build_forward_expand(gf, msg_cont[c]);
+        }
+    }
     auto message = [&](int ctrl) {
-        ggml_tensor * v = ggml_view_2d(ctx0, messages, n_embd, n_tokens,
-                n_tokens == 1 ? messages->nb[1] : messages->nb[2], ctrl*messages->nb[1]);
-        return n_tokens == 1 ? v : ggml_cont(ctx0, v);
+        if (n_tokens == 1) {
+            return ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[1], ctrl * messages->nb[1]);
+        }
+        return msg_cont[ctrl];
     };
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);
@@ -344,6 +355,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 ggml_tensor * v = ggml_view_2d(ctx0, mixed, n_embd, n_tokens,
                         n_tokens == 1 ? mixed->nb[1] : mixed->nb[2], j*mixed->nb[1]);
                 inputs[j] = n_tokens == 1 ? v : ggml_cont(ctx0, v);
+                if (messages && n_tokens > 1) {
+                    ggml_build_forward_expand(gf, inputs[j]);
+                }
             }
         }
     }
@@ -382,7 +396,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * Rcur   = build_lora_mm(layer.attn_rel, inputs[0], layer.attn_rel_s, layer.attn_rel_in_s);
         ggml_tensor * sinks  = build_lora_mm(layer.attn_sink_proj, inputs[0]);
         ggml_tensor * Gate   = build_lora_mm(layer.wqkv_gate, inputs[0], layer.wqkv_gate_s, layer.wqkv_gate_in_s);
-        ggml_tensor * Gate_s = ggml_sigmoid(ctx0, Gate);
+        // For decode (n_tokens <= 8), keep sigmoid adjacent to the batched QKV/Gate linear projection so
+        // mmvf_multi / mmvq_multi / exl3_multi can fuse trailing sigmoid. For prefill (n_tokens > 8),
+        // defer sigmoid to right before cur * Gate_s so SIGMOID + MUL fuse into one pass.
+        ggml_tensor * Gate_s = n_tokens <= 8 ? ggml_sigmoid(ctx0, Gate) : nullptr;
         ggml_tensor * Kdyn   = is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]);
         ggml_tensor * Vdyn   = is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]);
 
@@ -414,11 +431,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         if (s_same)    { ggml_build_forward_expand(gf, sinks); }
         if (kdyn_same) { ggml_build_forward_expand(gf, Kdyn); }
         if (vdyn_same) { ggml_build_forward_expand(gf, Vdyn); }
-        if (g_same)    { ggml_build_forward_expand(gf, Gate_s); }
+        if (g_same)    { ggml_build_forward_expand(gf, Gate_s ? Gate_s : Gate); }
 
         // Secondary-type projections grouped contiguously after the primary run (e.g. F16 sinks/Kdyn/Vdyn on EXL3).
         if (!r_same)           { ggml_build_forward_expand(gf, Rcur); }
-        if (!g_same)           { ggml_build_forward_expand(gf, Gate_s); }
+        if (!g_same)           { ggml_build_forward_expand(gf, Gate_s ? Gate_s : Gate); }
         if (!s_same)           { ggml_build_forward_expand(gf, sinks); }
         if (Kdyn && !kdyn_same) { ggml_build_forward_expand(gf, Kdyn); }
         if (Vdyn && !vdyn_same) { ggml_build_forward_expand(gf, Vdyn); }
@@ -476,7 +493,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 nullptr, nullptr,
                 Qcur, direct_kv ? nullptr : Kcur, direct_kv ? nullptr : Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
 
-        cur = ggml_mul(ctx0, cur, Gate_s);
+        cur = ggml_mul(ctx0, cur, Gate_s ? Gate_s : ggml_sigmoid(ctx0, Gate));
         cur = convolve(build_lora_mm(layer.wo, cur, layer.wo_s, layer.wo_in_s), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
         cb(cur, "attn_out", il);
     }

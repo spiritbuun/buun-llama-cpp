@@ -8538,6 +8538,81 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
         }
     }
 
+    // Optional trailing Qx (VIEW(mm2, j) -> CONT) when Q in {3, 4} and dst_ne_major (eliminates Q strided D2D copies).
+    if (dst_ne_major && (Q == 3 || Q == 4) && T > 1 && i + n + 2 * Q <= fuse_end) {
+        ggml_op ops_ext[16];
+        for (int k = 0; k < n; ++k) {
+            ops_ext[k] = ops[k];
+        }
+        int n_ext = n;
+        int outs_ext[4] = { -1, -1, -1, -1 };
+        ggml_tensor * split_dst[4] = { nullptr, nullptr, nullptr, nullptr };
+        bool ok_sp = true;
+        const size_t exp_nb1 = mm2->nb[2];
+        for (int qj = 0; qj < (int) Q && ok_sp; ++qj) {
+            const int v_idx = i + n_ext;
+            const int c_idx = v_idx + 1;
+            if (c_idx >= fuse_end ||
+                    cgraph->nodes[v_idx]->op != GGML_OP_VIEW ||
+                    cgraph->nodes[c_idx]->op != GGML_OP_CONT) {
+                ok_sp = false;
+                break;
+            }
+            const ggml_tensor * vw = cgraph->nodes[v_idx];
+            ggml_tensor *       ct_v = cgraph->nodes[c_idx];
+            if (vw->view_src != mm2 || vw->view_offs != (size_t) qj * mm2->nb[1] ||
+                    vw->ne[0] != ne || vw->ne[1] != T || vw->ne[2] != 1 || vw->ne[3] != 1 ||
+                    vw->nb[0] != sizeof(float) || vw->nb[1] != exp_nb1 ||
+                    ct_v->src[0] != vw || ct_v->type != GGML_TYPE_F32 ||
+                    !ggml_is_contiguous(ct_v) || ct_v->ne[0] != ne || ggml_nelements(ct_v) != ne * T) {
+                ok_sp = false;
+                break;
+            }
+            ops_ext[n_ext++] = GGML_OP_VIEW;
+            ops_ext[n_ext++] = GGML_OP_CONT;
+            outs_ext[qj]  = c_idx;
+            split_dst[qj] = ct_v;
+        }
+        bool sp_disjoint = ok_sp;
+        for (int qj = 0; qj < (int) Q && sp_disjoint; ++qj) {
+            if (ggml_cuda_tensors_overlap(split_dst[qj], stack) ||
+                    ggml_cuda_tensors_overlap(split_dst[qj], cur) ||
+                    ggml_cuda_tensors_overlap(split_dst[qj], query)) {
+                sp_disjoint = false;
+            }
+            for (int qk = qj + 1; qk < (int) Q && sp_disjoint; ++qk) {
+                if (ggml_cuda_tensors_overlap(split_dst[qj], split_dst[qk])) {
+                    sp_disjoint = false;
+                }
+            }
+        }
+        if (ok_sp && ggml_can_fuse_subgraph(cgraph, i, n_ext, ops_ext, outs_ext, (int) Q)) {
+            if (sp_disjoint) {
+                ggml_cuda_op_depth_mix_split(*cuda_ctx, stack, cur, has_norm, eps, query,
+                        ggml_get_op_params_f32(sm, 0), split_dst, (int) Q);
+                return n_ext - 1;
+            } else {
+                // Output aliased a dead input: stage into pool, then copy out cleanly.
+                const size_t one_bytes = ggml_nbytes(split_dst[0]);
+                ggml_cuda_pool_alloc<char> staged(cuda_ctx->pool(), one_bytes * (size_t) Q);
+                ggml_tensor tmp_t[4];
+                ggml_tensor * tmp_p[4];
+                for (int qj = 0; qj < (int) Q; ++qj) {
+                    tmp_t[qj] = *split_dst[qj];
+                    tmp_t[qj].data = staged.ptr + (size_t) qj * one_bytes;
+                    tmp_p[qj] = &tmp_t[qj];
+                }
+                ggml_cuda_op_depth_mix_split(*cuda_ctx, stack, cur, has_norm, eps, query,
+                        ggml_get_op_params_f32(sm, 0), tmp_p, (int) Q);
+                for (int qj = 0; qj < (int) Q; ++qj) {
+                    CUDA_CHECK(cudaMemcpyAsync(split_dst[qj]->data, tmp_t[qj].data, one_bytes,
+                            cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+                }
+                return n_ext - 1;
+            }
+        }
+    }
+
     const int out = i + n - 1;
     if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1)) {
         return 0;
@@ -10695,12 +10770,48 @@ static int ggml_cuda_try_fuse_fattn_rel_gate(ggml_backend_cuda_context * cuda_ct
     return 2;
 }
 
+static int ggml_cuda_try_fuse_sigmoid_mul(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, int fuse_end) {
+    if (i + 2 > fuse_end) {
+        return 0;
+    }
+    ggml_tensor * sig = cgraph->nodes[i];
+    ggml_tensor * mul = cgraph->nodes[i + 1];
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mul->op != GGML_OP_MUL) {
+        return 0;
+    }
+    const ggml_tensor * b = sig->src[0];
+    const ggml_tensor * a = (mul->src[0] == sig) ? mul->src[1] : ((mul->src[1] == sig) ? mul->src[0] : nullptr);
+    if (!a || !b || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(mul) ||
+            !ggml_are_same_shape(a, b) || !ggml_are_same_shape(a, mul) ||
+            (ggml_nelements(mul) % 4) != 0 ||
+            ((uintptr_t(a->data) | uintptr_t(b->data) | uintptr_t(mul->data)) & 15) != 0 ||
+            ggml_cuda_tensor_produced_in_range(cgraph, i, 2, a) ||
+            ggml_cuda_tensor_produced_in_range(cgraph, i, 2, b)) {
+        return 0;
+    }
+    // Elementwise in-place (mul->data == a->data or b->data) is safe; partial misaligned overlap is not.
+    if ((mul->data != a->data && ggml_cuda_tensors_overlap(mul, a)) ||
+        (mul->data != b->data && ggml_cuda_tensors_overlap(mul, b))) {
+        return 0;
+    }
+    static constexpr ggml_op ops[2] = { GGML_OP_UNARY, GGML_OP_MUL };
+    const int out = i + 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, 2, ops, &out, 1)) {
+        return 0;
+    }
+    ggml_cuda_op_mul_sigmoid(*cuda_ctx, a, b, mul);
+    return 1;
+}
+
 static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, int fuse_end) {
     switch (cgraph->nodes[i]->op) {
         case GGML_OP_MUL_MAT_ID:
             return ggml_cuda_try_fuse_gate_up_situ(cuda_ctx, cgraph, i, fuse_end);
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_try_fuse_fattn_rel_gate(cuda_ctx, cgraph, i, fuse_end);
+        case GGML_OP_UNARY:
+            return ggml_cuda_try_fuse_sigmoid_mul(cuda_ctx, cgraph, i, fuse_end);
         case GGML_OP_CONCAT:
             if (int n = ggml_cuda_try_fuse_short_conv(cuda_ctx, cgraph, i, fuse_end)) {
                 return n;

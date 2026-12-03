@@ -567,6 +567,107 @@ static __global__ void l2_clip_f32(
     }
 }
 
+// 1-pass vectorized l2_clip for ncols == 128 (4 rows/CTA, 1 warp/row, 1 float4/thread).
+template <bool has_w, bool has_f>
+static __global__ void l2_clip_f32_d128_vec4(
+        const float * __restrict__ x, const float * __restrict__ w, const float * __restrict__ f,
+        float * __restrict__ dst, const int nrows, const int nchannels, const int nsamples,
+        const int64_t stride_row4, const int64_t stride_channel4, const int64_t stride_sample4,
+        const int64_t w_stride_row4, const int64_t w_stride_channel4, const int64_t w_stride_sample4,
+        const int64_t f_stride_channel, const int64_t f_stride_sample,
+        const float eps, const float scale, const float bias) {
+    ggml_cuda_pdl_lc();
+    constexpr int ROWS_PER_CTA = 4;
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int64_t total_rows = int64_t(nrows) * nchannels * nsamples;
+    const int64_t flat_row = int64_t(blockIdx.x) * ROWS_PER_CTA + warp;
+
+    ggml_cuda_pdl_sync();
+    if (flat_row >= total_rows) {
+        return;
+    }
+
+    const int row     = int(flat_row % nrows);
+    const int64_t cs  = flat_row / nrows;
+    const int channel = int(cs % nchannels);
+    const int sample  = int(cs / nchannels);
+
+    const float4 * x4 = reinterpret_cast<const float4 *>(x) +
+        sample * stride_sample4 + channel * stride_channel4 + row * stride_row4;
+    float4 xv = x4[lane];
+    if constexpr (has_w) {
+        const float4 * w4 = reinterpret_cast<const float4 *>(w) +
+            sample * w_stride_sample4 + channel * w_stride_channel4 + row * w_stride_row4;
+        const float4 wv = w4[lane];
+        xv.x *= wv.x;
+        xv.y *= wv.y;
+        xv.z *= wv.z;
+        xv.w *= wv.w;
+    }
+
+    float ss = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+    ss = warp_reduce_sum<WARP_SIZE>(ss);
+
+    const float l2 = rsqrtf(fmaxf(ss, eps * eps));
+    const float fc = has_f ? f[sample * f_stride_sample + channel * f_stride_channel] : 1.0f;
+
+    float4 yv = make_float4(
+        scale * (l2 * xv.x) + bias,
+        scale * (l2 * xv.y) + bias,
+        scale * (l2 * xv.z) + bias,
+        scale * (l2 * xv.w) + bias);
+    if constexpr (has_f) {
+        yv.x *= fc;
+        yv.y *= fc;
+        yv.z *= fc;
+        yv.w *= fc;
+    }
+
+    float4 * dst4 = reinterpret_cast<float4 *>(dst) + flat_row * 32;
+    dst4[lane] = yv;
+}
+
+// 1-pass half-warp l2_clip for ncols == 16 (8 rows/CTA, 16 threads/row, 1 float/thread).
+template <bool has_w, bool has_f>
+static __global__ void l2_clip_f32_d16(
+        const float * __restrict__ x, const float * __restrict__ w, const float * __restrict__ f,
+        float * __restrict__ dst, const int nrows, const int nchannels, const int nsamples,
+        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample,
+        const int64_t w_stride_row, const int64_t w_stride_channel, const int64_t w_stride_sample,
+        const int64_t f_stride_channel, const int64_t f_stride_sample,
+        const float eps, const float scale, const float bias) {
+    ggml_cuda_pdl_lc();
+    constexpr int ROWS_PER_CTA = 8;
+    const int sub_row = threadIdx.x / 16;
+    const int lane16  = threadIdx.x % 16;
+    const int64_t total_rows = int64_t(nrows) * nchannels * nsamples;
+    const int64_t flat_row = int64_t(blockIdx.x) * ROWS_PER_CTA + sub_row;
+
+    ggml_cuda_pdl_sync();
+    if (flat_row >= total_rows) {
+        return;
+    }
+
+    const int row     = int(flat_row % nrows);
+    const int64_t cs  = flat_row / nrows;
+    const int channel = int(cs % nchannels);
+    const int sample  = int(cs / nchannels);
+
+    const float * xc = x + sample * stride_sample + channel * stride_channel + row * stride_row;
+    float xi = xc[lane16];
+    if constexpr (has_w) {
+        const float * wc = w + sample * w_stride_sample + channel * w_stride_channel + row * w_stride_row;
+        xi *= wc[lane16];
+    }
+
+    float ss = warp_reduce_sum<16>(xi * xi);
+    const float l2 = rsqrtf(fmaxf(ss, eps * eps));
+    const float fc = has_f ? f[sample * f_stride_sample + channel * f_stride_channel] : 1.0f;
+    const float yi = scale * (l2 * xi) + bias;
+    dst[flat_row * 16 + lane16] = has_f ? yi * fc : yi;
+}
+
 template <int block_size>
 static __global__ void l2_norm_pair_f32(
         const float * q, float * q_dst, const float * k, float * k_dst,
@@ -831,6 +932,35 @@ static void l2_clip_f32_cuda(
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample,
         const int64_t w_stride_row, const int64_t w_stride_channel, const int64_t w_stride_sample,
         const int64_t f_stride_channel, const int64_t f_stride_sample, const float eps, const float scale, const float bias, cudaStream_t stream) {
+    const int64_t total_rows = int64_t(nrows) * nchannels * nsamples;
+    if (ncols == 128 && WARP_SIZE == 32 && total_rows > 0 &&
+            ((uintptr_t(x) | uintptr_t(dst)) & 15) == 0 &&
+            (stride_row & 3) == 0 && (stride_channel & 3) == 0 && (stride_sample & 3) == 0 &&
+            (!has_w || ((uintptr_t(w) & 15) == 0 && (w_stride_row & 3) == 0 &&
+                (w_stride_channel & 3) == 0 && (w_stride_sample & 3) == 0))) {
+        const int64_t n_blocks = (total_rows + 3) / 4;
+        if (n_blocks <= INT32_MAX) {
+            const ggml_cuda_kernel_launch_params params(dim3((unsigned int) n_blocks, 1, 1), dim3(128, 1, 1), 0, stream);
+            ggml_cuda_kernel_launch(l2_clip_f32_d128_vec4<has_w, has_f>, params,
+                x, w, f, dst, nrows, nchannels, nsamples,
+                stride_row / 4, stride_channel / 4, stride_sample / 4,
+                w_stride_row / 4, w_stride_channel / 4, w_stride_sample / 4,
+                f_stride_channel, f_stride_sample, eps, scale, bias);
+            return;
+        }
+    }
+    if (ncols == 16 && WARP_SIZE == 32 && total_rows > 0) {
+        const int64_t n_blocks = (total_rows + 7) / 8;
+        if (n_blocks <= INT32_MAX) {
+            const ggml_cuda_kernel_launch_params params(dim3((unsigned int) n_blocks, 1, 1), dim3(128, 1, 1), 0, stream);
+            ggml_cuda_kernel_launch(l2_clip_f32_d16<has_w, has_f>, params,
+                x, w, f, dst, nrows, nchannels, nsamples,
+                stride_row, stride_channel, stride_sample,
+                w_stride_row, w_stride_channel, w_stride_sample,
+                f_stride_channel, f_stride_sample, eps, scale, bias);
+            return;
+        }
+    }
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
     if (ncols < 1024) {
         const ggml_cuda_kernel_launch_params params(blocks_num, dim3(WARP_SIZE, 1, 1), 0, stream);
