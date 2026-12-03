@@ -3773,12 +3773,7 @@ static ggml_cuda_mmid_dispatch ggml_cuda_select_mmid_dispatch(const ggml_tensor 
     if (ggml_cuda_is_exl3(src0->type)) {
         return ggml_cuda_exl3_mul_mat_id_fast(dst) ? ggml_cuda_mmid_dispatch::EXL3_FAST : ggml_cuda_mmid_dispatch::SORTED;
     }
-    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
-        return ggml_cuda_mmid_dispatch::SORTED;
-    }
-    // Direct non-EXL3 executors require contiguous dim-0 floats in src1/dst and dense dim-0 I32 IDs.
-    if (src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) ||
-            ids == nullptr || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t)) {
+    if (!ggml_cuda_mul_mat_id_direct_layout(dst)) {
         return ggml_cuda_mmid_dispatch::SORTED;
     }
     if (ggml_cuda_mmid_host_routed(src0)) {
@@ -3826,6 +3821,15 @@ static ggml_cuda_mmid_dispatch ggml_cuda_select_mmid_dispatch(const ggml_tensor 
     }
 
     return ggml_cuda_mmid_dispatch::SORTED;
+}
+
+bool ggml_cuda_mul_mat_id_direct_layout(const ggml_tensor * dst) {
+    // contiguous dim-0 floats in src1/dst and dense dim-0 I32 IDs
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    return src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+        ids != nullptr && ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t);
 }
 
 bool ggml_cuda_mul_mat_id_uses_mmvq(const ggml_tensor * dst, const int cc) {

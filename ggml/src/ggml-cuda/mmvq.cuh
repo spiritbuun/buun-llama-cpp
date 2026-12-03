@@ -6,6 +6,8 @@
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 bool ggml_cuda_mul_mat_id_uses_mmvq(const ggml_tensor * dst, int cc);
+// Whether a non-EXL3 MUL_MAT_ID has the layout its direct executors (MMVQ, MMVF, MMQ, MMF) read.
+bool ggml_cuda_mul_mat_id_direct_layout(const ggml_tensor * dst);
 bool ggml_cuda_q8_0_mmv_post_silu_supported(int cc, int64_t ncols_x);
 bool ggml_cuda_mul_mat_vec_q_multi_supported(const ggml_tensor * mm, const ggml_tensor * src1);
 void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
