@@ -425,12 +425,14 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             ggml_build_forward_expand(gf, Kraw);
         }
         if (v_same)    { ggml_build_forward_expand(gf, Vraw); }
+        if (n_tokens > 8 && vdyn_same) { ggml_build_forward_expand(gf, Vdyn); }
         if (k_same)    { ggml_build_forward_expand(gf, Kraw); }
+        if (n_tokens > 8 && kdyn_same) { ggml_build_forward_expand(gf, Kdyn); }
         ggml_build_forward_expand(gf, Qcur);
         if (r_same)    { ggml_build_forward_expand(gf, Rcur); }
         if (s_same)    { ggml_build_forward_expand(gf, sinks); }
-        if (kdyn_same) { ggml_build_forward_expand(gf, Kdyn); }
-        if (vdyn_same) { ggml_build_forward_expand(gf, Vdyn); }
+        if (n_tokens <= 8 && kdyn_same) { ggml_build_forward_expand(gf, Kdyn); }
+        if (n_tokens <= 8 && vdyn_same) { ggml_build_forward_expand(gf, Vdyn); }
         if (g_same)    { ggml_build_forward_expand(gf, Gate_s ? Gate_s : Gate); }
 
         // Secondary-type projections grouped contiguously after the primary run (e.g. F16 sinks/Kdyn/Vdyn on EXL3).

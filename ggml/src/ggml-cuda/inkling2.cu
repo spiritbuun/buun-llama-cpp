@@ -1966,7 +1966,7 @@ void ggml_cuda_op_mul_sigmoid(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int n_blocks = (int) std::min<int64_t>((n4 + block_size - 1) / block_size, 65535);
     const ggml_cuda_kernel_launch_params params(dim3(n_blocks, 1, 1), dim3(block_size, 1, 1), 0, ctx.stream());
 #if !defined(GGML_USE_HIP)
-    if (bf16_activation == dst && dst->data != a->data && dst->data != b->data) {
+    if (bf16_activation != nullptr && bf16_activation->data == dst->data && dst->data != a->data && dst->data != b->data) {
         ggml_cuda_kernel_launch(mul_sigmoid_bf16_vec4, params,
             (const float4 *) a->data, (const float4 *) b->data, (uint2 *) dst->data, n4);
         ctx.humming_bf16_activations.insert(bf16_activation);
@@ -1978,6 +1978,62 @@ void ggml_cuda_op_mul_sigmoid(ggml_backend_cuda_context & ctx, const ggml_tensor
     ggml_cuda_kernel_launch(mul_sigmoid_f32_vec4, params,
         (const float4 *) a->data, (const float4 *) b->data, (float4 *) dst->data, n4);
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+struct split_bf16_multi_args {
+    float4 * dst[8];
+    int      row_start4[8];
+    int      row_end4[8];
+    int      n_mats;
+};
+
+static __global__ void split_bf16_to_f32_multi_vec4(
+        const uint2 * src_bf16, const split_bf16_multi_args args, const int M4, const int T) {
+    ggml_cuda_pdl_lc();
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t  = blockIdx.y;
+    if (c4 >= M4 || t >= T) {
+        return;
+    }
+    int k = 0;
+    while (k + 1 < args.n_mats && c4 >= args.row_end4[k]) {
+        ++k;
+    }
+    const int local_c4 = c4 - args.row_start4[k];
+    const int dst_m4   = args.row_end4[k] - args.row_start4[k];
+    ggml_cuda_pdl_sync();
+
+    const uint2 packed = src_bf16[int64_t(t) * M4 + c4];
+    const nv_bfloat162 b0 = *reinterpret_cast<const nv_bfloat162 *>(&packed.x);
+    const nv_bfloat162 b1 = *reinterpret_cast<const nv_bfloat162 *>(&packed.y);
+    const float2 f0 = __bfloat1622float2(b0);
+    const float2 f1 = __bfloat1622float2(b1);
+    args.dst[k][int64_t(t) * dst_m4 + local_c4] = make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
+void ggml_cuda_split_bf16_to_f32_multi(
+        const nv_bfloat16 * src_bf16, float * const * dsts, const int * row_ends,
+        const int n_mats, const int M_total, const int T, cudaStream_t stream) {
+    GGML_ASSERT(n_mats >= 2 && n_mats <= 8 && (M_total % 4) == 0);
+    split_bf16_multi_args args = {};
+    args.n_mats = n_mats;
+    int prev = 0;
+    for (int k = 0; k < n_mats; ++k) {
+        GGML_ASSERT((row_ends[k] % 4) == 0 && row_ends[k] > prev);
+        args.dst[k]        = reinterpret_cast<float4 *>(dsts[k]);
+        args.row_start4[k] = prev / 4;
+        args.row_end4[k]   = row_ends[k] / 4;
+        prev = row_ends[k];
+    }
+    GGML_ASSERT(prev == M_total);
+    const int M4 = M_total / 4;
+    const int block_size = 256;
+    const dim3 grid((unsigned) ((M4 + block_size - 1) / block_size), (unsigned) T, 1);
+    const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, stream);
+    ggml_cuda_kernel_launch(split_bf16_to_f32_multi_vec4, params,
+        reinterpret_cast<const uint2 *>(src_bf16), args, M4, T);
+}
+#endif
 
 // Fused relative-position bias for d_rel == 16 (with optional fused leading l2_clip on R):
 //   dst[d, h, t] = dot(w[d, 0..15], r[0..15, h, t]) - sinks[h, t]  for d < n_ext
@@ -3331,6 +3387,77 @@ static __global__ void loop_ctrl_pair_rms_norm_f32_vec4(
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Prefill fused pair RMSNorm directly to FP16: halves normed HBM write/read traffic and enables
+// 2x faster FP16 Tensor Core w_down GEMM at identical 10-bit mantissa precision to TF32.
+template <int MAX_V4>
+static __global__ void loop_ctrl_pair_rms_norm_f16_vec4(
+        const float * cur, const float * msg, half * normed,
+        const int n, const int64_t cur_s1, const int64_t msg_s1, const float eps) {
+    ggml_cuda_pdl_lc();
+    const int t   = blockIdx.x;
+    const int src = blockIdx.y; // 0 = cur, 1 = msg
+    const int tid = threadIdx.x;
+    const int n4  = n / 4;
+
+    ggml_cuda_pdl_sync();
+
+    const float4 * in4  = reinterpret_cast<const float4 *>(src == 0 ? (cur + int64_t(t) * cur_s1) : (msg + int64_t(t) * msg_s1));
+    uint2        * out4 = reinterpret_cast<uint2 *>(normed + int64_t(t) * (2 * n) + (src == 0 ? 0 : n));
+
+    float4 cached[MAX_V4];
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < MAX_V4; ++k) {
+        const int i4 = tid + k * 256;
+        if (i4 < n4) {
+            const float4 v = in4[i4];
+            cached[k] = v;
+            ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    }
+
+    ss = warp_reduce_sum<WARP_SIZE>(ss);
+    __shared__ float s_sum[8];
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    if (lane == 0) {
+        s_sum[warp] = ss;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float tot = lane < 8 ? s_sum[lane] : 0.0f;
+        tot = warp_reduce_sum<WARP_SIZE>(tot);
+        if (lane == 0) {
+            s_sum[0] = rsqrtf(tot / float(n) + eps);
+        }
+    }
+    __syncthreads();
+    const float rstd = s_sum[0];
+
+#pragma unroll
+    for (int k = 0; k < MAX_V4; ++k) {
+        const int i4 = tid + k * 256;
+        if (i4 < n4) {
+            const float4 v = cached[k];
+            const half2 h0 = __floats2half2_rn(v.x * rstd, v.y * rstd);
+            const half2 h1 = __floats2half2_rn(v.z * rstd, v.w * rstd);
+            uint2 packed;
+            packed.x = *reinterpret_cast<const uint32_t *>(&h0);
+            packed.y = *reinterpret_cast<const uint32_t *>(&h1);
+            out4[i4] = packed;
+        }
+    }
+}
+
+static __global__ void loop_ctrl_wd_f32_to_f16_kernel(const float * src, half * dst, const int64_t ne) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < ne) {
+        dst[i] = __float2half_rn(src[i]);
+    }
+}
+#endif
+
 static __global__ void loop_ctrl_pair_rms_norm_f32_scalar(
         const float * __restrict__ cur, const float * __restrict__ msg, float * __restrict__ normed,
         const int n, const int64_t cur_s1, const int64_t msg_s1, const float eps) {
@@ -3605,44 +3732,96 @@ void ggml_cuda_op_loop_ctrl_prefill(ggml_backend_cuda_context & ctx, const ggml_
         gate_s1  = rank;
     }
 
-    // 1. Fused pair RMSNorm into pool buffer [2*n, T] F32.
-    ggml_cuda_pool_alloc<float> normed_alloc(ctx.pool(), size_t(2 * n) * size_t(T));
-    const bool vec4_ok = (n % 4 == 0) && (cur_s1 % 4 == 0) && (msg_s1 % 4 == 0) &&
-        (((uintptr_t(cur->data) | uintptr_t(msg->data) | uintptr_t(normed_alloc.ptr)) & 15) == 0);
-    const dim3 norm_grid((unsigned) T, 2, 1);
-    const ggml_cuda_kernel_launch_params norm_params(norm_grid, dim3(256, 1, 1), 0, stream);
-    if (vec4_ok && n / 4 <= 768) {
-        ggml_cuda_kernel_launch(loop_ctrl_pair_rms_norm_f32_vec4<3>, norm_params,
-            (const float *) cur->data, (const float *) msg->data, normed_alloc.ptr,
-            (int) n, cur_s1, msg_s1, eps);
-    } else {
-        ggml_cuda_kernel_launch(loop_ctrl_pair_rms_norm_f32_scalar, norm_params,
-            (const float *) cur->data, (const float *) msg->data, normed_alloc.ptr,
-            (int) n, cur_s1, msg_s1, eps);
-    }
-
-    // 2. Down projection via cuBLAS TF32: gate[rank, T] = w_down^T * normed.
     const float alpha = 1.0f;
     const float beta  = 0.0f;
     cublasHandle_t cublas_h = ctx.cublas_handle();
     CUBLAS_CHECK(cublasSetStream(cublas_h, stream));
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (cc >= GGML_CUDA_CC_AMPERE) {
+    const bool vec4_ok = (n % 4 == 0) && (cur_s1 % 4 == 0) && (msg_s1 % 4 == 0) &&
+        (((uintptr_t(cur->data) | uintptr_t(msg->data)) & 15) == 0);
+
+    // Fast FP16 down path (same 10-bit mantissa as TF32, 2x less normed/weight traffic & 2x Tensor Core peak):
+    half * wd_f16 = nullptr;
+    if (cc >= GGML_CUDA_CC_AMPERE && vec4_ok && n / 4 <= 768 && wd_s1 == 2 * n &&
+            ggml_cuda_tensor_is_immutable_weights(w_down)) {
+        const uint64_t cur_epoch = ggml_cuda_weight_buffer_epoch().load(std::memory_order_relaxed);
+        if (ctx.cached_weight_epoch != cur_epoch) {
+            ctx.clear_weight_caches();
+            ctx.cached_weight_epoch = cur_epoch;
+        }
+        auto it = ctx.loop_ctrl_wd_f16_cache.find(w_down->data);
+        if (it != ctx.loop_ctrl_wd_f16_cache.end()) {
+            wd_f16 = it->second;
+        } else {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                    cap_status == cudaStreamCaptureStatusNone) {
+                const int64_t ne_wd = 2 * n * rank;
+                half * dev_wd = nullptr;
+                if (cudaMalloc(&dev_wd, size_t(ne_wd) * sizeof(half)) == cudaSuccess) {
+                    const int threads = 256;
+                    const int blocks  = int((ne_wd + threads - 1) / threads);
+                    loop_ctrl_wd_f32_to_f16_kernel<<<blocks, threads, 0, stream>>>(
+                        (const float *) w_down->data, dev_wd, ne_wd);
+                    CUDA_CHECK(cudaGetLastError());
+                    ctx.loop_ctrl_wd_f16_cache.emplace(w_down->data, dev_wd);
+                    wd_f16 = dev_wd;
+                }
+            }
+        }
+    }
+
+    if (wd_f16 != nullptr) {
+        ggml_cuda_pool_alloc<half> normed_f16(ctx.pool(), size_t(2 * n) * size_t(T));
+        const dim3 norm_grid((unsigned) T, 2, 1);
+        const ggml_cuda_kernel_launch_params norm_params(norm_grid, dim3(256, 1, 1), 0, stream);
+        ggml_cuda_kernel_launch(loop_ctrl_pair_rms_norm_f16_vec4<3>, norm_params,
+            (const float *) cur->data, (const float *) msg->data, normed_f16.ptr,
+            (int) n, cur_s1, msg_s1, eps);
         CUBLAS_CHECK(cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
             (int) rank, (int) T, (int) (2 * n),
-            &alpha, w_down->data, CUDA_R_32F, (int) wd_s1,
-                    normed_alloc.ptr, CUDA_R_32F, (int) (2 * n),
+            &alpha, wd_f16, CUDA_R_16F, (int) (2 * n),
+                    normed_f16.ptr, CUDA_R_16F, (int) (2 * n),
             &beta,  gate_ptr, CUDA_R_32F, (int) gate_s1,
-            CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     } else
 #endif
     {
-        CUBLAS_CHECK(cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
-            (int) rank, (int) T, (int) (2 * n),
-            &alpha, (const float *) w_down->data, (int) wd_s1,
-                    normed_alloc.ptr, (int) (2 * n),
-            &beta,  gate_ptr, (int) gate_s1));
+        // 1. Fused pair RMSNorm into pool buffer [2*n, T] F32.
+        ggml_cuda_pool_alloc<float> normed_alloc(ctx.pool(), size_t(2 * n) * size_t(T));
+        const bool vec4_f32_ok = (n % 4 == 0) && (cur_s1 % 4 == 0) && (msg_s1 % 4 == 0) &&
+            (((uintptr_t(cur->data) | uintptr_t(msg->data) | uintptr_t(normed_alloc.ptr)) & 15) == 0);
+        const dim3 norm_grid((unsigned) T, 2, 1);
+        const ggml_cuda_kernel_launch_params norm_params(norm_grid, dim3(256, 1, 1), 0, stream);
+        if (vec4_f32_ok && n / 4 <= 768) {
+            ggml_cuda_kernel_launch(loop_ctrl_pair_rms_norm_f32_vec4<3>, norm_params,
+                (const float *) cur->data, (const float *) msg->data, normed_alloc.ptr,
+                (int) n, cur_s1, msg_s1, eps);
+        } else {
+            ggml_cuda_kernel_launch(loop_ctrl_pair_rms_norm_f32_scalar, norm_params,
+                (const float *) cur->data, (const float *) msg->data, normed_alloc.ptr,
+                (int) n, cur_s1, msg_s1, eps);
+        }
+
+        // 2. Down projection via cuBLAS TF32: gate[rank, T] = w_down^T * normed.
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (cc >= GGML_CUDA_CC_AMPERE) {
+            CUBLAS_CHECK(cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                (int) rank, (int) T, (int) (2 * n),
+                &alpha, w_down->data, CUDA_R_32F, (int) wd_s1,
+                        normed_alloc.ptr, CUDA_R_32F, (int) (2 * n),
+                &beta,  gate_ptr, CUDA_R_32F, (int) gate_s1,
+                CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        } else
+#endif
+        {
+            CUBLAS_CHECK(cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                (int) rank, (int) T, (int) (2 * n),
+                &alpha, (const float *) w_down->data, (int) wd_s1,
+                        normed_alloc.ptr, (int) (2 * n),
+                &beta,  gate_ptr, (int) gate_s1));
+        }
     }
 
     // 3. Fused TF32 MMA up + tanh + blend (zero gain/forget VRAM buffers).

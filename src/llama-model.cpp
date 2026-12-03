@@ -2153,8 +2153,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     };
 
     // assign the input layer
-    // there is very little benefit to offloading the input layer, so always keep it on the CPU
+    // keep on CPU by default for partial offload or tight VRAM, but offload to GPU when all layers
+    // are on GPU and ample VRAM is free (eliminates per-pass CPU GET_ROWS + pageable H2D copies).
     pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
+    if (!devices.empty() && act_gpu_layers == n_layer_w + 1) {
+        size_t free_mem = 0, total_mem = 0;
+        ggml_backend_dev_memory(devices[0].dev, &free_mem, &total_mem);
+        if (free_mem > (4ULL << 30)) {
+            pimpl->dev_input = get_layer_buft_list(0);
+        }
+    }
 
     // assign the repeating layers to the devices according to the splits
     // looped architectures share physical weights across later virtual visit slots

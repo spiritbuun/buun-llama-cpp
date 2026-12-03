@@ -826,6 +826,44 @@ unsigned int * ggml_cuda_ticket_counter(ggml_backend_cuda_context & ctx, ggml_cu
     return counters + slot;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+std::atomic<uint64_t> & ggml_cuda_weight_buffer_epoch() {
+    static std::atomic<uint64_t> epoch{1};
+    return epoch;
+}
+
+static inline void ggml_cuda_bump_weight_epoch(ggml_backend_buffer_t buffer) {
+    if (buffer != nullptr && ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        ggml_cuda_weight_buffer_epoch().fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void ggml_backend_cuda_context::clear_weight_caches() {
+    if (bf16_packed_weights.empty() && loop_ctrl_wd_f16_cache.empty()) {
+        return;
+    }
+    ggml_cuda_set_device(device);
+    for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+        if (streams[device][j] != nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(streams[device][j]));
+        }
+    }
+    for (auto & e : bf16_packed_weights) {
+        if (e.dev_ptr != nullptr) {
+            CUDA_CHECK(cudaFree(e.dev_ptr));
+        }
+    }
+    bf16_packed_weights.clear();
+    bf16_packed_weights_bytes = 0;
+    for (auto & kv : loop_ctrl_wd_f16_cache) {
+        if (kv.second != nullptr) {
+            CUDA_CHECK(cudaFree(kv.second));
+        }
+    }
+    loop_ctrl_wd_f16_cache.clear();
+}
+#endif
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
@@ -842,6 +880,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     }
     ggml_cuda_fattn_scratch_free(*this);
     ggml_cuda_vbr_transcode_workspace_free(*this);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    clear_weight_caches();
+#endif
 
     // Shared-quantize cache buffers are raw device allocations, not pool memory: the pool frees
     // strict LIFO and these are taken while transient pool allocations sit below them, so free
@@ -986,6 +1027,9 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    ggml_cuda_bump_weight_epoch(buffer);
+#endif
     if (ggml_moe_tier_enabled()) {
         ggml_moe_tier_forget(ctx->dev_ptr, ggml_backend_buffer_get_size(buffer));
     }
@@ -1186,6 +1230,9 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
 
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    ggml_cuda_bump_weight_epoch(buffer);
+#endif
 
     ggml_cuda_set_device(ctx->device);
 #if !defined(GGML_USE_HIP)
@@ -1276,6 +1323,9 @@ static void ggml_cuda_wait_uploads(cudaStream_t stream) {
 
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    ggml_cuda_bump_weight_epoch(buffer);
+#endif
 
     ggml_cuda_set_device(ctx->device);
 #if !defined(GGML_USE_HIP)
@@ -1377,6 +1427,9 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    ggml_cuda_bump_weight_epoch(buffer);
+#endif
 
     ggml_cuda_set_device(ctx->device);
 #if !defined(GGML_USE_HIP)
@@ -1462,6 +1515,9 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 #endif
         }
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        ggml_cuda_bump_weight_epoch(dst->buffer);
+#endif
 #if !defined(GGML_USE_HIP)
         if (src_repacked) {
             dst_ctx->humming_fp8_repacked.insert(dst->data);
@@ -1482,6 +1538,9 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 
 static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    ggml_cuda_bump_weight_epoch(buffer);
+#endif
 
 #if !defined(GGML_USE_HIP)
     ctx->humming_fp8_repacked.clear();
@@ -7067,9 +7126,13 @@ static bool ggml_cuda_can_retain_glu_bf16(
         return false;
     }
     const ggml_tensor * weight = consumer->src[0];
-    // The BF16 GEMM and INT8 consumers are proven only at the Qwen3.8 FFN width.
+    // BF16 cuBLAS GEMM consumes retained BF16 activations directly for prefill batches (T >= 128)
+    // and at the Qwen3.8 FFN width (17408).
     if (weight->type == GGML_TYPE_BF16) {
-        return activation->ne[0] == 17408 && consumer->src[2] == nullptr;
+        return consumer->src[2] == nullptr &&
+            (activation->ne[0] == 17408 ||
+             (activation->ne[1] >= 128 && activation->ne[2] == 1 && activation->ne[3] == 1 &&
+              weight->ne[2] == 1 && weight->ne[3] == 1));
     }
     if (weight->type == GGML_TYPE_I8) {
         return activation->ne[0] == 17408 && cc >= GGML_CUDA_CC_AMPERE && weight->ne[0] % 8 == 0 &&
@@ -11284,6 +11347,171 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
     if (node->op != GGML_OP_MUL_MAT || i + 1 >= fuse_end || cgraph->nodes[i + 1]->op != GGML_OP_MUL_MAT) {
         return 0;
     }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Consecutive prefill (T >= 64) BF16 MUL_MATs sharing the same F32 src[1]:
+    // pack their immutable BF16 weights once (reusing contiguous subslices across looped passes)
+    // and execute 1 cuBLAS BF16 GEMM + 1 vectorized BF16->F32 split kernel (eliminates small
+    // split-K GEMMs and splitKreduce launches across Q/Gate/R/sinks/K/V).
+    {
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        const ggml_tensor * ref_src1 = node->src[1];
+        const bool ref_in_bf16_single = ref_src1 != nullptr && cuda_ctx->humming_bf16_activations.count(ref_src1) != 0;
+        const auto ref_bf16_uses_it   = ref_src1 != nullptr ? cuda_ctx->humming_bf16_activation_uses.find(ref_src1)
+                                                            : cuda_ctx->humming_bf16_activation_uses.end();
+        const bool ref_in_bf16_multi  = ref_bf16_uses_it != cuda_ctx->humming_bf16_activation_uses.end();
+        if (cc >= GGML_CUDA_CC_AMPERE && ref_src1 != nullptr && !ref_in_bf16_single &&
+                ref_src1->type == GGML_TYPE_F32 && ggml_is_contiguous(ref_src1) &&
+                ref_src1->ne[1] >= 64 && ref_src1->ne[2] == 1 && ref_src1->ne[3] == 1) {
+            ggml_tensor * mms[8];
+            int n_mats = 0;
+            int64_t M_total = 0;
+            const int64_t K_in = ref_src1->ne[0];
+            const int64_t T    = ref_src1->ne[1];
+            const int max_mats = ref_in_bf16_multi ? std::min(8, ref_bf16_uses_it->second) : 8;
+            while (n_mats < max_mats && i + n_mats < fuse_end) {
+                ggml_tensor * mm = cgraph->nodes[i + n_mats];
+                const ggml_tensor * w = mm->src[0];
+                if (mm->op != GGML_OP_MUL_MAT || (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                        mm->src[1] != ref_src1 || mm->src[2] != nullptr || mm->src[3] != nullptr ||
+                        mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) ||
+                        w == nullptr || w->type != GGML_TYPE_BF16 || !ggml_is_contiguous(w) ||
+                        !ggml_cuda_tensor_is_immutable_weights(w) ||
+                        w->ne[0] != K_in || w->ne[2] != 1 || w->ne[3] != 1 ||
+                        mm->ne[0] != w->ne[1] || mm->ne[1] != T || mm->ne[2] != 1 || mm->ne[3] != 1 ||
+                        (mm->ne[0] % 8) != 0 ||
+                        ggml_cuda_tensors_overlap(mm, ref_src1) || ggml_cuda_tensors_overlap(mm, w)) {
+                    break;
+                }
+                bool overlap_prev = false;
+                for (int k = 0; k < n_mats; ++k) {
+                    if (ggml_cuda_tensors_overlap(mm, mms[k])) {
+                        overlap_prev = true;
+                        break;
+                    }
+                }
+                if (overlap_prev) {
+                    break;
+                }
+                mms[n_mats++] = mm;
+                M_total += w->ne[1];
+            }
+            if (n_mats >= 2 && M_total <= INT_MAX) {
+                cudaStream_t stream = cuda_ctx->stream();
+                const uint64_t cur_epoch = ggml_cuda_weight_buffer_epoch().load(std::memory_order_relaxed);
+                if (cuda_ctx->cached_weight_epoch != cur_epoch) {
+                    cuda_ctx->clear_weight_caches();
+                    cuda_ctx->cached_weight_epoch = cur_epoch;
+                }
+
+                const nv_bfloat16 * packed_w = nullptr;
+                for (const auto & e : cuda_ctx->bf16_packed_weights) {
+                    if (e.cols != K_in || (int) e.ptrs.size() < n_mats) {
+                        continue;
+                    }
+                    for (int s = 0; s + n_mats <= (int) e.ptrs.size(); ++s) {
+                        bool match = true;
+                        for (int k = 0; k < n_mats; ++k) {
+                            if (e.ptrs[s + k] != mms[k]->src[0]->data || e.rows[s + k] != mms[k]->src[0]->ne[1]) {
+                                match = false;
+                                break;
+                            }
+                        }
+                        if (match) {
+                            int64_t row_off = 0;
+                            for (int j = 0; j < s; ++j) {
+                                row_off += e.rows[j];
+                            }
+                            packed_w = e.dev_ptr + row_off * K_in;
+                            break;
+                        }
+                    }
+                    if (packed_w != nullptr) {
+                        break;
+                    }
+                }
+
+                if (packed_w == nullptr) {
+                    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+                    const size_t bytes_needed = size_t(M_total) * size_t(K_in) * sizeof(nv_bfloat16);
+                    size_t free_b = 0, total_b = 0;
+                    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                            cap_status == cudaStreamCaptureStatusNone &&
+                            cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                            free_b > (2ULL << 30) + bytes_needed &&
+                            cuda_ctx->bf16_packed_weights_bytes + bytes_needed <= (2ULL << 30)) {
+                        nv_bfloat16 * dev_ptr = nullptr;
+                        if (cudaMalloc(&dev_ptr, bytes_needed) == cudaSuccess) {
+                            ggml_backend_cuda_context::bf16_packed_weight_entry entry;
+                            entry.cols    = K_in;
+                            entry.dev_ptr = dev_ptr;
+                            entry.nbytes  = bytes_needed;
+                            entry.ptrs.reserve(n_mats);
+                            entry.rows.reserve(n_mats);
+                            int64_t row_off = 0;
+                            for (int k = 0; k < n_mats; ++k) {
+                                const int64_t rk = mms[k]->src[0]->ne[1];
+                                entry.ptrs.push_back(mms[k]->src[0]->data);
+                                entry.rows.push_back(rk);
+                                CUDA_CHECK(cudaMemcpyAsync(
+                                    dev_ptr + row_off * K_in, mms[k]->src[0]->data,
+                                    size_t(rk) * size_t(K_in) * sizeof(nv_bfloat16),
+                                    cudaMemcpyDeviceToDevice, stream));
+                                row_off += rk;
+                            }
+                            cuda_ctx->bf16_packed_weights_bytes += bytes_needed;
+                            cuda_ctx->bf16_packed_weights.push_back(std::move(entry));
+                            packed_w = dev_ptr;
+                        }
+                    }
+                }
+
+                if (packed_w != nullptr) {
+                    const nv_bfloat16 * src1_bf16 = nullptr;
+                    ggml_cuda_pool_alloc<nv_bfloat16> src1_tmp(cuda_ctx->pool());
+                    if (ref_in_bf16_multi) {
+                        for (int k = 0; k < n_mats; ++k) {
+                            const bool consumed = cuda_ctx->consume_bf16_activation(ref_src1);
+                            GGML_ASSERT(consumed);
+                        }
+                        src1_bf16 = static_cast<const nv_bfloat16 *>(ref_src1->data);
+                    } else {
+                        src1_bf16 = ggml_cuda_prepare_bf16_input(
+                            *cuda_ctx, ref_src1, ggml_nelements(ref_src1), stream);
+                        if (src1_bf16 == nullptr) {
+                            src1_tmp.alloc(size_t(K_in) * size_t(T));
+                            const auto convert_fn = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+                            convert_fn(ref_src1->data, src1_tmp.get(), size_t(K_in) * size_t(T), stream);
+                            src1_bf16 = src1_tmp.get();
+                        }
+                    }
+                    ggml_cuda_pool_alloc<nv_bfloat16> y_bf16(cuda_ctx->pool(), size_t(M_total) * size_t(T));
+                    const float alpha = 1.0f;
+                    const float beta  = 0.0f;
+                    cublasHandle_t cublas_h = cuda_ctx->cublas_handle();
+                    CUBLAS_CHECK(cublasSetStream(cublas_h, stream));
+                    CUBLAS_CHECK(cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                        (int) M_total, (int) T, (int) K_in,
+                        &alpha, packed_w,  CUDA_R_16BF, (int) K_in,
+                                src1_bf16, CUDA_R_16BF, (int) K_in,
+                        &beta,  y_bf16.ptr, CUDA_R_16BF, (int) M_total,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+                    float * dsts[8];
+                    int row_ends[8];
+                    int acc = 0;
+                    for (int k = 0; k < n_mats; ++k) {
+                        dsts[k] = (float *) mms[k]->data;
+                        acc += (int) mms[k]->ne[0];
+                        row_ends[k] = acc;
+                    }
+                    ggml_cuda_split_bf16_to_f32_multi(y_bf16.ptr, dsts, row_ends, n_mats, (int) M_total, (int) T, stream);
+                    return n_mats - 1;
+                }
+            }
+        }
+    }
+#endif
 
     // consecutive small-batch f16/bf16 MUL_MATs (same ncols/n_tokens; allows distinct src1 inputs)
     {

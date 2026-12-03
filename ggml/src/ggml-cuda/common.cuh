@@ -43,6 +43,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <atomic>
 #include <vector>
 
 #if !defined(GGML_USE_HIP)
@@ -1972,7 +1973,29 @@ struct ggml_backend_cuda_context {
     // ggml_cuda_block_ticket counters, one per ggml_cuda_ticket_slot, so that launches on other
     // contexts and streams of the same device cannot take each other's tickets.
     unsigned int * ticket_counter_storage[GGML_CUDA_MAX_STREAMS] = {};
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Context-owned packed BF16 multi-GEMM weight slices and FP16 loop_ctrl w_down cache.
+    // Invalidated automatically whenever ggml_cuda_weight_buffer_epoch() advances.
+    struct bf16_packed_weight_entry {
+        std::vector<const void *> ptrs;
+        std::vector<int64_t>      rows;
+        int64_t                   cols    = 0;
+        nv_bfloat16 *             dev_ptr = nullptr;
+        size_t                    nbytes  = 0;
+    };
+    std::vector<bf16_packed_weight_entry>   bf16_packed_weights;
+    size_t                                  bf16_packed_weights_bytes = 0;
+    std::unordered_map<const void *, half *> loop_ctrl_wd_f16_cache;
+    uint64_t                                cached_weight_epoch = 0;
+
+    void clear_weight_caches();
+#endif
 };
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+std::atomic<uint64_t> & ggml_cuda_weight_buffer_epoch();
+#endif
 
 enum ggml_cuda_ticket_slot {
     GGML_CUDA_TICKET_ROUTER_TOPK_MOE,
