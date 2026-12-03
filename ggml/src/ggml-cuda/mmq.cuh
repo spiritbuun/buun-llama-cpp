@@ -1026,7 +1026,49 @@ static __global__ void build_sparse_tile_prefix(
         unsigned int * __restrict__ tile_prefix,
         unsigned int * __restrict__ work_counter,
         const int n_experts, const int nty) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) {
+    if (blockIdx.x != 0) {
+        return;
+    }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (n_experts <= 128 && blockDim.x == 128) {
+        const int tid  = threadIdx.x;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        unsigned int v = 0;
+        if (tid < n_experts) {
+            const int ncols = expert_bounds[tid + 1] - expert_bounds[tid];
+            v = unsigned((ncols + J - 1) / J) * unsigned(nty);
+        }
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const unsigned int up = __shfl_up_sync(0xffffffff, v, off);
+            if (lane >= off) {
+                v += up;
+            }
+        }
+        __shared__ unsigned int s_warp[4];
+        if (lane == 31) {
+            s_warp[warp] = v;
+        }
+        __syncthreads();
+        unsigned int warp_off = 0;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (w < warp) {
+                warp_off += s_warp[w];
+            }
+        }
+        if (tid < n_experts) {
+            tile_prefix[tid + 1] = v + warp_off;
+        }
+        if (tid == 0) {
+            tile_prefix[0] = 0;
+            *work_counter = 0;
+        }
+        return;
+    }
+#endif
+    if (threadIdx.x != 0) {
         return;
     }
     unsigned int prefix = 0;
@@ -1726,7 +1768,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
                     ggml_cuda_pool_alloc<unsigned int> tile_prefix(ctx.pool(), args.nchannels_y + 1);
                     ggml_cuda_pool_alloc<unsigned int> work_counter(ctx.pool(), 1);
                     const uint3 nty_fd = init_fastdiv_values(nty);
-                    build_sparse_tile_prefix<J><<<1, 1, 0, stream>>>(
+                    build_sparse_tile_prefix<J><<<1, 128, 0, stream>>>(
                         args.expert_bounds, tile_prefix.get(), work_counter.get(), args.nchannels_y, nty);
                     if constexpr (type == GGML_TYPE_NVFP4 && prec_src1 == GGML_PREC_Q4 && (J == 32 || J == 64 || J == 128) && !fallback) {
                         if (ggml_cuda_mmq_nvfp4_tma_sparse(ctx, args, J, tile_prefix.get(), work_counter.get(), nty_fd, stream)) {

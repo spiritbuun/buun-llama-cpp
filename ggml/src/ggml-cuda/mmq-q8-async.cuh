@@ -16,19 +16,19 @@ constexpr int Q8_ASYNC_ROW_BYTES    = 4 * sizeof(block_q8_0); // 136 B = 17 * 8 
 constexpr int Q8_ASYNC_U64_PER_ROW  = Q8_ASYNC_ROW_BYTES / 8; // 17
 static_assert(Q8_ASYNC_ROW_BYTES == 136, "Unexpected block_q8_0 size");
 
-template <int J>
+template <int J, int I = 128>
 struct q8_async_sparse_storage {
-    alignas(128) uint8_t x[2][128 * Q8_ASYNC_ROW_BYTES]; // 2 x 17408 B = 34816 B
-    alignas(128) int     y[2][J * 36];                   // 2 x J * 144 B
+    alignas(128) uint8_t x[2][I * Q8_ASYNC_ROW_BYTES]; // 2 x I * 136 B
+    alignas(128) int     y[2][J * 36];                 // 2 x J * 144 B
     int ids[J];
-    int task[4];
+    int task[5];
 };
 
 static __device__ __forceinline__ unsigned q8_async_smem_u32(const void * p) {
     return static_cast<unsigned>(__cvta_generic_to_shared(p));
 }
 
-template <int J>
+template <int J, int I = 128>
 static __device__ __forceinline__ void q8_async_copy_stage(
         uint8_t * sx, int * sy,
         const uint8_t * gx, const int * gy,
@@ -55,10 +55,11 @@ static __device__ __forceinline__ void q8_async_copy_stage(
         asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" :: "r"(dst_addr), "l"(src_ptr));
     }
     // Copy Y: y_cols x 36 int32 = y_cols * 9 16-byte cp.async transfers.
+    constexpr int nthreads = (I / 16) * 32;
     const int total_y_u128 = y_cols * 9;
     const unsigned sy_base = q8_async_smem_u32(sy);
 #pragma unroll
-    for (int idx = tid; idx < J * 9; idx += 256) {
+    for (int idx = tid; idx < J * 9; idx += nthreads) {
         if (idx < total_y_u128) {
             const unsigned dst_addr = sy_base + unsigned(idx * 16);
             const void * src_ptr = gy + idx * 4;
@@ -169,8 +170,8 @@ static __device__ __forceinline__ void q8_async_dot_sparse(
     q8_async_dot_kb<J, 3>(sx, y_qs, y_df, i0, r0, r1, k0, active_cols, sum);
 }
 
-template <int J>
-static __global__ __launch_bounds__(256, J == 32 ? 2 : 1) void mul_mat_q8_0_async_sparse(
+template <int J, int I = 128>
+static __global__ __launch_bounds__((I / 16) * 32, (J == 32 || I == 64) ? 2 : 1) void mul_mat_q8_0_async_sparse(
         const uint8_t * __restrict__ weights,
         const int     * __restrict__ activation,
         const int32_t * __restrict__ ids_dst,
@@ -184,11 +185,13 @@ static __global__ __launch_bounds__(256, J == 32 ? 2 : 1) void mul_mat_q8_0_asyn
         const int ncols_y,
         const int k) {
 #if defined(CP_ASYNC_AVAILABLE) && defined(TURING_MMA_AVAILABLE) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    static_assert(I == 64 || I == 128, "Q8_0 sparse async supports I=64 or I=128");
     const int tid = threadIdx.y * 32 + threadIdx.x;
     extern __shared__ __align__(128) unsigned char shared[];
-    auto & s = *reinterpret_cast<q8_async_sparse_storage<J> *>(shared);
+    auto & s = *reinterpret_cast<q8_async_sparse_storage<J, I> *>(shared);
 
-    const unsigned int total_tasks = tile_prefix[n_experts];
+    constexpr unsigned int sub_per_128 = 128 / I;
+    const unsigned int total_tasks = tile_prefix[n_experts] * sub_per_128;
     const int64_t stride_x_bytes   = int64_t(k / QK8_0) * sizeof(block_q8_0);
     const int n_stages             = k / Q8_ASYNC_K_STAGE;
 
@@ -197,20 +200,22 @@ static __global__ __launch_bounds__(256, J == 32 ? 2 : 1) void mul_mat_q8_0_asyn
             const unsigned int task = atomicAdd(work_counter, 1U);
             s.task[0] = int(task);
             if (task < total_tasks) {
+                const unsigned int task_128 = task / sub_per_128;
+                const int sub_i             = int(task % sub_per_128);
                 int lo = 0;
                 int hi = n_experts;
                 while (lo + 1 < hi) {
                     const int mid = (lo + hi) / 2;
-                    if (tile_prefix[mid] <= task) {
+                    if (tile_prefix[mid] <= task_128) {
                         lo = mid;
                     } else {
                         hi = mid;
                     }
                 }
-                const uint2 div = fast_div_modulo(task - tile_prefix[lo], nty_fd);
+                const uint2 div = fast_div_modulo(task_128 - tile_prefix[lo], nty_fd);
                 s.task[1] = lo;
                 s.task[2] = int(div.x);
-                s.task[3] = int(div.y);
+                s.task[3] = int(div.y) * int(sub_per_128) + sub_i;
             }
         }
         __syncthreads();
@@ -237,18 +242,18 @@ static __global__ __launch_bounds__(256, J == 32 ? 2 : 1) void mul_mat_q8_0_asyn
 
         const int active_cols = min(J, col_diff - jt * J);
         const int y_cols = min(J, (active_cols + 15) & ~15);
-        const int64_t row_base = int64_t(zt) * n + int64_t(it) * 128;
+        const int64_t row_base = int64_t(zt) * n + int64_t(it) * I;
         const uint8_t * gx_base = weights + row_base * stride_x_bytes;
         const int     * gy_base = activation + int64_t(col_low + jt * J) * 36;
 
-        q8_async_copy_stage<J>(s.x[0], s.y[0], gx_base, gy_base, stride_x_bytes, tid, y_cols);
+        q8_async_copy_stage<J, I>(s.x[0], s.y[0], gx_base, gy_base, stride_x_bytes, tid, y_cols);
 
         float sum[J / 2] = {};
         for (int h = 0; h < n_stages; ++h) {
             const int slot = h & 1;
             if (h + 1 < n_stages) {
                 const int nh = h + 1;
-                q8_async_copy_stage<J>(s.x[slot ^ 1], s.y[slot ^ 1],
+                q8_async_copy_stage<J, I>(s.x[slot ^ 1], s.y[slot ^ 1],
                     gx_base + int64_t(nh) * Q8_ASYNC_ROW_BYTES,
                     gy_base + int64_t(ncols_y) * nh * 36,
                     stride_x_bytes, tid, y_cols);
@@ -262,7 +267,7 @@ static __global__ __launch_bounds__(256, J == 32 ? 2 : 1) void mul_mat_q8_0_asyn
         }
 
         ggml_cuda_mmq_write_back_mma<GGML_TYPE_Q8_0, J, false, GGML_PREC_Q8>(
-            sum, s.ids, dst + it * 128, nullptr, n, n - it * 128 - 1, col_diff - jt * J - 1);
+            sum, s.ids, dst + it * I, nullptr, n, n - it * I - 1, col_diff - jt * J - 1);
         __syncthreads();
     }
 #else
@@ -275,7 +280,7 @@ static __global__ __launch_bounds__(256, J == 32 ? 2 : 1) void mul_mat_q8_0_asyn
 } // namespace
 #endif
 
-template <int J>
+template <int J, int I = 128>
 static bool ggml_cuda_mmq_q8_0_async_sparse_impl(
         const mmq_args & a,
         const unsigned int * tile_prefix,
@@ -286,7 +291,7 @@ static bool ggml_cuda_mmq_q8_0_async_sparse_impl(
     static_assert(J == 32 || J == 64 || J == 128, "Q8_0 sparse async supports J=32, 64, or 128");
     const auto & device = ggml_cuda_info().devices[ggml_cuda_get_device()];
     if (!GGML_CUDA_CC_IS_NVIDIA(device.cc) || device.cc < GGML_CUDA_CC_AMPERE ||
-            device.smpbo < sizeof(q8_async_sparse_storage<J>) ||
+            device.smpbo < sizeof(q8_async_sparse_storage<J, I>) ||
             !a.ids_dst || !a.expert_bounds ||
             a.ncols_x < 128 || (a.ncols_x % 128) != 0 ||
             a.nrows_x % 128 != 0 || a.nrows_dst != a.nrows_x ||
@@ -297,10 +302,10 @@ static bool ggml_cuda_mmq_q8_0_async_sparse_impl(
         return false;
     }
 
-    constexpr size_t bytes = sizeof(q8_async_sparse_storage<J>);
-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q8_0_async_sparse<J>), bytes);
-    const int blocks = device.nsm * (J == 32 ? 2 : 1);
-    mul_mat_q8_0_async_sparse<J><<<blocks, dim3(32, 8), bytes, stream>>>(
+    constexpr size_t bytes = sizeof(q8_async_sparse_storage<J, I>);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q8_0_async_sparse<J, I>), bytes);
+    const int blocks = device.nsm * ((J == 32 || I == 64) ? 2 : 1);
+    mul_mat_q8_0_async_sparse<J, I><<<blocks, dim3(32, I / 16), bytes, stream>>>(
         reinterpret_cast<const uint8_t *>(a.x), a.y, a.ids_dst, a.expert_bounds, a.dst,
         tile_prefix, work_counter, nty_fd, int(a.nchannels_y),
         int(a.nrows_x), int(a.ncols_y), int(a.ncols_x));
@@ -316,13 +321,13 @@ bool ggml_cuda_mmq_q8_0_async_sparse(
         const mmq_args & args, const int J,
         const unsigned int * tile_prefix, unsigned int * work_counter, const uint3 nty_fd, cudaStream_t stream) {
     if (J == 128) {
-        return ggml_cuda_mmq_q8_0_async_sparse_impl<128>(args, tile_prefix, work_counter, nty_fd, stream);
+        return ggml_cuda_mmq_q8_0_async_sparse_impl<128, 128>(args, tile_prefix, work_counter, nty_fd, stream);
     }
     if (J == 64) {
-        return ggml_cuda_mmq_q8_0_async_sparse_impl<64>(args, tile_prefix, work_counter, nty_fd, stream);
+        return ggml_cuda_mmq_q8_0_async_sparse_impl<64, 64>(args, tile_prefix, work_counter, nty_fd, stream);
     }
     if (J == 32) {
-        return ggml_cuda_mmq_q8_0_async_sparse_impl<32>(args, tile_prefix, work_counter, nty_fd, stream);
+        return ggml_cuda_mmq_q8_0_async_sparse_impl<32, 128>(args, tile_prefix, work_counter, nty_fd, stream);
     }
     return false;
 }

@@ -1734,7 +1734,7 @@ static void ggml_cuda_op_depth_mix_dispatch(ggml_backend_cuda_context & ctx, con
                 constexpr int  QF = decltype(q_tag)::value;
                 constexpr bool HP = decltype(post_tag)::value;
                 constexpr bool DS = decltype(split_tag)::value;
-                const int bs = (B <= 4 && n4 <= 768) ? 256 : 512;
+                const int bs = (n4 > 384 && n4 <= 576) ? (B <= 4 ? 192 : 288) : ((B <= 4 && n4 <= 768) ? 256 : 512);
                 const dim3 grid_mq(1, (unsigned int) T, 1);
                 const ggml_cuda_kernel_launch_params params_mq(grid_mq, dim3(bs, 1, 1), 0, ctx.stream());
                 auto call_fn = [&](auto fn) {
@@ -1743,7 +1743,11 @@ static void ggml_cuda_op_depth_mix_dispatch(ggml_backend_cuda_context & ctx, con
                         n4, (int) B, stack_s1 / 4, stack_s2 / 4, cur_s1 / 4, query_s1 / 4, norm_cur, eps, scale,
                         post, post_norm_eps);
                 };
-                if (bs == 256) {
+                if (bs == 192) {
+                    call_fn(depth_mix_f32_multi_q_vec4<192, QF, 4, 3, HP, DS>);
+                } else if (bs == 288) {
+                    call_fn(depth_mix_f32_multi_q_vec4<288, QF, 8, 2, HP, DS>);
+                } else if (bs == 256) {
                     call_fn(depth_mix_f32_multi_q_vec4<256, QF, 4, 3, HP, DS>);
                 } else if (B <= 4 && n4 <= 1024) {
                     call_fn(depth_mix_f32_multi_q_vec4<512, QF, 4, 2, HP, DS>);
@@ -1772,7 +1776,8 @@ static void ggml_cuda_op_depth_mix_dispatch(ggml_backend_cuda_context & ctx, con
             }
             return;
         }
-        const int block_size = (!has_post && n4 <= 768 && B <= 4) ? 256 : (n4 <= 256 ? 256 : 512);
+        const int block_size = (T > 1 && n4 > 384 && n4 <= 576 && B <= 8) ? (B <= 4 ? 192 : 288)
+            : ((!has_post && n4 <= 768 && B <= 4) ? 256 : (n4 <= 256 ? 256 : 512));
         const dim3 grid(Q, T, 1);
         const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
         auto launch = [&](auto fn) {
@@ -1783,7 +1788,11 @@ static void ggml_cuda_op_depth_mix_dispatch(ggml_backend_cuda_context & ctx, con
         };
         auto dispatch = [&](auto post_tag) {
             constexpr bool HP = decltype(post_tag)::value;
-            if (block_size == 256) {
+            if (block_size == 192) {
+                launch(depth_mix_f32_vec4<192, 4, 3, HP>);
+            } else if (block_size == 288) {
+                launch(depth_mix_f32_vec4<288, 8, 2, HP>);
+            } else if (block_size == 256) {
                 if (B <= 4 && n4 <= 256) {
                     launch(depth_mix_f32_vec4<256, 4, 1, HP>);
                 } else if (B <= 4 && n4 <= 768) {
@@ -3390,7 +3399,7 @@ static __global__ void loop_ctrl_pair_rms_norm_f32_vec4(
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // Prefill fused pair RMSNorm directly to FP16: halves normed HBM write/read traffic and enables
 // 2x faster FP16 Tensor Core w_down GEMM at identical 10-bit mantissa precision to TF32.
-template <int MAX_V4>
+template <int MAX_V4, int BS = 256>
 static __global__ void loop_ctrl_pair_rms_norm_f16_vec4(
         const float * cur, const float * msg, half * normed,
         const int n, const int64_t cur_s1, const int64_t msg_s1, const float eps) {
@@ -3409,7 +3418,7 @@ static __global__ void loop_ctrl_pair_rms_norm_f16_vec4(
     float ss = 0.0f;
 #pragma unroll
     for (int k = 0; k < MAX_V4; ++k) {
-        const int i4 = tid + k * 256;
+        const int i4 = tid + k * BS;
         if (i4 < n4) {
             const float4 v = in4[i4];
             cached[k] = v;
@@ -3417,8 +3426,9 @@ static __global__ void loop_ctrl_pair_rms_norm_f16_vec4(
         }
     }
 
+    constexpr int NW = BS / WARP_SIZE;
     ss = warp_reduce_sum<WARP_SIZE>(ss);
-    __shared__ float s_sum[8];
+    __shared__ float s_sum[NW];
     const int warp = tid / WARP_SIZE;
     const int lane = tid % WARP_SIZE;
     if (lane == 0) {
@@ -3426,7 +3436,7 @@ static __global__ void loop_ctrl_pair_rms_norm_f16_vec4(
     }
     __syncthreads();
     if (warp == 0) {
-        float tot = lane < 8 ? s_sum[lane] : 0.0f;
+        float tot = lane < NW ? s_sum[lane] : 0.0f;
         tot = warp_reduce_sum<WARP_SIZE>(tot);
         if (lane == 0) {
             s_sum[0] = rsqrtf(tot / float(n) + eps);
@@ -3437,7 +3447,7 @@ static __global__ void loop_ctrl_pair_rms_norm_f16_vec4(
 
 #pragma unroll
     for (int k = 0; k < MAX_V4; ++k) {
-        const int i4 = tid + k * 256;
+        const int i4 = tid + k * BS;
         if (i4 < n4) {
             const float4 v = cached[k];
             const half2 h0 = __floats2half2_rn(v.x * rstd, v.y * rstd);
@@ -3775,10 +3785,17 @@ void ggml_cuda_op_loop_ctrl_prefill(ggml_backend_cuda_context & ctx, const ggml_
     if (wd_f16 != nullptr) {
         ggml_cuda_pool_alloc<half> normed_f16(ctx.pool(), size_t(2 * n) * size_t(T));
         const dim3 norm_grid((unsigned) T, 2, 1);
-        const ggml_cuda_kernel_launch_params norm_params(norm_grid, dim3(256, 1, 1), 0, stream);
-        ggml_cuda_kernel_launch(loop_ctrl_pair_rms_norm_f16_vec4<3>, norm_params,
-            (const float *) cur->data, (const float *) msg->data, normed_f16.ptr,
-            (int) n, cur_s1, msg_s1, eps);
+        if (n / 4 <= 576) {
+            const ggml_cuda_kernel_launch_params norm_params(norm_grid, dim3(192, 1, 1), 0, stream);
+            ggml_cuda_kernel_launch(loop_ctrl_pair_rms_norm_f16_vec4<3, 192>, norm_params,
+                (const float *) cur->data, (const float *) msg->data, normed_f16.ptr,
+                (int) n, cur_s1, msg_s1, eps);
+        } else {
+            const ggml_cuda_kernel_launch_params norm_params(norm_grid, dim3(256, 1, 1), 0, stream);
+            ggml_cuda_kernel_launch(loop_ctrl_pair_rms_norm_f16_vec4<3, 256>, norm_params,
+                (const float *) cur->data, (const float *) msg->data, normed_f16.ptr,
+                (int) n, cur_s1, msg_s1, eps);
+        }
         CUBLAS_CHECK(cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
             (int) rank, (int) T, (int) (2 * n),
             &alpha, wd_f16, CUDA_R_16F, (int) (2 * n),
