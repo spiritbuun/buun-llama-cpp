@@ -3031,10 +3031,11 @@ static bool ggml_cuda_mmvf_layout_supported(
         }
     }
     // Activations are read as float2 (8B aligned) with even element row/channel/sample strides.
+    // For MUL_MAT_ID, stride_col_y = src1->nb[2] / sizeof(float), which mmvf asserts even even for ne[2] == 1.
     if (src1->type != GGML_TYPE_F32 || src1->nb[0] != sizeof(float) ||
             !ggml_cuda_ptr_aligned_plan(src1, 2 * sizeof(float)) ||
             (src1->nb[1] & 7) != 0 ||
-            (src1->ne[2] > 1 && (src1->nb[2] & 7) != 0) ||
+            ((ids != nullptr || src1->ne[2] > 1) && (src1->nb[2] & 7) != 0) ||
             (src1->ne[3] > 1 && (src1->nb[3] & 7) != 0)) {
         return false;
     }
@@ -3595,7 +3596,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const bool mmf_base_aligned = src0->type == GGML_TYPE_F32
         ? ggml_cuda_ptr_aligned_plan(src0, sizeof(float))
         : (ggml_cuda_ptr_aligned_plan(src0, 4) &&
-           ggml_cuda_ptr_aligned_plan(src1, 8) && (src1->ne[1] == 1 || (src1->nb[1] & 7) == 0));
+           ggml_cuda_ptr_aligned_plan(src1, 8) &&
+           (src1->ne[1] == 1 || (src1->nb[1] & 7) == 0) &&
+           (src1->ne[2] == 1 || (src1->nb[2] & 7) == 0) &&
+           (src1->ne[3] == 1 || (src1->nb[3] & 7) == 0));
     if (mmf_base_aligned && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return;
@@ -11982,7 +11986,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
 #endif
 
-                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
+                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, gate_n->src[0])) {
                     ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, cgraph->nodes[glu_idx], &fusion_data);
                     fused_mul_mat_vec = true;
                     fused_node_count  = n_ops;
@@ -12109,7 +12113,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fusion_data.glu_op     = ggml_get_glu_op(glu);
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
 
-                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
+                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, gate_n->src[0])) {
                     ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, cgraph->nodes[glu_idx], &fusion_data);
                     fused_mul_mat_vec = true;
                     fused_node_count  = n_ops;
