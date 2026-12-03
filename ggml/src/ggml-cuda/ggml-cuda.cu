@@ -675,6 +675,8 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         granularity(ggml_cuda_info().devices[device].vmm_granularity) {
     }
 
+    bool is_vmm() const override { return true; }
+
     ~ggml_cuda_pool_vmm() {
         if (pool_addr != 0) {
 #if defined(GGML_USE_HIP)
@@ -840,8 +842,20 @@ static inline void ggml_cuda_bump_weight_epoch(ggml_backend_buffer_t buffer) {
     }
 }
 
-void ggml_backend_cuda_context::reclaim_retired_weight_caches() {
-    if (retired_weight_ptrs.empty() && retired_weight_events.empty()) {
+void ggml_backend_cuda_context::reclaim_retired_weight_caches(bool force_all) {
+    if (retired_weight_resources.empty()) {
+        return;
+    }
+    bool any_reclaimable = force_all;
+    if (!any_reclaimable) {
+        for (const auto & r : retired_weight_resources) {
+            if (step_graph_epoch_refs.count(r.epoch) == 0) {
+                any_reclaimable = true;
+                break;
+            }
+        }
+    }
+    if (!any_reclaimable) {
         return;
     }
     ggml_cuda_set_device(device);
@@ -850,18 +864,21 @@ void ggml_backend_cuda_context::reclaim_retired_weight_caches() {
             CUDA_CHECK(cudaStreamSynchronize(streams[device][j]));
         }
     }
-    for (cudaEvent_t ev : retired_weight_events) {
-        if (ev != nullptr) {
-            CUDA_CHECK(cudaEventDestroy(ev));
+    std::vector<retired_weight_resource> keep;
+    keep.reserve(retired_weight_resources.size());
+    for (auto & r : retired_weight_resources) {
+        if (!force_all && step_graph_epoch_refs.count(r.epoch) != 0) {
+            keep.push_back(r);
+            continue;
+        }
+        if (r.event != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(r.event));
+        }
+        if (r.ptr != nullptr) {
+            CUDA_CHECK(cudaFree(r.ptr));
         }
     }
-    retired_weight_events.clear();
-    for (void * p : retired_weight_ptrs) {
-        if (p != nullptr) {
-            CUDA_CHECK(cudaFree(p));
-        }
-    }
-    retired_weight_ptrs.clear();
+    retired_weight_resources.swap(keep);
 }
 
 void ggml_backend_cuda_context::clear_weight_caches() {
@@ -879,42 +896,41 @@ void ggml_backend_cuda_context::clear_weight_caches() {
     // so no graph can replay stale or freed device allocations.
     cuda_graphs.clear();
 #endif
-    const bool defer_free = (active_step_graphs > 0);
+    const uint64_t pack_epoch = cached_weight_epoch;
+    const bool defer_free = (step_graph_epoch_refs.count(pack_epoch) != 0);
     for (auto & e : bf16_packed_weights) {
-        if (e.ready_event != nullptr) {
-            if (defer_free) {
-                retired_weight_events.push_back(e.ready_event);
-            } else {
+        if (defer_free) {
+            if (e.dev_ptr != nullptr || e.ready_event != nullptr) {
+                retired_weight_resources.push_back(retired_weight_resource{pack_epoch, e.dev_ptr, e.ready_event});
+            }
+        } else {
+            if (e.ready_event != nullptr) {
                 CUDA_CHECK(cudaEventDestroy(e.ready_event));
             }
-            e.ready_event = nullptr;
-        }
-        if (e.dev_ptr != nullptr) {
-            if (defer_free) {
-                retired_weight_ptrs.push_back(e.dev_ptr);
-            } else {
+            if (e.dev_ptr != nullptr) {
                 CUDA_CHECK(cudaFree(e.dev_ptr));
             }
         }
+        e.ready_event = nullptr;
+        e.dev_ptr = nullptr;
     }
     bf16_packed_weights.clear();
     bf16_packed_weights_bytes = 0;
     for (auto & kv : loop_ctrl_wd_f16_cache) {
-        if (kv.second.ready_event != nullptr) {
-            if (defer_free) {
-                retired_weight_events.push_back(kv.second.ready_event);
-            } else {
+        if (defer_free) {
+            if (kv.second.dev_ptr != nullptr || kv.second.ready_event != nullptr) {
+                retired_weight_resources.push_back(retired_weight_resource{pack_epoch, kv.second.dev_ptr, kv.second.ready_event});
+            }
+        } else {
+            if (kv.second.ready_event != nullptr) {
                 CUDA_CHECK(cudaEventDestroy(kv.second.ready_event));
             }
-            kv.second.ready_event = nullptr;
-        }
-        if (kv.second.dev_ptr != nullptr) {
-            if (defer_free) {
-                retired_weight_ptrs.push_back(kv.second.dev_ptr);
-            } else {
+            if (kv.second.dev_ptr != nullptr) {
                 CUDA_CHECK(cudaFree(kv.second.dev_ptr));
             }
         }
+        kv.second.ready_event = nullptr;
+        kv.second.dev_ptr = nullptr;
     }
     loop_ctrl_wd_f16_cache.clear();
 }
@@ -937,9 +953,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_fattn_scratch_free(*this);
     ggml_cuda_vbr_transcode_workspace_free(*this);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    active_step_graphs = 0;
+    step_graph_epoch_refs.clear();
     clear_weight_caches();
-    reclaim_retired_weight_caches();
+    reclaim_retired_weight_caches(/*force_all=*/true);
 #endif
 
     // Shared-quantize cache buffers are raw device allocations, not pool memory: the pool frees
@@ -2301,6 +2317,7 @@ static bool ggml_backend_cuda_step_capture_begin(ggml_backend_t backend) {
         std::lock_guard<std::mutex> lock(ggml_cuda_lock);
         ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
     }
+    cuda_ctx->disable_capture_this_graph = false;
     const cudaError_t err = cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed);
     if (err != cudaSuccess) {
         (void) cudaGetLastError();
@@ -2324,6 +2341,8 @@ static void * ggml_backend_cuda_step_capture_end(ggml_backend_t backend) {
     GGML_ASSERT(cuda_ctx->external_capture);
     ggml_cuda_set_device(cuda_ctx->device);
     cuda_ctx->external_capture = false;
+    const bool unsafe_capture = cuda_ctx->disable_capture_this_graph;
+    cuda_ctx->disable_capture_this_graph = false;
     cudaGraph_t graph = nullptr;
     const cudaError_t err = cudaStreamEndCapture(cuda_ctx->stream(), &graph);
     {
@@ -2332,7 +2351,7 @@ static void * ggml_backend_cuda_step_capture_end(ggml_backend_t backend) {
             ggml_cuda_lock_cv.notify_all();
         }
     }
-    if (err != cudaSuccess || graph == nullptr) {
+    if (err != cudaSuccess || graph == nullptr || unsafe_capture) {
         (void) cudaGetLastError();
         if (graph != nullptr) {
             (void) cudaGraphDestroy(graph);
@@ -2356,7 +2375,7 @@ static void * ggml_backend_cuda_step_capture_end(ggml_backend_t backend) {
     step->instance = instance;
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     step->weight_epoch = cuda_ctx->cached_weight_epoch;
-    ++cuda_ctx->active_step_graphs;
+    ++cuda_ctx->step_graph_epoch_refs[step->weight_epoch];
 #endif
     return step;
 #else
@@ -2369,11 +2388,8 @@ static bool ggml_backend_cuda_step_launch(ggml_backend_t backend, void * step_v)
 #ifdef USE_CUDA_GRAPH
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_step_graph * step = (ggml_cuda_step_graph *) step_v;
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (step->weight_epoch != ggml_cuda_weight_buffer_epoch().load(std::memory_order_relaxed)) {
-        return false;
-    }
-#endif
+    // Epoch freshness is decided atomically across all ranks by the meta backend before any rank
+    // submits, and step_graph_epoch_refs pins this step's weight_epoch allocations until step_free.
     ggml_cuda_set_device(cuda_ctx->device);
     const cudaError_t err = cudaGraphLaunch(step->instance, cuda_ctx->stream());
     if (err != cudaSuccess) {
@@ -2394,6 +2410,9 @@ static void ggml_backend_cuda_step_free(ggml_backend_t backend, void * step_v) {
     if (step == nullptr) {
         return;
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const uint64_t step_epoch = step->weight_epoch;
+#endif
     ggml_cuda_set_device(cuda_ctx->device);
     if (step->instance != nullptr) {
         (void) cudaGraphExecDestroy(step->instance);
@@ -2403,8 +2422,10 @@ static void ggml_backend_cuda_step_free(ggml_backend_t backend, void * step_v) {
     }
     delete step;
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (cuda_ctx->active_step_graphs > 0 && --cuda_ctx->active_step_graphs == 0) {
-        cuda_ctx->reclaim_retired_weight_caches();
+    auto it = cuda_ctx->step_graph_epoch_refs.find(step_epoch);
+    if (it != cuda_ctx->step_graph_epoch_refs.end() && --it->second <= 0) {
+        cuda_ctx->step_graph_epoch_refs.erase(it);
+        cuda_ctx->reclaim_retired_weight_caches(/*force_all=*/false);
     }
 #endif
 #else
@@ -3859,8 +3880,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             ((ne01 >= 32768 && ne11 <= 4) ||
              (cc == GGML_CUDA_CC_BLACKWELL && ne11 >= 4 && ne11 <= 16 &&
               ne01 >= 1024 && ne00 >= 1024 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1) ||
-             ctx.humming_bf16_activations.count(src1) != 0 ||
-             ctx.humming_bf16_activation_uses.count(src1) != 0)) {
+             ctx.is_retained_bf16_activation(src1))) {
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
         return;
     }
@@ -4497,8 +4517,21 @@ static void * ggml_cuda_rel_bias_staging_ensure(
     const size_t alloc_bytes = std::max(nbytes, cap > 0 ? cap * 2 : nbytes);
     size_t actual_cap = alloc_bytes;
     void * new_ptr = nullptr;
-    if (ggml_cuda_device_malloc(&new_ptr, alloc_bytes, ctx->device) != cudaSuccess) {
-        if (alloc_bytes == nbytes || ggml_cuda_device_malloc(&new_ptr, nbytes, ctx->device) != cudaSuccess) {
+    const cudaError_t alloc_err = ggml_cuda_device_malloc(&new_ptr, alloc_bytes, ctx->device);
+    if (alloc_err != cudaSuccess) {
+        if (alloc_err != cudaErrorMemoryAllocation) {
+            CUDA_CHECK(alloc_err);
+        }
+        (void) cudaGetLastError(); // consume handled geometric OOM before retrying exact size
+        if (alloc_bytes == nbytes) {
+            return nullptr;
+        }
+        const cudaError_t retry_err = ggml_cuda_device_malloc(&new_ptr, nbytes, ctx->device);
+        if (retry_err != cudaSuccess) {
+            if (retry_err != cudaErrorMemoryAllocation) {
+                CUDA_CHECK(retry_err);
+            }
+            (void) cudaGetLastError();
             return nullptr;
         }
         actual_cap = nbytes;
@@ -4509,7 +4542,7 @@ static void * ggml_cuda_rel_bias_staging_ensure(
         has_live_graphs = !ctx->cuda_graphs.empty();
 #endif
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-        has_live_graphs = has_live_graphs || (ctx->active_step_graphs > 0);
+        has_live_graphs = has_live_graphs || !ctx->step_graph_epoch_refs.empty();
 #endif
         if (has_live_graphs) {
             st.retired.push_back(ptr);
@@ -11938,6 +11971,7 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
                         w->ne[0] != K_in || w->ne[2] != 1 || w->ne[3] != 1 ||
                         mm->ne[0] != w->ne[1] || mm->ne[1] != T || mm->ne[2] != 1 || mm->ne[3] != 1 ||
                         (mm->ne[0] % 8) != 0 ||
+                        (!ref_in_bf16_multi && T <= 8 && w->ne[1] < 256) ||
                         ggml_cuda_tensors_overlap(mm, s1) || ggml_cuda_tensors_overlap(mm, w)) {
                     break;
                 }
@@ -12142,6 +12176,7 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
             ggml_tensor * mm = cgraph->nodes[i + n_mats];
             if ((mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
                     mm->src[2] != nullptr || mm->src[3] != nullptr ||
+                    cuda_ctx->is_retained_bf16_activation(mm->src[1]) ||
                     !ggml_cuda_mul_mat_vec_f16_multi_supported(mm, ref_src1) ||
                     mm->src[0]->type != w_type || ggml_cuda_tensors_overlap(mm, mm->src[1]) ||
                     ggml_cuda_tensors_overlap(mm, mm->src[0])) {
@@ -13616,8 +13651,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (node->op == GGML_OP_MUL_MAT && (node->flags & GGML_TENSOR_FLAG_COMPUTE) && i + 1 < cgraph->n_nodes &&
             (cgraph->nodes[i + 1]->op == GGML_OP_UNARY || cgraph->nodes[i + 1]->op == GGML_OP_SOFT_MAX) &&
             cgraph->nodes[i + 1]->src[0] == node && ggml_cuda_router_topk_moe_supported(node) &&
-            cuda_ctx->humming_bf16_activations.count(node->src[1]) == 0 &&
-            cuda_ctx->humming_bf16_activation_uses.count(node->src[1]) == 0) {
+            !cuda_ctx->is_retained_bf16_activation(node->src[1])) {
         const int n_fused = ggml_cuda_try_fuse_topk_moe(*cuda_ctx, cgraph, i + 1, node);
         if (n_fused) {
             return n_fused + 1;
@@ -14827,9 +14861,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             node->src[0]->ne[1] >= 16384 &&
             node->src[1]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
             !(node->src[0]->type == GGML_TYPE_BF16 && node->src[0]->ne[1] >= 32768 &&
-              node->src[1]->ne[1] == 1 && ggml_prec(node->op_params[0]) != GGML_PREC_F32) &&
-            cuda_ctx->humming_bf16_activations.count(node->src[1]) == 0 &&
-            cuda_ctx->humming_bf16_activation_uses.count(node->src[1]) == 0) {
+              node->src[1]->ne[1] <= 4 && ggml_prec(node->op_params[0]) != GGML_PREC_F32) &&
+            !cuda_ctx->is_retained_bf16_activation(node->src[1])) {
         const ggml_tensor * sc1  = cgraph->nodes[i + 1];
         const ggml_tensor * th   = cgraph->nodes[i + 2];
         ggml_tensor       * sc2  = cgraph->nodes[i + 3];
@@ -15530,6 +15563,32 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
                 ggml_cuda_lock_cv.notify_all();
             }
+
+            if (cuda_ctx->disable_capture_this_graph) {
+                cuda_ctx->disable_capture_this_graph = false;
+                if (graph->instance != nullptr) {
+                    CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
+                    graph->instance = nullptr;
+                }
+                if (graph->graph != nullptr) {
+                    CUDA_CHECK(cudaGraphDestroy(graph->graph));
+                    graph->graph = nullptr;
+                }
+                for (auto & seg : graph->head) {
+                    if (seg.instance != nullptr) {
+                        CUDA_CHECK(cudaGraphExecDestroy(seg.instance));
+                    }
+                    if (seg.graph != nullptr) {
+                        CUDA_CHECK(cudaGraphDestroy(seg.graph));
+                    }
+                }
+                graph->head.clear();
+                // Execute eagerly once so persistent scratch (e.g. humming_inputs) can grow
+                // outside capture; subsequent iterations can capture safely.
+                ggml_cuda_graph_evaluate_and_capture(
+                    cuda_ctx, cgraph, /*use_cuda_graph =*/ false, /*cuda_graph_update_required =*/ false, nullptr);
+                return;
+            }
         } else {
             graph_evaluated_or_captured = true; // ggml graph has been directly evaluated
         }
@@ -15759,6 +15818,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         // Pre-allocate and zero persistent EXL3 int8 counters outside capture (portable across CUDA/HIP/MUSA).
         ggml_cuda_exl3_prepare_capture(*cuda_ctx, cgraph);
 
+        cuda_ctx->disable_capture_this_graph = false;
         CUDA_CHECK(cudaStreamBeginCapture(capture_origin_stream, cudaStreamCaptureModeRelaxed));
     }
 

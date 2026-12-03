@@ -786,6 +786,7 @@ public:
     // (this ctx = drafter): arm/disarm the fused decode for the next graph build
     void set_dflash_oneg_inject(ggml_tensor * carry, int32_t n_inject);
     void set_dflash_n_slots(int n);
+    void dspark_f_rnn_seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst);
 
     void dflash_reset_hidden_capture();
     void dflash_ensure_recurrent_setup();
@@ -865,6 +866,7 @@ public:
 
     // phase-C carry: deferred-inject row storage (drafter-side, like dflash_stage_dft)
     ggml_tensor *              dflash_stage_carry   = nullptr;
+    ggml_backend_t             dflash_stage_writer  = nullptr; // simple backend writing dflash_stage_dft (incl. meta replica)
     ggml_backend_event_t       dflash_carry_event   = nullptr;
 
     // Inkling-2 DSpark persistent per-sequence f_rnn state (drafter ctx)

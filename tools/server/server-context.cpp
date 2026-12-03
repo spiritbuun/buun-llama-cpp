@@ -3509,6 +3509,7 @@ struct server_slot {
             if (!llama_memory_try_seq_cp(llama_get_memory(ctx_dft), id, other.id, -1, -1)) {
                 return false;
             }
+            llama_dspark_f_rnn_seq_cp(ctx_dft, id, other.id);
         }
 
         common_speculative_sequence_transition(
@@ -22683,6 +22684,7 @@ private:
             params_base.split_mode != LLAMA_SPLIT_MODE_TENSOR &&
             spec_type_target_argmax &&
             !params_base.vbr_prompt_cache &&
+            params_base.slot_save_path.empty() &&
             !params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_RECYCLE)) {
             server_slot * verify_slot = nullptr;
             for (auto & slot : slots) {

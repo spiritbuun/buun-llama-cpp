@@ -429,16 +429,25 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         if (!k_same) {
             ggml_build_forward_expand(gf, Kraw);
         }
+        // For Blackwell T=4..8 multi-input BF16 MMA packing, keep large (>=256 rows) projections
+        // [Vraw, Kraw, Qcur, Rcur, Gate] contiguous ahead of small (<256 rows) projections
+        // [sinks, Kdyn, Vdyn] so small F32-precision projections never split the large MMA group.
+        const bool defer_small_bf16 = use_packed_order && n_tokens <= 8;
         if (v_same)    { ggml_build_forward_expand(gf, Vraw); }
-        if (use_packed_order && vdyn_same) { ggml_build_forward_expand(gf, Vdyn); }
+        if (use_packed_order && !defer_small_bf16 && vdyn_same) { ggml_build_forward_expand(gf, Vdyn); }
         if (k_same)    { ggml_build_forward_expand(gf, Kraw); }
-        if (use_packed_order && kdyn_same) { ggml_build_forward_expand(gf, Kdyn); }
+        if (use_packed_order && !defer_small_bf16 && kdyn_same) { ggml_build_forward_expand(gf, Kdyn); }
         ggml_build_forward_expand(gf, Qcur);
         if (r_same)    { ggml_build_forward_expand(gf, Rcur); }
-        if (s_same)    { ggml_build_forward_expand(gf, sinks); }
+        if (s_same && !defer_small_bf16) { ggml_build_forward_expand(gf, sinks); }
         if (!use_packed_order && kdyn_same) { ggml_build_forward_expand(gf, Kdyn); }
         if (!use_packed_order && vdyn_same) { ggml_build_forward_expand(gf, Vdyn); }
         if (g_same)    { ggml_build_forward_expand(gf, Gate_s ? Gate_s : Gate); }
+        if (defer_small_bf16) {
+            if (s_same)    { ggml_build_forward_expand(gf, sinks); }
+            if (kdyn_same) { ggml_build_forward_expand(gf, Kdyn); }
+            if (vdyn_same) { ggml_build_forward_expand(gf, Vdyn); }
+        }
 
         // Secondary-type projections grouped contiguously after the primary run (e.g. F16 sinks/Kdyn/Vdyn on EXL3).
         if (!r_same)           { ggml_build_forward_expand(gf, Rcur); }

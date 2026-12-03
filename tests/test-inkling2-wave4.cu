@@ -1849,13 +1849,14 @@ static bool test_r2_14_15_17_19_20_projections_and_moe(ggml_backend_dev_t gpu_de
     }
 
     // R2-#17: loop_ctrl prefill with immutable w_down coefficient = 2^-25 (FP16 underflow)
+    // Use cur != msg and wf != wg so f*cur and g*msg cannot cancel if FP16 packing zeroes w_down.
     {
         const int64_t N = 128, R = 64, T = 16;
-        std::vector<float> h_cur(N * T, 1.0f), h_msg(N * T, 1.0f);
+        std::vector<float> h_cur(N * T, 1.0f), h_msg(N * T, 2.5f);
         std::vector<float> h_wd(2 * N * R, 0.0f), h_wf(R * N, 0.0f), h_wg(R * N, 0.0f);
         h_wd[0] = ldexpf(1.0f, -25); // underflows to 0 in FP16!
-        h_wf[0] = ldexpf(1.0f,  25); // amplifies back to O(1)!
-        h_wg[0] = ldexpf(1.0f,  25);
+        h_wf[0] = ldexpf(1.0f,  25); // amplifies back to O(1) on f only!
+        h_wg[0] = 0.0f;
 
         auto run = [&](ggml_backend_t be, bool w_usage) {
             ggml_context * wctx = ggml_init({ 4 * 1024 * 1024, nullptr, true });
@@ -2000,6 +2001,219 @@ static bool test_r2_14_15_17_19_20_projections_and_moe(ggml_backend_dev_t gpu_de
     return ok;
 }
 
+// ----------------------------------------------------------------------------
+// R3-#3, #11, #12, #13, #14: Retained BF16 grouped MMVF, T=2 softcap, thin grouped F32, T=1 router, 1e-7 weight
+// ----------------------------------------------------------------------------
+static bool test_r3_regressions(ggml_backend_dev_t gpu_dev, ggml_backend_t cuda, ggml_backend_t cpu) {
+    printf("[r3_regressions]\n");
+    bool ok = true;
+
+    // R3-#3: RMS_NORM*W [1024,4] feeding two consecutive immutable BF16 [1024,64] projections (M_total=128 < 256)
+    {
+        const int64_t K = 1024, M = 64, T = 4;
+        std::vector<float> hx(K * T), hrw(K), hw0(K * M), hw1(K * M);
+        fill_f32(hx, 4301, 0.5f); fill_f32(hrw, 4302, 0.8f);
+        fill_f32(hw0, 4303, 0.3f); fill_f32(hw1, 4304, 0.3f);
+
+        auto run = [&](ggml_backend_t be, bool w_usage) {
+            ggml_context * wctx = ggml_init({ 4 * 1024 * 1024, nullptr, true });
+            ggml_tensor * w0 = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, K, M);
+            ggml_tensor * w1 = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, K, M);
+            ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, be);
+            if (w_usage) ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            set_tensor_f32(w0, hw0); set_tensor_f32(w1, hw1);
+
+            ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+            ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+            ggml_tensor * rw  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K);
+            ggml_tensor * act = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), rw);
+            ggml_tensor * y0  = ggml_mul_mat(ctx, w0, act);
+            ggml_tensor * y1  = ggml_mul_mat(ctx, w1, act);
+            ggml_tensor * out = ggml_add(ctx, y0, y1);
+            ggml_set_output(out);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            set_tensor_f32(x, hx); set_tensor_f32(rw, hrw);
+            set_tensor_f32(act, std::vector<float>(K * T, 1000.0f)); // poison F32 slot!
+            GGML_ASSERT(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(be);
+            auto res = get_tensor_f32(out);
+            ggml_backend_buffer_free(buf); ggml_free(ctx);
+            ggml_backend_buffer_free(wbuf); ggml_free(wctx);
+            return res;
+        };
+        ggml_backend_t cuda2 = ggml_backend_dev_init(gpu_dev, nullptr);
+        ok &= check_close("r3_03_grouped_bf16_retained_mmvf", run(cuda2, true), run(cpu, false), 5e-2f, 2e-2f);
+        ggml_backend_free(cuda2);
+    }
+
+    // R3-#11: T=2, K=512, M=32768 BF16 LM-head softcap must match cuBLAS BF16 operand precision (0.0)
+    {
+        const int64_t K = 512, N = 32768, T = 2;
+        std::vector<float> hw(K * N, 0.0f), hx(K * T, 0.0f);
+        hw[0] = 64.0f; hw[1] = -64.0f;
+        for (int64_t t = 0; t < T; ++t) {
+            hx[t * K + 0] = 1.0f + ldexpf(1.0f, -9);
+            hx[t * K + 1] = 1.0f;
+        }
+        ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, K, N);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+        ggml_tensor * y = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, ggml_mul_mat(ctx, w, x), 1.0f)), 1.0f);
+        ggml_set_output(y);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, y);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+        set_tensor_f32(w, hw); set_tensor_f32(x, hx);
+        GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(cuda);
+        auto got = get_tensor_f32(y);
+        if (fabsf(got[0]) > 1e-6f || fabsf(got[N]) > 1e-6f) {
+            fprintf(stderr, "FAIL [r3_11_lm_head_softcap_t2]: got[0]=%g got[N]=%g (expected 0.0)\n", got[0], got[N]);
+            ok = false;
+        } else {
+            printf("  PASS [r3_11_lm_head_softcap_t2]\n");
+        }
+        ggml_backend_buffer_free(buf); ggml_free(ctx);
+    }
+
+    // R3-#12: Four immutable BF16 [256,64] projections sharing F32 [256,2] must preserve F32 operand precision
+    {
+        const int64_t K = 256, M = 64, T = 2;
+        std::vector<float> hw(K * M, 0.0f), hx(K * T, 0.0f);
+        hw[0] = 1.0f; hw[1] = -1.0f;
+        for (int64_t t = 0; t < T; ++t) {
+            hx[t * K + 0] = 1.0f + ldexpf(1.0f, -9);
+            hx[t * K + 1] = 1.0f;
+        }
+        ggml_backend_t cuda2 = ggml_backend_dev_init(gpu_dev, nullptr);
+        ggml_context * wctx = ggml_init({ 4 * 1024 * 1024, nullptr, true });
+        ggml_tensor * ws[4];
+        for (int k = 0; k < 4; ++k) ws[k] = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, K, M);
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, cuda2);
+        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (int k = 0; k < 4; ++k) set_tensor_f32(ws[k], hw);
+
+        ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+        ggml_tensor * ys[4];
+        for (int k = 0; k < 4; ++k) {
+            ys[k] = ggml_mul_mat(ctx, ws[k], x);
+            ggml_set_output(ys[k]);
+        }
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        for (int k = 0; k < 4; ++k) ggml_build_forward_expand(gf, ys[k]);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda2);
+        set_tensor_f32(x, hx);
+        GGML_ASSERT(ggml_backend_graph_compute(cuda2, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(cuda2);
+        auto g0 = get_tensor_f32(ys[0]);
+        const float expected = ldexpf(1.0f, -9);
+        if (fabsf(g0[0] - expected) > 1e-6f) {
+            fprintf(stderr, "FAIL [r3_12_grouped_thin_f32_prec]: g0[0]=%g (expected %g)\n", g0[0], expected);
+            ok = false;
+        } else {
+            printf("  PASS [r3_12_grouped_thin_f32_prec]\n");
+        }
+        ggml_backend_buffer_free(buf); ggml_free(ctx);
+        ggml_backend_buffer_free(wbuf); ggml_free(wctx);
+        ggml_backend_free(cuda2);
+    }
+
+    // R3-#13: Exact-BF16 router at T=1 must preserve F32 4-elem-per-lane cancellation order
+    {
+        const int64_t K = 256, E = 128, T = 1, U = 2;
+        std::vector<float> hx(K * T, 0.0f), hw(K * E, 0.0f);
+        hx[0] = 1.0f; hx[4] = ldexpf(1.0f, 30); hx[5] = -ldexpf(1.0f, 30);
+        hw[0 * K + 0] = 1.0f; hw[0 * K + 4] = 1.0f; hw[0 * K + 5] = 1.0f;
+        hw[1 * K + 0] = 0.5f;
+
+        ggml_backend_t cuda2 = ggml_backend_dev_init(gpu_dev, nullptr);
+        ggml_context * wctx = ggml_init({ 4 * 1024 * 1024, nullptr, true });
+        ggml_tensor * wg = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, K, E);
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, cuda2);
+        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        set_tensor_f32(wg, hw);
+
+        ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+        ggml_tensor * lg  = ggml_mul_mat(ctx, wg, x);
+        ggml_tensor * pr  = ggml_soft_max(ctx, lg);
+        ggml_tensor * idx = ggml_argsort(ctx, pr, GGML_SORT_ORDER_DESC);
+        ggml_tensor * top = ggml_view_2d(ctx, idx, U, T, idx->nb[1], 0);
+        ggml_tensor * wt  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, pr, 1, E, T), top);
+        ggml_tensor * top_out = ggml_cont(ctx, top);
+        ggml_set_output(wt); ggml_set_output(top_out);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, wt);
+        ggml_build_forward_expand(gf, top_out);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda2);
+        set_tensor_f32(x, hx);
+        for (int r = 0; r < 2; ++r) {
+            GGML_ASSERT(ggml_backend_graph_compute(cuda2, gf) == GGML_STATUS_SUCCESS);
+        }
+        ggml_backend_synchronize(cuda2);
+        int32_t top0 = -1;
+        ggml_backend_tensor_get(top_out, &top0, 0, sizeof(int32_t));
+        if (top0 != 0) {
+            fprintf(stderr, "FAIL [r3_13_router_t1_cancellation]: top0=%d (expected 0)\n", top0);
+            ok = false;
+        } else {
+            printf("  PASS [r3_13_router_t1_cancellation]\n");
+        }
+        ggml_backend_buffer_free(buf); ggml_free(ctx);
+        ggml_backend_buffer_free(wbuf); ggml_free(wctx);
+        ggml_backend_free(cuda2);
+    }
+
+    // R3-#14: Non-split D=128, T=16, K=64: 1 key score 0 V=0, 63 keys score log(1e-7) V=65504 -> ~0.413 (not 0!)
+    {
+        const int64_t D = 128, T = 16, K = 64, NH = 4, NKV = 2, NBINS = 2;
+        const float scale = 1.0f / sqrtf(float(D));
+        std::vector<float> hQ(D * T * NH, 0.0f), hK(D * K * NKV, 0.0f), hV(D * K * NKV, 65504.0f);
+        for (int64_t h = 0; h < NKV; ++h) {
+            for (int64_t d = 0; d < D; ++d) hV[(h * K + 0) * D + d] = 0.0f;
+        }
+        std::vector<float> hM(K * T, 0.0f), hB(NBINS * NH * T, 0.0f);
+        for (int64_t q = 0; q < T; ++q) {
+            for (int64_t h = 0; h < NH; ++h) {
+                hB[(q * NH + h) * NBINS + 0] = 0.0f;
+                hB[(q * NH + h) * NBINS + 1] = logf(1e-7f);
+            }
+        }
+        std::vector<int32_t> hIdx(K * T, 1);
+        for (int64_t q = 0; q < T; ++q) hIdx[q * K + 0] = 0;
+
+        ggml_context * ctx = ggml_init({ 32 * 1024 * 1024, nullptr, true });
+        ggml_tensor * Q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, T, NH, 1);
+        ggml_tensor * Kt = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, K, NKV, 1);
+        ggml_tensor * Vt = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, K, NKV, 1);
+        ggml_tensor * M  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, K, T, 1, 1);
+        ggml_tensor * B  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, NBINS, NH, T);
+        ggml_tensor * Bidx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, K, T);
+        ggml_tensor * fa = ggml_flash_attn_ext(ctx, Q, Kt, Vt, M, scale, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_bias(fa, B, Bidx);
+        ggml_set_output(fa);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, fa);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+        set_tensor_f32(Q, hQ); set_tensor_f32(Kt, hK); set_tensor_f32(Vt, hV);
+        set_tensor_f32(M, hM); set_tensor_f32(B, hB);
+        ggml_backend_tensor_set(Bidx, hIdx.data(), 0, ggml_nbytes(Bidx));
+        GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(cuda);
+        auto got = get_tensor_f32(fa);
+        const float expected = (63.0f * 1e-7f * 65504.0f) / (1.0f + 63.0f * 1e-7f);
+        std::vector<float> ref(got.size(), expected);
+        // FP16 subnormal granularity at 1e-7 (~5.96e-8) rounds 1e-7 to 2 * 2^-24 (~1.19e-7), so allow 25% rel tol while rejecting 0!
+        ok &= check_close("r3_14_nonsplit_1e7_weight", got, ref, 0.12f, 0.25f);
+        ggml_backend_buffer_free(buf); ggml_free(ctx);
+    }
+
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     std::string only_case;
     for (int i = 1; i < argc; ++i) {
@@ -2051,6 +2265,7 @@ int main(int argc, char ** argv) {
     if (want("r2_08_09_sig_gate"))    ok &= test_r2_08_09_sigmoid_gate(cuda, cpu);
     if (want("r2_10_11_12_fattn"))    ok &= test_r2_10_11_12_fattn_range_and_races(cuda, cpu);
     if (want("r2_14_20_proj_moe"))    ok &= test_r2_14_15_17_19_20_projections_and_moe(gpu_dev, cuda, cpu);
+    if (want("r3_regressions"))       ok &= test_r3_regressions(gpu_dev, cuda, cpu);
 
     ggml_backend_free(cpu);
     ggml_backend_free(cuda);

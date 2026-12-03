@@ -975,6 +975,18 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     if (block_drafts > block_size) {
         return;
     }
+    if (n_blocks > 1 && g.ubatch.seq_id && g.ubatch.n_seq_id) {
+        const int64_t tok_off = g.cparams.dflash_oneg_stage ? g.cparams.dflash_oneg_n_inject : 0;
+        for (int64_t b = 0; b < n_blocks; ++b) {
+            const int64_t base_t = tok_off + b * block_drafts;
+            GGML_ASSERT(base_t + block_drafts <= g.ubatch.n_tokens && g.ubatch.n_seq_id[base_t] > 0);
+            const llama_seq_id s0 = g.ubatch.seq_id[base_t][0];
+            for (int64_t k = 1; k < block_drafts; ++k) {
+                GGML_ASSERT(g.ubatch.n_seq_id[base_t + k] > 0 && g.ubatch.seq_id[base_t + k][0] == s0 &&
+                            "DSpark markov head requires equal-width contiguous sequence blocks");
+            }
+        }
+    }
 
     // anchor (committed last) token of every block: token 0 of each block, i.e. a strided view
     const size_t token_stride = (size_t) block_drafts * tokens->nb[0];
@@ -1104,6 +1116,22 @@ static void build_dspark_rnn_markov_head(
     // slot 0 is the anchor token, slots 1..block_drafts-1 are the n_steps draft predictions.
     if (block_drafts <= 1 || block_drafts > block_size) {
         return;
+    }
+    // Verify equal-width contiguous sequence blocks in ubatch (ragged multi-seq batches must be grouped by caller).
+    if (n_blocks > 1 && g.ubatch.seq_id && g.ubatch.n_seq_id) {
+        const int64_t tok_off = g.cparams.dflash_oneg_stage ? g.cparams.dflash_oneg_n_inject : 0;
+        for (int64_t b = 0; b < n_blocks; ++b) {
+            const int64_t base_t = tok_off + b * block_drafts;
+            if (base_t + block_drafts > g.ubatch.n_tokens || g.ubatch.n_seq_id[base_t] <= 0) {
+                return;
+            }
+            const llama_seq_id s0 = g.ubatch.seq_id[base_t][0];
+            for (int64_t k = 1; k < block_drafts; ++k) {
+                if (g.ubatch.n_seq_id[base_t + k] <= 0 || g.ubatch.seq_id[base_t + k][0] != s0) {
+                    GGML_ASSERT(false && "DSpark RNN markov head requires equal-width contiguous sequence blocks");
+                }
+            }
+        }
     }
     const int64_t n_steps = block_drafts - 1;
 

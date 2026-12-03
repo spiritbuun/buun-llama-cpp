@@ -383,54 +383,44 @@ static __global__ void router_gemv_t1(const T * w, const float * x,
                    w2.x * x1.x + w2.y * x1.y + w3.x * x1.z + w3.y * x1.w;
         }
     } else {
-        constexpr int STEP = NW * WARP_SIZE * 8;
-        int c = tid * 8;
+        // Match F32's 4-elements-per-lane reduction grouping (uint2 = 4 BF16s) so exact-BF16 F32 router
+        // substitution produces bit-identical lane accumulation order while halving DRAM bandwidth.
+        constexpr int STEP = NW * WARP_SIZE * 4;
+        int c = tid * 4;
         if constexpr (prefetch_w) {
-            int4 raw0 = {};
+            uint2 raw0 = {};
             if (c < k) {
-                raw0 = *reinterpret_cast<const int4 *>(wr + c);
+                raw0 = *reinterpret_cast<const uint2 *>(wr + c);
             }
             ggml_cuda_pdl_sync();
             if (c < k) {
                 const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&raw0);
-                const float4 x0 = *reinterpret_cast<const float4 *>(x + c);
-                const float4 x1 = *reinterpret_cast<const float4 *>(x + c + 4);
+                const float4 xv = *reinterpret_cast<const float4 *>(x + c);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 const float2 w0 = __bfloat1622float2(h[0]);
                 const float2 w1 = __bfloat1622float2(h[1]);
-                const float2 w2 = __bfloat1622float2(h[2]);
-                const float2 w3 = __bfloat1622float2(h[3]);
 #else
                 const float2 w0 = make_float2(__bfloat162float(h[0].x), __bfloat162float(h[0].y));
                 const float2 w1 = make_float2(__bfloat162float(h[1].x), __bfloat162float(h[1].y));
-                const float2 w2 = make_float2(__bfloat162float(h[2].x), __bfloat162float(h[2].y));
-                const float2 w3 = make_float2(__bfloat162float(h[3].x), __bfloat162float(h[3].y));
 #endif
-                acc += w0.x * x0.x + w0.y * x0.y + w1.x * x0.z + w1.y * x0.w +
-                       w2.x * x1.x + w2.y * x1.y + w3.x * x1.z + w3.y * x1.w;
+                acc += w0.x * xv.x + w0.y * xv.y + w1.x * xv.z + w1.y * xv.w;
                 c += STEP;
             }
         } else {
             ggml_cuda_pdl_sync();
         }
         for (; c < k; c += STEP) {
-            const int4 raw = *reinterpret_cast<const int4 *>(wr + c);
+            const uint2 raw = *reinterpret_cast<const uint2 *>(wr + c);
             const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&raw);
-            const float4 x0 = *reinterpret_cast<const float4 *>(x + c);
-            const float4 x1 = *reinterpret_cast<const float4 *>(x + c + 4);
+            const float4 xv = *reinterpret_cast<const float4 *>(x + c);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             const float2 w0 = __bfloat1622float2(h[0]);
             const float2 w1 = __bfloat1622float2(h[1]);
-            const float2 w2 = __bfloat1622float2(h[2]);
-            const float2 w3 = __bfloat1622float2(h[3]);
 #else
             const float2 w0 = make_float2(__bfloat162float(h[0].x), __bfloat162float(h[0].y));
             const float2 w1 = make_float2(__bfloat162float(h[1].x), __bfloat162float(h[1].y));
-            const float2 w2 = make_float2(__bfloat162float(h[2].x), __bfloat162float(h[2].y));
-            const float2 w3 = make_float2(__bfloat162float(h[3].x), __bfloat162float(h[3].y));
 #endif
-            acc += w0.x * x0.x + w0.y * x0.y + w1.x * x0.z + w1.y * x0.w +
-                   w2.x * x1.x + w2.y * x1.y + w3.x * x1.z + w3.y * x1.w;
+            acc += w0.x * xv.x + w0.y * xv.y + w1.x * xv.z + w1.y * xv.w;
         }
     }
     acc = warp_reduce_sum(acc);
@@ -1052,7 +1042,13 @@ void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
         case GGML_TYPE_BF16: dispatch_router_topk_moe_cuda<nv_bfloat16>(ctx, mm, weights_d, ids_d, bias_d, n_expert_used, clamp_val, scale_val, config); break;
         case GGML_TYPE_F32: {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-            if (const nv_bfloat16 * bf16_w = ggml_cuda_router_get_exact_bf16_weight(ctx, mm->src[0])) {
+            // Exact-BF16 weight substitution is restricted to T=1 and T=5..8 where the BF16 kernels
+            // match F32's 4-elements-per-lane reduction grouping bit-for-bit.
+            const int64_t n_tok = mm->src[1]->ne[1];
+            const nv_bfloat16 * bf16_w = (n_tok == 1 || n_tok > 4)
+                ? ggml_cuda_router_get_exact_bf16_weight(ctx, mm->src[0])
+                : nullptr;
+            if (bf16_w != nullptr) {
                 dispatch_router_topk_moe_cuda<nv_bfloat16>(ctx, mm, weights_d, ids_d, bias_d, n_expert_used, clamp_val, scale_val, config, bf16_w);
                 break;
             }

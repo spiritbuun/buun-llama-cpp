@@ -34,5 +34,8 @@ public:
     // bytes read so far
     virtual size_t n_bytes() = 0;
 
+    // remaining unread bytes in the underlying source, or SIZE_MAX if unknown
+    virtual size_t remaining_bytes() const { return SIZE_MAX; }
+
     void read_string(std::string & str);
 };

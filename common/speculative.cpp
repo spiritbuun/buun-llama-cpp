@@ -1219,11 +1219,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         int32_t   n_rows  = 0;
     };
     struct dspark_standalone_hist {
-        llama_pos            pos0       = -1;
-        int32_t              n_rows     = 0;
-        bool                 use_stage  = false;
-        std::vector<int32_t> stage_rows;
-        std::vector<float>   raw;
+        llama_pos          pos0       = -1;
+        int32_t            n_rows     = 0;
+        bool               use_carry  = false;
+        int32_t            carry_row0 = 0;
+        std::vector<float> raw;
     };
     std::vector<oneg_stash>             stash;      // [n_seq] deferred injection per seq
     std::vector<dspark_standalone_hist> dspark_inj; // [n_seq] standalone DSpark multi-row history for partial-accept f_rnn rollback
@@ -1433,11 +1433,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         llama_n_seq_max(ctx_dft) > n_seq &&
                         (!llama_model_dflash_dsv4_backbone(model_dft) ||
                           env_on("GGML_DFLASH_ONEGRAPH_DSV4"));
-                if (want_oneg) {
+                if (want_oneg || is_dspark) {
                     // target-only cycles spool their rows and inject them in one decode
-                    // (kill switch GGML_DFLASH_SPOOL=0: inject each cycle's row)
-                    carry_rows_per_seq = this->params.n_max + 1;
-                    if (env_on("GGML_DFLASH_SPOOL")) {
+                    // (kill switch GGML_DFLASH_SPOOL=0: inject each cycle's row).
+                    // DSpark also uses per-seq carry rows to own standalone partial-accept
+                    // rollback snapshots independent of target stage reuse.
+                    carry_rows_per_seq = std::max(this->params.n_max + 1, is_dspark ? block_size : 0);
+                    if (want_oneg && env_on("GGML_DFLASH_SPOOL")) {
                         carry_rows_per_seq = std::max(carry_rows_per_seq,
                                 std::min(32, (int32_t) llama_n_ubatch(ctx_dft)));
                     }
@@ -1449,17 +1451,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     llama_set_dflash_inject_stage(ctx_dft, stage_handle);
                     staged = true;
                     LOG_INF("%s: - device-staged capture->inject enabled\n", __func__);
-                    if (want_oneg) {
+                    if (want_oneg || is_dspark) {
                         carry_handle = llama_dflash_draft_stage_carry_tensor(ctx_tgt);
-                        if (carry_handle) {
-                            // always >= 1 padding row, so the scratch seq is present in
-                            // every fused batch (build_dspark_markov_head counts on it)
-                            oneg_n_inject    = this->params.n_max + 2;
-                            oneg_scratch_seq = (llama_seq_id) n_seq;
-                            llama_set_dflash_oneg_inject(ctx_dft, carry_handle, 0);
-                            LOG_INF("%s: - single-graph fused cycle enabled (inject rows=%d, scratch seq=%d)\n",
-                                    __func__, oneg_n_inject, (int) oneg_scratch_seq);
-                        }
+                    }
+                    if (want_oneg && carry_handle) {
+                        // always >= 1 padding row, so the scratch seq is present in
+                        // every fused batch (build_dspark_markov_head counts on it)
+                        oneg_n_inject    = this->params.n_max + 2;
+                        oneg_scratch_seq = (llama_seq_id) n_seq;
+                        llama_set_dflash_oneg_inject(ctx_dft, carry_handle, 0);
+                        LOG_INF("%s: - single-graph fused cycle enabled (inject rows=%d, scratch seq=%d)\n",
+                                __func__, oneg_n_inject, (int) oneg_scratch_seq);
                     }
                 }
             }
@@ -2019,14 +2021,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         const bool use_stage = staged &&
                 llama_dflash_draft_stage_valid_n(ctx_tgt) == batch_in.n_tokens;
 
-        // phase C: flush stashes the fused draft did not consume (skipped-draft cycles,
-        // request tails, multi-view iterations) — the carry keeps their rows valid, so
-        // this is the old immediate injection one cycle late
+        // phase C: flush stashes ONLY for slots present in this target view (absent slots
+        // own disjoint slices of carry_handle and keep their stashes intact until their
+        // authenticated frontier arrives in draft() or their next target decode).
         if (oneg()) {
             for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
-                if (stash[s].pending && !(use_stage && spools(s, batch_in, i_batch_beg[s], i_batch_end[s])) &&
-                        !flush_stash(s)) {
-                    return false;
+                if (i_batch_beg[s] >= 0 && stash[s].pending &&
+                        !(use_stage && spools(s, batch_in, i_batch_beg[s], i_batch_end[s]))) {
+                    const llama_pos target_pos0 = batch_in.pos[i_batch_beg[s]];
+                    const llama_pos dft_pos0    = target_pos0 - positions[s].target_base;
+                    const int32_t n_acc = (!positions[s].rebase_pending && dft_pos0 > stash[s].pos0)
+                        ? (int32_t) std::min<llama_pos>(stash[s].n_rows, dft_pos0 - stash[s].pos0)
+                        : (positions[s].rebase_pending ? stash[s].n_rows : 0);
+                    if (!flush_stash(s, n_acc)) {
+                        return false;
+                    }
                 }
             }
         }
@@ -2117,15 +2126,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const bool record_dspark_hist = is_dspark && fused_inject && seq_in_gen[seq_id] &&
                 n_rows > 1 && n_rows <= block_size;
             if (record_dspark_hist) {
-                dspark_inj[seq_id].pos0      = dft_pos0;
-                dspark_inj[seq_id].n_rows    = n_rows;
-                dspark_inj[seq_id].use_stage = use_stage;
                 if (use_stage) {
-                    dspark_inj[seq_id].stage_rows.resize(n_rows);
-                    for (int32_t i = 0; i < n_rows; ++i) {
-                        dspark_inj[seq_id].stage_rows[i] = i_batch_beg[seq_id] + i;
+                    if (carry_handle != nullptr && n_rows <= carry_rows_per_seq &&
+                            llama_dflash_draft_stage_carry_on(ctx_tgt, ctx_dft, i_batch_beg[seq_id], n_rows,
+                                    (int32_t) seq_id * carry_rows_per_seq)) {
+                        dspark_inj[seq_id].pos0       = dft_pos0;
+                        dspark_inj[seq_id].n_rows     = n_rows;
+                        dspark_inj[seq_id].use_carry  = true;
+                        dspark_inj[seq_id].carry_row0 = (int32_t) seq_id * carry_rows_per_seq;
                     }
                 } else {
+                    dspark_inj[seq_id].pos0      = dft_pos0;
+                    dspark_inj[seq_id].n_rows    = n_rows;
+                    dspark_inj[seq_id].use_carry = false;
                     dspark_inj[seq_id].raw.resize((size_t) n_rows * n_embd_enc);
                 }
             }
@@ -2237,6 +2250,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        // Track generation phase for every drafting sequence regardless of ONEGRAPH so
+        // standalone DSpark partial-accept rollback records undo snapshots on verify cycles.
+        for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+            if (dparams[s].drafting) {
+                seq_in_gen[s] = true;
+            }
+        }
+
         // phase C: fuse the deferred injection into this decode when the batch has the
         // single-drafting-seq shape (the server drives this path per slot). Other
         // shapes flush their stashes standalone and keep the two-decode path.
@@ -2246,8 +2267,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
                 if (dparams[s].drafting) {
                     n_armed++;
-                    seq_fused     = s;
-                    seq_in_gen[s] = true;
+                    seq_fused = s;
                 }
             }
             if (n_armed != 1 || !stash[seq_fused].pending) {
@@ -2269,13 +2289,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
-        // build one batch holding every drafting sequence's noise block into a single decode)
-        // record where each block starts and its size
-        std::vector<int32_t> i_block_beg(n_seq, -1);
-        std::vector<int32_t> n_block    (n_seq,  0);
-        std::vector<int32_t> n_emit     (n_seq,  0);
-
-        int32_t out_off = 0; // output rows start after the fused inject rows
+        // Prepare each drafting sequence (frontier, draft depth, rollback repair, block width)
+        // before building decode batches so ragged DSpark widths can be grouped into equal-width batches.
+        std::vector<int32_t> n_pos  (n_seq, -1);
+        std::vector<int32_t> n_block(n_seq,  0);
+        std::vector<int32_t> n_emit (n_seq,  0);
+        std::vector<int32_t> width_groups;
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -2329,6 +2348,83 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 continue;
             }
 
+            // On standalone DSpark injection (GGML_DFLASH_ONEGRAPH=0), partial acceptance trims
+            // rejected KV rows below, which would leave dspark_f_rnn[seq_id] holding a rejected row's
+            // feature. Re-inject the single accepted boundary row (n - 1) from owned carry/raw storage.
+            if (is_dspark && seq_id != seq_fused && dspark_inj[seq_id].n_rows > 1) {
+                const auto & h = dspark_inj[seq_id];
+                const llama_pos last_acc_pos = n - 1;
+                bool repair_ok = true;
+                if (last_acc_pos >= h.pos0 && last_acc_pos < h.pos0 + h.n_rows - 1) {
+                    const int32_t row_idx = (int32_t) (last_acc_pos - h.pos0);
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, last_acc_pos, -1);
+                    if (h.use_carry) {
+                        const int32_t r = h.carry_row0 + row_idx;
+                        llama_set_dflash_inject_stage(ctx_dft, carry_handle);
+                        llama_set_dflash_inject_rows(ctx_dft, &r, 1);
+                    } else {
+                        if (staged) {
+                            llama_set_dflash_inject_stage(ctx_dft, nullptr);
+                        }
+                        std::memcpy(batch_inject.embd, h.raw.data() + (size_t) row_idx * n_embd_enc,
+                                (size_t) n_embd_enc * sizeof(float));
+                    }
+                    batch_inject.n_tokens     = 1;
+                    batch_inject.pos[0]       = last_acc_pos;
+                    batch_inject.n_seq_id[0]  = 1;
+                    batch_inject.seq_id[0][0] = seq_id;
+                    batch_inject.logits[0]    = false;
+                    const int32_t rc = llama_decode(ctx_dft, batch_inject);
+                    if (staged) {
+                        llama_set_dflash_inject_stage(ctx_dft, stage_handle);
+                    }
+                    if (rc != 0) {
+                        LOG_WRN("%s: standalone DSpark f_rnn rollback inject failed rc=%d (seq=%d, pos=%d) - skipping draft\n",
+                                __func__, rc, (int) seq_id, (int) last_acc_pos);
+                        repair_ok = false;
+                    }
+                }
+                dspark_inj[seq_id] = {};
+                if (!repair_ok) {
+                    continue;
+                }
+            }
+
+            const int32_t n_block_tokens = is_dflash2
+                ? (adaptive && n_seq == 1 ? std::min(block_size, std::max(3, n_draft + 1)) : block_size)
+                : n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
+            n_pos  [seq_id] = n;
+            n_block[seq_id] = n_block_tokens;
+            n_emit [seq_id] = n_draft;
+
+            const int32_t grp_key = is_dspark ? n_block_tokens : -1;
+            if (std::find(width_groups.begin(), width_groups.end(), grp_key) == width_groups.end()) {
+                width_groups.push_back(grp_key);
+            }
+        }
+
+        if (width_groups.empty()) {
+            return;
+        }
+
+        // Decode one equal-width batch per width group (always 1 pass for non-DSpark or uniform widths).
+        for (const int32_t grp_width : width_groups) {
+        common_batch_clear(batch);
+        std::vector<int32_t> i_block_beg(n_seq, -1);
+        int32_t out_off = 0; // output rows start after the fused inject rows
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (n_pos[seq_id] < 0) {
+                continue;
+            }
+            if (is_dspark && n_block[seq_id] != grp_width) {
+                continue;
+            }
+            auto & dp = dparams[seq_id];
+            const int32_t n              = n_pos[seq_id];
+            const int32_t n_draft        = n_emit[seq_id];
+            const int32_t n_block_tokens = n_block[seq_id];
+
             llama_pos trim_pos = n;
 
             if (seq_id == seq_fused) {
@@ -2366,50 +2462,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
             }
 
-            // On standalone DSpark injection (GGML_DFLASH_ONEGRAPH=0), partial acceptance trims
-            // rejected KV rows below, which would leave dspark_f_rnn[seq_id] holding a rejected row's
-            // feature. Re-inject the single accepted boundary row (n - 1) to roll back dspark_f_rnn.
-            if (is_dspark && seq_id != seq_fused && dspark_inj[seq_id].n_rows > 1) {
-                const auto & h = dspark_inj[seq_id];
-                const llama_pos last_acc_pos = n - 1;
-                if (last_acc_pos >= h.pos0 && last_acc_pos < h.pos0 + h.n_rows - 1) {
-                    const int32_t row_idx = (int32_t) (last_acc_pos - h.pos0);
-                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, last_acc_pos, -1);
-                    if (h.use_stage) {
-                        const int32_t r = h.stage_rows[row_idx];
-                        llama_set_dflash_inject_rows(ctx_dft, &r, 1);
-                    } else {
-                        if (staged) {
-                            llama_set_dflash_inject_stage(ctx_dft, nullptr);
-                        }
-                        std::memcpy(batch_inject.embd, h.raw.data() + (size_t) row_idx * n_embd_enc,
-                                (size_t) n_embd_enc * sizeof(float));
-                    }
-                    batch_inject.n_tokens     = 1;
-                    batch_inject.pos[0]       = last_acc_pos;
-                    batch_inject.n_seq_id[0]  = 1;
-                    batch_inject.seq_id[0][0] = seq_id;
-                    batch_inject.logits[0]    = false;
-                    (void) llama_decode(ctx_dft, batch_inject);
-                    if (staged && !h.use_stage) {
-                        llama_set_dflash_inject_stage(ctx_dft, stage_handle);
-                    }
-                }
-                dspark_inj[seq_id] = {};
-            }
-
             // trim stale drafter cells at/after the anchor position (rejected verify
             // tokens' injections and any prior noise) — without this the batch position
             // continuity check rejects the draft decode after every partial-accept
             // cycle (~1/3 of cycles on Muse). Same pre-decode seq_rm draft_simple does.
             llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, trim_pos, -1);
 
-            const int32_t n_block_tokens = is_dflash2
-                ? (adaptive && n_seq == 1 ? std::min(block_size, std::max(3, n_draft + 1)) : block_size)
-                : n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
             i_block_beg[seq_id] = batch.n_tokens;
-            n_block    [seq_id] = n_block_tokens;
-            n_emit     [seq_id] = n_draft;
             prepare_proposal_uniforms(seq_id);
             for (int32_t i = 0; i < n_block_tokens; ++i) {
                 // The fork DFlash2 path consumes the in-graph argmax rows below
@@ -2421,7 +2480,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         if (batch.n_tokens == 0) {
-            return;
+            continue;
         }
 
         if (out_off > 0) {
@@ -2629,6 +2688,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
             }
         }
+        } // for grp_width
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {

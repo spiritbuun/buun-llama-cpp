@@ -3494,9 +3494,15 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 }
             }
             if (capturable) {
-                size_t n_began = 0;
+                // Snapshot each rank's epoch before any rank begins capture so a concurrent
+                // weight-buffer upload between ranks cannot yield mismatched per-rank step graphs.
+                std::vector<uint64_t> pre_epochs(n_backends, 0);
                 for (size_t j = 0; j < n_backends; j++) {
                     backend_ctx->step_wait_uploads(backend_ctx->backend_configs[j].backend);
+                    pre_epochs[j] = backend_ctx->step_epoch(backend_ctx->backend_configs[j].backend);
+                }
+                size_t n_began = 0;
+                for (size_t j = 0; j < n_backends; j++) {
                     if (!backend_ctx->step_capture_begin(backend_ctx->backend_configs[j].backend)) {
                         break;
                     }
@@ -3524,22 +3530,28 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 for (size_t j = 0; j < n_began; j++) {
                     capture_ok = capture_ok && steps[j] != nullptr;
                 }
+                bool epoch_moved = false;
+                if (capture_ok) {
+                    for (size_t j = 0; j < n_backends; j++) {
+                        if (backend_ctx->step_epoch(backend_ctx->backend_configs[j].backend) != pre_epochs[j]) {
+                            epoch_moved = true;
+                            break;
+                        }
+                    }
+                }
                 ggml_backend_meta_context::step_record rec;
                 rec.steps = steps;
                 if (status != GGML_STATUS_SUCCESS) {
                     backend_ctx->step_record_free(rec);
                     return status;
                 }
-                if (capture_ok) {
+                if (capture_ok && !epoch_moved) {
                     // keep the recent shapes (decode at each KV size, prefill chunks, batches with a slot
                     // missing all alternate in a server); evict the least recently used
                     rec.sig   = step_sig;
                     rec.valid = true;
                     rec.nodes = cgraph->n_nodes;
-                    rec.epochs.resize(n_backends);
-                    for (size_t j = 0; j < n_backends; j++) {
-                        rec.epochs[j] = backend_ctx->step_epoch(backend_ctx->backend_configs[j].backend);
-                    }
+                    rec.epochs = std::move(pre_epochs);
                     backend_ctx->step_record_add(std::move(rec));
                     if (getenv("GGML_META_DEBUG") != nullptr) {
                         fprintf(stderr, "ggml_backend_meta: recorded step graph for signature %016" PRIx64 " (%zu subgraphs x %zu devices, %zu records, %d GGML nodes)\n",
@@ -3556,14 +3568,17 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                     // fall through: execute uncaptured
                 } else {
                     backend_ctx->step_record_free(rec);
-                    ggml_backend_meta_context::step_record bad;
-                    bad.sig   = step_sig;
-                    bad.valid = false;
-                    bad.steps.assign(n_backends, nullptr);
-                    bad.epochs.assign(n_backends, 0);
-                    backend_ctx->step_record_add(std::move(bad));
+                    if (!epoch_moved) {
+                        ggml_backend_meta_context::step_record bad;
+                        bad.sig   = step_sig;
+                        bad.valid = false;
+                        bad.steps.assign(n_backends, nullptr);
+                        bad.epochs.assign(n_backends, 0);
+                        backend_ctx->step_record_add(std::move(bad));
+                    }
                     if (getenv("GGML_META_DEBUG") != nullptr) {
-                        fprintf(stderr, "ggml_backend_meta: step capture unavailable for signature %016" PRIx64 " (fallback all-reduce or capture error)\n", step_sig);
+                        fprintf(stderr, "ggml_backend_meta: step capture unavailable for signature %016" PRIx64 " (%s)\n",
+                                step_sig, epoch_moved ? "epoch changed during capture" : "fallback all-reduce or capture error");
                     }
                     // the captured attempt executed nothing: run for real below
                 }

@@ -2400,8 +2400,9 @@ ggml_tensor * llama_context::dflash_draft_stage_init(llama_context * ctx_dft, co
 
     dflash_stage_ctx.reset(stage_ctx);
     dflash_stage_buf.reset(buf);
-    dflash_stage_dft   = meta_idx >= 0 ? ggml_backend_meta_buffer_simple_tensor(stage, meta_idx) : stage;
-    dflash_stage_carry = meta_idx >= 0 && carry ? ggml_backend_meta_buffer_simple_tensor(carry, meta_idx) : carry;
+    dflash_stage_dft    = meta_idx >= 0 ? ggml_backend_meta_buffer_simple_tensor(stage, meta_idx) : stage;
+    dflash_stage_carry  = meta_idx >= 0 && carry ? ggml_backend_meta_buffer_simple_tensor(carry, meta_idx) : carry;
+    dflash_stage_writer = meta_idx >= 0 ? ggml_backend_meta_simple_backend(gpu_backend, meta_idx) : gpu_backend;
 
     cparams.dflash_draft_stage = stage;
     cparams.dflash_draft_stage_layers.assign(layer_ids, layer_ids + n_layers);
@@ -2467,11 +2468,14 @@ bool llama_context::dflash_draft_stage_carry(int32_t src_row0, int32_t n_rows, i
                     ctx_dft->is_synchronized = false;
                     // Order subsequent target-stream writes to `stage` behind this drafter-stream copy
                     // via a GPU-side event so spooling/reuse cannot overwrite the source before copy completes.
-                    ggml_backend_t b_tgt = nullptr;
-                    for (const auto & bt : backends) {
-                        if (ggml_backend_get_device(bt.get()) == dev_src) {
-                            b_tgt = bt.get();
-                            break;
+                    // Use the actual simple writing backend retained at stage init (handles meta/tensor-split targets).
+                    ggml_backend_t b_tgt = dflash_stage_writer;
+                    if (b_tgt == nullptr) {
+                        for (const auto & bt : backends) {
+                            if (ggml_backend_get_device(bt.get()) == dev_src) {
+                                b_tgt = bt.get();
+                                break;
+                            }
                         }
                     }
                     if (b_tgt != nullptr && b_tgt != b.get()) {
@@ -2484,6 +2488,9 @@ bool llama_context::dflash_draft_stage_carry(int32_t src_row0, int32_t n_rows, i
                         } else {
                             ggml_backend_synchronize(b.get());
                         }
+                    } else if (b_tgt == nullptr) {
+                        // Cannot resolve the target writer stream (e.g. opaque backend): fence synchronously.
+                        ggml_backend_synchronize(b.get());
                     }
                     copied_async = true;
                     break;
@@ -2501,6 +2508,20 @@ bool llama_context::dflash_draft_stage_carry(int32_t src_row0, int32_t n_rows, i
 void llama_context::set_dflash_oneg_inject(ggml_tensor * carry, int32_t n_inject) {
     cparams.dflash_oneg_stage    = carry;
     cparams.dflash_oneg_n_inject = n_inject;
+}
+
+void llama_context::dspark_f_rnn_seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst) {
+    ggml_tensor * f_rnn = cparams.dspark_f_rnn;
+    if (f_rnn == nullptr || seq_id_src == seq_id_dst ||
+            seq_id_src < 0 || seq_id_src >= f_rnn->ne[1] ||
+            seq_id_dst < 0 || seq_id_dst >= f_rnn->ne[1]) {
+        return;
+    }
+    synchronize();
+    const size_t col_bytes = f_rnn->nb[1];
+    std::vector<uint8_t> tmp(col_bytes);
+    ggml_backend_tensor_get(f_rnn, tmp.data(), (size_t) seq_id_src * col_bytes, col_bytes);
+    ggml_backend_tensor_set(f_rnn, tmp.data(), (size_t) seq_id_dst * col_bytes, col_bytes);
 }
 
 void llama_context::set_dflash_topk(int k) {
@@ -6618,6 +6639,10 @@ public:
         return size_read;
     }
 
+    size_t remaining_bytes() const override {
+        return buf_size;
+    }
+
 private:
     const uint8_t * ptr;
     size_t buf_size = 0;
@@ -6674,6 +6699,12 @@ public:
 
     size_t n_bytes() override {
         return size_read;
+    }
+
+    size_t remaining_bytes() const override {
+        const size_t pos = file->tell();
+        const size_t sz  = file->size();
+        return sz > pos ? (sz - pos) : 0;
     }
 
 private:
@@ -6971,6 +7002,10 @@ public:
 
     size_t n_bytes() override {
         return size_read;
+    }
+
+    size_t remaining_bytes() const override {
+        return buf_size;
     }
 
 private:
@@ -7599,7 +7634,12 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
         memory->state_write(io);
     }
     if (cparams.dspark_f_rnn != nullptr) {
-        io.write_tensor(cparams.dspark_f_rnn, 0, ggml_nbytes(cparams.dspark_f_rnn));
+        static constexpr uint32_t DSPARK_FRNN_MAGIC = 0x4E525344u; // "DSRN"
+        const uint32_t magic  = DSPARK_FRNN_MAGIC;
+        const uint32_t nbytes = (uint32_t) ggml_nbytes(cparams.dspark_f_rnn);
+        io.write(&magic,  sizeof(magic));
+        io.write(&nbytes, sizeof(nbytes));
+        io.write_tensor(cparams.dspark_f_rnn, 0, nbytes);
     }
 
     return io.n_bytes();
@@ -7628,7 +7668,24 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
         memory->state_read(io);
     }
     if (cparams.dspark_f_rnn != nullptr) {
-        io.read_tensor(cparams.dspark_f_rnn, 0, ggml_nbytes(cparams.dspark_f_rnn));
+        static constexpr uint32_t DSPARK_FRNN_MAGIC = 0x4E525344u; // "DSRN"
+        const size_t expected = ggml_nbytes(cparams.dspark_f_rnn);
+        if (io.remaining_bytes() == 0) {
+            // Backward-compatible restore of legacy DSpark state written without trailing f_rnn:
+            // zero the bank cleanly rather than failing and discarding the restored KV cache.
+            std::vector<uint8_t> zeros(expected, 0);
+            ggml_backend_tensor_set(cparams.dspark_f_rnn, zeros.data(), 0, expected);
+        } else {
+            uint32_t magic  = 0;
+            uint32_t nbytes = 0;
+            io.read(&magic,  sizeof(magic));
+            io.read(&nbytes, sizeof(nbytes));
+            if (magic != DSPARK_FRNN_MAGIC || (size_t) nbytes != expected) {
+                throw std::runtime_error(format("invalid DSpark f_rnn state trailer (magic=0x%08x, size=%u, expected=%zu)",
+                                                magic, nbytes, expected));
+            }
+            io.read_tensor(cparams.dspark_f_rnn, 0, expected);
+        }
     }
 
     return io.n_bytes();
@@ -7639,7 +7696,12 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
         memory->state_write(io, seq_id, flags);
     }
     if (cparams.dspark_f_rnn != nullptr && seq_id >= 0 && seq_id < cparams.dspark_f_rnn->ne[1]) {
+        static constexpr uint32_t DSPARK_FRNN_MAGIC = 0x4E525344u; // "DSRN"
         const size_t col_bytes = cparams.dspark_f_rnn->nb[1];
+        const uint32_t magic   = DSPARK_FRNN_MAGIC;
+        const uint32_t nbytes  = (uint32_t) col_bytes;
+        io.write(&magic,  sizeof(magic));
+        io.write(&nbytes, sizeof(nbytes));
         io.write_tensor(cparams.dspark_f_rnn, (size_t) seq_id * col_bytes, col_bytes);
     }
 
@@ -7651,8 +7713,22 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
         memory->state_read(io, seq_id, flags);
     }
     if (cparams.dspark_f_rnn != nullptr && seq_id >= 0 && seq_id < cparams.dspark_f_rnn->ne[1]) {
+        static constexpr uint32_t DSPARK_FRNN_MAGIC = 0x4E525344u; // "DSRN"
         const size_t col_bytes = cparams.dspark_f_rnn->nb[1];
-        io.read_tensor(cparams.dspark_f_rnn, (size_t) seq_id * col_bytes, col_bytes);
+        if (io.remaining_bytes() == 0) {
+            std::vector<uint8_t> zeros(col_bytes, 0);
+            ggml_backend_tensor_set(cparams.dspark_f_rnn, zeros.data(), (size_t) seq_id * col_bytes, col_bytes);
+        } else {
+            uint32_t magic  = 0;
+            uint32_t nbytes = 0;
+            io.read(&magic,  sizeof(magic));
+            io.read(&nbytes, sizeof(nbytes));
+            if (magic != DSPARK_FRNN_MAGIC || (size_t) nbytes != col_bytes) {
+                throw std::runtime_error(format("invalid DSpark seq f_rnn state trailer (magic=0x%08x, size=%u, expected=%zu)",
+                                                magic, nbytes, col_bytes));
+            }
+            io.read_tensor(cparams.dspark_f_rnn, (size_t) seq_id * col_bytes, col_bytes);
+        }
     }
 
     return io.n_bytes();
@@ -8612,6 +8688,10 @@ bool llama_dflash_draft_stage_carry_on(llama_context * ctx, llama_context * ctx_
 
 void llama_set_dflash_oneg_inject(llama_context * ctx, void * carry, int32_t n_inject) {
     ctx->set_dflash_oneg_inject((ggml_tensor *) carry, n_inject);
+}
+
+void llama_dspark_f_rnn_seq_cp(llama_context * ctx, llama_seq_id seq_id_src, llama_seq_id seq_id_dst) {
+    ctx->dspark_f_rnn_seq_cp(seq_id_src, seq_id_dst);
 }
 
 void llama_set_dflash_n_slots(llama_context * ctx, int n) {

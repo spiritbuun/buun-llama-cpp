@@ -1340,6 +1340,7 @@ struct ggml_cuda_pool {
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+    virtual bool is_vmm() const { return false; }
 };
 
 // Plain device allocation (defined in ggml-cuda.cu): used for context-owned persistent buffers
@@ -1826,7 +1827,22 @@ struct ggml_backend_cuda_context {
     bool consume_int8_channel_activation(const ggml_tensor * tensor) {
         return int8_channel_activations.erase(tensor) != 0;
     }
+
+    bool is_retained_bf16_activation(const ggml_tensor * tensor) const {
+        return tensor != nullptr &&
+               (humming_bf16_activations.count(tensor) != 0 ||
+                humming_bf16_activation_uses.count(tensor) != 0);
+    }
+#else
+    bool is_retained_bf16_activation(const ggml_tensor * tensor) const {
+        GGML_UNUSED(tensor);
+        return false;
+    }
 #endif
+
+    // Set during stream capture when an op falls back to non-persistent legacy pool scratch
+    // that would not remain safely pinned across future replays under memory pressure.
+    bool disable_capture_this_graph = false;
 
 #ifdef USE_CUDA_GRAPH
     // One entry per split and shape. Speculative verification alternates batch
@@ -2034,16 +2050,20 @@ struct ggml_backend_cuda_context {
         cudaStream_t producer_stream = nullptr;
         cudaEvent_t  ready_event     = nullptr;
     };
+    struct retired_weight_resource {
+        uint64_t    epoch = 0;
+        void *      ptr   = nullptr;
+        cudaEvent_t event = nullptr;
+    };
     std::vector<bf16_packed_weight_entry>                                              bf16_packed_weights;
     size_t                                                                             bf16_packed_weights_bytes = 0;
     std::unordered_map<cached_weight_key, cached_weight_entry, cached_weight_key_hash> loop_ctrl_wd_f16_cache;
-    std::vector<void *>                                                                retired_weight_ptrs;
-    std::vector<cudaEvent_t>                                                           retired_weight_events;
+    std::vector<retired_weight_resource>                                               retired_weight_resources;
+    std::unordered_map<uint64_t, int>                                                  step_graph_epoch_refs;
     uint64_t                                                                           cached_weight_epoch = 0;
-    int                                                                                active_step_graphs  = 0;
 
     void clear_weight_caches();
-    void reclaim_retired_weight_caches();
+    void reclaim_retired_weight_caches(bool force_all = false);
 
     static inline void wait_cached_weight_ready(
             cudaStream_t & producer_stream, cudaEvent_t ready_event, cudaStream_t consumer_stream) {

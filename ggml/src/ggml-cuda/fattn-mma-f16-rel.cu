@@ -900,7 +900,9 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
                 for (int l = 0; l < T_C_KQ::ne; ++l) {
                     if (k_aligned || k0 + T_C_KQ::get_j(l) < k_VKQ_sup) {
                         const int KQ_idx = (l / 2) % 2;
-                        KQ_max_new[KQ_idx] = fmaxf(KQ_max_new[KQ_idx], KQ_C[k0 / T_C_KQ::J].x[l] + FATTN_KQ_MAX_OFFSET);
+                        // Per-tile P@V accumulates in FP32 (tile_acc), so no FATTN_KQ_MAX_OFFSET headroom is needed
+                        // and small weights down to FP16 subnormal range (~1e-7) are preserved before narrowing.
+                        KQ_max_new[KQ_idx] = fmaxf(KQ_max_new[KQ_idx], KQ_C[k0 / T_C_KQ::J].x[l]);
                     }
                 }
             }

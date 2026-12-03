@@ -537,6 +537,15 @@ static nv_bfloat16 * ggml_cuda_humming_get_input(
         return ptr;
     }
     // Capture-time growth of persistent humming_inputs is disallowed; fall back to stream-safe pool staging.
+    // On a legacy non-VMM pool, a temporary pool allocation could be freed under memory pressure before a
+    // future graph replay, so decline persisting this capture and run eagerly once to grow humming_inputs.
+    if (!ctx.pool().is_vmm()) {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                cap_status != cudaStreamCaptureStatusNone) {
+            ctx.disable_capture_this_graph = true;
+        }
+    }
     fallback.alloc(count);
     const auto to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
     to_bf16(src->data, fallback.get(), count, stream);
