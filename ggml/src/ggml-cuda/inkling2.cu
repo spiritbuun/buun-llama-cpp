@@ -3361,6 +3361,7 @@ static __global__ void loop_ctrl_up_blend_tf32_kernel(
         const int64_t gate_s1, const int64_t wg_s1, const int64_t wf_s1,
         const int64_t cur_s1, const int64_t msg_s1, const int64_t dst_s1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    ggml_cuda_pdl_lc();
     const int d0   = blockIdx.x * 64;
     const int t0   = blockIdx.y * 64;
     const int lane = threadIdx.x;
@@ -3378,6 +3379,7 @@ static __global__ void loop_ctrl_up_blend_tf32_kernel(
     const bool w_vec4    = (rank % 4 == 0) && (wg_s1 % 4 == 0) && (wf_s1 % 4 == 0) &&
                            (((uintptr_t(wg) | uintptr_t(wf)) & 15) == 0);
 
+    ggml_cuda_pdl_sync();
     for (int k0 = 0; k0 < rank; k0 += 32) {
         // Load 64x32 tiles into SMEM (512 float4s = 4 per thread across 128 threads).
 #pragma unroll

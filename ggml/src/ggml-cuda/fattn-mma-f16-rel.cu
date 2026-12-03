@@ -280,6 +280,7 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
     using T_C_VKQ = tile<16,  8, half2>;
 
     // Schedule longest query tiles first (reverse jt) to eliminate causal tail bubbles across waves.
+    ggml_cuda_pdl_lc();
     const int iter_j   = gridDim.x;
     const int jt       = (iter_j - 1) - int(blockIdx.x);
     const int head     = blockIdx.y;
@@ -287,6 +288,7 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
     const int gqa_ratio = ne02 / ne12;
     const int z_KV     = head / gqa_ratio;
 
+    ggml_cuda_pdl_sync();
     const int2 kb_range = KV_minmax_ptr[int64_t(sequence % ne33) * iter_j + jt];
     const int kb0_start = kb_range.x;
     const int kb0_stop  = kb_range.y;

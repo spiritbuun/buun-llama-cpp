@@ -645,27 +645,29 @@ static __global__ void l2_clip_f32_d16(
     const int64_t flat_row = int64_t(blockIdx.x) * ROWS_PER_CTA + sub_row;
 
     ggml_cuda_pdl_sync();
-    if (flat_row >= total_rows) {
-        return;
-    }
+    const bool active = flat_row < total_rows;
+    const int row     = active ? int(flat_row % nrows) : 0;
+    const int64_t cs  = active ? (flat_row / nrows) : 0;
+    const int channel = active ? int(cs % nchannels) : 0;
+    const int sample  = active ? int(cs / nchannels) : 0;
 
-    const int row     = int(flat_row % nrows);
-    const int64_t cs  = flat_row / nrows;
-    const int channel = int(cs % nchannels);
-    const int sample  = int(cs / nchannels);
-
-    const float * xc = x + sample * stride_sample + channel * stride_channel + row * stride_row;
-    float xi = xc[lane16];
-    if constexpr (has_w) {
-        const float * wc = w + sample * w_stride_sample + channel * w_stride_channel + row * w_stride_row;
-        xi *= wc[lane16];
+    float xi = 0.0f;
+    if (active) {
+        const float * xc = x + sample * stride_sample + channel * stride_channel + row * stride_row;
+        xi = xc[lane16];
+        if constexpr (has_w) {
+            const float * wc = w + sample * w_stride_sample + channel * w_stride_channel + row * w_stride_row;
+            xi *= wc[lane16];
+        }
     }
 
     float ss = warp_reduce_sum<16>(xi * xi);
-    const float l2 = rsqrtf(fmaxf(ss, eps * eps));
-    const float fc = has_f ? f[sample * f_stride_sample + channel * f_stride_channel] : 1.0f;
-    const float yi = scale * (l2 * xi) + bias;
-    dst[flat_row * 16 + lane16] = has_f ? yi * fc : yi;
+    if (active) {
+        const float l2 = rsqrtf(fmaxf(ss, eps * eps));
+        const float fc = has_f ? f[sample * f_stride_sample + channel * f_stride_channel] : 1.0f;
+        const float yi = scale * (l2 * xi) + bias;
+        dst[flat_row * 16 + lane16] = has_f ? yi * fc : yi;
+    }
 }
 
 template <int block_size>
