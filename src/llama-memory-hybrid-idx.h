@@ -63,6 +63,10 @@ public:
         return llama_memory_hybrid::can_seq_rm_partial() &&
             (!mem_idx || mem_idx->can_seq_rm_partial());
     }
+    uint32_t seq_id_limit() const override {
+        return std::min(llama_memory_hybrid::seq_id_limit(),
+            mem_idx ? mem_idx->seq_id_limit() : (uint32_t) LLAMA_MAX_SEQ);
+    }
 
     void clear(bool data) override;
 

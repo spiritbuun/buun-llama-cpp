@@ -184,6 +184,11 @@ bool llama_memory_hybrid::try_seq_cp(
         llama_seq_id seq_id_dst,
         llama_pos    p0,
         llama_pos    p1) {
+    const uint32_t limit = seq_id_limit();
+    if (seq_id_src < 0 || seq_id_dst < 0 ||
+            (uint32_t) seq_id_src >= limit || (uint32_t) seq_id_dst >= limit) {
+        return false;
+    }
     // Keep the established success-path ordering. If the second child fails after the
     // first succeeded, invalidate the composite destination so it never exposes a split timeline.
     if (!mem_attn->try_seq_cp(seq_id_src, seq_id_dst, p0, p1)) {
@@ -205,6 +210,11 @@ bool llama_memory_hybrid::try_seq_cp_transient(
         llama_seq_id seq_id_dst,
         llama_pos    p0,
         llama_pos    p1) {
+    const uint32_t limit = seq_id_limit();
+    if (seq_id_src < 0 || seq_id_dst < 0 ||
+            (uint32_t) seq_id_src >= limit || (uint32_t) seq_id_dst >= limit) {
+        return false;
+    }
     if (!mem_attn->try_seq_cp_transient(seq_id_src, seq_id_dst, p0, p1)) {
         return false;
     }

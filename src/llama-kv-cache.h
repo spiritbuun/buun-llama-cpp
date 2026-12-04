@@ -191,6 +191,7 @@ public:
     bool get_can_shift() const override;
     bool get_has_shared_cells() const override { return other != nullptr; }
     bool can_seq_rm_partial() const override { return true; }
+    uint32_t seq_id_limit() const override { return (uint32_t) seq_to_stream.size(); }
 
     llama_memory_vbr_representation_identity
     vbr_representation_identity() const override {

@@ -12961,7 +12961,9 @@ void llama_kv_cache::state_write_range(llama_io_write_i & io, llama_seq_id seq_i
         return;
     }
 
-    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        throw std::runtime_error(format("sequence id %d out of range [0, %zu)", (int) seq_id, seq_to_stream.size()));
+    }
 
     if (p0 < 0 || p1 <= p0) {
         throw std::runtime_error("invalid kv cache position range");
@@ -13019,7 +13021,9 @@ void llama_kv_cache::state_append_range(llama_io_read_i & io, llama_seq_id seq_i
         return;
     }
 
-    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        throw std::runtime_error(format("sequence id %d out of range [0, %zu)", (int) seq_id, seq_to_stream.size()));
+    }
 
     if (p0 < 0 || p1 <= p0) {
         throw std::runtime_error("invalid kv cache position range");

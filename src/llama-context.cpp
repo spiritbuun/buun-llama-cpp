@@ -7223,6 +7223,10 @@ size_t llama_context::state_seq_get_data_range(llama_seq_id seq_id, uint8_t * ds
         if (!memory) {
             throw std::runtime_error("the context has no memory");
         }
+        const uint32_t n_seq_domain = memory->seq_id_limit();
+        if (seq_id < 0 || (uint32_t) seq_id >= n_seq_domain) {
+            throw std::runtime_error(format("sequence id %d out of range [0, %u)", (int) seq_id, n_seq_domain));
+        }
 
         const uint32_t version = LLAMA_STATE_SEQ_RANGE_VERSION;
 
@@ -7246,6 +7250,10 @@ size_t llama_context::state_seq_append_data(llama_seq_id seq_id, const uint8_t *
     try {
         if (!memory) {
             throw std::runtime_error("the context has no memory");
+        }
+        const uint32_t n_seq_domain = memory->seq_id_limit();
+        if (seq_id < 0 || (uint32_t) seq_id >= n_seq_domain) {
+            throw std::runtime_error(format("sequence id %d out of range [0, %u)", (int) seq_id, n_seq_domain));
         }
 
         uint32_t  magic;
@@ -7807,7 +7815,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 }
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    const uint32_t n_seq_domain = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
+    const uint32_t n_seq_domain = memory ? memory->seq_id_limit() : (cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max);
     if (seq_id < 0 || (uint32_t) seq_id >= n_seq_domain) {
         throw llama_dspark_state_incompatible_error(format(
             "sequence id %d out of range [0, %u)", (int) seq_id, n_seq_domain));
@@ -7836,7 +7844,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    const uint32_t n_seq_domain = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
+    const uint32_t n_seq_domain = memory ? memory->seq_id_limit() : (cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max);
     if (seq_id < 0 || (uint32_t) seq_id >= n_seq_domain) {
         throw llama_dspark_state_incompatible_error(format(
             "sequence id %d out of range [0, %u)", (int) seq_id, n_seq_domain));

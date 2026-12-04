@@ -123,6 +123,9 @@ public:
     bool get_can_shift() const override;
     // Compressed caches support only state-dependent suffix removals, not arbitrary ranges.
     bool can_seq_rm_partial() const override { return false; }
+    uint32_t seq_id_limit() const override {
+        return std::min({ kv_raw->seq_id_limit(), kv_csa->seq_id_limit(), kv_hca->seq_id_limit(), kv_lid->seq_id_limit() });
+    }
 
     // VBR params are threaded to all four children (footprint-weighted split in the ctor),
     // so each child's controller gets its breathe tick

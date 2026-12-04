@@ -67,6 +67,7 @@ public:
 
     bool get_can_shift() const override;
     bool can_seq_rm_partial() const override { return n_rs_seq > 0; }
+    uint32_t seq_id_limit() const override { return n_seq_max; }
 
     // state write/load
 

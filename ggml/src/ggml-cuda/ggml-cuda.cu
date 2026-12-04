@@ -1131,6 +1131,9 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+#if !defined(GGML_USE_HIP)
+        clear_repacked();
+#endif
 #if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP)
         if (vmm_size) {
             // The physical memory lives on while the MoE cache still maps it.
@@ -2455,7 +2458,8 @@ static bool ggml_cuda_graph_needs_humming_init(ggml_backend_cuda_context * cuda_
             max_req_locks = req_locks;
         }
         if (!disable_fusion && node->op == GGML_OP_MUL_MAT && w->type == GGML_TYPE_F8_E4M3 &&
-                node->src[2] == nullptr && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                node->src[2] == nullptr && node->src[3] == nullptr &&
+                (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
                 x->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
                 w->ne[2] == 1 && w->ne[3] == 1 && x->ne[2] == 1 && x->ne[3] == 1 &&
                 i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL) {
@@ -2475,34 +2479,42 @@ static bool ggml_cuda_graph_needs_humming_init(ggml_backend_cuda_context * cuda_
             const char * env = getenv("GGML_CUDA_GRAPH_OPT");
             return (env != nullptr && std::atoi(env) == 1) ? GGML_CUDA_MAX_STREAMS : 1;
         }();
+        // Stage optional lock allocations first and roll them all back on OOM so a capture veto
+        // never retains partial sibling-stream VRAM that an eager fallback might need.
+        int32_t * staged[GGML_CUDA_MAX_STREAMS] = {};
         bool grew_any = false;
         ggml_cuda_set_device(cuda_ctx->device);
-        cudaStream_t init_stream = cuda_ctx->stream();
         for (int s = 0; s < n_prov_streams; ++s) {
-            auto & ls = cuda_ctx->humming_fp8_locks[s];
-            if (ls.count < max_req_locks) {
-                int32_t * new_ptr = nullptr;
-                const cudaError_t alloc_err = cudaMalloc(&new_ptr, max_req_locks * sizeof(int32_t));
+            if (cuda_ctx->humming_fp8_locks[s].count < max_req_locks) {
+                const cudaError_t alloc_err = cudaMalloc(&staged[s], max_req_locks * sizeof(int32_t));
                 if (alloc_err != cudaSuccess) {
+                    for (int k = 0; k < s; ++k) {
+                        if (staged[k] != nullptr) {
+                            CUDA_CHECK(cudaFree(staged[k]));
+                        }
+                    }
                     if (alloc_err != cudaErrorMemoryAllocation) {
                         CUDA_CHECK(alloc_err);
                     }
                     (void) cudaGetLastError();
-                    if (grew_any) {
-                        CUDA_CHECK(cudaStreamSynchronize(init_stream));
-                    }
                     return true; // decline optional graph capture cleanly under VRAM pressure
                 }
-                CUDA_CHECK(cudaMemsetAsync(new_ptr, 0, max_req_locks * sizeof(int32_t), init_stream));
-                if (ls.ptr != nullptr) {
-                    ls.retired.push_back(ls.ptr);
-                }
-                ls.ptr   = new_ptr;
-                ls.count = max_req_locks;
                 grew_any = true;
             }
         }
         if (grew_any) {
+            cudaStream_t init_stream = cuda_ctx->stream();
+            for (int s = 0; s < n_prov_streams; ++s) {
+                if (staged[s] != nullptr) {
+                    auto & ls = cuda_ctx->humming_fp8_locks[s];
+                    CUDA_CHECK(cudaMemsetAsync(staged[s], 0, max_req_locks * sizeof(int32_t), init_stream));
+                    if (ls.ptr != nullptr) {
+                        ls.retired.push_back(ls.ptr);
+                    }
+                    ls.ptr   = staged[s];
+                    ls.count = max_req_locks;
+                }
+            }
             CUDA_CHECK(cudaStreamSynchronize(init_stream));
         }
     }
@@ -14923,7 +14935,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (scale != nullptr && reshaped->src[0] == scale_node && residual != nullptr &&
                     norm_weight != nullptr && rms_node->src[0] == add_node &&
                     mm_node->src[0]->type == GGML_TYPE_F8_E4M3 &&
-                    mm_node->src[2] == nullptr &&
+                    mm_node->src[2] == nullptr && mm_node->src[3] == nullptr &&
                     residual->type == GGML_TYPE_F32 && norm_weight->type == GGML_TYPE_F32 &&
                     ggml_is_contiguous(residual) && ggml_is_contiguous(norm_weight) &&
                     ggml_is_contiguous(add_node) && ggml_is_contiguous(norm_node) &&
@@ -14976,7 +14988,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const ggml_tensor * norm_weight = norm_node->src[0] == rms_node ? norm_node->src[1] :
                                               norm_node->src[1] == rms_node ? norm_node->src[0] : nullptr;
             if (scale != nullptr && residual != nullptr && norm_weight != nullptr &&
-                    mm_node->src[2] == nullptr &&
+                    mm_node->src[2] == nullptr && mm_node->src[3] == nullptr &&
                     rms_node->src[0] == add_node &&
                     residual->type == GGML_TYPE_F32 && norm_weight->type == GGML_TYPE_F32 &&
                     ggml_is_contiguous(residual) && ggml_is_contiguous(norm_weight) &&
@@ -15180,7 +15192,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             fusion_data.x_scale = scale;
 
 #if !defined(GGML_USE_HIP)
-            if (ggml_cuda_mul_mat_humming_fp8(*cuda_ctx, src0, src1, ids, out_node, &fusion_data)) {
+            if (mm_node->src[3] == nullptr &&
+                    ggml_cuda_mul_mat_humming_fp8(*cuda_ctx, src0, src1, ids, out_node, &fusion_data)) {
                 fused_mul_mat_vec = true;
                 fused_node_count  = n_ops;
                 break;
@@ -17138,7 +17151,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                         a->ne[2] == 1 && a->ne[3] == 1 && b->ne[2] == 1 && b->ne[3] == 1 &&
                         a->ne[0] % 32 == 0 && op->src[2]->ne[0] == a->ne[0] / 32 &&
                         op->src[2]->ne[1] == a->ne[1];
-                    const bool static_fp8 = op->src[2] == nullptr && a->type == GGML_TYPE_F8_E4M3;
+                    const bool static_fp8 = op->src[2] == nullptr && a->type == GGML_TYPE_F8_E4M3
+#if !defined(GGML_USE_HIP)
+                        && !ggml_cuda_humming_fp8_is_repacked(a)
+#endif
+                        ;
                     const bool channel_fp8 = a->type == GGML_TYPE_F8_E4M3 && op->src[2] != nullptr &&
                         (op->src[2]->type == GGML_TYPE_BF16 || op->src[2]->type == GGML_TYPE_F32) &&
                         ggml_is_contiguous(op->src[2]) &&
