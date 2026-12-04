@@ -13219,7 +13219,8 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
         for (uint32_t i = range.first; i < range.second; ++i) {
             std::vector<llama_seq_id> seq_ids;
 
-            for (llama_seq_id cur = 0; cur < (int) n_seq_max; ++cur) {
+            const int n_seq_domain = (int) seq_to_stream.size();
+            for (llama_seq_id cur = 0; cur < n_seq_domain; ++cur) {
                 if (cur == seq_id || seq_id == -1) {
                     if (cells.seq_has(i, cur)) {
                         seq_ids.push_back(cur);
@@ -13531,12 +13532,13 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                 cells.ext_set(i, ext);
             }
 
+            const uint32_t n_seq_domain = (uint32_t) seq_to_stream.size();
             for (uint32_t j = 0; j < n_seq_id; ++j) {
                 llama_seq_id seq_id;
                 io.read(&seq_id, sizeof(seq_id));
 
-                if (seq_id < 0 || (uint32_t) seq_id >= n_seq_max) {
-                    LLAMA_LOG_ERROR("%s: invalid seq_id, %d is out of range [0, %u)\n", __func__, seq_id, n_seq_max);
+                if (seq_id < 0 || (uint32_t) seq_id >= n_seq_domain) {
+                    LLAMA_LOG_ERROR("%s: invalid seq_id, %d is out of range [0, %u)\n", __func__, seq_id, n_seq_domain);
                     return false;
                 }
 

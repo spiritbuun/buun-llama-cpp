@@ -2273,6 +2273,10 @@ struct ggml_cuda_step_graph {
 };
 
 static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, int device, int64_t * n_tokens);
+static bool ggml_cuda_ptr_aligned_plan(const ggml_tensor * tensor, size_t align);
+static bool ggml_cuda_mmvf_layout_supported(
+    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
+    const ggml_tensor * dst, const ggml_tensor * gate);
 
 // On legacy non-VMM CUDA pools, temporary pool scratch recorded by Humming/Marlin kernels
 // can be freed under later OOM pressure without invalidating a captured executable. Decline
@@ -2327,9 +2331,16 @@ static bool ggml_cuda_graph_has_legacy_pool_humming(ggml_backend_cuda_context * 
                  (cc == GGML_CUDA_CC_BLACKWELL && ne11 >= 4 && ne11 <= 16 &&
                   ne01 >= 1024 && ne00 >= 1024 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1));
             const bool uses_mmvf = !early_cublas &&
-                ggml_cuda_should_use_mmvf(w->type, cc, warp_size, w->ne, w->nb, ne11) &&
-                x->nb[0] == sizeof(float) && node->nb[0] == sizeof(float);
+                ggml_cuda_mmvf_layout_supported(w, x, nullptr, node, nullptr) &&
+                ggml_cuda_should_use_mmvf(w->type, cc, warp_size, w->ne, w->nb, ne11);
+            const bool mmf_base_aligned =
+                ggml_cuda_ptr_aligned_plan(w, 4) &&
+                ggml_cuda_ptr_aligned_plan(x, 8) &&
+                (x->ne[1] == 1 || (x->nb[1] & 7) == 0) &&
+                (x->ne[2] == 1 || (x->nb[2] & 7) == 0) &&
+                (x->ne[3] == 1 || (x->nb[3] & 7) == 0);
             const bool uses_mmf = !early_cublas && !uses_mmvf &&
+                mmf_base_aligned &&
                 ggml_cuda_should_use_mmf(w->type, cc, warp_size, w->ne, w->nb, ne11, false);
             if (!blackwell_mma && !uses_mmvf && !uses_mmf) {
                 return true;
@@ -2342,11 +2353,13 @@ static bool ggml_cuda_graph_has_legacy_pool_humming(ggml_backend_cuda_context * 
     return false;
 }
 
-// True when a Humming/Marlin node in `cgraph` would require cold persistent initialization
-// (channelwise FP8 scale reorder or lock-buffer growth/memset). Decline capture for that call
+// True when a repacked Humming/Marlin node in `cgraph` would require cold persistent initialization
+// (channelwise FP8 scale reorder or stream-0 lock-buffer growth/memset). Decline capture for that call
 // so initialization executes eagerly on the GPU before any single-rank or multi-rank capture.
 static bool ggml_cuda_graph_needs_humming_init(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const bool epoch_stale =
+        cuda_ctx->cached_weight_epoch != ggml_cuda_weight_buffer_epoch().load(std::memory_order_relaxed);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
         if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
@@ -2365,8 +2378,8 @@ static bool ggml_cuda_graph_needs_humming_init(ggml_backend_cuda_context * cuda_
                 is_repacked = true;
             }
         }
-        // Raw (non-repacked) F8_E4M3 uses MMVQ/cuBLAS, not Humming locks or humming_fp8_cache.
-        if (!is_repacked && w->type != GGML_TYPE_Q4_A32 && w->type != GGML_TYPE_Q8_0_G128) {
+        // Only repacked weights enter Humming/Marlin kernels; canonical Q4_A32/Q8_0_G128/F8_E4M3 do not touch locks.
+        if (!is_repacked) {
             continue;
         }
         const size_t n = (size_t) w->ne[1];
@@ -2386,12 +2399,6 @@ static bool ggml_cuda_graph_needs_humming_init(ggml_backend_cuda_context * cuda_
         if (cuda_ctx->humming_fp8_locks[0].count < req_locks) {
             return true;
         }
-        for (int s = 1; s < GGML_CUDA_MAX_STREAMS; ++s) {
-            if (cuda_ctx->streams[cuda_ctx->device][s] != nullptr &&
-                    cuda_ctx->humming_fp8_locks[s].count < req_locks) {
-                return true;
-            }
-        }
         if (w->type == GGML_TYPE_F8_E4M3 && i + 1 < cgraph->n_nodes &&
                 cgraph->nodes[i + 1]->op == GGML_OP_MUL) {
             const ggml_tensor * mul = cgraph->nodes[i + 1];
@@ -2399,7 +2406,7 @@ static bool ggml_cuda_graph_needs_humming_init(ggml_backend_cuda_context * cuda_
                                    : (mul->src[1] == node) ? mul->src[0] : nullptr;
             if (sc && sc->type == GGML_TYPE_BF16 && sc->ne[0] == w->ne[1] && sc->ne[1] == 1 &&
                     ggml_cuda_tensor_is_immutable_weights(sc) &&
-                    cuda_ctx->humming_fp8_cache.count(w->data) == 0) {
+                    (epoch_stale || cuda_ctx->humming_fp8_cache.count(w->data) == 0)) {
                 return true;
             }
         }
@@ -3552,7 +3559,7 @@ static ggml_type ggml_cuda_bf16_standalone_act_type(int cc, int warp_size, const
     return cublas_bf16_compute_type();
 }
 
-static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_backend_cuda_context & ctx, const ggml_tensor * tensor, const ggml_tensor * gate = nullptr) {
+static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_backend_cuda_context & ctx, const ggml_tensor * tensor, const ggml_tensor * gate = nullptr, const ggml_tensor * gate_node = nullptr) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -3578,6 +3585,11 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_backend_cuda_context 
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     if (!is_mul_mat_id && src0->type == GGML_TYPE_BF16 &&
             ggml_cuda_bf16_standalone_act_type(cc, warp_size, tensor) != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!is_mul_mat_id && gate_node != nullptr && gate_node->src[0] &&
+            gate_node->src[0]->type == GGML_TYPE_BF16 &&
+            ggml_cuda_bf16_standalone_act_type(cc, warp_size, gate_node) != GGML_TYPE_F32) {
         return false;
     }
     bool use_mul_mat_vec_f = ggml_cuda_should_use_mmvf(
@@ -12264,6 +12276,14 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
                 n_mats = 0;
             }
             if (n_mats >= 2 && M_total <= INT_MAX) {
+                // Verify every original constituent projection would take a BF16-activation standalone
+                // executor before packing into a freshly aligned buffer or launching either grouped path.
+                const auto & dev_info = ggml_cuda_info().devices[cuda_ctx->device];
+                for (int k = 0; k < n_mats; ++k) {
+                    if (ggml_cuda_bf16_standalone_act_type(dev_info.cc, dev_info.warp_size, mms[k]) != GGML_TYPE_BF16) {
+                        return 0;
+                    }
+                }
                 cudaStream_t stream = cuda_ctx->stream();
                 // Never clear caches/graphs mid-evaluation or during capture; decline cached packs until
                 // the outer graph-compute entry safely drains streams and latches the new weight epoch.
@@ -12367,12 +12387,6 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
                         return 0;
                     }
                     {
-                        const auto & dev_info = ggml_cuda_info().devices[cuda_ctx->device];
-                        for (int k = 0; k < n_mats; ++k) {
-                            if (ggml_cuda_bf16_standalone_act_type(dev_info.cc, dev_info.warp_size, mms[k]) != GGML_TYPE_BF16) {
-                                return 0;
-                            }
-                        }
                         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
                         const bool is_cap = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
                                              cap_st != cudaStreamCaptureStatusNone);
@@ -14488,7 +14502,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const ggml_tensor * src1 = up_n->src[1];
             const ggml_tensor * ids  = up_n->src[2];
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_f(*cuda_ctx, up_n, gate_n->src[0])) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_f(*cuda_ctx, up_n, gate_n->src[0], gate_n)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate_n->src[0];
                 fusion_data.x_bias    = up_bias_tensor;
@@ -14579,7 +14593,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             }
 
 #endif
-            if (ggml_cuda_should_fuse_mul_mat_vec_f(*cuda_ctx, up, gate->src[0])) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_f(*cuda_ctx, up, gate->src[0], gate)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
@@ -16057,10 +16071,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         cuda_graph_update_required = true;
     }
     if (use_cuda_graph && cuda_graph_update_required && ggml_cuda_graph_needs_humming_init(cuda_ctx, cgraph)) {
+        // Property tracking above already overwrote cached node_props for this key; erase the
+        // stale entry so the next identical call recaptures instead of replaying an old executable.
+        cuda_ctx->cuda_graphs.erase(graph_key);
+        active_graph               = nullptr;
+        graph                      = nullptr;
         use_cuda_graph             = false;
         cuda_graph_update_required = false;
     }
-    if (graph->is_enabled()) {
+    if (graph && graph->is_enabled()) {
         stats_outcome = graph_key == ggml_cuda_graph_uncapturable_key ? 3 : !use_cuda_graph ? 2 : cuda_graph_update_required ? 1 : 0;
     }
 #endif // USE_CUDA_GRAPH

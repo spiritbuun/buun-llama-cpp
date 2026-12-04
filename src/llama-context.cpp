@@ -1406,6 +1406,7 @@ void llama_context::sched_reserve() {
             cparams.dspark_f_rnn = f_rnn;
         } else {
             ggml_free(fctx);
+            throw std::runtime_error("failed to allocate DSpark f_rnn state buffer");
         }
     }
 
@@ -6600,7 +6601,7 @@ private:
 
 class llama_io_read_host : public llama_io_read_i {
 public:
-    llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), buf_size(len) {}
+    llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), buf_size(len), bounded(len != SIZE_MAX) {}
 
     ~llama_io_read_host() {
         // flush the reads
@@ -6641,11 +6642,12 @@ public:
     }
 
     size_t remaining_bytes() const override {
-        return buf_size;
+        return bounded ? buf_size : SIZE_MAX;
     }
 
     bool peek(void * dst, size_t size) const override {
-        if (size > buf_size) {
+        // Never look ahead past an unsized legacy buffer (e.g. memoryless models via llama_set_state_data).
+        if (!bounded || size > buf_size) {
             return false;
         }
         memcpy(dst, ptr, size);
@@ -6655,6 +6657,7 @@ public:
 private:
     const uint8_t * ptr;
     size_t buf_size = 0;
+    bool   bounded  = true;
     size_t size_read = 0;
 
     struct read_info {
@@ -7742,13 +7745,12 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
         }
     }
 
-    if (memory) {
-        LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
-
-        memory->state_read(io);
-    }
     if (cparams.dspark_f_rnn != nullptr) {
         try {
+            if (memory) {
+                LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
+                memory->state_read(io);
+            }
             const size_t rem = io.remaining_bytes();
             if (rem == SIZE_MAX || rem < dspark_stream_bytes) {
                 throw std::runtime_error(format("truncated DSpark f_rnn tensor payload (remaining=%zu, needed=%zu)",
@@ -7760,8 +7762,15 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
             if (memory) {
                 memory->clear(true);
             }
+            if (dspark_f_rnn_buf) {
+                ggml_backend_buffer_clear(dspark_f_rnn_buf.get(), 0);
+            }
             throw;
         }
+    } else if (memory) {
+        LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
+
+        memory->state_read(io);
     }
 
     return io.n_bytes();
@@ -7826,11 +7835,11 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
                 "DSpark sequence state payload cannot be loaded into a context without DSpark f_rnn");
         }
     }
-    if (memory) {
-        memory->state_read(io, seq_id, flags);
-    }
     if (cparams.dspark_f_rnn != nullptr) {
         try {
+            if (memory) {
+                memory->state_read(io, seq_id, flags);
+            }
             const size_t rem = io.remaining_bytes();
             if (rem == SIZE_MAX || rem < tensor_stream_bytes) {
                 throw std::runtime_error(format("truncated DSpark seq f_rnn tensor payload (remaining=%zu, needed=%zu)",
@@ -7839,11 +7848,21 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
             io.read_tensor(cparams.dspark_f_rnn, (size_t) seq_id * col_bytes, col_bytes);
         } catch (...) {
             io.discard();
+            bool cleared_all = false;
             if (memory != nullptr && !memory->seq_rm(seq_id, -1, -1)) {
                 memory->clear(true);
+                cleared_all = true;
+            }
+            if (cleared_all && dspark_f_rnn_buf) {
+                ggml_backend_buffer_clear(dspark_f_rnn_buf.get(), 0);
+            } else {
+                std::vector<uint8_t> zeros(col_bytes, 0);
+                ggml_backend_tensor_set(cparams.dspark_f_rnn, zeros.data(), (size_t) seq_id * col_bytes, col_bytes);
             }
             throw;
         }
+    } else if (memory) {
+        memory->state_read(io, seq_id, flags);
     }
 
     return io.n_bytes();

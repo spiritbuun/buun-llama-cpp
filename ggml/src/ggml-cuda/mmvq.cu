@@ -676,18 +676,21 @@ bool ggml_cuda_mul_mat_humming_fp8(
         if (ggml_cuda_tensor_is_immutable_weights(scale)) {
             auto it = ctx.humming_fp8_cache.find(weight->data);
             if (it == ctx.humming_fp8_cache.end()) {
-                auto [ins_it, inserted] = ctx.humming_fp8_cache.try_emplace(weight->data);
-                GGML_ASSERT(inserted);
-                ggml_cuda_humming_fp8_cache_entry & entry = ins_it->second;
-                entry.scale_size   = ggml_nbytes(scale);
-                entry.source_scale = scale->data;
-                CUDA_CHECK(cudaMalloc(&entry.scale, entry.scale_size));
-                ggml_cuda_humming_fp8_reorder_scale(
-                    static_cast<const nv_bfloat16 *>(scale->data),
-                    static_cast<nv_bfloat16 *>(entry.scale), n, stream);
-                return static_cast<const nv_bfloat16 *>(entry.scale);
-            }
-            if (it->second.source_scale == scale->data && it->second.scale_size == ggml_nbytes(scale)) {
+                // Never publish a new persistent scale cache entry during external step capture
+                // (a failure or decline on another rank can discard the recorded reorder kernel).
+                if (!ctx.external_capture) {
+                    auto [ins_it, inserted] = ctx.humming_fp8_cache.try_emplace(weight->data);
+                    GGML_ASSERT(inserted);
+                    ggml_cuda_humming_fp8_cache_entry & entry = ins_it->second;
+                    entry.scale_size   = ggml_nbytes(scale);
+                    entry.source_scale = scale->data;
+                    CUDA_CHECK(cudaMalloc(&entry.scale, entry.scale_size));
+                    ggml_cuda_humming_fp8_reorder_scale(
+                        static_cast<const nv_bfloat16 *>(scale->data),
+                        static_cast<nv_bfloat16 *>(entry.scale), n, stream);
+                    return static_cast<const nv_bfloat16 *>(entry.scale);
+                }
+            } else if (it->second.source_scale == scale->data && it->second.scale_size == ggml_nbytes(scale)) {
                 return static_cast<const nv_bfloat16 *>(it->second.scale);
             }
         }
