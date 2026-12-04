@@ -481,9 +481,11 @@ llama_context::llama_context(
     }
 
     // An MTP context runs one block over the target's hidden rows: a target-sized ubatch only grows
-    // its compute buffer, crowding out the target's expert cache. n_batch stays, decode micro-batches.
+    // its compute buffer, crowding out the target's expert cache. Keep the tight 256 cap when an
+    // MoE cache is active; otherwise allow up to 1024 so prompt prefill runs in fewer micro-batches.
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
-        cparams.n_ubatch = std::min(cparams.n_ubatch, 256u);
+        const uint32_t mtp_ubatch_cap = cparams.moe_cache_budget_mib > 0 ? 256u : 1024u;
+        cparams.n_ubatch = std::min(cparams.n_ubatch, mtp_ubatch_cap);
     }
 
     cparams.layer_begin = params.layer_begin;

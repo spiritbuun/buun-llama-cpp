@@ -6445,9 +6445,9 @@ static void ggml_cuda_gdn_state_read_plan(ggml_backend_cuda_context * cuda_ctx, 
         {
             const ggml_tensor * v = gdn->src[2];
             const int64_t S_v = v->ne[0];
-            if (ggml_cuda_gdn_fla_ptx_supported(ggml_cuda_info().devices[cuda_ctx->device].cc,
-                    gdn->src[3]->ne[0] == S_v, ggml_get_op_params_i32(gdn, 0) > 1,
-                    S_v, v->ne[1], gdn->src[0]->ne[1], v->ne[2], v->ne[3])) {
+            if (ggml_cuda_gdn_fla_prefill_prefix_len(ggml_cuda_info().devices[cuda_ctx->device].cc,
+                    gdn->src[3]->ne[0] == S_v, ggml_get_op_params_i32(gdn, 0),
+                    S_v, v->ne[1], gdn->src[0]->ne[1], v->ne[2], v->ne[3]) > 0) {
                 continue;
             }
         }
@@ -13633,11 +13633,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                         }
                     }
                     const bool supported = live &&
-                        ggml_cuda_gdn_fla_ptx_supported(
+                        ggml_cuda_gdn_fla_prefill_prefix_len(
                             ggml_cuda_info().devices[cuda_ctx->device].cc,
                             gdn->src[3]->ne[0] == v->ne[0],
-                            ggml_get_op_params_i32(gdn, 0) > 1,
-                            v->ne[0], v->ne[1], q_norm->ne[1], v->ne[2], v->ne[3]);
+                            ggml_get_op_params_i32(gdn, 0),
+                            v->ne[0], v->ne[1], q_norm->ne[1], v->ne[2], v->ne[3]) > 0;
 #if !defined(GGML_USE_HIP)
                     // V keeps the shared convolution alive until deferred normalization.
                     // In a long recurrent batch each value column otherwise

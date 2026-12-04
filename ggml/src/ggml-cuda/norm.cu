@@ -343,7 +343,7 @@ template <int block_size, typename dst_t, int MAX_V4>
 static __global__ void rms_norm_mul_bcast_vec4(
         const float * x, const float * mul, dst_t * dst,
         const int ncols, const int64_t stride_row, const int64_t stride_channel,
-        const int64_t stride_sample, const float eps) {
+        const int64_t stride_sample, const float eps, const int64_t mul_stride_row = 0) {
     ggml_cuda_pdl_lc();
     const int nrows     = gridDim.x;
     const int nchannels = gridDim.y;
@@ -353,8 +353,8 @@ static __global__ void rms_norm_mul_bcast_vec4(
     const int tid       = threadIdx.x;
     const int n4        = ncols / 4;
 
-    const float4 * x4   = reinterpret_cast<const float4 *>(x + sample*stride_sample + channel*stride_channel + row*stride_row);
-    const float4 * mul4 = reinterpret_cast<const float4 *>(mul);
+    const float4 * x4   = reinterpret_cast<const float4 *>(x + int64_t(sample)*stride_sample + int64_t(channel)*stride_channel + int64_t(row)*stride_row);
+    const float4 * mul4 = reinterpret_cast<const float4 *>(mul + int64_t(row)*mul_stride_row);
     dst_t * dst_row     = dst + ((int64_t(sample)*nchannels + channel)*nrows + row)*ncols;
 
     ggml_cuda_pdl_sync();
@@ -427,7 +427,7 @@ static void rms_norm_mul_bcast_bf16_cuda(
     if (vec4_ok) {
         const ggml_cuda_kernel_launch_params lp{blocks_num, dim3(192, 1, 1), 0, stream};
         ggml_cuda_kernel_launch(rms_norm_mul_bcast_vec4<192, nv_bfloat16, 3>, lp,
-            x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+            x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps, int64_t(0));
         return;
     }
 #endif
@@ -889,21 +889,25 @@ static void rms_norm_mul_f32_cuda(const float *  x,
         rms_norm_f32_cuda(x, dst, ncols, nrows, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, stream);
         return;
     }
-    // Lean fast-path: mul is a contiguous per-column weight broadcast across all
-    // rows/channels/samples (the standard rms_norm weight), no add. Bit-identical to the
-    // general kernel here but with far fewer params -> higher occupancy on the big block.
-    if (add == nullptr && mul_nrows == 1 && mul_nchannels == 1 && mul_nsamples == 1 && ncols > 0 && mul_ncols == (uint32_t) ncols) {
+    // Lean fast-path: mul is a contiguous per-column (or per-row/stream, e.g. grouped HC norm)
+    // weight broadcast across remaining dimensions, no add.
+    if (add == nullptr && (mul_nrows == 1 || mul_nrows == (uint32_t) nrows) &&
+            mul_nchannels == 1 && mul_nsamples == 1 && ncols > 0 && mul_ncols == (uint32_t) ncols) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-        const bool vec4_ok = nrows >= 16 && (ncols % 16) == 0 && (ncols / 4) <= 576 &&
+        const int64_t total_rows = (int64_t) nrows * (int64_t) nchannels * (int64_t) nsamples;
+        const int64_t eff_mul_stride_row = mul_nrows > 1 ? mul_stride_row : 0;
+        const bool vec4_ok = total_rows >= 16 && (ncols % 16) == 0 && (ncols / 4) <= 576 &&
             (stride_row % 4) == 0 && (stride_channel % 4) == 0 && (stride_sample % 4) == 0 &&
+            (eff_mul_stride_row % 4) == 0 &&
             (((uintptr_t(x) | uintptr_t(mul) | uintptr_t(dst)) & 15) == 0);
         if (vec4_ok) {
             const ggml_cuda_kernel_launch_params lp{blocks_num, dim3(192, 1, 1), 0, stream};
             ggml_cuda_kernel_launch(rms_norm_mul_bcast_vec4<192, float, 3>, lp,
-                x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+                x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps, eff_mul_stride_row);
             return;
         }
 #endif
+        if (mul_nrows == 1) {
         const int block_size = ncols <= 128 ? 128 : ncols < 1024 ? 256 : 1024;
         const dim3 block_dims(block_size, 1, 1);
         const size_t nbytes_shared = block_size > WARP_SIZE ? 32 * sizeof(float) : 0;
@@ -932,6 +936,7 @@ static void rms_norm_mul_f32_cuda(const float *  x,
                 x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps);
         }
         return;
+        }
     }
     if (add == nullptr) {
         const uint3 mul_ncols_packed     = init_fastdiv_values(mul_ncols);

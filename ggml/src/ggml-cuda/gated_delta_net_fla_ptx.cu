@@ -557,6 +557,25 @@ bool ggml_cuda_gdn_fla_ptx_supported(
            supported_heads && supported_length && n_seqs == 1;
 }
 
+int64_t ggml_cuda_gdn_fla_prefill_prefix_len(
+        int cc, bool kda, int K, int64_t S_v, int64_t H, int64_t H_k,
+        int64_t n_tokens, int64_t n_seqs) {
+    if (K <= 1) {
+        return ggml_cuda_gdn_fla_ptx_supported(cc, kda, false, S_v, H, H_k, n_tokens, n_seqs)
+            ? n_tokens : 0;
+    }
+    if (n_tokens <= K) {
+        return 0;
+    }
+    const int64_t avail = n_tokens - K;
+    const int64_t n_prefix = (cc == 1200) ? avail : (avail / GDN_BT) * GDN_BT;
+    if (n_prefix <= 0) {
+        return 0;
+    }
+    return ggml_cuda_gdn_fla_ptx_supported(cc, kda, false, S_v, H, H_k, n_prefix, n_seqs)
+        ? n_prefix : 0;
+}
+
 void ggml_cuda_gdn_fla_ptx(
         ggml_backend_cuda_context & ctx, int cc,
         const float * q, const float * k, const float * v,
@@ -728,6 +747,7 @@ void ggml_cuda_gdn_fla_ptx(
 #else
 
 bool ggml_cuda_gdn_fla_ptx_supported(int, bool, bool, int64_t, int64_t, int64_t, int64_t, int64_t) { return false; }
+int64_t ggml_cuda_gdn_fla_prefill_prefix_len(int, bool, int, int64_t, int64_t, int64_t, int64_t, int64_t) { return 0; }
 void ggml_cuda_gdn_fla_ptx(ggml_backend_cuda_context &, int, const float *, const float *, const float *,
         const float *, const float *, const float *, float *, float *, int64_t, int64_t, int64_t, int64_t, int64_t,
         int64_t, int64_t, int64_t, int64_t, const void *, ggml_cuda_gdn_norm, const float *, const float *, bool, float *, bool,

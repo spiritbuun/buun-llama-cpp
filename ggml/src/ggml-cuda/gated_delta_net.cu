@@ -807,6 +807,39 @@ static void ggml_cuda_op_gated_delta_net_impl(
         return;
     }
 
+    // Long prefill with rollback snapshots (e.g. MTP/speculative prefill where K = 1 + n_rs_seq > 1):
+    // run chunked FLA PTX on the prefix [0 .. n_prefix - 1], then step the short tail [n_prefix .. n_tokens - 1]
+    // (length >= K) through the ILP snapshot kernel to produce every rollback plane state[0 .. K - 1].
+    if (!input_rows && keep_rs && (cache == nullptr || cache->rms_output == nullptr)) {
+        const int64_t n_prefix = ggml_cuda_gdn_fla_prefill_prefix_len(
+            cc, kda, K, S_v, H, neqk1, n_tokens, n_seqs);
+        if (n_prefix > 0 && n_prefix < n_tokens) {
+            const int64_t n_tail = n_tokens - n_prefix;
+            ggml_cuda_pool_alloc<float> s_mid(ctx.pool(), (size_t) S_v * S_v * H);
+            ggml_cuda_gdn_fla_ptx(ctx, cc, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, s_mid.get(),
+                                  n_prefix, H, neqk1, sq1, sq2, sq3, sv1, sv2, sv3,
+                                  nullptr, l2_norm,
+                                  nullptr, nullptr, false, nullptr, false, false, nullptr, 0.0f);
+
+            const float * q_tail   = q_d   + n_prefix * sq2;
+            const float * k_tail   = k_d   + n_prefix * sq2;
+            const float * v_tail   = v_d   + n_prefix * sv2;
+            const float * g_tail   = g_d   + n_prefix * sb2;
+            const float * b_tail   = b_d   + n_prefix * sb2;
+            float       * dst_tail = dst_d + S_v * H * n_prefix;
+
+            if (launch_gated_delta_net_ilp<true>(q_tail, k_tail, v_tail, g_tail, b_tail, s_mid.get(), dst_tail, state_d,
+                    S_v, H, n_tail, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, nullptr, state_row_stride, stream)) {
+                return;
+            }
+            launch_gated_delta_net<false, true>(q_tail, k_tail, v_tail, g_tail, b_tail, s_mid.get(), dst_tail, state_d,
+                S_v, H, n_tail, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, stream, nullptr, state_row_stride);
+            return;
+        }
+    }
+
     // ILP kernel (multiple state columns per warp): scalar gate, S_v 128, multi-token only.
     // The FLA PTX path above already returned for the shapes it owns (n_tokens >= 512, no
     // keep_rs), so the two are mutually exclusive; keep_rs snapshots use the K-slot layout

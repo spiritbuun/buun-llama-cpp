@@ -3298,22 +3298,41 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        // Only verify batches (size <= 1 + n_draft) can roll back via refresh_carry().
+        // Long prompt prefills (e.g. 2048 rows x 8192 floats = 64 MiB on HC=4 models)
+        // only need the final row in pending_h — skip allocating/copying verify_h for them.
+        const int32_t max_verify_rows = std::max<int32_t>(params.n_max, 16) + 2;
+        const float * h_tgt_all = llama_get_embeddings_nextn(ctx_tgt);
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_end[seq_id] < 0) {
                 continue;
             }
 
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
-            verify_h_rows[seq_id] = n_rows;
-            verify_h[seq_id].resize((size_t) n_rows * n_embd);
+            if (n_rows <= max_verify_rows) {
+                verify_h_rows[seq_id] = n_rows;
+                verify_h[seq_id].resize((size_t) n_rows * n_embd);
 
-            for (int32_t i = 0; i < n_rows; ++i) {
-                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_beg[seq_id] + i);
-                std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
+                if (h_tgt_all != nullptr) {
+                    std::memcpy(verify_h[seq_id].data(),
+                            h_tgt_all + (size_t) i_batch_beg[seq_id] * n_embd,
+                            row_bytes * (size_t) n_rows);
+                } else {
+                    for (int32_t i = 0; i < n_rows; ++i) {
+                        const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_beg[seq_id] + i);
+                        std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
+                    }
+                }
+
+                std::memcpy(pending_h[seq_id].data(),
+                        verify_h[seq_id].data() + (size_t) (n_rows - 1) * n_embd, row_bytes);
+            } else {
+                verify_h_rows[seq_id] = 0;
+                const float * h_last = h_tgt_all != nullptr
+                    ? (h_tgt_all + (size_t) i_batch_end[seq_id] * n_embd)
+                    : llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_end[seq_id]);
+                std::memcpy(pending_h[seq_id].data(), h_last, row_bytes);
             }
-
-            std::memcpy(pending_h[seq_id].data(),
-                    verify_h[seq_id].data() + (size_t) (n_rows - 1) * n_embd, row_bytes);
             pending_h_lifecycle[seq_id].target_process_refreshed();
         }
 
