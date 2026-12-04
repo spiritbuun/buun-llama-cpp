@@ -14004,6 +14004,30 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    if (node->op == GGML_OP_MUL_MAT_ID && i + 1 < fuse_end && cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+            ggml_mmid_window_n_local(node) == 0 && !ggml_moe_cpu_share_merge(node).skip &&
+            !cuda_ctx->is_retained_bf16_activation(node->src[1])) {
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        if (ggml_cuda_select_mmid_dispatch(node, cc) == ggml_cuda_mmid_dispatch::MMF) {
+            ggml_cuda_moe_weighted_reduction_match match;
+            if (ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, match) &&
+                    match.experts == node && i + 1 + match.node_count <= fuse_end) {
+                const int output_idx = i + match.node_count;
+                if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 1 + match.node_count, &output_idx, 1) &&
+                        !ggml_cuda_tensors_overlap(match.dst, node->src[0]) &&
+                        !ggml_cuda_tensors_overlap(match.dst, node->src[1]) &&
+                        !ggml_cuda_tensors_overlap(match.dst, node->src[2]) &&
+                        !ggml_cuda_tensors_overlap(match.dst, match.weights) &&
+                        (!match.expert_scale || !ggml_cuda_tensors_overlap(match.dst, match.expert_scale)) &&
+                        ggml_cuda_mul_mat_f_moe_down_reduce(
+                            *cuda_ctx, node->src[0], node->src[1], node->src[2],
+                            match.expert_scale, match.weights, match.dst)) {
+                    return match.node_count;
+                }
+            }
+        }
+    }
+
     if (const int n = ggml_cuda_try_fuse_mul_mm(cuda_ctx, cgraph, i, fuse_end)) {
         return n;
     }
@@ -14872,6 +14896,22 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
+            }
+
+            if (op == GGML_OP_MUL_MAT_ID && !retain_bf16_output &&
+                    ggml_mmid_window_n_local(up) == 0 && ggml_mmid_window_n_local(gate) == 0 &&
+                    !cuda_ctx->is_retained_bf16_activation(src1) &&
+                    gate->src[1] == src1 && gate->src[2] == ids) {
+                const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+                if (ggml_cuda_select_mmid_dispatch(up, cc) == ggml_cuda_mmid_dispatch::MMF &&
+                        ggml_cuda_select_mmid_dispatch(gate, cc) == ggml_cuda_mmid_dispatch::MMF &&
+                        !ggml_cuda_tensors_overlap(glu, src1) && !ggml_cuda_tensors_overlap(glu, ids) &&
+                        ggml_cuda_mul_mat_f_moe_gate_up_glu(*cuda_ctx, src0, gate->src[0], src1, ids,
+                            ggml_get_glu_op(glu), ggml_get_op_params_f32(glu, 3), glu)) {
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
             }
 
             if (ggml_cuda_should_fuse_mul_mat_vec_q(up, gate->src[0])) {

@@ -43,6 +43,15 @@ struct mmf_ids_data {
 
 void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
 
+bool ggml_cuda_mul_mat_f_moe_gate_up_glu(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * up_w, const ggml_tensor * gate_w,
+    const ggml_tensor * src1, const ggml_tensor * ids,
+    ggml_glu_op glu_op, float glu_limit, ggml_tensor * dst);
+
+bool ggml_cuda_mul_mat_f_moe_down_reduce(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * down_w, const ggml_tensor * down_x, const ggml_tensor * down_ids,
+    const ggml_tensor * expert_scale, const ggml_tensor * weights, ggml_tensor * dst);
+
 bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const int64_t * scr0_ne, const size_t * src0_nb, const int src1_ncols, bool mul_mat_id);
 
 template <typename T, int rows_per_block, int cols_per_block, int nwarps, bool has_ids>
