@@ -667,25 +667,38 @@ bool ggml_cuda_mul_mat_humming_fp8(
     }
 
     cudaStream_t stream = ctx.stream();
-    auto prepare_weight = [&](const ggml_tensor * weight, const ggml_tensor * scale) {
-        auto [it, inserted] = ctx.humming_fp8_cache.try_emplace(weight->data);
-        ggml_cuda_humming_fp8_cache_entry & entry = it->second;
-        if (inserted) {
-            entry.scale_size = ggml_nbytes(scale);
-            entry.source_scale = scale->data;
-            CUDA_CHECK(cudaMalloc(&entry.scale, entry.scale_size));
-            ggml_cuda_humming_fp8_reorder_scale(
-                static_cast<const nv_bfloat16 *>(scale->data),
-                static_cast<nv_bfloat16 *>(entry.scale), n, stream);
-        } else {
-            GGML_ASSERT(entry.source_scale == scale->data);
-            GGML_ASSERT(entry.scale_size == ggml_nbytes(scale));
+    ggml_cuda_pool_alloc<nv_bfloat16> up_scale_tmp(ctx.pool());
+    ggml_cuda_pool_alloc<nv_bfloat16> gate_scale_tmp(ctx.pool());
+    auto prepare_scale = [&](const ggml_tensor * weight, const ggml_tensor * scale,
+            ggml_cuda_pool_alloc<nv_bfloat16> & tmp_alloc) -> const nv_bfloat16 * {
+        // Only cache reordered scales for proven immutable WEIGHTS buffers; for mutable scales
+        // or a second distinct scale tensor paired with the same weight, reorder into pool scratch.
+        if (ggml_cuda_tensor_is_immutable_weights(scale)) {
+            auto it = ctx.humming_fp8_cache.find(weight->data);
+            if (it == ctx.humming_fp8_cache.end()) {
+                auto [ins_it, inserted] = ctx.humming_fp8_cache.try_emplace(weight->data);
+                GGML_ASSERT(inserted);
+                ggml_cuda_humming_fp8_cache_entry & entry = ins_it->second;
+                entry.scale_size   = ggml_nbytes(scale);
+                entry.source_scale = scale->data;
+                CUDA_CHECK(cudaMalloc(&entry.scale, entry.scale_size));
+                ggml_cuda_humming_fp8_reorder_scale(
+                    static_cast<const nv_bfloat16 *>(scale->data),
+                    static_cast<nv_bfloat16 *>(entry.scale), n, stream);
+                return static_cast<const nv_bfloat16 *>(entry.scale);
+            }
+            if (it->second.source_scale == scale->data && it->second.scale_size == ggml_nbytes(scale)) {
+                return static_cast<const nv_bfloat16 *>(it->second.scale);
+            }
         }
-        return &entry;
+        tmp_alloc.alloc(size_t(n));
+        ggml_cuda_humming_fp8_reorder_scale(
+            static_cast<const nv_bfloat16 *>(scale->data), tmp_alloc.get(), n, stream);
+        return tmp_alloc.get();
     };
 
-    ggml_cuda_humming_fp8_cache_entry * up_entry = prepare_weight(src0, x_scale);
-    ggml_cuda_humming_fp8_cache_entry * gate_entry = gate ? prepare_weight(gate, gate_scale) : nullptr;
+    const nv_bfloat16 * up_scale_reordered   = prepare_scale(src0, x_scale, up_scale_tmp);
+    const nv_bfloat16 * gate_scale_reordered = gate ? prepare_scale(gate, gate_scale, gate_scale_tmp) : nullptr;
 
     auto & lock_storage = ctx.humming_fp8_locks[ctx.curr_stream_no];
     const size_t block_m = m <= 16 ? 16 : 128;
@@ -714,11 +727,11 @@ bool ggml_cuda_mul_mat_humming_fp8(
 
     const int sms = ggml_cuda_info().devices[ctx.device].nsm;
     ggml_cuda_humming_fp8_launch(
-        input, src0->data, static_cast<const nv_bfloat16 *>(up_entry->scale),
+        input, src0->data, up_scale_reordered,
         output, locks, n, k, m, sms, stream);
     if (gate != nullptr) {
         ggml_cuda_humming_fp8_launch(
-            input, gate->data, static_cast<const nv_bfloat16 *>(gate_entry->scale),
+            input, gate->data, gate_scale_reordered,
             gate_output.get(), locks, n, k, m, sms, stream);
     }
     if (ggml_cuda_humming_finish_residual_rms(ctx, fusion, output, dst, n, m, stream)) {

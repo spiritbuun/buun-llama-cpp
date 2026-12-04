@@ -41,5 +41,12 @@ public:
     // (false for on-device readers whose tensor copies live in separate device buffers)
     virtual bool tensors_in_stream() const { return true; }
 
+    // non-consuming lookahead of up to `size` bytes; returns false if unavailable or too few bytes remain
+    virtual bool peek(void * dst, size_t size) const {
+        (void) dst;
+        (void) size;
+        return false;
+    }
+
     void read_string(std::string & str);
 };

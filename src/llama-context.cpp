@@ -1389,7 +1389,8 @@ void llama_context::sched_reserve() {
     if (model.dspark_markov_dflare_norm != nullptr && cparams.dspark_f_rnn == nullptr && !backend_buft.empty()) {
         ggml_init_params fip = { 2 * ggml_tensor_overhead(), nullptr, true };
         ggml_context * fctx = ggml_init(fip);
-        ggml_tensor * f_rnn = ggml_new_tensor_2d(fctx, GGML_TYPE_F32, model.hparams.n_embd, std::max<uint32_t>(1, cparams.n_seq_max));
+        const uint32_t f_rnn_cols = std::max<uint32_t>(1, cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max);
+        ggml_tensor * f_rnn = ggml_new_tensor_2d(fctx, GGML_TYPE_F32, model.hparams.n_embd, f_rnn_cols);
         ggml_format_name(f_rnn, "dspark_f_rnn");
         ggml_backend_buffer_t fbuf = model.hparams.no_alloc
             ? ggml_backend_buft_alloc_buffer(backend_buft[0], 0)
@@ -6643,6 +6644,14 @@ public:
         return buf_size;
     }
 
+    bool peek(void * dst, size_t size) const override {
+        if (size > buf_size) {
+            return false;
+        }
+        memcpy(dst, ptr, size);
+        return true;
+    }
+
 private:
     const uint8_t * ptr;
     size_t buf_size = 0;
@@ -6705,6 +6714,17 @@ public:
         const size_t pos = file->tell();
         const size_t sz  = file->size();
         return sz > pos ? (sz - pos) : 0;
+    }
+
+    bool peek(void * dst, size_t size) const override {
+        const size_t pos = file->tell();
+        const size_t sz  = file->size();
+        if (sz < pos || size > sz - pos) {
+            return false;
+        }
+        file->read_raw(dst, size);
+        file->seek(pos, SEEK_SET);
+        return true;
     }
 
 private:
@@ -7010,6 +7030,14 @@ public:
 
     bool tensors_in_stream() const override {
         return false;
+    }
+
+    bool peek(void * dst, size_t size) const override {
+        if (size > buf_size) {
+            return false;
+        }
+        memcpy(dst, ptr, size);
+        return true;
     }
 
 private:
@@ -7685,10 +7713,10 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     }
 
     // Validate the DSpark state header BEFORE mutating memory or dspark_f_rnn.
+    static constexpr uint32_t DSPARK_FRNN_MAGIC = 0x4E525344u; // "DSRN"
     size_t dspark_expected = 0;
     size_t dspark_stream_bytes = 0;
     if (cparams.dspark_f_rnn != nullptr) {
-        static constexpr uint32_t DSPARK_FRNN_MAGIC = 0x4E525344u; // "DSRN"
         dspark_expected     = ggml_nbytes(cparams.dspark_f_rnn);
         dspark_stream_bytes = io.tensors_in_stream() ? dspark_expected : 0;
         const size_t rem    = io.remaining_bytes();
@@ -7706,6 +7734,12 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
                 "invalid DSpark f_rnn state header (magic=0x%08x, size=%u, expected=%zu)",
                 magic, nbytes, dspark_expected));
         }
+    } else {
+        uint32_t peek_magic = 0;
+        if (io.peek(&peek_magic, sizeof(peek_magic)) && peek_magic == DSPARK_FRNN_MAGIC) {
+            throw llama_dspark_state_incompatible_error(
+                "DSpark state payload cannot be loaded into a context without DSpark f_rnn");
+        }
     }
 
     if (memory) {
@@ -7714,20 +7748,31 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
         memory->state_read(io);
     }
     if (cparams.dspark_f_rnn != nullptr) {
-        const size_t rem = io.remaining_bytes();
-        if (rem == SIZE_MAX || rem < dspark_stream_bytes) {
-            throw std::runtime_error(format("truncated DSpark f_rnn tensor payload (remaining=%zu, needed=%zu)",
-                                            rem, dspark_stream_bytes));
+        try {
+            const size_t rem = io.remaining_bytes();
+            if (rem == SIZE_MAX || rem < dspark_stream_bytes) {
+                throw std::runtime_error(format("truncated DSpark f_rnn tensor payload (remaining=%zu, needed=%zu)",
+                                                rem, dspark_stream_bytes));
+            }
+            io.read_tensor(cparams.dspark_f_rnn, 0, dspark_expected);
+        } catch (...) {
+            io.discard();
+            if (memory) {
+                memory->clear(true);
+            }
+            throw;
         }
-        io.read_tensor(cparams.dspark_f_rnn, 0, dspark_expected);
     }
 
     return io.n_bytes();
 }
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    const bool has_dspark_col = cparams.dspark_f_rnn != nullptr && seq_id >= 0 && seq_id < cparams.dspark_f_rnn->ne[1];
-    if (has_dspark_col) {
+    if (cparams.dspark_f_rnn != nullptr) {
+        if (seq_id < 0 || seq_id >= cparams.dspark_f_rnn->ne[1]) {
+            throw llama_dspark_state_incompatible_error(format(
+                "DSpark sequence id %d out of range [0, %lld)", (int) seq_id, (long long) cparams.dspark_f_rnn->ne[1]));
+        }
         static constexpr uint32_t DSPARK_FRNN_MAGIC = 0x4E525344u; // "DSRN"
         const size_t col_bytes = cparams.dspark_f_rnn->nb[1];
         const uint32_t magic   = DSPARK_FRNN_MAGIC;
@@ -7738,7 +7783,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
     if (memory) {
         memory->state_write(io, seq_id, flags);
     }
-    if (has_dspark_col) {
+    if (cparams.dspark_f_rnn != nullptr) {
         const size_t col_bytes = cparams.dspark_f_rnn->nb[1];
         io.write_tensor(cparams.dspark_f_rnn, (size_t) seq_id * col_bytes, col_bytes);
     }
@@ -7747,13 +7792,16 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    const bool has_dspark_col = cparams.dspark_f_rnn != nullptr && seq_id >= 0 && seq_id < cparams.dspark_f_rnn->ne[1];
+    static constexpr uint32_t DSPARK_FRNN_MAGIC = 0x4E525344u; // "DSRN"
     size_t col_bytes = 0;
     size_t tensor_stream_bytes = 0;
-    if (has_dspark_col) {
+    if (cparams.dspark_f_rnn != nullptr) {
+        if (seq_id < 0 || seq_id >= cparams.dspark_f_rnn->ne[1]) {
+            throw llama_dspark_state_incompatible_error(format(
+                "DSpark sequence id %d out of range [0, %lld)", (int) seq_id, (long long) cparams.dspark_f_rnn->ne[1]));
+        }
         // Validate the tagged DSpark header BEFORE calling memory->state_read() so an
         // incompatible/legacy checkpoint is rejected atomically without mutating destination state.
-        static constexpr uint32_t DSPARK_FRNN_MAGIC = 0x4E525344u; // "DSRN"
         col_bytes           = cparams.dspark_f_rnn->nb[1];
         tensor_stream_bytes = io.tensors_in_stream() ? col_bytes : 0;
         const size_t rem    = io.remaining_bytes();
@@ -7771,17 +7819,31 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
                 "invalid DSpark seq f_rnn state header (magic=0x%08x, size=%u, expected=%zu)",
                 magic, nbytes, col_bytes));
         }
+    } else {
+        uint32_t peek_magic = 0;
+        if (io.peek(&peek_magic, sizeof(peek_magic)) && peek_magic == DSPARK_FRNN_MAGIC) {
+            throw llama_dspark_state_incompatible_error(
+                "DSpark sequence state payload cannot be loaded into a context without DSpark f_rnn");
+        }
     }
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
-    if (has_dspark_col) {
-        const size_t rem = io.remaining_bytes();
-        if (rem == SIZE_MAX || rem < tensor_stream_bytes) {
-            throw std::runtime_error(format("truncated DSpark seq f_rnn tensor payload (remaining=%zu, needed=%zu)",
-                                            rem, tensor_stream_bytes));
+    if (cparams.dspark_f_rnn != nullptr) {
+        try {
+            const size_t rem = io.remaining_bytes();
+            if (rem == SIZE_MAX || rem < tensor_stream_bytes) {
+                throw std::runtime_error(format("truncated DSpark seq f_rnn tensor payload (remaining=%zu, needed=%zu)",
+                                                rem, tensor_stream_bytes));
+            }
+            io.read_tensor(cparams.dspark_f_rnn, (size_t) seq_id * col_bytes, col_bytes);
+        } catch (...) {
+            io.discard();
+            if (memory != nullptr && !memory->seq_rm(seq_id, -1, -1)) {
+                memory->clear(true);
+            }
+            throw;
         }
-        io.read_tensor(cparams.dspark_f_rnn, (size_t) seq_id * col_bytes, col_bytes);
     }
 
     return io.n_bytes();

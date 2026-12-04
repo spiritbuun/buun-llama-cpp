@@ -91,9 +91,8 @@ public:
                 const int64_t tok = tok_off + b * tok_stride;
                 if (tok >= 0 && tok < (int64_t) ubatch->n_tokens && ubatch->n_seq_id[tok] > 0) {
                     const llama_seq_id s = ubatch->seq_id[tok][0];
-                    if (s >= 0 && s < max_seq) {
-                        vals[(size_t) b] = (idx_t) s;
-                    }
+                    GGML_ASSERT(s >= 0 && s < max_seq);
+                    vals[(size_t) b] = (idx_t) s;
                 }
             }
         }

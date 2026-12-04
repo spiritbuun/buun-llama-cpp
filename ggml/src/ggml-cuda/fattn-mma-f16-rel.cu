@@ -1715,9 +1715,9 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
                 const float m_old = valid ? s_m[row] : (-FLT_MAX / 2.0f);
                 const float m_new = fmaxf(m_old, m_tile);
                 const float diff_old = m_old - m_new;
-                const float rescale  = (diff_old >= SOFTMAX_FTZ_THRESHOLD) ? __expf(diff_old) : 0.0f;
+                const float rescale  = (valid && s_l[row] > 0.0f) ? __expf(diff_old) : 0.0f;
                 const float diff_val = s_val - m_new;
-                const float p_val    = (valid && isfinite(s_val) && diff_val >= SOFTMAX_FTZ_THRESHOLD) ? __expf(diff_val) : 0.0f;
+                const float p_val    = (valid && isfinite(s_val)) ? __expf(diff_val) : 0.0f;
                 float l_tile = p_val;
 #pragma unroll
                 for (int off = 8; off >= 1; off >>= 1) {
@@ -1782,7 +1782,7 @@ static __global__ void flash_attn_ext_gqa_splitk_rel_f16(
             const float m_old = s_m[tid];
             const float m_new = fmaxf(m_old, sink);
             const float diff  = m_old - m_new;
-            const float rsc   = (diff >= SOFTMAX_FTZ_THRESHOLD) ? __expf(diff) : 0.0f;
+            const float rsc   = (s_l[tid] > 0.0f) ? __expf(diff) : 0.0f;
             const float l_new = s_l[tid] * rsc + __expf(sink - m_new);
             s_rescale[tid] = (l_new > 0.0f) ? (rsc / l_new) : 0.0f;
         } else if (tid < M_total) {

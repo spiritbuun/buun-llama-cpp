@@ -13144,6 +13144,12 @@ const slot_info_vec_t *   sinfos_in) try {
         imported = true;
     }
 
+    // A valid empty per-sequence checkpoint (0 cells across all streams) must replace an
+    // occupied destination sequence with empty KV without disturbing other sequences.
+    if (seq_id != -1 && !imported) {
+        seq_rm(seq_id, -1, -1);
+    }
+
     // state_read_data adopts bytes in their native current tier (including mixed-tier caches).
     // Count the completed adoption once, independently of how many streams it populated.
     if (imported) {
