@@ -1464,6 +1464,21 @@ static __global__ void swiglu_quantize_mmq_nvfp4_bf16(
     }
 
     if (n_valid_rows_ptr != nullptr && int64_t(blockIdx.x) >= int64_t(*n_valid_rows_ptr)) {
+        if (tid == 0) {
+            scale[blockIdx.x] = 0.0f;
+        }
+        block_fp4_mmq * y = (block_fp4_mmq *) vy;
+        const int64_t n_subblocks = (ne0 + QK_NVFP4_SUB - 1) / QK_NVFP4_SUB;
+        for (int64_t isb = tid; isb < n_subblocks; isb += BLOCK_SIZE) {
+            const int64_t i0_base = isb * QK_NVFP4_SUB;
+            const int64_t k_block = i0_base / QK_FP4_MMQ;
+            const int sub = int((i0_base % QK_FP4_MMQ) / QK_NVFP4_SUB);
+            block_fp4_mmq * yb = y + (k_block * ne1 + blockIdx.x);
+            uint32_t * yqs = reinterpret_cast<uint32_t *>(yb->qs);
+            yqs[2 * sub + 0] = 0;
+            yqs[2 * sub + 1] = 0;
+            reinterpret_cast<uint8_t *>(yb->d4)[sub] = 0;
+        }
         return;
     }
 

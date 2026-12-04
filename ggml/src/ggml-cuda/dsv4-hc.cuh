@@ -4,6 +4,12 @@
 void ggml_cuda_op_dsv4_hc_params(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool w_is_bf16 = false);
+void ggml_cuda_op_dsv4_hc_up_pre_bf16_mma(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_up,
+        const ggml_tensor * lo,
+        ggml_tensor * pre,
+        const float * lo_override = nullptr);
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_op_dsv4_hc_post_rms_norm_inject(
         ggml_backend_cuda_context & ctx,

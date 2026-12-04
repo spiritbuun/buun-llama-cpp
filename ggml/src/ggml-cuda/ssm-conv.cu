@@ -460,15 +460,40 @@ static __global__ void conv_state_concat_tiled(
     }
 }
 
+// Save the 3-token pre-tile halos and final 3-token state tail into a disjoint
+// scratch buffer (`node->data`, unused by prefill DConv4) so conv_state_silu_prefill
+// can execute safely in-place when silu->data == body->data.
+static __global__ void conv_state_save_halos(
+        const float * __restrict__ body,
+        float * __restrict__ halo,
+        int64_t channels, int n_t, int n_tiles,
+        int64_t body_seq_stride, int64_t body_row_stride, int64_t halo_seq_stride) {
+    const int seq = blockIdx.z;
+    const int tile_idx = blockIdx.y;
+    const int h = threadIdx.y;
+    const int64_t channel = int64_t(blockIdx.x) * 32 + threadIdx.x;
+    if (channel >= channels) {
+        return;
+    }
+    const int t = (tile_idx < n_tiles - 1) ? ((tile_idx + 1) * 32 - 3 + h) : (n_t - 3 + h);
+    halo[seq * halo_seq_stride + int64_t(tile_idx * 3 + h) * channels + channel] =
+        body[seq * body_seq_stride + int64_t(t) * body_row_stride + channel];
+}
+
 // Prefill DConv4: read the token-major projection directly, retaining the
 // three-token halo in shared memory. The matcher proves the concatenation
 // has no remaining observer, so only SiLU output and saved state are written.
 // All prefix reads finish before state writes, including an in-place prefix.
+// When use_halo is true, out may alias body identically: pre-tile halos and the
+// final 3-token state tail are read from `halo` so each block only reads and
+// overwrites its own disjoint [t0, t0 + 32) slice of body/out.
+template <bool use_halo>
 static __global__ void conv_state_silu_prefill(
         const float * prefix, const float * body, const float * weight,
-        float * state, float * out, int64_t channels, int n_t,
+        const float * halo,
+        float * state, float * out, int64_t channels, int n_t, int n_tiles,
         int64_t prefix_seq_stride, int64_t body_seq_stride, int64_t body_row_stride,
-        int64_t state_seq_stride, int64_t out_seq_stride) {
+        int64_t halo_seq_stride, int64_t state_seq_stride, int64_t out_seq_stride) {
     __shared__ float tile[35][32];
     const int seq = blockIdx.z;
     const int64_t channel = int64_t(blockIdx.x) * 32 + threadIdx.x;
@@ -477,6 +502,9 @@ static __global__ void conv_state_silu_prefill(
     const int ty = threadIdx.y;
     prefix += seq * prefix_seq_stride;
     body += seq * body_seq_stride;
+    if constexpr (use_halo) {
+        halo += seq * halo_seq_stride;
+    }
     state += seq * state_seq_stride;
     out += seq * out_seq_stride;
 
@@ -484,7 +512,14 @@ static __global__ void conv_state_silu_prefill(
         const int t = t0 + j - 3;
         float x = 0.0f;
         if (channel < channels && t < n_t) {
-            x = t < 0 ? prefix[channel * 3 + t + 3] : body[int64_t(t) * body_row_stride + channel];
+            if (t < 0) {
+                x = prefix[channel * 3 + t + 3];
+            } else if constexpr (use_halo) {
+                x = (j < 3) ? halo[int64_t((blockIdx.y - 1) * 3 + j) * channels + channel]
+                            : body[int64_t(t) * body_row_stride + channel];
+            } else {
+                x = body[int64_t(t) * body_row_stride + channel];
+            }
         }
         tile[j][tx] = x;
     }
@@ -493,7 +528,11 @@ static __global__ void conv_state_silu_prefill(
         return;
     }
     if (t0 == 0 && ty < 3) {
-        state[channel * 3 + ty] = body[int64_t(n_t - 3 + ty) * body_row_stride + channel];
+        if constexpr (use_halo) {
+            state[channel * 3 + ty] = halo[int64_t((n_tiles - 1) * 3 + ty) * channels + channel];
+        } else {
+            state[channel * 3 + ty] = body[int64_t(n_t - 3 + ty) * body_row_stride + channel];
+        }
     }
     float w[4];
 #pragma unroll
@@ -527,13 +566,32 @@ void ggml_cuda_op_conv_state_concat(
     GGML_ASSERT(silu == nullptr || (conv_weight != nullptr && conv_weight->ne[0] == n_prefix + 1));
     if (silu != nullptr && n_t > 8) {
         GGML_ASSERT(n_prefix == 3 && n_t > 32 && ggml_is_contiguous(conv_weight));
-        const dim3 blocks((channels + 31) / 32, (n_t + 31) / 32, n_s);
-        conv_state_silu_prefill<<<blocks, dim3(32, 8), 0, ctx.stream()>>>(
-            static_cast<const float *>(prefix->data), static_cast<const float *>(body->data),
-            static_cast<const float *>(conv_weight->data), static_cast<float *>(state->data),
-            static_cast<float *>(silu->data), channels, int(n_t),
-            prefix->nb[2] / sizeof(float), body->nb[2] / sizeof(float), body->nb[0] / sizeof(float),
-            state->nb[1] / sizeof(float), silu->nb[2] / sizeof(float));
+        const int n_tiles = int((n_t + 31) / 32);
+        const dim3 blocks((channels + 31) / 32, n_tiles, n_s);
+        if (silu->data == body->data) {
+            GGML_ASSERT(int64_t(n_tiles) * 3 <= n_prefix + n_t);
+            const int64_t halo_seq_stride = int64_t(n_tiles) * 3 * channels;
+            float * halo_buf = static_cast<float *>(dst->data);
+            conv_state_save_halos<<<blocks, dim3(32, 3), 0, ctx.stream()>>>(
+                static_cast<const float *>(body->data), halo_buf,
+                channels, int(n_t), n_tiles,
+                body->nb[2] / sizeof(float), body->nb[0] / sizeof(float), halo_seq_stride);
+            conv_state_silu_prefill<true><<<blocks, dim3(32, 8), 0, ctx.stream()>>>(
+                static_cast<const float *>(prefix->data), static_cast<const float *>(body->data),
+                static_cast<const float *>(conv_weight->data), halo_buf,
+                static_cast<float *>(state->data), static_cast<float *>(silu->data),
+                channels, int(n_t), n_tiles,
+                prefix->nb[2] / sizeof(float), body->nb[2] / sizeof(float), body->nb[0] / sizeof(float),
+                halo_seq_stride, state->nb[1] / sizeof(float), silu->nb[2] / sizeof(float));
+        } else {
+            conv_state_silu_prefill<false><<<blocks, dim3(32, 8), 0, ctx.stream()>>>(
+                static_cast<const float *>(prefix->data), static_cast<const float *>(body->data),
+                static_cast<const float *>(conv_weight->data), nullptr,
+                static_cast<float *>(state->data), static_cast<float *>(silu->data),
+                channels, int(n_t), n_tiles,
+                prefix->nb[2] / sizeof(float), body->nb[2] / sizeof(float), body->nb[0] / sizeof(float),
+                0, state->nb[1] / sizeof(float), silu->nb[2] / sizeof(float));
+        }
         return;
     }
     if (n_t <= 8) {

@@ -1789,9 +1789,10 @@ struct ggml_backend_cuda_context {
     std::unordered_map<const ggml_tensor *, int> humming_bf16_activation_uses;
     std::unordered_map<const ggml_tensor *, void *> humming_bf16_activation_ptrs;
     struct {
-        void *              ptr    = nullptr;
-        size_t              cap    = 0;
-        int                 in_use = 0;
+        void *              ptr           = nullptr;
+        size_t              cap           = 0;
+        int                 in_use        = 0;
+        bool                used_in_graph = false;
         std::vector<void *> retired;
     } hc_bf16_sidecar;
     // Graph-proven single-consumer recurrent outputs may be normalized,
@@ -1850,25 +1851,55 @@ struct ggml_backend_cuda_context {
         if (hc_bf16_sidecar.in_use > 0 || nbytes == 0) {
             return nullptr;
         }
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool capturing = external_capture ||
+            (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+             cap_status != cudaStreamCaptureStatusNone);
         if (hc_bf16_sidecar.ptr != nullptr && hc_bf16_sidecar.cap >= nbytes) {
+            if (capturing) {
+                hc_bf16_sidecar.used_in_graph = true;
+            }
             return hc_bf16_sidecar.ptr;
         }
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-                cap_status != cudaStreamCaptureStatusNone) {
+        if (capturing) {
             return nullptr;
         }
         ggml_cuda_set_device(device);
+        // Geometric growth (2x, 2 MiB aligned) avoids repeated reallocations across increasing
+        // sequence lengths; fall back to exact nbytes if the rounded allocation fails.
+        constexpr size_t align = 2u * 1024u * 1024u;
+        size_t alloc_bytes = nbytes;
+        if (hc_bf16_sidecar.cap > 0) {
+            const size_t doubled = hc_bf16_sidecar.cap <= (SIZE_MAX / 2) ? hc_bf16_sidecar.cap * 2 : nbytes;
+            if (doubled > alloc_bytes) {
+                alloc_bytes = doubled;
+            }
+        }
+        if (alloc_bytes <= SIZE_MAX - (align - 1)) {
+            alloc_bytes = GGML_PAD(alloc_bytes, align);
+        }
         void * new_ptr = nullptr;
-        if (cudaMalloc(&new_ptr, nbytes) != cudaSuccess) {
+        if (cudaMalloc(&new_ptr, alloc_bytes) != cudaSuccess) {
             (void) cudaGetLastError();
-            return nullptr;
+            if (alloc_bytes == nbytes || cudaMalloc(&new_ptr, nbytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return nullptr;
+            }
+            alloc_bytes = nbytes;
         }
         if (hc_bf16_sidecar.ptr != nullptr) {
-            hc_bf16_sidecar.retired.push_back(hc_bf16_sidecar.ptr);
+            if (hc_bf16_sidecar.used_in_graph) {
+                hc_bf16_sidecar.retired.push_back(hc_bf16_sidecar.ptr);
+            } else {
+                // No captured graph references the old sidecar; synchronize stream and reclaim
+                // immediately so eager contexts never accumulate retired allocations.
+                (void) cudaStreamSynchronize(stream);
+                (void) cudaFree(hc_bf16_sidecar.ptr);
+            }
         }
-        hc_bf16_sidecar.ptr = new_ptr;
-        hc_bf16_sidecar.cap = nbytes;
+        hc_bf16_sidecar.ptr           = new_ptr;
+        hc_bf16_sidecar.cap           = alloc_bytes;
+        hc_bf16_sidecar.used_in_graph = false;
         return new_ptr;
     }
 

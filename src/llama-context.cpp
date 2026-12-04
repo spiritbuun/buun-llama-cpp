@@ -2561,10 +2561,12 @@ bool llama_context::ensure_mtp_h_feed_buf(ggml_backend_dev_t dev) {
         return false;
     }
     const uint32_t n_embd_out = model.hparams.n_embd_out();
-    const uint32_t max_rows   = GGML_PAD(cparams.n_ubatch, std::max<uint32_t>(1, cparams.n_seq_max));
-    if (n_embd_out == 0 || max_rows == 0) {
+    const uint64_t seq_align  = std::max<uint64_t>(1, cparams.n_seq_max);
+    const uint64_t max_rows64 = ((uint64_t(cparams.n_ubatch) + seq_align - 1) / seq_align) * seq_align;
+    if (n_embd_out == 0 || max_rows64 == 0 || max_rows64 > UINT32_MAX) {
         return false;
     }
+    const uint32_t max_rows = (uint32_t) max_rows64;
 
     ggml_backend_t gpu_backend = nullptr;
     for (auto & backend : backends) {
