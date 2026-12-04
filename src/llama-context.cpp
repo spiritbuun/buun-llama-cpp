@@ -1838,6 +1838,7 @@ bool llama_context::copy_raw_logits_ith(int32_t i, float * dst) {
         return false;
     }
 
+    synchronize();
     output_reorder();
 
     const int64_t n_vocab = model.vocab.n_tokens();
@@ -1856,7 +1857,10 @@ bool llama_context::copy_raw_logits_ith(int32_t i, float * dst) {
         return false;
     }
 
-    if (raw_logits_host_valid && logits.data != nullptr && (row + 1) * n_vocab <= (int64_t) logits.size) {
+    if (row < (int64_t) raw_logits_host_row_valid.size() &&
+            raw_logits_host_row_valid[row] != 0 &&
+            logits.data != nullptr &&
+            (row + 1) * n_vocab <= (int64_t) logits.size) {
         std::memcpy(dst, logits.data + row * n_vocab, (size_t) n_vocab * sizeof(float));
         return true;
     }
@@ -1868,7 +1872,6 @@ bool llama_context::copy_raw_logits_ith(int32_t i, float * dst) {
             ggml_is_contiguous(raw_logits_tensor)) {
         const int64_t dev_row = (row < (int64_t) raw_logits_dev_row.size()) ? raw_logits_dev_row[row] : row;
         if (dev_row >= raw_logits_row_base && dev_row < raw_logits_row_base + raw_logits_n_outputs) {
-            synchronize();
             const int64_t local_row = dev_row - raw_logits_row_base;
             ggml_backend_tensor_get(raw_logits_tensor, dst,
                     (size_t) local_row * (size_t) n_vocab * sizeof(float),
@@ -4860,6 +4863,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_WARN("reuse-trace slot %d not allocated n_tokens=%u n_outputs=%d\n", slot, ubatch.n_tokens, (int) n_outputs);
     }
 
+    // Any graph reuse, reset, or compute can overwrite or invalidate the prior
+    // ubatch's device logits tensor; never keep a stale device borrow across ubatches.
+    raw_logits_tensor    = nullptr;
+    raw_logits_row_base  = 0;
+    raw_logits_n_outputs = 0;
+
     if (!graph_reuse_disable && slot_alloc && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
@@ -4948,7 +4957,7 @@ int llama_context::encode(const llama_batch & batch_inp, const llama_batch_ext *
     logits_argmax_prob_buf.clear();
     logits_argmax_count = 0;
     logits_argmax_k = 1;
-    raw_logits_host_valid = false;
+    raw_logits_host_row_valid.clear();
     raw_logits_tensor     = nullptr;
     raw_logits_row_base   = 0;
     raw_logits_n_outputs  = 0;
@@ -5067,8 +5076,9 @@ int llama_context::encode(const llama_batch & batch_inp, const llama_batch_ext *
         GGML_ASSERT(logits.data != nullptr);
 
         ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_tokens*n_vocab*sizeof(float));
-        raw_logits_host_valid = true;
+        raw_logits_host_row_valid.assign(n_tokens, 1);
     } else if (t_logits && n_tokens > 0) {
+        raw_logits_host_row_valid.assign(n_tokens, 0);
         raw_logits_tensor    = t_logits;
         raw_logits_row_base  = 0;
         raw_logits_n_outputs = n_tokens;
@@ -5243,7 +5253,7 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
     logits_argmax_prob_buf.clear();
     logits_argmax_count = 0;
     logits_argmax_k = 1;
-    raw_logits_host_valid = false;
+    raw_logits_host_row_valid.clear();
     raw_logits_tensor     = nullptr;
     raw_logits_row_base   = 0;
     raw_logits_n_outputs  = 0;
@@ -5418,7 +5428,8 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
     if (output_reserve(n_outputs_all) < n_outputs_all) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
         return -2;
-    };
+    }
+    raw_logits_host_row_valid.assign(n_outputs_all, 0);;
 
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {
@@ -5566,6 +5577,30 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
             }
         }
 
+        // Preserve any previous ubatch's device-only raw logits rows to the host
+        // buffer before the next ubatch reuses or resets the compute graph.
+        if (raw_logits_tensor != nullptr && raw_logits_n_outputs > 0) {
+            if (logits.data != nullptr &&
+                    raw_logits_tensor->buffer != nullptr &&
+                    raw_logits_tensor->type == GGML_TYPE_F32 &&
+                    raw_logits_tensor->ne[0] == n_vocab &&
+                    ggml_is_contiguous(raw_logits_tensor) &&
+                    raw_logits_row_base >= 0 &&
+                    raw_logits_row_base + raw_logits_n_outputs <= (int64_t) raw_logits_host_row_valid.size() &&
+                    (raw_logits_row_base + raw_logits_n_outputs) * n_vocab <= (int64_t) logits.size) {
+                synchronize();
+                ggml_backend_tensor_get(raw_logits_tensor,
+                        logits.data + raw_logits_row_base * n_vocab,
+                        0, (size_t) raw_logits_n_outputs * (size_t) n_vocab * sizeof(float));
+                for (int64_t r = 0; r < raw_logits_n_outputs; ++r) {
+                    raw_logits_host_row_valid[raw_logits_row_base + r] = 1;
+                }
+            }
+            raw_logits_tensor    = nullptr;
+            raw_logits_row_base  = 0;
+            raw_logits_n_outputs = 0;
+        }
+
         ggml_status status;
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
@@ -5671,12 +5706,11 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
-                if (raw_logits_tensor == nullptr) {
-                    raw_logits_host_valid = true;
+                for (int32_t r = 0; r < n_outputs; ++r) {
+                    raw_logits_host_row_valid[n_outputs_prev + r] = 1;
                 }
             }
         } else if (t_logits && n_outputs > 0) {
-            raw_logits_host_valid = false;
             raw_logits_tensor     = t_logits;
             raw_logits_row_base   = n_outputs_prev;
             raw_logits_n_outputs  = n_outputs;
@@ -6095,6 +6129,9 @@ void llama_context::output_reorder() {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
             }
+        }
+        if (i0 < raw_logits_host_row_valid.size() && i1 < raw_logits_host_row_valid.size()) {
+            std::swap(raw_logits_host_row_valid[i0], raw_logits_host_row_valid[i1]);
         }
 
         if (embd.size > 0) {

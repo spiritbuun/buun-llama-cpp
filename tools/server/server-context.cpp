@@ -14733,7 +14733,7 @@ private:
         llama_token id = LLAMA_TOKEN_NULL;
         {
             scoped_timer timer(t_sampl, n_sampl);
-            id = common_sampler_sample_from_logits(
+            id = common_sampler_sample_from_raw_logits(
                 slot.smpl.get(), slot.frontier_logits.values.data(),
                 slot.frontier_logits.values.size());
         }
@@ -22677,6 +22677,7 @@ private:
             params_base.split_mode != LLAMA_SPLIT_MODE_TENSOR &&
             spec_type_target_argmax &&
             params_base.slot_save_path.empty() &&
+            (!params_base.vbr_prompt_cache || batch.size() <= (int32_t) llama_n_ubatch(ctx_tgt)) &&
             !params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_RECYCLE)) {
             server_slot * verify_slot = nullptr;
             for (auto & slot : slots) {
@@ -23198,7 +23199,9 @@ private:
             for (auto & slot : slots) {
                 if (slot.state == SLOT_STATE_GENERATING && is_inside_view(slot.i_batch) &&
                         !(slot.can_speculate() && !slot.spec_draft.empty()) &&
-                        slot.task && slot.task->params.sampling.n_probs == 0 && slot.ctx_tgt == ctx_tgt) {
+                        slot.task && slot.task->params.sampling.n_probs == 0 &&
+                        !slot.task->params.sampling.backend_sampling &&
+                        slot.ctx_tgt == ctx_tgt) {
                     presample.push_back(&slot);
                 }
             }
@@ -23206,20 +23209,34 @@ private:
                 scoped_timer timer(t_sampl, n_sampl);
                 llama_synchronize(ctx_tgt);
                 const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_tgt)));
-                std::vector<const float *> logits(presample.size());
+                std::vector<server_slot *> eligible;
+                std::vector<const float *> logits;
+                eligible.reserve(presample.size());
+                logits.reserve(presample.size());
                 for (size_t i = 0; i < presample.size(); i++) {
-                    logits[i] = llama_get_logits_ith(ctx_tgt, presample[i]->i_batch - off);
+                    const int32_t idx = presample[i]->i_batch - off;
+                    if (llama_get_sampled_token_ith(ctx_tgt, idx) != LLAMA_TOKEN_NULL ||
+                            llama_get_sampled_logits_ith(ctx_tgt, idx) != nullptr) {
+                        continue;
+                    }
+                    const float * row = llama_get_logits_ith(ctx_tgt, idx);
+                    if (row != nullptr) {
+                        eligible.push_back(presample[i]);
+                        logits.push_back(row);
+                    }
                 }
-                std::vector<std::thread> workers;
-                workers.reserve(presample.size() - 1);
-                for (size_t i = 1; i < presample.size(); i++) {
-                    workers.emplace_back([&, i]() {
-                        presample[i]->presampled = common_sampler_sample_from_logits(presample[i]->smpl.get(), logits[i], n_vocab);
-                    });
-                }
-                presample[0]->presampled = common_sampler_sample_from_logits(presample[0]->smpl.get(), logits[0], n_vocab);
-                for (auto & w : workers) {
-                    w.join();
+                if (eligible.size() > 1) {
+                    std::vector<std::thread> workers;
+                    workers.reserve(eligible.size() - 1);
+                    for (size_t i = 1; i < eligible.size(); i++) {
+                        workers.emplace_back([&, i]() {
+                            eligible[i]->presampled = common_sampler_sample_from_logits(eligible[i]->smpl.get(), logits[i], n_vocab);
+                        });
+                    }
+                    eligible[0]->presampled = common_sampler_sample_from_logits(eligible[0]->smpl.get(), logits[0], n_vocab);
+                    for (auto & w : workers) {
+                        w.join();
+                    }
                 }
             }
         }

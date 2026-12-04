@@ -850,7 +850,9 @@ public:
 
     // On-demand raw logits readback for VBR exact-frontier capture when host logits
     // transfer was skipped by GPU target-argmax or backend sampling.
-    bool                 raw_logits_host_valid = false;
+    // raw_logits_host_row_valid tracks host logits.data validity per logical output
+    // row (swapped alongside logits.data in output_reorder()).
+    std::vector<uint8_t> raw_logits_host_row_valid;
     ggml_tensor        * raw_logits_tensor     = nullptr;
     int64_t              raw_logits_row_base   = 0;
     int64_t              raw_logits_n_outputs  = 0;

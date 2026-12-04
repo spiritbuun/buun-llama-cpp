@@ -1328,7 +1328,7 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 // padded layout: [L_in, C, B] F32 (time contiguous on dim 0), L_in = T + (K - 1) * dil
 // weight layout: [K, 1, C] F32 or BF16
 // output layout: [C, T, B] F32 (channel contiguous on dim 0)
-template <typename WType, int K_static>
+template <typename WType, int K_static, bool round_bf16>
 static __global__ void ple_conv1d_dw_silu_tiled_kernel(
         const float * __restrict__ padded, const WType * __restrict__ w, float * __restrict__ dst,
         const int64_t L_in, const int64_t C, const int64_t T,
@@ -1355,8 +1355,17 @@ static __global__ void ple_conv1d_dw_silu_tiled_kernel(
                 float acc = 0.0f;
 #pragma unroll
                 for (int k = 0; k < K; ++k) {
-                    const float wv = std::is_same_v<WType, nv_bfloat16> ? __bfloat162float(w_row[k]) : float(w_row[k]);
-                    acc += wv * x_row[k * dil];
+                    float wv = std::is_same_v<WType, nv_bfloat16> ? __bfloat162float(w_row[k]) : float(w_row[k]);
+                    float xv = x_row[k * dil];
+                    if constexpr (round_bf16) {
+#if !defined(GGML_USE_HIP)
+                        if constexpr (!std::is_same_v<WType, nv_bfloat16>) {
+                            wv = __bfloat162float(__float2bfloat16(wv));
+                        }
+                        xv = __bfloat162float(__float2bfloat16(xv));
+#endif
+                    }
+                    acc += wv * xv;
                 }
                 tile[lc][tx] = acc / (1.0f + expf(-acc));
             }
@@ -1380,15 +1389,22 @@ static __global__ void ple_conv1d_dw_silu_tiled_kernel(
 bool ggml_cuda_op_ple_conv1d_dw_silu(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * padded, const ggml_tensor * w, ggml_tensor * dst,
-        int64_t C, int64_t T, int64_t B, int64_t K, int64_t dil) {
+        int64_t C, int64_t T, int64_t B, int64_t K, int64_t dil,
+        ggml_type compute_type) {
     // Only fuse prefill batches (T >= 32), where IM2COL + batched SGEMM + PERMUTE + CONT
     // dominates (~11.5 ms on pp2048); keep T < 32 on the stock path for exact decode/verify parity.
     if (!padded || !w || !dst || padded->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
             (w->type != GGML_TYPE_F32 && w->type != GGML_TYPE_BF16) ||
+            (compute_type != GGML_TYPE_F32 && compute_type != GGML_TYPE_BF16) ||
             !ggml_is_contiguous(padded) || !ggml_is_contiguous(w) || !ggml_is_contiguous(dst) ||
             C < 1 || T < 32 || B < 1 || K < 1 || K > 16 || dil < 1) {
         return false;
     }
+#if defined(GGML_USE_HIP)
+    if (compute_type == GGML_TYPE_BF16) {
+        return false;
+    }
+#endif
     const int64_t L_in = padded->ne[0];
     if (L_in != T + (K - 1) * dil || ggml_nelements(padded) != L_in * C * B ||
             ggml_nelements(w) != K * C || ggml_nelements(dst) != C * T * B) {
@@ -1401,21 +1417,29 @@ bool ggml_cuda_op_ple_conv1d_dw_silu(
 
     const dim3 grid((unsigned) ((C + 31) / 32), (unsigned) ((T + 31) / 32), (unsigned) B);
     const dim3 block(32, 8, 1);
-    if (w->type == GGML_TYPE_BF16) {
+    const bool round_bf16 = (compute_type == GGML_TYPE_BF16);
+    auto launch = [&](auto w_tag, auto round_tag) {
+        using WType = decltype(w_tag);
+        constexpr bool R = decltype(round_tag)::value;
         if (K == 4) {
-            ple_conv1d_dw_silu_tiled_kernel<nv_bfloat16, 4><<<grid, block, 0, stream>>>(
-                padded_d, (const nv_bfloat16 *) w->data, dst_d, L_in, C, T, 4, (int) dil);
+            ple_conv1d_dw_silu_tiled_kernel<WType, 4, R><<<grid, block, 0, stream>>>(
+                padded_d, (const WType *) w->data, dst_d, L_in, C, T, 4, (int) dil);
         } else {
-            ple_conv1d_dw_silu_tiled_kernel<nv_bfloat16, 0><<<grid, block, 0, stream>>>(
-                padded_d, (const nv_bfloat16 *) w->data, dst_d, L_in, C, T, (int) K, (int) dil);
+            ple_conv1d_dw_silu_tiled_kernel<WType, 0, R><<<grid, block, 0, stream>>>(
+                padded_d, (const WType *) w->data, dst_d, L_in, C, T, (int) K, (int) dil);
+        }
+    };
+    if (w->type == GGML_TYPE_BF16) {
+        if (round_bf16) {
+            launch(nv_bfloat16{}, std::true_type{});
+        } else {
+            launch(nv_bfloat16{}, std::false_type{});
         }
     } else {
-        if (K == 4) {
-            ple_conv1d_dw_silu_tiled_kernel<float, 4><<<grid, block, 0, stream>>>(
-                padded_d, (const float *) w->data, dst_d, L_in, C, T, 4, (int) dil);
+        if (round_bf16) {
+            launch(float{}, std::true_type{});
         } else {
-            ple_conv1d_dw_silu_tiled_kernel<float, 0><<<grid, block, 0, stream>>>(
-                padded_d, (const float *) w->data, dst_d, L_in, C, T, (int) K, (int) dil);
+            launch(float{}, std::false_type{});
         }
     }
     CUDA_CHECK(cudaGetLastError());

@@ -226,7 +226,7 @@ static __global__ void mul_mat_f_moe_gate_up_glu_kernel(
         const int stride_row_u, const int stride_exp_u,
         const int stride_row_g, const int stride_exp_g,
         const int stride_channel_y, const int stride_channel_dst, const int stride_col_id,
-        const ggml_glu_op glu_op, const float glu_limit) {
+        const ggml_glu_op glu_op, const float glu_alpha, const float glu_limit) {
 #if defined(TURING_MMA_AVAILABLE) && !defined(VOLTA_MMA_AVAILABLE) && !defined(AMD_WMMA_AVAILABLE) && !defined(AMD_MFMA_AVAILABLE)
     typedef tile<16, 8, T>     tile_A;
     typedef tile<8,  8, T>     tile_B;
@@ -342,7 +342,7 @@ static __global__ void mul_mat_f_moe_gate_up_glu_kernel(
                 out = ggml_cuda_op_gelu_single(sum_g) * sum_u;
                 break;
             case GGML_GLU_OP_SWIGLU_OAI:
-                out = ggml_cuda_op_swiglu_oai_single(sum_g, sum_u);
+                out = ggml_cuda_op_swiglu_oai_single(sum_g, sum_u, glu_alpha, glu_limit);
                 break;
             case GGML_GLU_OP_SWIGLU_CLAMP:
                 out = ggml_cuda_op_swiglu_clamp_single(sum_g, sum_u, glu_limit);
@@ -355,7 +355,7 @@ static __global__ void mul_mat_f_moe_gate_up_glu_kernel(
 #else
     GGML_UNUSED_VARS(x_up, x_gate, y, ids, dst, ncols, n_experts,
         stride_row_u, stride_exp_u, stride_row_g, stride_exp_g,
-        stride_channel_y, stride_channel_dst, stride_col_id, glu_op, glu_limit);
+        stride_channel_y, stride_channel_dst, stride_col_id, glu_op, glu_alpha, glu_limit);
     NO_DEVICE_CODE;
 #endif
 }
@@ -482,7 +482,7 @@ static int mmf_best_nwarps(const int cc, const int warp_size, const int64_t ncol
 bool ggml_cuda_mul_mat_f_moe_gate_up_glu(ggml_backend_cuda_context & ctx,
         const ggml_tensor * up_w, const ggml_tensor * gate_w,
         const ggml_tensor * src1, const ggml_tensor * ids,
-        const ggml_glu_op glu_op, const float glu_limit, ggml_tensor * dst) {
+        const ggml_glu_op glu_op, const float glu_alpha, const float glu_limit, ggml_tensor * dst) {
     if (!up_w || !gate_w || !src1 || !ids || !dst) {
         return false;
     }
@@ -512,7 +512,8 @@ bool ggml_cuda_mul_mat_f_moe_gate_up_glu(ggml_backend_cuda_context & ctx,
     const int64_t nrows_x       = up_w->ne[1];
     const int64_t n_experts     = up_w->ne[2];
     const int64_t n_expert_used = ids->ne[0];
-    if (nrows_x % 16 != 0 || up_w->ne[0] % 64 != 0 || up_w->ne[3] != 1 ||
+    if (n_expert_used < 1 || n_expert_used > 65535 ||
+            nrows_x % 16 != 0 || up_w->ne[0] % 64 != 0 || up_w->ne[3] != 1 ||
             src1->ne[0] != up_w->ne[0] || src1->ne[2] != 1 || src1->ne[3] != 1 ||
             (src1->ne[1] != 1 && src1->ne[1] != n_expert_used) ||
             ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
@@ -553,7 +554,7 @@ bool ggml_cuda_mul_mat_f_moe_gate_up_glu(ggml_backend_cuda_context & ctx,
                 (int) ncols_x, (int) n_experts,
                 (int) s01_u, (int) s02_u, (int) s01_g, (int) s02_g,
                 (int) stride_channel_y, (int) stride_channel_dst, (int) stride_col_id,
-                glu_op, glu_limit);
+                glu_op, glu_alpha, glu_limit);
         };
         switch (nwarps) {
             case 1: run(std::integral_constant<int, 1>{}); break;

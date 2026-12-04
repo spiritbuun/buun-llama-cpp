@@ -113,10 +113,10 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
 }
 
 static __global__ void shared_expert_gate_add_f32(const float * __restrict__ w,
-                                                  const float * __restrict__ x,
-                                                  const float * __restrict__ shexp,
-                                                  const float * __restrict__ moe_out,
-                                                  float * __restrict__ dst,
+                                                  const float * x,
+                                                  const float * shexp,
+                                                  const float * moe_out,
+                                                  float * dst,
                                                   const int64_t n_embd,
                                                   const int64_t x_stride_col,
                                                   const int64_t shexp_stride_col,
@@ -148,7 +148,9 @@ static __global__ void shared_expert_gate_add_f32(const float * __restrict__ w,
     }
 
     sumf = warp_reduce_sum<warp_size>(sumf);
-    buf_iw[tid / warp_size] = sumf;
+    if (tid % warp_size == 0) {
+        buf_iw[tid / warp_size] = sumf;
+    }
     __syncthreads();
 
     if (tid < warp_size) {

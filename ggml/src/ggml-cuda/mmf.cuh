@@ -46,7 +46,7 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
 bool ggml_cuda_mul_mat_f_moe_gate_up_glu(ggml_backend_cuda_context & ctx,
     const ggml_tensor * up_w, const ggml_tensor * gate_w,
     const ggml_tensor * src1, const ggml_tensor * ids,
-    ggml_glu_op glu_op, float glu_limit, ggml_tensor * dst);
+    ggml_glu_op glu_op, float glu_alpha, float glu_limit, ggml_tensor * dst);
 
 bool ggml_cuda_mul_mat_f_moe_down_reduce(ggml_backend_cuda_context & ctx,
     const ggml_tensor * down_w, const ggml_tensor * down_x, const ggml_tensor * down_ids,
@@ -110,17 +110,7 @@ static __global__ void mul_mat_f(
     const int sample_x    = sample_dst / sample_ratio;
     const int sample_y    = sample_dst;
 
-    if constexpr (slot_driven_ids) {
-        slot_direct = blockIdx.y;
-        expert_idx  = ids[slot_direct * stride_col_id];
-        if (expert_idx < 0 || expert_idx >= channel_ratio) {
-            float * dst_slot = dst + int64_t(sample_dst)*stride_sample_dst + int64_t(slot_direct)*stride_channel_dst + row0;
-            for (int i = threadIdx.y * warp_size + threadIdx.x; i < rows_per_block; i += nwarps * warp_size) {
-                dst_slot[i] = 0.0f;
-            }
-            return;
-        }
-    } else if constexpr (has_ids) {
+    if constexpr (has_ids && !slot_driven_ids) {
         // experts + tiles of ncols_dst are packed in the y dimension
         int col_tiles = (ncols_dst_total + cols_per_block - 1) / cols_per_block;
         const int nchannels_x = gridDim.y / col_tiles;
@@ -132,7 +122,10 @@ static __global__ void mul_mat_f(
     const int channel_x   = has_ids ? expert_idx : (channel_dst / channel_ratio);
     const int channel_y   = channel_dst;
 
-    x   += int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x  + int64_t(row0)*stride_row ;
+    const T * const x_base = x + int64_t(sample_x)*stride_sample_x + int64_t(row0)*stride_row;
+    if constexpr (!slot_driven_ids) {
+        x = x_base + int64_t(channel_x)*stride_channel_x;
+    }
     y   += int64_t(sample_y)  *stride_sample_y   + (has_ids ? int64_t(0) : int64_t(channel_y)  *stride_channel_y);
     dst += int64_t(sample_dst)*stride_sample_dst + (has_ids ? int64_t(0) : int64_t(channel_dst)*stride_channel_dst);
 
@@ -153,6 +146,24 @@ static __global__ void mul_mat_f(
     char * compute_base = (has_ids && !slot_driven_ids) ? (shmem_base + GGML_PAD(cols_per_block, 16) * sizeof(int)) : shmem_base;
 
     for (int dup_pass = 0; ; ++dup_pass) {
+    if constexpr (slot_driven_ids) {
+        slot_direct = blockIdx.y + dup_pass * (int) gridDim.y;
+        if (slot_direct >= nchannels_dst) {
+            break;
+        }
+        expert_idx = ids[slot_direct * stride_col_id];
+        if (expert_idx < 0 || expert_idx >= channel_ratio) {
+            float * dst_slot = dst + int64_t(slot_direct)*stride_channel_dst + row0;
+            for (int i = threadIdx.y * warp_size + threadIdx.x; i < rows_per_block; i += nwarps * warp_size) {
+                dst_slot[i] = 0.0f;
+            }
+            if (slot_direct + (int) gridDim.y >= nchannels_dst) {
+                break;
+            }
+            continue;
+        }
+        x = x_base + int64_t(expert_idx)*stride_channel_x;
+    }
     tile_C C[ntA][ntB];
 
     T * tile_xy = (T *) compute_base + threadIdx.y*(tile_A::I * tile_k_padded);
@@ -347,8 +358,14 @@ static __global__ void mul_mat_f(
             }
         }
     }
-    if constexpr (!has_ids || slot_driven_ids) {
+    if constexpr (!has_ids) {
         break;
+    } else if constexpr (slot_driven_ids) {
+        if (slot_direct + (int) gridDim.y >= nchannels_dst) {
+            break;
+        }
+        __syncthreads();
+        continue;
     }
     if (!__syncthreads_or(has_more)) {
         break;
@@ -752,7 +769,9 @@ void mul_mat_f_cuda(
     const bool slot_driven_ids = ids != nullptr && cols_per_block == 1;
     const int nbytes_slotmap = (ids && !slot_driven_ids) ? GGML_PAD(cols_per_block, 16) * sizeof(int) : 0;
     const int nbytes_shared_total = nbytes_shared + nbytes_slotmap;
-    const int64_t grid_y = (ids && !slot_driven_ids) ? nchannels_x : nchannels_dst;
+    const int64_t grid_y = (ids && !slot_driven_ids)
+        ? nchannels_x
+        : (slot_driven_ids ? std::min<int64_t>(nchannels_dst, 65535) : nchannels_dst);
 
     const dim3 block_nums(nrows_x/rows_per_block, grid_y, nsamples_dst);
     const dim3 block_dims(warp_size, nwarps_best, 1);

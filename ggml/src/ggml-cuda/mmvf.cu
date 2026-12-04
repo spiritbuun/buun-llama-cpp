@@ -958,7 +958,7 @@ static __global__ void qwen35_recurrent_gates_bf16(
         } else {
             const float alpha_biased = sum + dt[row];
             const float alpha_softplus = alpha_biased > 20.0f
-                ? alpha_biased : logf(1.0f + expf(alpha_biased));
+                ? alpha_biased : log1pf(expf(alpha_biased));
             gate[row] = alpha_softplus * a[row];
         }
     }
@@ -980,6 +980,8 @@ void ggml_cuda_op_qwen35_recurrent_gates(
     GGML_ASSERT(ggml_nelements(dt) == alpha_weight->ne[1] && ggml_nelements(a) == alpha_weight->ne[1]);
     GGML_ASSERT(ggml_nelements(gate) == alpha_weight->ne[1] && ggml_nelements(beta) == alpha_weight->ne[1]);
     GGML_ASSERT(alpha_weight->ne[0] % 2 == 0);
+    GGML_ASSERT(((uintptr_t) input->data % 8) == 0);
+    GGML_ASSERT(((uintptr_t) alpha_weight->data % 4) == 0 && ((uintptr_t) beta_weight->data % 4) == 0);
 
     constexpr int block_size = 256;
     auto kernel = alpha_weight->ne[0] == 5120

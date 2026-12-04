@@ -2007,6 +2007,7 @@ struct ggml_backend_cuda_context {
     // ggml_cuda_block_ticket counters, one per ggml_cuda_ticket_slot, so that launches on other
     // contexts and streams of the same device cannot take each other's tickets.
     unsigned int * ticket_counter_storage[GGML_CUDA_MAX_STREAMS] = {};
+    bool           ticket_counter_init[GGML_CUDA_MAX_STREAMS]    = {};
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     // Context-owned packed BF16 multi-GEMM weight slices and cached converted weights (FP16/BF16).
