@@ -117,8 +117,8 @@ bool llama_model_init_mtp_draft_vocab(const llama_model * model_c) {
     if (model->hparams.n_layer_nextn <= 0) {
         return false; // no built-in MTP head
     }
-    if (model->arch != LLM_ARCH_QWEN35) {
-        return false; // only the qwen35 build consumes mtp_draft_vocab today
+    if (model->arch != LLM_ARCH_QWEN35 && model->arch != LLM_ARCH_QWEN4EXP) {
+        return false; // only the qwen35 and qwen4exp builds consume mtp_draft_vocab today
     }
     if (!model->loras.empty()) {
         LLAMA_LOG_INFO("%s: LoRA adapters active; the compact draft head would bypass them, keeping the full head\n", __func__);

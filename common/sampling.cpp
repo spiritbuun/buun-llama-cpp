@@ -747,7 +747,8 @@ static llama_token common_sampler_sample_impl(
         struct common_sampler * gsmpl,
         ResetLogits && reset_logits,
         llama_token backend_sampled,
-        bool grammar_first) {
+        bool grammar_first,
+        bool force_cpu_chain = false) {
     const auto tm = gsmpl->tm();
 
     llama_token id = LLAMA_TOKEN_NULL;
@@ -756,6 +757,20 @@ static llama_token common_sampler_sample_impl(
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
+    const auto apply_chain = [&]() {
+        if (force_cpu_chain) {
+            // Raw host logits have not been processed by a backend graph; run
+            // every sampler in the chain on CPU even when backend sampling is
+            // attached to the context (e.g. VBR exact-frontier reuse).
+            const int n = llama_sampler_chain_n(chain);
+            for (int i = 0; i < n; ++i) {
+                llama_sampler_apply(llama_sampler_chain_get(chain, i), &cur_p);
+            }
+        } else {
+            llama_sampler_apply(chain, &cur_p);
+        }
+    };
 
     reset_logits();
 
@@ -788,7 +803,7 @@ static llama_token common_sampler_sample_impl(
         llama_sampler_apply(grmr, &cur_p);
     }
 
-    llama_sampler_apply(chain, &cur_p);
+    apply_chain();
 
     id = cur_p.data[cur_p.selected].id;
 
@@ -819,7 +834,7 @@ static llama_token common_sampler_sample_impl(
         llama_sampler_apply(grmr,  &cur_p);
     }
 
-    llama_sampler_apply(chain, &cur_p);
+    apply_chain();
 
     GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
 
@@ -889,7 +904,7 @@ llama_token common_sampler_sample_from_logits(
     return common_sampler_sample_impl(
         gsmpl,
         [&]() { gsmpl->set_logits(logits, n_logits); },
-        LLAMA_TOKEN_NULL, grammar_first);
+        LLAMA_TOKEN_NULL, grammar_first, /* force_cpu_chain = */ true);
 }
 
 template <typename Sample>

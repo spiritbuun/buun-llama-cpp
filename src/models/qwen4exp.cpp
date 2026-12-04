@@ -653,15 +653,25 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     GGML_ASSERT(head_w && "qwen4exp MTP is missing its shared LM head");
     ggml_tensor * head_in_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_in_s : model.output_in_s;
+    ggml_tensor * d2t_eff   = (model.d2t && head_w == model.output) ? model.d2t : nullptr;
+    if (d2t_eff == nullptr && cparams.embeddings_nextn_masked &&
+            head_w == model.output &&
+            model.mtp_draft_vocab.compact != nullptr &&
+            model.mtp_draft_vocab.ids != nullptr) {
+        head_w    = model.mtp_draft_vocab.compact;
+        head_s    = nullptr;
+        head_in_s = nullptr;
+        d2t_eff   = model.mtp_draft_vocab.ids;
+    }
     cur = build_lora_mm(head_w, cur, head_s, head_in_s);
     cb(cur, "result_output", -1);
     // a trimmed target head maps its rows back to target token ids
-    const bool d2t_head = model.d2t && head_w == model.output;
+    const bool d2t_head = d2t_eff != nullptr;
     if (chain) {
         ggml_tensor * head_tok = ggml_argmax(ctx0, cur);
         ggml_tensor * tok = head_tok;
         if (d2t_head) {
-            tok = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, model.d2t, 1, cur->ne[0]), tok);
+            tok = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, d2t_eff, 1, cur->ne[0]), tok);
         }
         if (cparams.mtp_chain_e) {
             // the embedding rows are in head order
@@ -671,7 +681,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
         return;
     }
     if (d2t_head) {
-        cur = build_d2t_logits(cur, model.d2t, (int64_t) model.vocab.n_tokens());
+        cur = build_d2t_logits(cur, d2t_eff, (int64_t) model.vocab.n_tokens());
     }
     res->t_logits = cur;
 

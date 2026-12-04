@@ -314,6 +314,7 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    bool    copy_raw_logits_ith(int32_t i, float * dst);
 
     int32_t * get_logits_argmax();
     const int32_t * get_logits_argmax_ith(int32_t i); // the row's K candidate ids
@@ -846,6 +847,14 @@ public:
     // whether the last argmax/top-K tail ran on a GPU backend (only the GPU kernels
     // implement the extended ids + log-probs layout; the CPU kernel does not)
     bool logits_argmax_gpu = false;
+
+    // On-demand raw logits readback for VBR exact-frontier capture when host logits
+    // transfer was skipped by GPU target-argmax or backend sampling.
+    bool                 raw_logits_host_valid = false;
+    ggml_tensor        * raw_logits_tensor     = nullptr;
+    int64_t              raw_logits_row_base   = 0;
+    int64_t              raw_logits_n_outputs  = 0;
+    std::vector<int32_t> raw_logits_dev_row;
 
     std::vector<int32_t> dflash_candidate_ids_buf;
     std::vector<float>   dflash_q_rows_buf;

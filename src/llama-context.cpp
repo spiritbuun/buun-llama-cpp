@@ -1833,6 +1833,53 @@ float * llama_context::get_logits_ith(int32_t i) {
     }
 }
 
+bool llama_context::copy_raw_logits_ith(int32_t i, float * dst) {
+    if (dst == nullptr) {
+        return false;
+    }
+
+    output_reorder();
+
+    const int64_t n_vocab = model.vocab.n_tokens();
+    if (n_vocab <= 0) {
+        return false;
+    }
+
+    int64_t row = -1;
+    try {
+        row = output_resolve_row(i);
+    } catch (const std::exception &) {
+        return false;
+    }
+
+    if (row < 0) {
+        return false;
+    }
+
+    if (raw_logits_host_valid && logits.data != nullptr && (row + 1) * n_vocab <= (int64_t) logits.size) {
+        std::memcpy(dst, logits.data + row * n_vocab, (size_t) n_vocab * sizeof(float));
+        return true;
+    }
+
+    if (raw_logits_tensor != nullptr &&
+            raw_logits_tensor->buffer != nullptr &&
+            raw_logits_tensor->type == GGML_TYPE_F32 &&
+            raw_logits_tensor->ne[0] == n_vocab &&
+            ggml_is_contiguous(raw_logits_tensor)) {
+        const int64_t dev_row = (row < (int64_t) raw_logits_dev_row.size()) ? raw_logits_dev_row[row] : row;
+        if (dev_row >= raw_logits_row_base && dev_row < raw_logits_row_base + raw_logits_n_outputs) {
+            synchronize();
+            const int64_t local_row = dev_row - raw_logits_row_base;
+            ggml_backend_tensor_get(raw_logits_tensor, dst,
+                    (size_t) local_row * (size_t) n_vocab * sizeof(float),
+                    (size_t) n_vocab * sizeof(float));
+            return true;
+        }
+    }
+
+    return false;
+}
+
 int32_t * llama_context::get_logits_argmax() {
     synchronize();
     output_reorder();
@@ -4503,11 +4550,12 @@ bool llama_context::set_mtp_draft_chain(bool enable) {
         ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
         ggml_tensor * e    = nullptr;
         ggml_tensor * embd = nullptr;
+        ggml_tensor * d2t_eff = model.d2t ? model.d2t : (cparams.embeddings_nextn_masked ? model.mtp_draft_vocab.ids : nullptr);
         if (embd_w && embd_w->buffer && ggml_backend_buffer_is_host(embd_w->buffer) && ggml_is_contiguous(embd_w) &&
                 ggml_get_type_traits(embd_w->type)->to_float &&
-                model.d2t && model.d2t->type == GGML_TYPE_I32 && head_w == model.output) {
+                d2t_eff && d2t_eff->type == GGML_TYPE_I32 && head_w == model.output) {
             e    = ggml_new_tensor_1d(chain_ctx.get(), GGML_TYPE_F32, embd_w->ne[0]);
-            embd = ggml_new_tensor_2d(chain_ctx.get(), embd_w->type, embd_w->ne[0], model.d2t->ne[0]);
+            embd = ggml_new_tensor_2d(chain_ctx.get(), embd_w->type, embd_w->ne[0], d2t_eff->ne[0]);
             ggml_set_name(e,    "mtp_chain_e");
             ggml_set_name(embd, "mtp_chain_embd");
         }
@@ -4520,7 +4568,7 @@ bool llama_context::set_mtp_draft_chain(bool enable) {
 
         if (embd) {
             std::vector<int32_t> ids(embd->ne[1]);
-            ggml_backend_tensor_get(model.d2t, ids.data(), 0, ggml_nbytes(model.d2t));
+            ggml_backend_tensor_get(d2t_eff, ids.data(), 0, ggml_nbytes(d2t_eff));
             const size_t row = embd_w->nb[1];
             std::vector<uint8_t> rows(ggml_nbytes(embd));
             // the ids ascend, so read each run of consecutive rows at once
@@ -4900,6 +4948,11 @@ int llama_context::encode(const llama_batch & batch_inp, const llama_batch_ext *
     logits_argmax_prob_buf.clear();
     logits_argmax_count = 0;
     logits_argmax_k = 1;
+    raw_logits_host_valid = false;
+    raw_logits_tensor     = nullptr;
+    raw_logits_row_base   = 0;
+    raw_logits_n_outputs  = 0;
+    raw_logits_dev_row.clear();
     clear_dflash_proposal();
 
     if (batch_inp.n_tokens == 0) {
@@ -5014,6 +5067,11 @@ int llama_context::encode(const llama_batch & batch_inp, const llama_batch_ext *
         GGML_ASSERT(logits.data != nullptr);
 
         ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_tokens*n_vocab*sizeof(float));
+        raw_logits_host_valid = true;
+    } else if (t_logits && n_tokens > 0) {
+        raw_logits_tensor    = t_logits;
+        raw_logits_row_base  = 0;
+        raw_logits_n_outputs = n_tokens;
     }
 
     // extract embeddings
@@ -5185,6 +5243,11 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
     logits_argmax_prob_buf.clear();
     logits_argmax_count = 0;
     logits_argmax_k = 1;
+    raw_logits_host_valid = false;
+    raw_logits_tensor     = nullptr;
+    raw_logits_row_base   = 0;
+    raw_logits_n_outputs  = 0;
+    raw_logits_dev_row.clear();
     clear_dflash_proposal();
 
      if (!memory) {
@@ -5608,7 +5671,15 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                if (raw_logits_tensor == nullptr) {
+                    raw_logits_host_valid = true;
+                }
             }
+        } else if (t_logits && n_outputs > 0) {
+            raw_logits_host_valid = false;
+            raw_logits_tensor     = t_logits;
+            raw_logits_row_base   = n_outputs_prev;
+            raw_logits_n_outputs  = n_outputs;
         }
 
         // extract embeddings
@@ -5747,6 +5818,11 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
         if (!sorted_output && n_outputs > 1) {
             GGML_ASSERT((size_t) n_outputs == out_ids.size());
 
+            raw_logits_dev_row.resize(n_outputs);
+            for (uint32_t i = 0; i < (uint32_t) n_outputs; ++i) {
+                raw_logits_dev_row[i] = (int32_t) i;
+            }
+
             // TODO: is there something more efficient which also minimizes swaps?
             // selection sort, to minimize swaps (from https://en.wikipedia.org/wiki/Selection_sort)
             for (uint32_t i = 0; i < n_outputs - 1; ++i) {
@@ -5760,6 +5836,7 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
                     continue;
                 }
                 std::swap(out_ids[i], out_ids[j_min]);
+                std::swap(raw_logits_dev_row[i], raw_logits_dev_row[j_min]);
 
                 // remember the swaps and apply them lazily upon logits/embeddings access
                 output_swaps.push_back({ i, j_min });
@@ -6214,6 +6291,9 @@ void llama_context::invalidate_graph_results() {
         if (res) { res->reset(); }
     }
     gf_res_prev_alloc.fill(false);
+    raw_logits_tensor    = nullptr;
+    raw_logits_row_base  = 0;
+    raw_logits_n_outputs = 0;
 }
 
 // pack sampler outputs into as few sequences as possible before using sequences without samplers

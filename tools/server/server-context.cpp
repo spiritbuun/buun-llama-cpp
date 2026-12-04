@@ -2338,29 +2338,21 @@ struct server_slot {
                 live_pos_max + 1 != token_pos_next) {
                 return false;
             }
-            // The public getter may prefer a backend-sampled/top-k row whose
-            // valid prefix is smaller than n_vocab.  Persistent frontier
-            // authority must always copy the full raw pre-sampler row.
-            if (ctx_tgt->get_sampled_logits_ith(output_index) != nullptr) {
-                SLT_DBG(*this, "%s",
-                    "frontier logits unavailable: backend-sampled row is not raw authority\n");
-                return false;
-            }
-            const float * logits = ctx_tgt->get_logits_ith(output_index);
-            if (!logits) {
+            // Always capture the complete raw pre-sampler vocabulary row. When
+            // host logits transfer was skipped (GPU target-argmax or backend
+            // sampling), copy_raw_logits_ith reads the single terminal row on
+            // demand from the device logits tensor.
+            std::vector<float> captured((size_t(n_vocab)));
+            if (!ctx_tgt->copy_raw_logits_ith(output_index, captured.data())) {
                 SLT_DBG(*this,
-                        "frontier logits unavailable: vocab=%d raw=%d prompt=%d media=%d\n",
-                        n_vocab, logits != nullptr,
-                        prompt.n_tokens(), prompt.tokens.has_media());
+                        "frontier logits unavailable: vocab=%d prompt=%d media=%d\n",
+                        n_vocab, prompt.n_tokens(), prompt.tokens.has_media());
                 return false;
             }
             std::array<uint8_t, 32> digest = {};
             if (!prompt.tokens.retention_token_digest(digest)) {
                 return false;
             }
-            std::vector<float> captured((size_t(n_vocab)));
-            std::memcpy(captured.data(), logits,
-                        captured.size()*sizeof(float));
             if (!std::all_of(captured.begin(), captured.end(),
                     [](float value) { return std::isfinite(value); })) {
                 return false;
@@ -14322,9 +14314,10 @@ private:
 
             bool use_backend_sampling = task.params.sampling.backend_sampling;
 
-            // VBR exact-frontier reuse requires the complete raw vocabulary
-            // row. Backend sampling exposes only its selected/candidate tail.
-            use_backend_sampling &= !params_base.vbr_prompt_cache;
+            // VBR exact-frontier reuse captures the terminal raw vocabulary row
+            // via copy_raw_logits_ith() on demand from the device logits tensor
+            // (single-slot batches never overwrite a prior ubatch's raw logits).
+            use_backend_sampling &= !(params_base.vbr_prompt_cache && params_base.n_parallel > 1);
 
             // TODO: speculative decoding requires multiple samples per batch - not supported yet
             use_backend_sampling &= !slot.can_speculate();
@@ -22683,7 +22676,6 @@ private:
         if (params_base.n_parallel == 1 &&
             params_base.split_mode != LLAMA_SPLIT_MODE_TENSOR &&
             spec_type_target_argmax &&
-            !params_base.vbr_prompt_cache &&
             params_base.slot_save_path.empty() &&
             !params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_RECYCLE)) {
             server_slot * verify_slot = nullptr;

@@ -3122,10 +3122,13 @@ static void llama_sampler_penalties_backend_apply(
     if (sctx->has_candidates) {
         data->logits = penalized;
     } else {
-        ggml_tensor * logits_rows = ggml_reshape_2d(ctx, logits, 1, ggml_nelements(logits));
+        // Duplicate before scattering so res->get_logits() stays unmodified for
+        // on-demand raw pre-sampler frontier capture (VBR prompt cache).
+        ggml_tensor * logits_copy = ggml_dup(ctx, logits);
+        ggml_tensor * logits_rows = ggml_reshape_2d(ctx, logits_copy, 1, ggml_nelements(logits_copy));
         ggml_tensor * scatter_rows = ggml_reshape_2d(ctx, penalized, 1, sctx->n_max);
         logits_rows = ggml_set_rows(ctx, logits_rows, scatter_rows, sctx->inp_token_ids);
-        data->logits = ggml_reshape_1d(ctx, logits_rows, ggml_nelements(logits));
+        data->logits = ggml_reshape_1d(ctx, logits_rows, ggml_nelements(logits_copy));
     }
 }
 

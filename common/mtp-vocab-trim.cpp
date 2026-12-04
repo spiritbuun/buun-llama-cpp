@@ -148,7 +148,8 @@ bool tokenizer_matches(const gguf_context * source, std::string & reason) {
         gguf_get_arr_type(source, tokens_id) != GGUF_TYPE_STRING ||
         gguf_get_arr_n(source, tokens_id) != QWEN_TOKENIZER_SIZE ||
         std::strcmp(gguf_get_val_str(source, model_id), "gpt2") != 0 ||
-        std::strcmp(gguf_get_val_str(source, pre_id), "qwen35") != 0) {
+        (std::strcmp(gguf_get_val_str(source, pre_id), "qwen35") != 0 &&
+         std::strcmp(gguf_get_val_str(source, pre_id), "qwen4") != 0)) {
         reason = "not the supported Qwen-27B tokenizer";
         return false;
     }
