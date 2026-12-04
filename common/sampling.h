@@ -67,19 +67,19 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 //
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
 
-// Sample from a host logit row without requiring a llama_context output slot.
-// Uses the chain's normal backend-skipping semantics (only CPU stages apply
-// when backend sampling is attached).
+// Sample from one complete raw pre-sampler host vocabulary-logit row without
+// requiring a llama_context output slot (for example, parallel CPU presampling
+// or an authenticated prompt-cache frontier whose KV state and terminal logits
+// were restored together). Runs every sampler stage in the chain on CPU even
+// when backend sampling is attached to a context; use common_sampler_sample()
+// for backend-processed context outputs.
 llama_token common_sampler_sample_from_logits(
         struct common_sampler * gsmpl,
         const float * logits,
         size_t n_logits,
         bool grammar_first = false);
 
-// Sample from one complete raw pre-sampler vocabulary-logit row (for example,
-// an authenticated prompt-cache frontier whose KV state and terminal logits
-// were restored together). Runs every sampler stage in the chain on CPU even
-// when backend sampling is attached to the context.
+// Alias for common_sampler_sample_from_logits() retained for explicit raw-row callers.
 llama_token common_sampler_sample_from_raw_logits(
         struct common_sampler * gsmpl,
         const float * logits,

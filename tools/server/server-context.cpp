@@ -1889,6 +1889,7 @@ struct server_slot {
 
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
+    bool backend_sampling_attached = false;
     server_cache_destruction_observer * destruction_obs = nullptr;
     server_retention_sidecar_store * retention_obs = nullptr;
     server_cache_lease_table * lease_obs = nullptr;
@@ -2825,6 +2826,7 @@ struct server_slot {
 
         n_predict_max = -1;
 
+        backend_sampling_attached = false;
         llama_set_sampler(ctx_tgt, id, nullptr);
 
         // clear alora start
@@ -10335,6 +10337,8 @@ private:
         // (speculative compat probes, template detection) — keep the not-real-traffic
         // flag up for all of them; closed at the end of init
         llama_set_warmup(ctx_tgt, true);
+        ctx_tgt->set_preserve_raw_logits(
+            params_base.vbr_prompt_cache || !params_base.slot_save_path.empty());
 
         vocab = llama_model_get_vocab(model_tgt);
 
@@ -14330,8 +14334,9 @@ private:
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
-                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+                slot.backend_sampling_attached = llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
+                slot.backend_sampling_attached = false;
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
             }
 
@@ -14345,6 +14350,8 @@ private:
                 slot.spec_synth_rng.seed(seed);
             }
         } else {
+            slot.backend_sampling_attached = false;
+            llama_set_sampler(ctx_tgt, slot.id, nullptr);
             slot.smpl.reset();
         }
 
@@ -23200,7 +23207,7 @@ private:
                 if (slot.state == SLOT_STATE_GENERATING && is_inside_view(slot.i_batch) &&
                         !(slot.can_speculate() && !slot.spec_draft.empty()) &&
                         slot.task && slot.task->params.sampling.n_probs == 0 &&
-                        !slot.task->params.sampling.backend_sampling &&
+                        !slot.backend_sampling_attached &&
                         slot.ctx_tgt == ctx_tgt) {
                     presample.push_back(&slot);
                 }

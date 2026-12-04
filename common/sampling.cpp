@@ -904,7 +904,7 @@ llama_token common_sampler_sample_from_logits(
     return common_sampler_sample_impl(
         gsmpl,
         [&]() { gsmpl->set_logits(logits, n_logits); },
-        LLAMA_TOKEN_NULL, grammar_first, /* force_cpu_chain = */ false);
+        LLAMA_TOKEN_NULL, grammar_first, /* force_cpu_chain = */ true);
 }
 
 llama_token common_sampler_sample_from_raw_logits(
@@ -912,13 +912,7 @@ llama_token common_sampler_sample_from_raw_logits(
         const float * logits,
         size_t n_logits,
         bool grammar_first) {
-    if (!gsmpl || !logits || n_logits == 0) {
-        return LLAMA_TOKEN_NULL;
-    }
-    return common_sampler_sample_impl(
-        gsmpl,
-        [&]() { gsmpl->set_logits(logits, n_logits); },
-        LLAMA_TOKEN_NULL, grammar_first, /* force_cpu_chain = */ true);
+    return common_sampler_sample_from_logits(gsmpl, logits, n_logits, grammar_first);
 }
 
 template <typename Sample>

@@ -315,6 +315,7 @@ struct llama_context {
     float * get_logits();
     float * get_logits_ith(int32_t i);
     bool    copy_raw_logits_ith(int32_t i, float * dst);
+    void    set_preserve_raw_logits(bool enabled) { preserve_raw_logits = enabled; }
 
     int32_t * get_logits_argmax();
     const int32_t * get_logits_argmax_ith(int32_t i); // the row's K candidate ids
@@ -852,8 +853,13 @@ public:
     // transfer was skipped by GPU target-argmax or backend sampling.
     // raw_logits_host_row_valid tracks host logits.data validity per logical output
     // row (swapped alongside logits.data in output_reorder()).
+    // When preserve_raw_logits is enabled, multi-ubatch decodes enqueue a
+    // backend-ordered async D2H copy of prior ubatches' device-only raw logits
+    // before tape invalidation or graph reuse.
+    bool                 preserve_raw_logits   = false;
     std::vector<uint8_t> raw_logits_host_row_valid;
     ggml_tensor        * raw_logits_tensor     = nullptr;
+    ggml_backend_t       raw_logits_backend    = nullptr;
     int64_t              raw_logits_row_base   = 0;
     int64_t              raw_logits_n_outputs  = 0;
     std::vector<int32_t> raw_logits_dev_row;
