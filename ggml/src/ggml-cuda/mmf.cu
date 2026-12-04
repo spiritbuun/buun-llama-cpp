@@ -360,8 +360,8 @@ static __global__ void mul_mat_f_moe_gate_up_glu_kernel(
 #endif
 }
 
-template <typename T, int nwarps, bool has_scale_flat>
-__launch_bounds__(32 * nwarps, 1)
+template <typename T, int nwarps, int slot_groups, bool has_scale_flat>
+__launch_bounds__(32 * nwarps * slot_groups, 1)
 static __global__ void mul_mat_f_moe_down_reduce_kernel(
         const T * __restrict__ x_base, const float * __restrict__ y,
         const int32_t * __restrict__ ids,
@@ -383,18 +383,20 @@ static __global__ void mul_mat_f_moe_down_reduce_kernel(
     constexpr int tile_k_padded = warp_size + mmf_get_padding();
     constexpr int kiw = nwarps * rows_per_block + mmf_get_padding();
 
-    const int row0 = blockIdx.x * rows_per_block;
+    const int row0    = blockIdx.x * rows_per_block;
+    const int grp     = threadIdx.y / nwarps;
+    const int w_local = threadIdx.y % nwarps;
 
     extern __shared__ char data_mmv[];
     T * tile_xy = (T *) data_mmv + threadIdx.y * (tile_A::I * tile_k_padded);
-    float * buf_iw = (float *) (data_mmv + nwarps * (tile_A::I * tile_k_padded) * sizeof(T));
+    float * buf_iw = (float *) (data_mmv + (nwarps * slot_groups) * (tile_A::I * tile_k_padded) * sizeof(T));
 
-    for (int slot = 0; slot < n_expert_used; ++slot) {
+    for (int slot = grp; slot < n_expert_used; slot += slot_groups) {
         const int expert_idx = ids[slot * stride_col_id];
         tile_C C;
         if (expert_idx >= 0 && expert_idx < n_experts) {
             const T * x = x_base + int64_t(expert_idx) * stride_channel_x + int64_t(row0) * stride_row;
-            for (int col = threadIdx.y * warp_size + threadIdx.x; col < ncols; col += nwarps * warp_size) {
+            for (int col = w_local * warp_size + threadIdx.x; col < ncols; col += nwarps * warp_size) {
                 tile_A A[warp_size / tile_A::J];
                 ggml_cuda_syncwarp();
 #pragma unroll
@@ -428,13 +430,13 @@ static __global__ void mul_mat_f_moe_down_reduce_kernel(
 #pragma unroll
         for (int l = 0; l < tile_C::ne; ++l) {
             if (tile_C::get_j(l) == 0) {
-                const int i = threadIdx.y * rows_per_block + tile_C::get_i(l);
+                const int i = w_local * rows_per_block + tile_C::get_i(l);
                 buf_iw[slot * kiw + i] = C.x[l];
             }
         }
     }
 
-    if (nwarps > 1) {
+    if (nwarps * slot_groups > 1) {
         __syncthreads();
     } else {
         ggml_cuda_syncwarp();
@@ -626,40 +628,48 @@ bool ggml_cuda_mul_mat_f_moe_down_reduce(ggml_backend_cuda_context & ctx,
     }
 
     const int nwarps = mmf_best_nwarps(cc, warp_size, ncols_x);
-    const int nbytes_tile = nwarps * 16 * (warp_size + mmf_get_padding(cc)) * 4;
     const int nbytes_comb = (int) n_expert_used * (nwarps * 16 + mmf_get_padding(cc)) * 4;
-    const int nbytes_shared = nbytes_tile + nbytes_comb;
-    if (nbytes_shared > (int) ggml_cuda_info().devices[device].smpb) {
+    const int smpb = (int) ggml_cuda_info().devices[device].smpb;
+    const int nbytes_tile_1 = nwarps * 16 * (warp_size + mmf_get_padding(cc)) * 4;
+    const int slot_groups = (nwarps <= 4 && n_expert_used >= 2 && (2 * nbytes_tile_1 + nbytes_comb) <= smpb) ? 2 : 1;
+    const int nbytes_shared = slot_groups * nbytes_tile_1 + nbytes_comb;
+    if (nbytes_shared > smpb) {
         return false;
     }
     const dim3 grid((unsigned) (nrows_x / 16), 1, 1);
-    const dim3 block(32, (unsigned) nwarps, 1);
+    const dim3 block(32, (unsigned) (nwarps * slot_groups), 1);
     const float * scale_d = expert_scale ? (const float *) expert_scale->data : nullptr;
 
     auto launch = [&](auto type_tag) {
         using T = decltype(type_tag);
-        auto run = [&](auto nw_tag, auto sc_tag) {
+        auto run = [&](auto nw_tag, auto sg_tag, auto sc_tag) {
             constexpr int NW = decltype(nw_tag)::value;
+            constexpr int SG = decltype(sg_tag)::value;
             constexpr bool SC = decltype(sc_tag)::value;
-            mul_mat_f_moe_down_reduce_kernel<T, NW, SC><<<grid, block, nbytes_shared, ctx.stream()>>>(
+            mul_mat_f_moe_down_reduce_kernel<T, NW, SG, SC><<<grid, block, nbytes_shared, ctx.stream()>>>(
                 (const T *) down_w->data, (const float *) down_x->data, (const int32_t *) down_ids->data,
                 scale_d, (const float *) weights->data, (float *) dst->data,
                 (int) ncols_x, (int) n_experts, (int) n_expert_used,
                 (int) s01, (int) s02, (int) stride_channel_y, (int) stride_col_id);
         };
-        auto run_sc = [&](auto nw_tag) {
-            if (scale_d) { run(nw_tag, std::true_type{}); }
-            else         { run(nw_tag, std::false_type{}); }
+        auto run_sg = [&](auto nw_tag) {
+            if (slot_groups == 2) {
+                if (scale_d) { run(nw_tag, std::integral_constant<int, 2>{}, std::true_type{}); }
+                else         { run(nw_tag, std::integral_constant<int, 2>{}, std::false_type{}); }
+            } else {
+                if (scale_d) { run(nw_tag, std::integral_constant<int, 1>{}, std::true_type{}); }
+                else         { run(nw_tag, std::integral_constant<int, 1>{}, std::false_type{}); }
+            }
         };
         switch (nwarps) {
-            case 1: run_sc(std::integral_constant<int, 1>{}); break;
-            case 2: run_sc(std::integral_constant<int, 2>{}); break;
-            case 3: run_sc(std::integral_constant<int, 3>{}); break;
-            case 4: run_sc(std::integral_constant<int, 4>{}); break;
-            case 5: run_sc(std::integral_constant<int, 5>{}); break;
-            case 6: run_sc(std::integral_constant<int, 6>{}); break;
-            case 7: run_sc(std::integral_constant<int, 7>{}); break;
-            case 8: run_sc(std::integral_constant<int, 8>{}); break;
+            case 1: run_sg(std::integral_constant<int, 1>{}); break;
+            case 2: run_sg(std::integral_constant<int, 2>{}); break;
+            case 3: run_sg(std::integral_constant<int, 3>{}); break;
+            case 4: run_sg(std::integral_constant<int, 4>{}); break;
+            case 5: run_sg(std::integral_constant<int, 5>{}); break;
+            case 6: run_sg(std::integral_constant<int, 6>{}); break;
+            case 7: run_sg(std::integral_constant<int, 7>{}); break;
+            case 8: run_sg(std::integral_constant<int, 8>{}); break;
             default: GGML_ABORT("fatal error");
         }
     };

@@ -441,6 +441,155 @@ static __global__ void router_gemv_t1(const T * w, const float * x,
     }
 }
 
+// Single-launch T=1 router GEMV + top-k: identical accumulation order to router_gemv_t1,
+// then the last CTA to finish runs topk_moe_select on warp 0, eliminating the separate
+// topk_moe_cuda kernel launch.
+template <typename T, int n_experts, bool has_bias, int NW, bool prefetch_w>
+__launch_bounds__(NW * WARP_SIZE, 1)
+static __global__ void router_gemv_t1_topk(const T * w, const float * x,
+        float * logits, float * weights, int32_t * ids, const float * bias, unsigned int * ticket_counter,
+        const int k, const int64_t s_w, const int n_expert_used, const float clamp_val,
+        const float scale_val, const topk_moe_config config) {
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid  = warp * WARP_SIZE + lane;
+    const int row  = blockIdx.x;
+
+    float acc = 0.0f;
+    const T * wr = w + int64_t(row) * s_w;
+    if constexpr (std::is_same_v<T, float>) {
+        constexpr int STEP = NW * WARP_SIZE * 4;
+        int c = tid * 4;
+        if constexpr (prefetch_w) {
+            float4 wv0 = {};
+            if (c < k) {
+                wv0 = *reinterpret_cast<const float4 *>(wr + c);
+            }
+            ggml_cuda_pdl_sync();
+            if (c < k) {
+                const float4 xv = *reinterpret_cast<const float4 *>(x + c);
+                acc += wv0.x * xv.x + wv0.y * xv.y + wv0.z * xv.z + wv0.w * xv.w;
+                c += STEP;
+            }
+        } else {
+            ggml_cuda_pdl_sync();
+        }
+        for (; c < k; c += STEP) {
+            const float4 wv = *reinterpret_cast<const float4 *>(wr + c);
+            const float4 xv = *reinterpret_cast<const float4 *>(x + c);
+            acc += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+        }
+    } else if constexpr (std::is_same_v<T, half>) {
+        constexpr int STEP = NW * WARP_SIZE * 8;
+        int c = tid * 8;
+        if constexpr (prefetch_w) {
+            int4 raw0 = {};
+            if (c < k) {
+                raw0 = *reinterpret_cast<const int4 *>(wr + c);
+            }
+            ggml_cuda_pdl_sync();
+            if (c < k) {
+                const half2 * h = reinterpret_cast<const half2 *>(&raw0);
+                const float4 x0 = *reinterpret_cast<const float4 *>(x + c);
+                const float4 x1 = *reinterpret_cast<const float4 *>(x + c + 4);
+                const float2 w0 = __half22float2(h[0]);
+                const float2 w1 = __half22float2(h[1]);
+                const float2 w2 = __half22float2(h[2]);
+                const float2 w3 = __half22float2(h[3]);
+                acc += w0.x * x0.x + w0.y * x0.y + w1.x * x0.z + w1.y * x0.w +
+                       w2.x * x1.x + w2.y * x1.y + w3.x * x1.z + w3.y * x1.w;
+                c += STEP;
+            }
+        } else {
+            ggml_cuda_pdl_sync();
+        }
+        for (; c < k; c += STEP) {
+            const int4 raw = *reinterpret_cast<const int4 *>(wr + c);
+            const half2 * h = reinterpret_cast<const half2 *>(&raw);
+            const float4 x0 = *reinterpret_cast<const float4 *>(x + c);
+            const float4 x1 = *reinterpret_cast<const float4 *>(x + c + 4);
+            const float2 w0 = __half22float2(h[0]);
+            const float2 w1 = __half22float2(h[1]);
+            const float2 w2 = __half22float2(h[2]);
+            const float2 w3 = __half22float2(h[3]);
+            acc += w0.x * x0.x + w0.y * x0.y + w1.x * x0.z + w1.y * x0.w +
+                   w2.x * x1.x + w2.y * x1.y + w3.x * x1.z + w3.y * x1.w;
+        }
+    } else {
+        constexpr int STEP = NW * WARP_SIZE * 4;
+        int c = tid * 4;
+        if constexpr (prefetch_w) {
+            uint2 raw0 = {};
+            if (c < k) {
+                raw0 = *reinterpret_cast<const uint2 *>(wr + c);
+            }
+            ggml_cuda_pdl_sync();
+            if (c < k) {
+                const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&raw0);
+                const float4 xv = *reinterpret_cast<const float4 *>(x + c);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                const float2 w0 = __bfloat1622float2(h[0]);
+                const float2 w1 = __bfloat1622float2(h[1]);
+#else
+                const float2 w0 = make_float2(__bfloat162float(h[0].x), __bfloat162float(h[0].y));
+                const float2 w1 = make_float2(__bfloat162float(h[1].x), __bfloat162float(h[1].y));
+#endif
+                acc += w0.x * xv.x + w0.y * xv.y + w1.x * xv.z + w1.y * xv.w;
+                c += STEP;
+            }
+        } else {
+            ggml_cuda_pdl_sync();
+        }
+        for (; c < k; c += STEP) {
+            const uint2 raw = *reinterpret_cast<const uint2 *>(wr + c);
+            const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&raw);
+            const float4 xv = *reinterpret_cast<const float4 *>(x + c);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            const float2 w0 = __bfloat1622float2(h[0]);
+            const float2 w1 = __bfloat1622float2(h[1]);
+#else
+            const float2 w0 = make_float2(__bfloat162float(h[0].x), __bfloat162float(h[0].y));
+            const float2 w1 = make_float2(__bfloat162float(h[1].x), __bfloat162float(h[1].y));
+#endif
+            acc += w0.x * xv.x + w0.y * xv.y + w1.x * xv.z + w1.y * xv.w;
+        }
+    }
+    acc = warp_reduce_sum(acc);
+    __shared__ float s_part[NW];
+    if (lane == 0) {
+        s_part[warp] = acc;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float total = lane < NW ? s_part[lane] : 0.0f;
+#pragma unroll
+        for (int off = NW / 2; off >= 1; off >>= 1) {
+            total += __shfl_xor_sync(0xffffffffu, total, off, NW);
+        }
+        if (lane == 0) {
+            logits[row] = total;
+        }
+    }
+
+    if (ggml_cuda_block_ticket(ticket_counter) != gridDim.x - 1) {
+        return;
+    }
+
+    ggml_cuda_pdl_lc();
+
+    if (warp != 0) {
+        return;
+    }
+    float wt[topk_moe_experts_per_thread(n_experts)];
+#pragma unroll
+    for (int i = 0; i < n_experts; i += WARP_SIZE) {
+        const int expert  = i + lane;
+        wt[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ?
+            __ldcg(logits + expert) : -INFINITY;
+    }
+    topk_moe_select<n_experts, has_bias>(wt, weights, ids, bias, true, n_expert_used, clamp_val, scale_val, config, lane);
+}
+
 // Fused multi-token router GEMV + top-k (5 <= ncols <= 8): 1 CTA per expert (8 warps split K),
 // reads each expert's router weight row ONCE across all ncols tokens in registers, then the last
 // block to finish runs topk_moe_select (1 warp per token), eliminating a separate topk_moe_cuda launch.
@@ -929,22 +1078,23 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
     const bool          static_w = (w_override != nullptr) || ggml_cuda_tensor_is_immutable_weights(w);
     if (x->ne[1] == 1) {
         constexpr int NW = 4;
+        unsigned int * ticket_counter = ggml_cuda_ticket_counter(ctx, GGML_CUDA_TICKET_ROUTER_TOPK_MOE);
         const dim3 grid(n_experts, 1, 1);
         const dim3 block(WARP_SIZE, NW, 1);
         const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
-        if (static_w) {
-            ggml_cuda_kernel_launch(router_gemv_t1<T, NW, true>, params,
-                w_data, (const float *) x->data, (float *) mm->data, (int) w->ne[0], s_w);
-        } else {
-            ggml_cuda_kernel_launch(router_gemv_t1<T, NW, false>, params,
-                w_data, (const float *) x->data, (float *) mm->data, (int) w->ne[0], s_w);
-        }
+        auto launch_t1 = [&](auto has_bias_tag, auto static_w_tag) {
+            constexpr bool HB = decltype(has_bias_tag)::value;
+            constexpr bool SW = decltype(static_w_tag)::value;
+            ggml_cuda_kernel_launch(router_gemv_t1_topk<T, n_experts, HB, NW, SW>, params,
+                w_data, (const float *) x->data, (float *) mm->data, weights, ids, bias, ticket_counter,
+                (int) w->ne[0], s_w, n_expert_used, clamp_val, scale_val, config);
+        };
         if (bias) {
-            launch_topk_moe_cuda<true>(ctx, (const float *) mm->data, weights, ids, const_cast<float *>(bias),
-                1, n_experts, n_expert_used, clamp_val, scale_val, config);
+            if (static_w) { launch_t1(std::true_type{}, std::true_type{}); }
+            else          { launch_t1(std::true_type{}, std::false_type{}); }
         } else {
-            launch_topk_moe_cuda<false>(ctx, (const float *) mm->data, weights, ids, nullptr,
-                1, n_experts, n_expert_used, clamp_val, scale_val, config);
+            if (static_w) { launch_t1(std::false_type{}, std::true_type{}); }
+            else          { launch_t1(std::false_type{}, std::false_type{}); }
         }
         return;
     }

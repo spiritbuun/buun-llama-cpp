@@ -13701,6 +13701,90 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // Qwen4 merged ssm_beta_alpha_cat recurrent gates for T == 1:
+    // MUL_MAT(ba) -> VIEW(alpha) -> ADD(dt) -> SOFTPLUS -> MUL(a) -> RESHAPE(gate), VIEW(beta) -> SIGMOID(beta)
+    if (qwen35_gates && i + 7 < cgraph->n_nodes && node->op == GGML_OP_MUL_MAT && node->src[3] == nullptr) {
+        constexpr ggml_op ops[] = {
+            GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_ADD, GGML_OP_UNARY,
+            GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_UNARY,
+        };
+        const int out_nodes[] = { i + 5, i + 7 };
+        if (ggml_can_fuse_subgraph(cgraph, i, 8, ops, out_nodes, 2)) {
+            ggml_tensor * ba_mm          = cgraph->nodes[i + 0];
+            ggml_tensor * alpha_view     = cgraph->nodes[i + 1];
+            ggml_tensor * alpha_add      = cgraph->nodes[i + 2];
+            ggml_tensor * alpha_softplus = cgraph->nodes[i + 3];
+            ggml_tensor * gate_mul       = cgraph->nodes[i + 4];
+            ggml_tensor * gate           = cgraph->nodes[i + 5];
+            ggml_tensor * beta_view      = cgraph->nodes[i + 6];
+            ggml_tensor * beta           = cgraph->nodes[i + 7];
+
+            const ggml_tensor * dt = alpha_add->src[0] == alpha_view ? alpha_add->src[1] :
+                                     alpha_add->src[1] == alpha_view ? alpha_add->src[0] : nullptr;
+            const ggml_tensor * a  = gate_mul->src[0] == alpha_softplus ? gate_mul->src[1] :
+                                     gate_mul->src[1] == alpha_softplus ? gate_mul->src[0] : nullptr;
+            const ggml_tensor * w     = ba_mm->src[0];
+            const ggml_tensor * input = ba_mm->src[1];
+            const int64_t       H     = w ? w->ne[1] / 2 : 0;
+
+            const bool edges_ok = w && input && dt && a &&
+                alpha_view->src[0] == ba_mm && beta_view->src[0] == ba_mm &&
+                alpha_softplus->src[0] == alpha_add &&
+                ggml_get_unary_op(alpha_softplus) == GGML_UNARY_OP_SOFTPLUS &&
+                gate->src[0] == gate_mul && beta->src[0] == beta_view &&
+                ggml_get_unary_op(beta) == GGML_UNARY_OP_SIGMOID;
+            const bool layout_ok = edges_ok &&
+                w->type == GGML_TYPE_BF16 && (w->ne[1] & 1) == 0 && H > 0 && (w->ne[0] & 1) == 0 &&
+                w->ne[2] == 1 && w->ne[3] == 1 &&
+                input->type == GGML_TYPE_F32 && input->ne[1] == 1 && input->ne[2] == 1 && input->ne[3] == 1 &&
+                dt->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 &&
+                ba_mm->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(w) && ggml_is_contiguous(input) &&
+                ggml_is_contiguous(dt) && ggml_is_contiguous(a) &&
+                ggml_is_contiguous(gate) && ggml_is_contiguous(beta) &&
+                beta_view->view_offs == 0 && alpha_view->view_offs == (size_t) H * sizeof(float) &&
+                ggml_nelements(gate) == H && ggml_nelements(beta) == H &&
+                ggml_nelements(dt) == H && ggml_nelements(a) == H;
+            if (layout_ok) {
+                const bool gate_direct = ggml_cuda_check_fusion_memory_ranges(cgraph, i, 8, out_nodes, 1);
+                const bool beta_direct = ggml_cuda_check_fusion_memory_ranges(cgraph, i, 8, out_nodes + 1, 1);
+                if ((!gate_direct || !beta_direct) && ggml_cuda_tensors_overlap(gate, beta)) {
+                    return 0;
+                }
+                ggml_tensor beta_w  = *w;
+                beta_w.ne[1]        = H;
+                beta_w.nb[2]        = beta_w.nb[1] * H;
+                beta_w.nb[3]        = beta_w.nb[2];
+                ggml_tensor alpha_w = beta_w;
+                alpha_w.data        = (char *) w->data + (size_t) H * w->nb[1];
+
+                ggml_cuda_pool_alloc<float> gate_scratch(cuda_ctx->pool());
+                ggml_cuda_pool_alloc<float> beta_scratch(cuda_ctx->pool());
+                ggml_tensor gate_tmp = *gate;
+                ggml_tensor beta_tmp = *beta;
+                if (!gate_direct) {
+                    gate_tmp.data = gate_scratch.alloc(ggml_nelements(gate));
+                }
+                if (!beta_direct) {
+                    beta_tmp.data = beta_scratch.alloc(ggml_nelements(beta));
+                }
+                ggml_cuda_op_qwen35_recurrent_gates(
+                    *cuda_ctx, &alpha_w, &beta_w, input, dt, a, &gate_tmp, &beta_tmp);
+                if (!gate_direct) {
+                    CUDA_CHECK(cudaMemcpyAsync(gate->data, gate_tmp.data, ggml_nbytes(gate),
+                        cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+                }
+                if (!beta_direct) {
+                    CUDA_CHECK(cudaMemcpyAsync(beta->data, beta_tmp.data, ggml_nbytes(beta),
+                        cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+                }
+                ggml_cuda_q8_cache_invalidate_range(*cuda_ctx, gate->data, ggml_cuda_tensor_span_bytes(gate));
+                ggml_cuda_q8_cache_invalidate_range(*cuda_ctx, beta->data, ggml_cuda_tensor_span_bytes(beta));
+                return 7;
+            }
+        }
+    }
+
     // Coalesce independent state-window copies. VIEW nodes carry metadata only;
     // every read/write range must remain disjoint from the other copies.
     if (node->op == GGML_OP_CPY && ggml_cuda_info().devices[cuda_ctx->device].cc == 860) {
