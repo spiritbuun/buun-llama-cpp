@@ -1,5 +1,6 @@
 #include "moe-weighted-reduction.cuh"
 #include "moe-cpu-share.cuh"
+#include "mmvq.cuh"
 
 // Cycles to wait on the host share before giving up (~10 s at 2 GHz).
 static constexpr long long share_done_timeout_cycles = 20000000000ll;
@@ -109,4 +110,107 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
                                   (float *) dst->data, n_embd, n_tokens, (int) n_expert_used,
                                   ggml_moe_cpu_share_merge(experts), stream);
     CUDA_CHECK(cudaGetLastError());
+}
+
+static __global__ void shared_expert_gate_add_f32(const float * __restrict__ w,
+                                                  const float * __restrict__ x,
+                                                  const float * __restrict__ shexp,
+                                                  const float * __restrict__ moe_out,
+                                                  float * __restrict__ dst,
+                                                  const int64_t n_embd,
+                                                  const int64_t x_stride_col,
+                                                  const int64_t shexp_stride_col,
+                                                  const int64_t moe_stride_col,
+                                                  const int64_t dst_stride_col) {
+    constexpr int warp_size  = ggml_cuda_get_physical_warp_size();
+    constexpr int block_size = 256;
+    const int     token      = blockIdx.x;
+    const int     tid        = threadIdx.x;
+
+    __shared__ float buf_iw[warp_size];
+    __shared__ float s_gate;
+
+    if (tid < warp_size) {
+        buf_iw[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    const float2 * w2     = reinterpret_cast<const float2 *>(w);
+    const float2 * x2     = reinterpret_cast<const float2 *>(x + int64_t(token) * x_stride_col);
+    const int      ncols2 = (int) (n_embd / 2);
+
+    float sumf = 0.0f;
+    for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+        const float2 tw = w2[col2];
+        const float2 tx = x2[col2];
+        ggml_cuda_mad(sumf, tw.x, tx.x);
+        ggml_cuda_mad(sumf, tw.y, tx.y);
+    }
+
+    sumf = warp_reduce_sum<warp_size>(sumf);
+    buf_iw[tid / warp_size] = sumf;
+    __syncthreads();
+
+    if (tid < warp_size) {
+        sumf = buf_iw[tid];
+        sumf = warp_reduce_sum<warp_size>(sumf);
+        if (tid == 0) {
+            s_gate = 1.0f / (1.0f + expf(-sumf));
+        }
+    }
+    __syncthreads();
+
+    const float   g = s_gate;
+    const float * s = shexp   + int64_t(token) * shexp_stride_col;
+    const float * m = moe_out + int64_t(token) * moe_stride_col;
+    float       * d = dst     + int64_t(token) * dst_stride_col;
+
+    for (int col = tid; col < (int) n_embd; col += block_size) {
+        d[col] = __fadd_rn(m[col], __fmul_rn(s[col], g));
+    }
+}
+
+bool ggml_cuda_op_shared_expert_gate_add(ggml_backend_cuda_context & ctx,
+                                         const ggml_tensor *         w,
+                                         const ggml_tensor *         x,
+                                         const ggml_tensor *         shexp,
+                                         const ggml_tensor *         moe_out,
+                                         ggml_tensor *               dst) {
+    if (!w || !x || !shexp || !moe_out || !dst) {
+        return false;
+    }
+    if (w->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
+            shexp->type != GGML_TYPE_F32 || moe_out->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t n_embd   = w->ne[0];
+    const int64_t n_tokens = x->ne[1];
+    if (n_embd < 2 || (n_embd & 1) != 0 || w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 ||
+            n_tokens < 1 || n_tokens > 3 || x->ne[0] != n_embd || x->ne[2] != 1 || x->ne[3] != 1 ||
+            shexp->ne[0] != n_embd || shexp->ne[1] != n_tokens || shexp->ne[2] != 1 || shexp->ne[3] != 1 ||
+            moe_out->ne[0] != n_embd || moe_out->ne[1] != n_tokens || moe_out->ne[2] != 1 || moe_out->ne[3] != 1 ||
+            dst->ne[0] != n_embd || dst->ne[1] != n_tokens || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+            !ggml_is_contiguous(w) || !ggml_is_contiguous(x) ||
+            !ggml_is_contiguous(shexp) || !ggml_is_contiguous(moe_out) || !ggml_is_contiguous(dst) ||
+            ((uintptr_t) w->data & 7) != 0 || ((uintptr_t) x->data & 7) != 0 || (x->nb[1] & 7) != 0) {
+        return false;
+    }
+
+    ggml_cuda_q8_cache_invalidate_range(ctx, dst->data, ggml_cuda_tensor_span_bytes(dst));
+
+    const dim3 blocks((unsigned) n_tokens, 1, 1);
+    const dim3 threads(256, 1, 1);
+    shared_expert_gate_add_f32<<<blocks, threads, 0, ctx.stream()>>>(
+        (const float *) w->data,
+        (const float *) x->data,
+        (const float *) shexp->data,
+        (const float *) moe_out->data,
+        (float *) dst->data,
+        n_embd,
+        x->nb[1] / sizeof(float),
+        shexp->nb[1] / sizeof(float),
+        moe_out->nb[1] / sizeof(float),
+        dst->nb[1] / sizeof(float));
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }

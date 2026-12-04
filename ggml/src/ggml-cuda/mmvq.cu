@@ -1,4 +1,5 @@
 #include "mmvq.cuh"
+#include "moe-weighted-reduction.cuh"
 #include "mmvf.cuh"
 #include "convert.cuh"
 #include "inkling2.cuh"
@@ -4815,6 +4816,186 @@ static void ggml_cuda_mul_mat_vec_q_impl(
         nrows_x,           ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+}
+
+template <ggml_type type, int nwarps_per_expert, bool has_scale_flat>
+static __global__ void mul_mat_vec_q_moe_down_reduce_kernel(
+        const void * __restrict__ vx, const void * __restrict__ vy,
+        const int32_t * __restrict__ ids,
+        const float * __restrict__ expert_scale, const float * __restrict__ weights,
+        float * __restrict__ dst,
+        const uint32_t ncols_x, const uint32_t n_experts, const int n_expert_used,
+        const uint3 nchannels_y, const uint32_t stride_row_x,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_y) {
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+    constexpr int blocks_per_iter = vdr * nwarps_per_expert * warp_size / qi;
+
+    const int row    = blockIdx.x;
+    const int e      = threadIdx.y / nwarps_per_expert;
+    const int warp_e = threadIdx.y % nwarps_per_expert;
+    const int tid_e  = warp_e * warp_size + threadIdx.x;
+    const int blocks_per_row_x = ncols_x / qk;
+
+    __shared__ float s_exp[8];
+    [[maybe_unused]] __shared__ float tmp_shared[nwarps_per_expert > 1 ? 8 : 1][nwarps_per_expert > 1 ? (nwarps_per_expert - 1) : 1][warp_size];
+
+    ggml_cuda_pdl_sync();
+
+    float tmp = 0.0f;
+    if (e < n_expert_used) {
+        const int32_t channel_x = ids[e];
+        if (channel_x >= 0 && (uint32_t) channel_x < n_experts) {
+            const uint32_t channel_y = fastmodulo((uint32_t) e, nchannels_y);
+            const block_q8_1 * y = ((const block_q8_1 *) vy) + size_t(channel_y) * stride_channel_y;
+            const int kbx_offset = int(uint32_t(channel_x) * stride_channel_x + uint32_t(row) * stride_row_x);
+            for (int kbx = tid_e / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+                const int kby = kbx * (qk / QK8_1);
+                const int kqs = vdr * (tid_e % (qi / vdr));
+                tmp += vec_dot_q_cuda(vx, &y[kby], kbx_offset + kbx, kqs);
+            }
+        }
+    }
+
+    if constexpr (nwarps_per_expert > 1) {
+        if (e < n_expert_used && warp_e > 0) {
+            tmp_shared[e][warp_e - 1][threadIdx.x] = tmp;
+        }
+        __syncthreads();
+        if (e < n_expert_used && warp_e == 0) {
+#pragma unroll
+            for (int l = 0; l < nwarps_per_expert - 1; ++l) {
+                tmp += tmp_shared[e][l][threadIdx.x];
+            }
+        }
+    }
+
+    if (e < n_expert_used && warp_e == 0) {
+        tmp = warp_reduce_sum<warp_size>(tmp);
+        if (threadIdx.x == 0) {
+            const float sc_e = has_scale_flat ? expert_scale[e] : 1.0f;
+            s_exp[e] = __fmul_rn(__fmul_rn(tmp, sc_e), weights[e]);
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.y == 0 && threadIdx.x == 0) {
+        float sum = s_exp[0];
+        for (int j = 1; j < n_expert_used; ++j) {
+            sum = __fadd_rn(sum, s_exp[j]);
+        }
+        dst[row] = sum;
+    }
+}
+
+bool ggml_cuda_mmvq_moe_down_reduce(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * down_w, const ggml_tensor * down_x, const ggml_tensor * down_ids,
+        const ggml_tensor * expert_scale, const ggml_tensor * weights, ggml_tensor * dst) {
+    if (!down_w || !down_x || !down_ids || !weights || !dst) {
+        return false;
+    }
+    if ((down_w->type != GGML_TYPE_Q4_K && down_w->type != GGML_TYPE_Q6_K) ||
+            down_x->type != GGML_TYPE_F32 || down_ids->type != GGML_TYPE_I32 ||
+            weights->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            (expert_scale != nullptr && (expert_scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(expert_scale))) ||
+            !ggml_is_contiguous(weights) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    if (down_w->buffer && ggml_backend_buffer_is_host(down_w->buffer)) {
+        return false;
+    }
+    ggml_moe_cache_route_table route;
+    if (ggml_moe_cache_route_find(down_w->data, route)) {
+        return false;
+    }
+    const int device    = ggml_cuda_get_device();
+    const int cc        = ggml_cuda_info().devices[device].cc;
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || warp_size != 32) {
+        return false;
+    }
+    const int64_t ne00          = down_w->ne[0];
+    const int64_t nrows_x       = down_w->ne[1];
+    const int64_t n_experts     = down_w->ne[2];
+    const int64_t n_expert_used = down_ids->ne[0];
+    const int expected_nw = down_w->type == GGML_TYPE_Q6_K ? 2 : 1;
+    if (mmvq_id1_nwarps_override(down_w->type, cc, n_expert_used, false, false) != expected_nw) {
+        return false;
+    }
+    if (n_expert_used < 2 || n_expert_used > 8 || nrows_x < 1 || n_experts < 1 ||
+            down_w->ne[3] != 1 || down_x->ne[0] != ne00 || down_x->ne[2] != 1 || down_x->ne[3] != 1 ||
+            (down_x->ne[1] != 1 && down_x->ne[1] != n_expert_used) ||
+            down_ids->ne[1] != 1 || down_ids->ne[2] != 1 || down_ids->ne[3] != 1 ||
+            weights->ne[0] != 1 || weights->ne[1] != n_expert_used || weights->ne[2] != 1 || weights->ne[3] != 1 ||
+            (expert_scale != nullptr && (expert_scale->ne[0] != 1 || expert_scale->ne[1] != n_expert_used || expert_scale->ne[2] != 1 || expert_scale->ne[3] != 1)) ||
+            dst->ne[0] != nrows_x || dst->ne[1] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+            down_x->nb[0] != sizeof(float) || down_ids->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+
+    const size_t ts_src0 = ggml_type_size(down_w->type);
+    const size_t ts_src1 = ggml_type_size(down_x->type);
+    if (down_w->nb[0] != ts_src0 || down_w->nb[1] % ts_src0 != 0 || down_w->nb[2] % ts_src0 != 0) {
+        return false;
+    }
+    const int64_t s01 = down_w->nb[1] / ts_src0;
+    const int64_t s02 = down_w->nb[2] / ts_src0;
+    if (n_experts * s02 + nrows_x * s01 > INT_MAX) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const int64_t ne10_padded = GGML_PAD(ne00, MATRIX_ROW_PADDING);
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), down_x->ne[1] * ne10_padded * sizeof(block_q8_1) / QK8_1);
+    const int64_t s11_in = down_x->nb[1] / ts_src1;
+    const int64_t s12_in = down_x->nb[2] / ts_src1;
+    const int64_t s13_in = down_x->nb[3] / ts_src1;
+    quantize_row_q8_1_cuda((const float *) down_x->data, nullptr, src1_q8_1.get(), down_w->type,
+        ne00, s11_in, s12_in, s13_in, ne10_padded, down_x->ne[1], 1, 1, stream);
+
+    ggml_cuda_q8_cache_invalidate_range(ctx, dst->data, ggml_cuda_tensor_span_bytes(dst));
+
+    const uint3 nchannels_y_fd = init_fastdiv_values((uint32_t) down_x->ne[1]);
+    const uint32_t stride_channel_y = (uint32_t) (ne10_padded / QK8_1);
+    const float * scale_d = expert_scale ? (const float *) expert_scale->data : nullptr;
+
+    const dim3 grid((unsigned) nrows_x, 1, 1);
+    const dim3 block(32, (unsigned) (n_expert_used * expected_nw), 1);
+    const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
+
+    if (down_w->type == GGML_TYPE_Q4_K) {
+        if (scale_d) {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe_down_reduce_kernel<GGML_TYPE_Q4_K, 1, true>, params,
+                down_w->data, src1_q8_1.get(), (const int32_t *) down_ids->data,
+                scale_d, (const float *) weights->data, (float *) dst->data,
+                (uint32_t) ne00, (uint32_t) n_experts, (int) n_expert_used,
+                nchannels_y_fd, (uint32_t) s01, (uint32_t) s02, stride_channel_y);
+        } else {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe_down_reduce_kernel<GGML_TYPE_Q4_K, 1, false>, params,
+                down_w->data, src1_q8_1.get(), (const int32_t *) down_ids->data,
+                nullptr, (const float *) weights->data, (float *) dst->data,
+                (uint32_t) ne00, (uint32_t) n_experts, (int) n_expert_used,
+                nchannels_y_fd, (uint32_t) s01, (uint32_t) s02, stride_channel_y);
+        }
+    } else {
+        if (scale_d) {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe_down_reduce_kernel<GGML_TYPE_Q6_K, 2, true>, params,
+                down_w->data, src1_q8_1.get(), (const int32_t *) down_ids->data,
+                scale_d, (const float *) weights->data, (float *) dst->data,
+                (uint32_t) ne00, (uint32_t) n_experts, (int) n_expert_used,
+                nchannels_y_fd, (uint32_t) s01, (uint32_t) s02, stride_channel_y);
+        } else {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe_down_reduce_kernel<GGML_TYPE_Q6_K, 2, false>, params,
+                down_w->data, src1_q8_1.get(), (const int32_t *) down_ids->data,
+                nullptr, (const float *) weights->data, (float *) dst->data,
+                (uint32_t) ne00, (uint32_t) n_experts, (int) n_expert_used,
+                nchannels_y_fd, (uint32_t) s01, (uint32_t) s02, stride_channel_y);
+        }
+    }
+    return true;
 }
 
 void ggml_cuda_mul_mat_vec_q(

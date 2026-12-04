@@ -9,3 +9,20 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
                                          const ggml_tensor *         expert_scale,
                                          const ggml_tensor *         weights,
                                          ggml_tensor *               dst);
+
+// Fused shared-expert gate dot (F32 [C, 1] x [C, T]) -> sigmoid -> mul(shexp) -> add(moe_out).
+bool ggml_cuda_op_shared_expert_gate_add(ggml_backend_cuda_context & ctx,
+                                         const ggml_tensor *         w,
+                                         const ggml_tensor *         x,
+                                         const ggml_tensor *         shexp,
+                                         const ggml_tensor *         moe_out,
+                                         ggml_tensor *               dst);
+
+// Fused T=1 Q4_K/Q6_K down_exps MUL_MAT_ID + deterministic weighted expert reduction.
+bool ggml_cuda_mmvq_moe_down_reduce(ggml_backend_cuda_context & ctx,
+                                    const ggml_tensor *         down_w,
+                                    const ggml_tensor *         down_x,
+                                    const ggml_tensor *         down_ids,
+                                    const ggml_tensor *         expert_scale,
+                                    const ggml_tensor *         weights,
+                                    ggml_tensor *               dst);
