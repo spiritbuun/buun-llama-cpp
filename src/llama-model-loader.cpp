@@ -1892,6 +1892,23 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return buft;
     };
 
+    // Explicit non-CPU -ot overrides take precedence over TENSOR_READ_LAZY so
+    // e.g. -ot per_layer_token_embd=CUDA0 places the table in VRAM without also
+    // requiring --lazy-mode off.
+    auto has_non_cpu_override = [&]() -> bool {
+        if (!tensor_buft_overrides) {
+            return false;
+        }
+        const std::string tensor_name = tn.str();
+        for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
+            std::regex pattern(overrides->pattern);
+            if (std::regex_search(tensor_name, pattern)) {
+                return overrides->buft != ggml_backend_cpu_buffer_type();
+            }
+        }
+        return false;
+    };
+
     if (files.empty()) {
         // "virtual" = a synthetic (user-callback) source that answers every name; a native
         // safetensors source is a real checkpoint and keeps its optional tensors
@@ -1982,7 +1999,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const auto cpu_buft = (region || preparable) ? lazy_read::buft() : nullptr;
         const bool backing_supported = cpu_buft && mmap_buffer_device(cpu_buft) &&
             (!region || region->offset % std::min<size_t>(ggml_type_size(type), alignof(float)) == 0);
-        if (backing_supported && (flags & TENSOR_READ_LAZY)) {
+        if (backing_supported && (flags & TENSOR_READ_LAZY) && !has_non_cpu_override()) {
             is_lazy = lazy.add(tn.str(), &t_meta, nullptr);
         }
         ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
@@ -2028,7 +2045,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
-    if (flags & TENSOR_READ_LAZY) {
+    if ((flags & TENSOR_READ_LAZY) && !has_non_cpu_override()) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
     }
