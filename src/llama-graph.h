@@ -252,9 +252,10 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
-    ggml_tensor * tokens = nullptr; // I32 [n_batch]
-    ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
-    ggml_tensor * h      = nullptr; // F32 [n_embd, n_batch]
+    ggml_tensor * tokens      = nullptr; // I32 [n_batch]
+    ggml_tensor * embd        = nullptr; // F32 [n_embd, n_batch]
+    ggml_tensor * h           = nullptr; // F32 [n_embd, n_batch]
+    ggml_tensor * dev_h_input = nullptr; // persistent device-resident hidden buffer bound at build time
 
     const int64_t n_embd = 0;
 };

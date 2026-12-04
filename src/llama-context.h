@@ -781,7 +781,7 @@ public:
     // MTP device-resident hidden-state staging (target -> draft GPU D2D on long prefills)
     bool    mtp_h_stage_init(llama_context * ctx_dft);
     int32_t mtp_h_stage_valid_n() const { return mtp_h_stage_valid_rows; }
-    void    set_mtp_h_feed(llama_context * src_ctx, const llama_mtp_h_override * overrides, int32_t n_overrides);
+    bool    set_mtp_h_feed(llama_context * src_ctx, const llama_mtp_h_override * overrides, int32_t n_overrides);
     // staged injection (this ctx = drafter): bind the target's stage + set rows
     void set_dflash_inject_stage(ggml_tensor * stage);
     void set_dflash_inject_rows(const int32_t * rows, int32_t n);
@@ -907,7 +907,7 @@ public:
     ggml_tensor *              mtp_chain_embd    = nullptr;
     static constexpr int32_t   mtp_chain_hist_max = 64; // history: tokens, then as many probs
 
-    // MTP device-resident t_h_nextn staging (target ctx) + D2D feed state (draft ctx)
+    // MTP device-resident t_h_nextn staging (target ctx) + device-resident D2D feed (draft ctx)
     ggml_context_ptr           mtp_h_stage_ctx;
     ggml_backend_buffer_ptr    mtp_h_stage_buf;
     ggml_tensor *              mtp_h_stage             = nullptr; // F32 [n_embd_out, n_batch]
@@ -915,6 +915,13 @@ public:
     int32_t                    mtp_h_stage_valid_rows  = 0;
     bool                       mtp_h_stage_host_synced = true;
     void                       ensure_embd_nextn_host(int32_t n_rows_override = -1);
+
+    ggml_context_ptr           mtp_h_feed_ctx;
+    ggml_backend_buffer_ptr    mtp_h_feed_buf_owner;
+    ggml_tensor *              mtp_h_feed_buf          = nullptr; // F32 [n_embd_out, n_ubatch] on CUDA
+    ggml_backend_t             mtp_h_feed_backend      = nullptr;
+    ggml_backend_event_t       mtp_h_feed_done_event   = nullptr;
+    bool                       ensure_mtp_h_feed_buf(ggml_backend_dev_t dev);
 
     struct mtp_h_feed_state {
         llama_context *                   src_ctx = nullptr;

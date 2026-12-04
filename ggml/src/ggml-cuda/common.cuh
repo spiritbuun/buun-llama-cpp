@@ -1372,6 +1372,9 @@ struct ggml_cuda_pool_alloc {
     T * alloc(size_t size) {
         GGML_ASSERT(pool != nullptr);
         GGML_ASSERT(ptr == nullptr);
+        if (size > SIZE_MAX / sizeof(T)) {
+            throw ggml_cuda_pool_alloc_failure();
+        }
         ptr = (T *) pool->alloc(size * sizeof(T), &this->actual_size);
         if (ptr == nullptr) {
             throw ggml_cuda_pool_alloc_failure();

@@ -138,6 +138,11 @@ struct llama_cparams {
     ggml_tensor * mtp_chain_e    = nullptr;
     ggml_tensor * mtp_chain_embd = nullptr;
 
+    // MTP device-resident hidden input [n_embd_out, n_ubatch] on the draft context's
+    // CUDA backend, active while llama_mtp_set_h_feed() is bound so draft prefill reads
+    // GPU-staged target hiddens directly without crossing the host.
+    ggml_tensor * mtp_h_dev_input = nullptr;
+
     // Upstream drafter staged injection (DRAFTER context): the fused inject graph
     // gathers its feature rows from this tensor (the target's stage) via a per-decode
     // row-index input instead of a host embd upload.

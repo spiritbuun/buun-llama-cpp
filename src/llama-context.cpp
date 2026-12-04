@@ -230,6 +230,10 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_mix_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static bool llama_model_has_cacheable_moe_weights(
+        const llama_model & model, llama_moe_cache_mode mode, size_t budget_mib,
+        const std::vector<ggml_backend_t> & backends);
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -707,6 +711,33 @@ llama_context::llama_context(
 
     // init the memory module
     if (!hparams.vocab_only) {
+        // Resolve the effective MTP n_ubatch cap before memory creation so persistent
+        // SWA/ISWA KV caches (e.g. DeepSeek4 MTP with swa_full=false) size against the
+        // actual effective ubatch cap rather than the caller's uncapped n_ubatch.
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+            std::vector<ggml_backend_t> cur_backends;
+            cur_backends.reserve(backends.size());
+            for (const auto & backend : backends) {
+                cur_backends.push_back(backend.get());
+            }
+            const bool moe_cache_eligible = llama_model_has_cacheable_moe_weights(
+                    model, (llama_moe_cache_mode) cparams.moe_cache_mode,
+                    cparams.moe_cache_budget_mib, cur_backends);
+            const bool target_moe_cache_eligible = cparams.ctx_other != nullptr &&
+                llama_model_has_cacheable_moe_weights(
+                    cparams.ctx_other->model,
+                    (llama_moe_cache_mode) cparams.ctx_other->cparams.moe_cache_mode,
+                    cparams.ctx_other->cparams.moe_cache_budget_mib,
+                    cparams.ctx_other->backend_ptrs);
+            const bool mtp_moe_cache_active = moe_cache_eligible || target_moe_cache_eligible;
+            const uint32_t mtp_ubatch_cap = mtp_moe_cache_active ? 256u : 1024u;
+            if (cparams.n_ubatch > mtp_ubatch_cap) {
+                cparams.n_ubatch = mtp_ubatch_cap;
+                LLAMA_LOG_INFO("%s: MTP n_ubatch capped to %u before memory init (moe_cache=%s)\n",
+                        __func__, cparams.n_ubatch, mtp_moe_cache_active ? "on" : "off");
+            }
+        }
+
         llama_memory_params params_mem = {
             /*.type_k    =*/ params.type_k,
             /*.type_v    =*/ params.type_v,
@@ -924,6 +955,11 @@ llama_context::~llama_context() {
     if (dflash_carry_event != nullptr) {
         ggml_backend_event_free(dflash_carry_event);
         dflash_carry_event = nullptr;
+    }
+
+    if (mtp_h_feed_done_event != nullptr) {
+        ggml_backend_event_free(mtp_h_feed_done_event);
+        mtp_h_feed_done_event = nullptr;
     }
 
     delete crosskv_proj;
@@ -2511,17 +2547,94 @@ ggml_tensor * llama_context::dflash_draft_stage_init(llama_context * ctx_dft, co
     return dflash_stage_dft;
 }
 
-bool llama_context::mtp_h_stage_init(llama_context * ctx_dft) {
-    if (mtp_h_stage != nullptr) {
-        return true;
+static bool is_cuda_backend_dev(ggml_backend_dev_t dev) {
+    if (!dev) {
+        return false;
     }
-    if (!ctx_dft || find_meta_backend() != nullptr) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    const char * reg_name = reg ? ggml_backend_reg_name(reg) : nullptr;
+    return reg_name != nullptr && std::strcmp(reg_name, "CUDA") == 0;
+}
+
+bool llama_context::ensure_mtp_h_feed_buf(ggml_backend_dev_t dev) {
+    if (!is_cuda_backend_dev(dev) || find_meta_backend() != nullptr) {
+        return false;
+    }
+    const uint32_t n_embd_out = model.hparams.n_embd_out();
+    const uint32_t max_rows   = cparams.n_ubatch;
+    if (n_embd_out == 0 || max_rows == 0) {
+        return false;
+    }
+
+    ggml_backend_t gpu_backend = nullptr;
+    for (auto & backend : backends) {
+        if (ggml_backend_get_device(backend.get()) == dev) {
+            gpu_backend = backend.get();
+            break;
+        }
+    }
+    if (!gpu_backend) {
+        return false;
+    }
+
+    if (mtp_h_feed_buf != nullptr) {
+        return mtp_h_feed_backend == gpu_backend &&
+               mtp_h_feed_buf->ne[0] == (int64_t) n_embd_out &&
+               mtp_h_feed_buf->ne[1] >= (int64_t) max_rows;
+    }
+
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(gpu_backend);
+    ggml_init_params ctx_params = { 2 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * feed_ctx = ggml_init(ctx_params);
+    ggml_tensor * feed_buf = ggml_new_tensor_2d(feed_ctx, GGML_TYPE_F32, n_embd_out, max_rows);
+    ggml_format_name(feed_buf, "mtp_h_feed_buf");
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(feed_ctx, buft);
+    if (!buf) {
+        LLAMA_LOG_WARN("%s: failed to allocate MTP draft hidden feed buffer (%.1f MiB) - keeping host path\n",
+                __func__, (double) n_embd_out * max_rows * sizeof(float) / (1024.0 * 1024.0));
+        ggml_free(feed_ctx);
+        return false;
+    }
+
+    ggml_backend_dev_props props = {};
+    ggml_backend_dev_get_props(dev, &props);
+    if (props.caps.events && mtp_h_feed_done_event == nullptr) {
+        mtp_h_feed_done_event = ggml_backend_event_new(dev);
+    }
+
+    mtp_h_feed_ctx.reset(feed_ctx);
+    mtp_h_feed_buf_owner.reset(buf);
+    mtp_h_feed_buf     = feed_buf;
+    mtp_h_feed_backend = gpu_backend;
+
+    LLAMA_LOG_INFO("%s: MTP draft hidden feed buffer: %u embd x %u rows (%.1f MiB on %s)\n",
+            __func__, n_embd_out, max_rows,
+            (double) ggml_backend_buffer_get_size(buf) / (1024.0 * 1024.0),
+            ggml_backend_dev_name(dev));
+    return true;
+}
+
+bool llama_context::mtp_h_stage_init(llama_context * ctx_dft) {
+    if (!ctx_dft || ctx_dft == this || find_meta_backend() != nullptr || ctx_dft->find_meta_backend() != nullptr) {
+        return false;
+    }
+    if (ctx_dft->cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP ||
+            ctx_dft->model.arch != LLM_ARCH_QWEN4EXP) {
         return false;
     }
     const uint32_t n_embd_out = model.hparams.n_embd_out();
     const uint32_t max_rows   = cparams.n_batch;
-    if (n_embd_out == 0 || max_rows == 0) {
+    if (n_embd_out == 0 || max_rows == 0 || ctx_dft->model.hparams.n_embd_out() != n_embd_out) {
         return false;
+    }
+
+    if (mtp_h_stage != nullptr) {
+        if (!mtp_h_stage_backend || mtp_h_stage->ne[0] != (int64_t) n_embd_out) {
+            return false;
+        }
+        ggml_backend_dev_t stage_dev = ggml_backend_get_device(mtp_h_stage_backend);
+        return ctx_dft->ensure_mtp_h_feed_buf(stage_dev);
     }
 
     auto dft_has_dev = [ctx_dft](ggml_backend_dev_t dev) {
@@ -2533,19 +2646,23 @@ bool llama_context::mtp_h_stage_init(llama_context * ctx_dft) {
         return false;
     };
 
+    // Restrict device staging to CUDA backends where pointer-offset tensor slices and
+    // async device-to-device copies (ggml_backend_cuda_cpy_tensor_async) are exact.
     ggml_backend_t gpu_backend = nullptr;
     ggml_backend_dev_t stage_dev = nullptr;
     for (auto & backend : backends) {
         auto * dev = ggml_backend_get_device(backend.get());
-        if (dev && (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU ||
-                    ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
-                dft_has_dev(dev)) {
+        if (is_cuda_backend_dev(dev) && dft_has_dev(dev)) {
             gpu_backend = backend.get();
             stage_dev   = dev;
             break;
         }
     }
     if (!gpu_backend) {
+        return false;
+    }
+
+    if (!ctx_dft->ensure_mtp_h_feed_buf(stage_dev)) {
         return false;
     }
 
@@ -2577,13 +2694,49 @@ bool llama_context::mtp_h_stage_init(llama_context * ctx_dft) {
     return true;
 }
 
-void llama_context::set_mtp_h_feed(llama_context * src_ctx, const llama_mtp_h_override * overrides, int32_t n_overrides) {
+bool llama_context::set_mtp_h_feed(llama_context * src_ctx, const llama_mtp_h_override * overrides, int32_t n_overrides) {
+    if (src_ctx == nullptr) {
+        mtp_h_feed.src_ctx = nullptr;
+        mtp_h_feed.overrides.clear();
+        cparams.mtp_h_dev_input = nullptr;
+        return true;
+    }
+
+    const uint32_t n_embd_out = model.hparams.n_embd_out();
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP ||
+            model.arch != LLM_ARCH_QWEN4EXP ||
+            src_ctx == this ||
+            n_embd_out == 0 ||
+            src_ctx->model.hparams.n_embd_out() != n_embd_out ||
+            src_ctx->mtp_h_stage == nullptr ||
+            src_ctx->mtp_h_stage_backend == nullptr ||
+            src_ctx->mtp_h_stage->type != GGML_TYPE_F32 ||
+            src_ctx->mtp_h_stage->ne[0] != (int64_t) n_embd_out) {
+        LLAMA_LOG_WARN("%s: rejecting incompatible MTP hidden feed pairing (ctx_type=%d, arch=%d, dft_embd=%u, tgt_embd=%u)\n",
+                __func__, (int) cparams.ctx_type, (int) model.arch, n_embd_out, src_ctx->model.hparams.n_embd_out());
+        mtp_h_feed.src_ctx = nullptr;
+        mtp_h_feed.overrides.clear();
+        cparams.mtp_h_dev_input = nullptr;
+        return false;
+    }
+
+    ggml_backend_dev_t stage_dev = ggml_backend_get_device(src_ctx->mtp_h_stage_backend);
+    if (!ensure_mtp_h_feed_buf(stage_dev)) {
+        LLAMA_LOG_WARN("%s: failed to bind CUDA MTP draft hidden feed buffer\n", __func__);
+        mtp_h_feed.src_ctx = nullptr;
+        mtp_h_feed.overrides.clear();
+        cparams.mtp_h_dev_input = nullptr;
+        return false;
+    }
+
     mtp_h_feed.src_ctx = src_ctx;
-    if (src_ctx != nullptr && overrides != nullptr && n_overrides > 0) {
+    if (overrides != nullptr && n_overrides > 0) {
         mtp_h_feed.overrides.assign(overrides, overrides + n_overrides);
     } else {
         mtp_h_feed.overrides.clear();
     }
+    cparams.mtp_h_dev_input = mtp_h_feed_buf;
+    return true;
 }
 
 void llama_context::set_dflash_inject_stage(ggml_tensor * stage) {
@@ -5057,43 +5210,55 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->set_inputs(&ubatch);
     }
 
-    // MTP device-staged hidden feed: populate the draft graph's hidden input directly
-    // via GPU D2D from the target context's mtp_h_stage (shifted right by 1), then
-    // overwrite only the sequence-start rows with pending_h (32 KiB per seq).
+    // MTP device-staged hidden feed: populate the draft graph's device-resident
+    // mtp_h_feed_buf directly via GPU D2D from the target context's mtp_h_stage
+    // (shifted right by 1), then overwrite only the sequence-start rows with
+    // pending_h (32 KiB per seq).
     if (mtp_h_feed.src_ctx != nullptr && ubatch.embd == nullptr) {
         llama_context * src_ctx = mtp_h_feed.src_ctx;
-        GGML_ASSERT(src_ctx->mtp_h_stage != nullptr && src_ctx->mtp_h_stage_backend != nullptr);
-        ggml_tensor * dst_h = nullptr;
-        for (const auto & inp : res->inputs) {
-            if (auto * eh = dynamic_cast<llm_graph_input_embd_h *>(inp.get())) {
-                if (eh->h != nullptr) {
-                    dst_h = eh->h;
-                    break;
-                }
-            }
-            if (auto * e = dynamic_cast<llm_graph_input_embd *>(inp.get())) {
-                if (e->embd != nullptr && std::strcmp(e->embd->name, "mtp_h_input") == 0) {
-                    dst_h = e->embd;
-                    break;
-                }
-            }
-        }
-        GGML_ASSERT(dst_h != nullptr && dst_h->type == GGML_TYPE_F32 && ggml_is_contiguous(dst_h));
         const int64_t n_embd_out = (int64_t) model.hparams.n_embd_out();
         const int64_t u_len      = (int64_t) ubatch.n_tokens;
-        GGML_ASSERT(dst_h->ne[0] == n_embd_out && dst_h->ne[1] == u_len);
-        GGML_ASSERT(ubatch.data != nullptr && ubatch.data->batch_idxs.size() == (size_t) u_len);
-
+        ggml_tensor * dst_h      = cparams.mtp_h_dev_input;
         ggml_backend_t backend_src = src_ctx->mtp_h_stage_backend;
-        ggml_backend_t backend_dst = ggml_backend_sched_get_tensor_backend(sched.get(), dst_h);
-        GGML_ASSERT(backend_dst != nullptr);
+        ggml_backend_t backend_dst = mtp_h_feed_backend;
+        if (src_ctx->mtp_h_stage == nullptr || backend_src == nullptr ||
+                dst_h == nullptr || dst_h != mtp_h_feed_buf || backend_dst == nullptr ||
+                !is_cuda_backend_dev(ggml_backend_get_device(backend_src)) ||
+                !is_cuda_backend_dev(ggml_backend_get_device(backend_dst)) ||
+                src_ctx->model.hparams.n_embd_out() != (uint32_t) n_embd_out ||
+                src_ctx->mtp_h_stage->type != GGML_TYPE_F32 || !ggml_is_contiguous(src_ctx->mtp_h_stage) ||
+                src_ctx->mtp_h_stage->ne[0] != n_embd_out ||
+                dst_h->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst_h) ||
+                dst_h->ne[0] != n_embd_out || u_len > dst_h->ne[1] ||
+                ubatch.data == nullptr || ubatch.data->batch_idxs.size() != (size_t) u_len) {
+            LLAMA_LOG_ERROR("%s: invalid MTP device-staged hidden feed state\n", __func__);
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
 
         const size_t row_bytes = (size_t) n_embd_out * sizeof(float);
-        auto copy_d2d_run = [&](int64_t src_r0, int64_t dst_r0, int64_t n_run) {
+        bool synced_dst_to_src = false;
+        auto copy_d2d_run = [&](int64_t src_r0, int64_t dst_r0, int64_t n_run) -> bool {
             if (n_run <= 0) {
-                return;
+                return true;
             }
-            GGML_ASSERT(src_r0 >= 0 && src_r0 + n_run <= src_ctx->mtp_h_stage_valid_rows);
+            if (src_r0 < 0 || src_r0 + n_run > src_ctx->mtp_h_stage_valid_rows ||
+                    src_r0 + n_run > src_ctx->mtp_h_stage->ne[1] ||
+                    dst_r0 < 0 || dst_r0 + n_run > dst_h->ne[1]) {
+                return false;
+            }
+            // Order backend_src's D2D write into mtp_h_feed_buf strictly after any
+            // previous ubatch compute on backend_dst finished reading mtp_h_feed_buf.
+            if (!synced_dst_to_src && backend_src != backend_dst) {
+                if (mtp_h_feed_done_event != nullptr) {
+                    ggml_backend_event_record(mtp_h_feed_done_event, backend_dst);
+                    ggml_backend_event_wait(backend_src, mtp_h_feed_done_event);
+                } else {
+                    ggml_backend_synchronize(backend_dst);
+                }
+                synced_dst_to_src = true;
+            }
+
             ggml_tensor src_view = *src_ctx->mtp_h_stage;
             src_view.ne[0] = n_embd_out;
             src_view.ne[1] = n_run;
@@ -5117,11 +5282,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             dst_view.data  = (char *) dst_h->data + (size_t) dst_r0 * row_bytes;
 
             ggml_backend_tensor_copy_async(backend_src, backend_dst, &src_view, &dst_view);
+            return true;
         };
 
         auto find_override = [&](int32_t bidx) -> const float * {
             for (const auto & ov : mtp_h_feed.overrides) {
-                if (ov.row_idx == bidx) {
+                if (ov.row_idx == bidx && ov.data != nullptr) {
                     return ov.data;
                 }
             }
@@ -5136,12 +5302,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             const int32_t bidx = bidxs[k];
             if (find_override(bidx) != nullptr) {
                 if (run_len > 0) {
-                    copy_d2d_run(run_src0, run_dst0, run_len);
+                    if (!copy_d2d_run(run_src0, run_dst0, run_len)) {
+                        ret = GGML_STATUS_FAILED;
+                        return nullptr;
+                    }
                     run_len = 0;
                 }
                 continue;
             }
-            GGML_ASSERT(bidx > 0);
+            if (bidx <= 0) {
+                ret = GGML_STATUS_FAILED;
+                return nullptr;
+            }
             const int64_t sidx = (int64_t) bidx - 1;
             if (run_len == 0) {
                 run_dst0 = k;
@@ -5150,14 +5322,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             } else if (sidx == run_src0 + run_len && k == run_dst0 + run_len) {
                 ++run_len;
             } else {
-                copy_d2d_run(run_src0, run_dst0, run_len);
+                if (!copy_d2d_run(run_src0, run_dst0, run_len)) {
+                    ret = GGML_STATUS_FAILED;
+                    return nullptr;
+                }
                 run_dst0 = k;
                 run_src0 = sidx;
                 run_len  = 1;
             }
         }
-        if (run_len > 0) {
-            copy_d2d_run(run_src0, run_dst0, run_len);
+        if (run_len > 0 && !copy_d2d_run(run_src0, run_dst0, run_len)) {
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
         }
         // Enqueue tiny sequence-start overrides after D2D so dst_stream waits on copy_event first.
         for (int64_t k = 0; k < u_len; ++k) {
@@ -6058,9 +6234,11 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
                 bool staged_this_ubatch = false;
                 if (mtp_h_stage_active &&
                         backend_h == mtp_h_stage_backend &&
+                        is_cuda_backend_dev(ggml_backend_get_device(backend_h)) &&
                         t_h_nextn->type == GGML_TYPE_F32 &&
                         ggml_is_contiguous(t_h_nextn) &&
                         ggml_nelements(t_h_nextn) == n_rows * (int64_t) n_embd &&
+                        offset + n_rows <= mtp_h_stage->ne[1] &&
                         ubatch.data != nullptr && ubatch.data->batch_idxs.size() == (size_t) n_rows) {
                     bool identity_idxs = true;
                     for (int64_t r = 0; r < n_rows; ++r) {
@@ -9290,11 +9468,9 @@ int32_t llama_mtp_h_stage_valid_n(const llama_context * ctx_tgt) {
     return ctx_tgt ? ctx_tgt->mtp_h_stage_valid_n() : 0;
 }
 
-void llama_mtp_set_h_feed(llama_context * ctx_dft, llama_context * ctx_tgt,
+bool llama_mtp_set_h_feed(llama_context * ctx_dft, llama_context * ctx_tgt,
         const llama_mtp_h_override * overrides, int32_t n_overrides) {
-    if (ctx_dft) {
-        ctx_dft->set_mtp_h_feed(ctx_tgt, overrides, n_overrides);
-    }
+    return ctx_dft ? ctx_dft->set_mtp_h_feed(ctx_tgt, overrides, n_overrides) : false;
 }
 
 void llama_set_dflash_inject_stage(llama_context * ctx, void * stage) {

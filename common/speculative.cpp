@@ -3252,10 +3252,78 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // image. A restored/rewound nonzero frontier therefore cannot replay
         // this target batch into the draft model: the predecessor target-hidden
         // row is unavailable. Use this verified target batch as a recovery
-        // boundary instead. Drop the stale draft sequence, retain the newest
-        // target-hidden row, and re-arm MTP for the next process/draft cycle.
-        // The draft context then refills incrementally while every proposal
-        // remains target-verified.
+        const bool use_dev_h_stage = !is_mem_shared && mtp_h_stage_enabled &&
+            llama_mtp_h_stage_valid_n(ctx_tgt) == n_tokens;
+
+        // Retain per-row verify_h whenever a sequence's batch can be rolled back
+        // (short batches within any enabled drafter's max proposal length, or any
+        // multi-output verification batch with >1 requested logit rows).
+        // Pure long prompt prefills (single or zero output logits and n_rows > verify_h_cap)
+        // only need the final row in pending_h.
+        // Bulk-read llama_get_embeddings_nextn() once whenever any active sequence needs
+        // verify_h (avoiding per-row D2H waits on long multi-output batches); keep the
+        // single-row tail getter strictly for true tail-only prefills under device staging.
+        auto retain_target_hidden_rows = [&]() -> bool {
+            std::vector<uint8_t> seq_needs_verify_h(n_seq, 0);
+            bool any_needs_verify_h = false;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_end[seq_id] < 0) {
+                    continue;
+                }
+                const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+                int32_t n_logits = 0;
+                if (batch_in.logits != nullptr) {
+                    for (int32_t k = i_batch_beg[seq_id]; k <= i_batch_end[seq_id]; ++k) {
+                        if (batch_in.seq_id[k][0] == seq_id && batch_in.logits[k] != 0) {
+                            ++n_logits;
+                        }
+                    }
+                }
+                if (n_rows <= verify_h_cap || n_logits > 1) {
+                    seq_needs_verify_h[seq_id] = 1;
+                    any_needs_verify_h = true;
+                }
+            }
+
+            const float * h_tgt_all = (!use_dev_h_stage || any_needs_verify_h)
+                ? llama_get_embeddings_nextn(ctx_tgt)
+                : nullptr;
+            if ((!use_dev_h_stage || any_needs_verify_h) && h_tgt_all == nullptr) {
+                return false;
+            }
+
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_end[seq_id] < 0) {
+                    continue;
+                }
+                const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+                if (seq_needs_verify_h[seq_id]) {
+                    verify_h_rows[seq_id] = n_rows;
+                    verify_h[seq_id].resize((size_t) n_rows * n_embd);
+                    std::memcpy(verify_h[seq_id].data(),
+                            h_tgt_all + (size_t) i_batch_beg[seq_id] * n_embd,
+                            row_bytes * (size_t) n_rows);
+                    std::memcpy(pending_h[seq_id].data(),
+                            verify_h[seq_id].data() + (size_t) (n_rows - 1) * n_embd, row_bytes);
+                } else {
+                    verify_h_rows[seq_id] = 0;
+                    const float * h_last = h_tgt_all != nullptr
+                        ? (h_tgt_all + (size_t) i_batch_end[seq_id] * n_embd)
+                        : llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_end[seq_id]);
+                    if (!h_last) {
+                        return false;
+                    }
+                    std::memcpy(pending_h[seq_id].data(), h_last, row_bytes);
+                }
+                pending_h_lifecycle[seq_id].target_process_refreshed();
+            }
+            return true;
+        };
+
+        // If any active sequence starts at a nonzero position without valid carry,
+        // skip the draft catch-up decode and drop the stale draft sequence, while still
+        // retaining selectable verification rows for any co-batched sequences that may
+        // roll back (e.g. slot A verifying proposals alongside slot B recovering).
         if (!is_mem_shared) {
             const auto preflight = common_speculative_mtp_process_preflight_resolve(
                 pending_h_lifecycle, i_batch_beg, batch_in.pos);
@@ -3267,18 +3335,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                                 mem_dft, seq_id, -1, -1)) {
                             return false;
                         }
-                        const float * h_tgt = llama_get_embeddings_nextn_ith(
-                            ctx_tgt, i_batch_end[seq_id]);
-                        if (!h_tgt) {
-                            return false;
-                        }
-                        std::memcpy(
-                            pending_h[seq_id].data(), h_tgt, row_bytes);
-                        pending_h_lifecycle[seq_id].target_process_refreshed();
-                        verify_h_rows[seq_id] = 0;
                     }
                 }
-                return true;
+                return retain_target_hidden_rows();
             }
         }
 
@@ -3292,9 +3351,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
-        const bool use_dev_h_stage = !is_mem_shared && mtp_h_stage_enabled &&
-            llama_mtp_h_stage_valid_n(ctx_tgt) == n_tokens;
-
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
             common_batch_clear(batch);
@@ -3304,15 +3360,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             std::vector<llama_mtp_h_override> dev_overrides;
-            if (!use_dev_h_stage) {
-                // shift the tgt embeddings to the right by one position
-                // assumes that the tokens in the batch are sequential for each sequence
-                // i.e. we cannot have seq_id like this: [0, 0, 0, 1, 1, 0, 1, 1]
-                //                                                       ^--- this is a problem
-                // TODO:this is generally true, but would be nice to assert it
-                const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
-                std::memcpy(batch.embd + (size_t) 1 * n_embd, h_tgt, row_bytes * (n_tokens-1));
-            }
 
             // fill the pending embeddings from a previous run
             auto set_h = [&](int idx, const float * h_row) {
@@ -3337,9 +3384,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
 
-            // On device-staged prefills, clear batch.embd temporarily so llama_batch_allocr
-            // skips allocating/copying 64 MiB of host embeddings and process_ubatch feeds
-            // the shifted rows directly GPU D2D from ctx_tgt's mtp_h_stage.
+            // On device-staged prefills, bind the CUDA device-resident feed and clear
+            // batch.embd temporarily so llama_batch_allocr skips allocating/copying host
+            // embeddings and process_ubatch feeds shifted rows directly GPU D2D.
+            bool dev_feed_bound = false;
+            if (use_dev_h_stage) {
+                dev_feed_bound = llama_mtp_set_h_feed(ctx_dft, ctx_tgt, dev_overrides.data(), (int32_t) dev_overrides.size());
+            }
+            if (!dev_feed_bound) {
+                // Host fallback: shift the target embeddings to the right by one position
+                // and apply sequence-start pending_h overrides.
+                const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
+                if (!h_tgt) {
+                    return false;
+                }
+                std::memcpy(batch.embd + (size_t) 1 * n_embd, h_tgt, row_bytes * (n_tokens - 1));
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (i_batch_beg[seq_id] >= 0) {
+                        set_h(i_batch_beg[seq_id], pending_h[seq_id].data());
+                    }
+                }
+            }
+
             float * saved_batch_embd = batch.embd;
             struct dev_h_feed_guard {
                 llama_context * ctx_dft;
@@ -3352,10 +3418,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         batch.embd = saved_embd;
                     }
                 }
-            } feed_guard { ctx_dft, batch, saved_batch_embd, use_dev_h_stage };
-            if (use_dev_h_stage) {
+            } feed_guard { ctx_dft, batch, saved_batch_embd, dev_feed_bound };
+            if (dev_feed_bound) {
                 batch.embd = nullptr;
-                llama_mtp_set_h_feed(ctx_dft, ctx_tgt, dev_overrides.data(), (int32_t) dev_overrides.size());
             }
 
             auto * mem_dft = llama_get_memory(ctx_dft);
@@ -3390,56 +3455,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
-        // Retain per-row verify_h whenever this sequence's batch can be rolled back
-        // (short batches within any enabled drafter's max proposal length, or any
-        // multi-output verification batch with >1 requested logit rows).
-        // Pure long prompt prefills (single or zero output logits and n_rows > verify_h_cap)
-        // only need the final row in pending_h — skip allocating/copying verify_h for them.
-        // When device staging is active, avoid calling llama_get_embeddings_nextn() eagerly
-        // so only the single 32 KiB tail row is read back from GPU.
-        const float * h_tgt_all = use_dev_h_stage ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            if (i_batch_end[seq_id] < 0) {
-                continue;
-            }
-
-            const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
-            int32_t n_logits = 0;
-            if (batch_in.logits != nullptr) {
-                for (int32_t k = i_batch_beg[seq_id]; k <= i_batch_end[seq_id]; ++k) {
-                    if (batch_in.seq_id[k][0] == seq_id && batch_in.logits[k] != 0) {
-                        ++n_logits;
-                    }
-                }
-            }
-            if (n_rows <= verify_h_cap || n_logits > 1) {
-                verify_h_rows[seq_id] = n_rows;
-                verify_h[seq_id].resize((size_t) n_rows * n_embd);
-
-                if (h_tgt_all != nullptr) {
-                    std::memcpy(verify_h[seq_id].data(),
-                            h_tgt_all + (size_t) i_batch_beg[seq_id] * n_embd,
-                            row_bytes * (size_t) n_rows);
-                } else {
-                    for (int32_t i = 0; i < n_rows; ++i) {
-                        const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_beg[seq_id] + i);
-                        std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
-                    }
-                }
-
-                std::memcpy(pending_h[seq_id].data(),
-                        verify_h[seq_id].data() + (size_t) (n_rows - 1) * n_embd, row_bytes);
-            } else {
-                verify_h_rows[seq_id] = 0;
-                const float * h_last = h_tgt_all != nullptr
-                    ? (h_tgt_all + (size_t) i_batch_end[seq_id] * n_embd)
-                    : llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_end[seq_id]);
-                std::memcpy(pending_h[seq_id].data(), h_last, row_bytes);
-            }
-            pending_h_lifecycle[seq_id].target_process_refreshed();
-        }
-
-        return true;
+        return retain_target_hidden_rows();
     }
 
     int32_t draft_cap(llama_seq_id seq_id, const common_speculative_draft_params & dp) const {

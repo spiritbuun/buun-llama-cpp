@@ -391,7 +391,7 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
     //       for now, we assume that the hidden state is always provided as an embedding
     //       ref: https://github.com/ggml-org/llama.cpp/pull/23643
     if (ubatch->embd) {
-        GGML_ASSERT(n_embd == h->ne[0]);
+        GGML_ASSERT(h != nullptr && n_embd == h->ne[0]);
 
         ggml_backend_tensor_set(h, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(h));
     }
@@ -400,10 +400,12 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
 bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
+    res &= (dev_h_input == params.cparams.mtp_h_dev_input);
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd)  || (embd   && embd->ne[1]   == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd)  || (h      && h->ne[1]      == params.ubatch.n_tokens);
     res &= (!h || h->ne[1] == params.ubatch.n_tokens);
+    res &= (dev_h_input == nullptr) || (embd && embd->ne[1] == params.ubatch.n_tokens);
 
     return res;
 }

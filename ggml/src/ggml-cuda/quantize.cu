@@ -1419,6 +1419,267 @@ void situ_quantize_mmq_nvfp4_bf16_cuda(
     }
 }
 
+template <int BLOCK_SIZE, bool emit_pdl_lc = false>
+static __global__ void swiglu_quantize_mmq_nvfp4_bf16(
+        const nv_bfloat16 * __restrict__ compact_gate,
+        const nv_bfloat16 * __restrict__ compact_up,
+        void * __restrict__              vy,
+        float * __restrict__             scale,
+        const int64_t ne00, const int64_t ne0, const int64_t ne1,
+        unsigned int * __restrict__ work_counter,
+        float * __restrict__        zero_buf,
+        const int64_t zero_count) {
+#if defined(BLACKWELL_MMA_AVAILABLE)
+    extern __shared__ float s_act[];
+    __shared__ float warp_amax[BLOCK_SIZE / WARP_SIZE];
+
+    const int tid  = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
+
+    if (work_counter != nullptr && blockIdx.x == 0 && tid == 0) {
+        *work_counter = 0U;
+    }
+    if (zero_buf != nullptr && zero_count > 0) {
+        const int64_t gtid = int64_t(blockIdx.x) * BLOCK_SIZE + tid;
+        const int64_t gstride = int64_t(gridDim.x) * BLOCK_SIZE;
+        if ((zero_count & 3) == 0 && (((uintptr_t) zero_buf) & 15) == 0) {
+            float4 * z4 = reinterpret_cast<float4 *>(zero_buf);
+            const int64_t z4_cnt = zero_count >> 2;
+            const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int64_t idx = gtid; idx < z4_cnt; idx += gstride) {
+                z4[idx] = z;
+            }
+        } else {
+            for (int64_t idx = gtid; idx < zero_count; idx += gstride) {
+                zero_buf[idx] = 0.0f;
+            }
+        }
+    }
+
+    ggml_cuda_pdl_sync();
+    if constexpr (emit_pdl_lc) {
+        ggml_cuda_pdl_lc();
+    }
+
+    const uint2 * GGML_CUDA_RESTRICT gate4 = reinterpret_cast<const uint2 *>(compact_gate + int64_t(blockIdx.x) * ne00);
+    const uint2 * GGML_CUDA_RESTRICT up4   = reinterpret_cast<const uint2 *>(compact_up   + int64_t(blockIdx.x) * ne00);
+    float4 * s_act4 = reinterpret_cast<float4 *>(s_act);
+
+    auto eval_swiglu = [] __device__ (float g, float u) -> float {
+        return __fmul_rn(__fdividef(g, 1.0f + __expf(-g)), u);
+    };
+
+    const int n4 = int(ne00 / 4);
+    float amax = 0.0f;
+    for (int i4 = tid; i4 < n4; i4 += BLOCK_SIZE) {
+        const uint2 gp = gate4[i4];
+        const uint2 up = up4[i4];
+        const float2 g0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gp.x));
+        const float2 g1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gp.y));
+        const float2 u0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&up.x));
+        const float2 u1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&up.y));
+        const float4 sv = make_float4(
+            eval_swiglu(g0.x, u0.x),
+            eval_swiglu(g0.y, u0.y),
+            eval_swiglu(g1.x, u1.x),
+            eval_swiglu(g1.y, u1.y));
+        s_act4[i4] = sv;
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(sv.x), fabsf(sv.y)), fmaxf(fabsf(sv.z), fabsf(sv.w))));
+    }
+
+    amax = warp_reduce_max<WARP_SIZE>(amax);
+    if (lane == 0) {
+        warp_amax[warp] = amax;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        amax = tid < int(BLOCK_SIZE / WARP_SIZE) ? warp_amax[lane] : 0.0f;
+        amax = warp_reduce_max<WARP_SIZE>(amax);
+        if (lane == 0) {
+            const float rscale = amax / (6.0f * 448.0f);
+            warp_amax[0] = rscale;
+            scale[blockIdx.x] = rscale;
+        }
+    }
+    __syncthreads();
+
+    block_fp4_mmq * y = (block_fp4_mmq *) vy;
+    const int64_t n_subblocks = (ne0 + QK_NVFP4_SUB - 1) / QK_NVFP4_SUB;
+    const float col_scale = warp_amax[0];
+    const float inv_col_scale = col_scale > 0.0f ? 1.0f / col_scale : 0.0f;
+
+    for (int64_t isb = tid; isb < n_subblocks; isb += BLOCK_SIZE) {
+        const int64_t i0_base = isb * QK_NVFP4_SUB;
+        const int64_t k_block = i0_base / QK_FP4_MMQ;
+        const int sub = int((i0_base % QK_FP4_MMQ) / QK_NVFP4_SUB);
+
+        block_fp4_mmq * yb = y + (k_block * ne1 + blockIdx.x);
+        uint32_t * yqs = reinterpret_cast<uint32_t *>(yb->qs);
+
+        if (i0_base >= ne00) {
+            yqs[2 * sub + 0] = 0;
+            yqs[2 * sub + 1] = 0;
+            reinterpret_cast<uint8_t *>(yb->d4)[sub] = 0;
+            continue;
+        }
+
+        const float4 v0 = s_act4[i0_base / 4 + 0];
+        const float4 v1 = s_act4[i0_base / 4 + 1];
+        const float4 v2 = s_act4[i0_base / 4 + 2];
+        const float4 v3 = s_act4[i0_base / 4 + 3];
+        float vals[QK_NVFP4_SUB] = {
+            v0.x, v0.y, v0.z, v0.w,
+            v1.x, v1.y, v1.z, v1.w,
+            v2.x, v2.y, v2.z, v2.w,
+            v3.x, v3.y, v3.z, v3.w
+        };
+
+        float amax_sub = 0.0f;
+#pragma unroll
+        for (int k = 0; k < QK_NVFP4_SUB; ++k) {
+            amax_sub = fmaxf(amax_sub, fabsf(vals[k] * inv_col_scale));
+        }
+
+        static constexpr int test_offsets[5] = { 0, -1, 1, -2, 2 };
+        const int first_fp8_code = (int) ggml_cuda_fp32_to_ue4m3(amax_sub / 6.0f);
+
+        uint8_t fp8_code = (uint8_t) first_fp8_code;
+        float subblock_scale = ggml_cuda_ue4m3_to_fp32(fp8_code);
+        float inv_scale_err = subblock_scale > 0.0f ? 0.5f / subblock_scale : 0.0f;
+#if CUDART_VERSION >= 12080
+        float best_err = nvfp4_native_scale_error(vals, inv_col_scale, inv_scale_err, subblock_scale);
+#else
+        float best_err = 0.0f;
+#pragma unroll
+        for (int k = 0; k < QK_NVFP4_SUB; ++k) {
+            const float v = vals[k] * inv_col_scale;
+            const uint8_t q = ggml_cuda_float_to_fp4_e2m1(v, inv_scale_err);
+            const float err_diff = fabsf(v) - fabsf(kvalues_fp4[q & 0x7]) * subblock_scale;
+            best_err = fmaf(err_diff, err_diff, best_err);
+        }
+#endif
+
+#pragma unroll
+        for (int i = 1; i < 5; ++i) {
+            const int test_code = first_fp8_code + test_offsets[i];
+            if (test_code < 0 || test_code > 0x7e) {
+                continue;
+            }
+            const float test_scale = ggml_cuda_ue4m3_to_fp32((uint8_t) test_code);
+            const float test_inv_scale = test_scale > 0.0f ? 0.5f / test_scale : 0.0f;
+#if CUDART_VERSION >= 12080
+            const float cur_err = nvfp4_native_scale_error(vals, inv_col_scale, test_inv_scale, test_scale);
+#else
+            float cur_err = 0.0f;
+#pragma unroll
+            for (int k = 0; k < QK_NVFP4_SUB; ++k) {
+                const float v = vals[k] * inv_col_scale;
+                const uint8_t q = ggml_cuda_float_to_fp4_e2m1(v, test_inv_scale);
+                const float err_diff = fabsf(v) - fabsf(kvalues_fp4[q & 0x7]) * test_scale;
+                cur_err = fmaf(err_diff, err_diff, cur_err);
+            }
+#endif
+            if (cur_err < best_err) {
+                best_err = cur_err;
+                fp8_code = (uint8_t) test_code;
+                subblock_scale = test_scale;
+            }
+        }
+
+        uint32_t q0 = 0;
+        uint32_t q1 = 0;
+#if CUDART_VERSION >= 12080
+        const float inv_scale = subblock_scale > 0.0f ? 0.5f / subblock_scale : 0.0f;
+        const float s = inv_col_scale * inv_scale;
+
+        __nv_fp4x4_e2m1 q0_lo(make_float4(vals[0] * s, vals[8]  * s, vals[1] * s, vals[9]  * s));
+        __nv_fp4x4_e2m1 q0_hi(make_float4(vals[2] * s, vals[10] * s, vals[3] * s, vals[11] * s));
+        __nv_fp4x4_e2m1 q1_lo(make_float4(vals[4] * s, vals[12] * s, vals[5] * s, vals[13] * s));
+        __nv_fp4x4_e2m1 q1_hi(make_float4(vals[6] * s, vals[14] * s, vals[7] * s, vals[15] * s));
+
+        const char2 q0_lo_c = *reinterpret_cast<char2 *>(&q0_lo);
+        const char2 q0_hi_c = *reinterpret_cast<char2 *>(&q0_hi);
+        const char2 q1_lo_c = *reinterpret_cast<char2 *>(&q1_lo);
+        const char2 q1_hi_c = *reinterpret_cast<char2 *>(&q1_hi);
+
+        q0 = uint32_t(uint8_t(q0_lo_c.x)) | (uint32_t(uint8_t(q0_lo_c.y)) <<  8) |
+            (uint32_t(uint8_t(q0_hi_c.x)) << 16) | (uint32_t(uint8_t(q0_hi_c.y)) << 24);
+        q1 = uint32_t(uint8_t(q1_lo_c.x)) | (uint32_t(uint8_t(q1_lo_c.y)) <<  8) |
+            (uint32_t(uint8_t(q1_hi_c.x)) << 16) | (uint32_t(uint8_t(q1_hi_c.y)) << 24);
+#else
+        const float inv_scale = subblock_scale > 0.0f ? 0.5f / subblock_scale : 0.0f;
+#pragma unroll
+        for (int k = 0; k < QK_NVFP4_SUB / 4; ++k) {
+            q0 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[k + 0] * inv_col_scale, inv_scale)) << (8 * k);
+            q0 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[k + 8] * inv_col_scale, inv_scale)) << (8 * k + 4);
+            q1 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[k + 4] * inv_col_scale, inv_scale)) << (8 * k);
+            q1 |= uint32_t(ggml_cuda_float_to_fp4_e2m1(vals[k + 12] * inv_col_scale, inv_scale)) << (8 * k + 4);
+        }
+#endif
+        yqs[2 * sub + 0] = q0;
+        yqs[2 * sub + 1] = q1;
+        reinterpret_cast<uint8_t *>(yb->d4)[sub] = fp8_code;
+    }
+#else
+    GGML_UNUSED_VARS(compact_gate, compact_up, vy, scale, ne00, ne0, ne1,
+        work_counter, zero_buf, zero_count);
+    NO_DEVICE_CODE;
+#endif
+}
+
+void swiglu_quantize_mmq_nvfp4_bf16_cuda(
+        const nv_bfloat16 * compact_gate,
+        const nv_bfloat16 * compact_up,
+        void *              vy,
+        float *             scale,
+        const int64_t       ne00,
+        const int64_t       ne0,
+        const int64_t       ne1,
+        cudaStream_t        stream,
+        unsigned int *      work_counter,
+        float *             zero_buf,
+        const int64_t       zero_count,
+        const bool          emit_pdl_lc) {
+    GGML_ASSERT(scale);
+    GGML_ASSERT(ne0 > 0 && ne00 > 0 && ne00 % QK_NVFP4 == 0);
+    const int64_t n4 = ne00 / 4;
+    const int64_t n_subblocks = (ne0 + QK_NVFP4_SUB - 1) / QK_NVFP4_SUB;
+    const bool use_128 = (n4 % 128 == 0) && (n_subblocks <= 128);
+    const bool use_96  = !use_128 && (n4 % 96 == 0) && (n_subblocks <= 96);
+    const int bs = use_128 ? 128 : (use_96 ? 96 : CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
+    const dim3 block_size(bs, 1, 1);
+    const dim3 num_blocks((unsigned int) ne1, 1, 1);
+    const size_t smem = (size_t) ne00 * sizeof(float);
+    const ggml_cuda_kernel_launch_params lp(num_blocks, block_size, smem, stream);
+    if (use_128) {
+        if (emit_pdl_lc) {
+            ggml_cuda_kernel_launch(swiglu_quantize_mmq_nvfp4_bf16<128, true>, lp,
+                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count);
+        } else {
+            ggml_cuda_kernel_launch(swiglu_quantize_mmq_nvfp4_bf16<128, false>, lp,
+                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count);
+        }
+    } else if (use_96) {
+        if (emit_pdl_lc) {
+            ggml_cuda_kernel_launch(swiglu_quantize_mmq_nvfp4_bf16<96, true>, lp,
+                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count);
+        } else {
+            ggml_cuda_kernel_launch(swiglu_quantize_mmq_nvfp4_bf16<96, false>, lp,
+                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count);
+        }
+    } else {
+        if (emit_pdl_lc) {
+            ggml_cuda_kernel_launch(swiglu_quantize_mmq_nvfp4_bf16<CUDA_QUANTIZE_BLOCK_SIZE_MMQ, true>, lp,
+                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count);
+        } else {
+            ggml_cuda_kernel_launch(swiglu_quantize_mmq_nvfp4_bf16<CUDA_QUANTIZE_BLOCK_SIZE_MMQ, false>, lp,
+                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count);
+        }
+    }
+}
+
 void situ_quantize_mmq_nvfp4_cuda(
         const ggml_cuda_situ_quant_args & situ,
         const int32_t * ids,

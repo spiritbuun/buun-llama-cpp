@@ -1544,7 +1544,7 @@ extern "C" {
     };
     LLAMA_API bool    llama_mtp_h_stage_init(struct llama_context * ctx_tgt, struct llama_context * ctx_dft);
     LLAMA_API int32_t llama_mtp_h_stage_valid_n(const struct llama_context * ctx_tgt);
-    LLAMA_API void    llama_mtp_set_h_feed(struct llama_context * ctx_dft, struct llama_context * ctx_tgt,
+    LLAMA_API bool    llama_mtp_set_h_feed(struct llama_context * ctx_dft, struct llama_context * ctx_tgt,
                                            const struct llama_mtp_h_override * overrides, int32_t n_overrides);
 
     // Upstream drafter single-graph fused cycle (phase C). The carry tensor (allocated by

@@ -533,12 +533,21 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
         inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_out(), n_tokens);
         ggml_set_input(inp->embd);
 
-        inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_out(), n_tokens);
-        ggml_set_input(inp->h);
-        ggml_set_name(inp->h, "mtp_h_input");
+        if (cparams.mtp_h_dev_input != nullptr) {
+            GGML_ASSERT(cparams.mtp_h_dev_input->type == GGML_TYPE_F32);
+            GGML_ASSERT(cparams.mtp_h_dev_input->ne[0] == hparams.n_embd_out());
+            GGML_ASSERT(cparams.mtp_h_dev_input->ne[1] >= n_tokens);
+            h = ggml_view_2d(ctx0, cparams.mtp_h_dev_input,
+                    hparams.n_embd_out(), n_tokens, cparams.mtp_h_dev_input->nb[1], 0);
+            inp->dev_h_input = cparams.mtp_h_dev_input;
+        } else {
+            inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_out(), n_tokens);
+            ggml_set_input(inp->h);
+            ggml_set_name(inp->h, "mtp_h_input");
+            h = inp->h;
+        }
 
         tokens = inp->tokens;
-        h      = inp->h;
         res->add_input(std::move(inp));
     }
 

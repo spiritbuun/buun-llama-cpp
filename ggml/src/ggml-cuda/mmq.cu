@@ -562,6 +562,17 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
         int n_expert_used,
         float * reduced_dst);
 
+bool ggml_cuda_mul_mat_q_nvfp4_swiglu_moe_prefill(
+        ggml_backend_cuda_context & ctx,
+        const ggml_cuda_nvfp4_swiglu_moe_args & sw,
+        const ggml_tensor * down_node,
+        const ggml_tensor * down_w,
+        const float * down_scale_table,
+        const float * down_expert_scale,
+        const float * routing_weights,
+        int n_expert_used,
+        float * reduced_dst);
+
 bool ggml_cuda_mul_mat_q_nvfp4_reduce(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * down_node,
@@ -1067,4 +1078,217 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
         return ggml_cuda_mmq_nvfp4_tma_sparse(
             ctx, args_dn, J, tile_prefix_dn, work_counter.get(), nty_dn_fd, stream);
     }
+}
+
+bool ggml_cuda_mul_mat_q_nvfp4_swiglu_moe_prefill(
+        ggml_backend_cuda_context & ctx,
+        const ggml_cuda_nvfp4_swiglu_moe_args & sw,
+        const ggml_tensor * down_node,
+        const ggml_tensor * down_w,
+        const float * down_scale_table,
+        const float * down_expert_scale,
+        const float * routing_weights,
+        const int n_expert_used,
+        float * reduced_dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+    const auto & device = ggml_cuda_info().devices[ctx.device];
+    const int cc = device.cc;
+    const ggml_tensor * gate_w = sw.gate_w;
+    const ggml_tensor * up_w   = sw.up_w;
+    const ggml_tensor * x_in   = sw.x_in;
+    const ggml_tensor * ids    = sw.ids;
+    if (cc != GGML_CUDA_CC_BLACKWELL || !blackwell_mma_available(cc) ||
+            !sw.gate_node || !sw.up_node || !down_node || !gate_w || !up_w || !x_in || !ids || !down_w ||
+            !routing_weights || !reduced_dst ||
+            gate_w->type != GGML_TYPE_NVFP4 || up_w->type != GGML_TYPE_NVFP4 || down_w->type != GGML_TYPE_NVFP4 ||
+            x_in->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+            gate_w->ne[3] != 1 || up_w->ne[3] != 1 || down_w->ne[3] != 1 || x_in->ne[3] != 1 ||
+            x_in->ne[1] != 1 || n_expert_used < 2) {
+        return false;
+    }
+    if (ggml_cuda_mmq_get_prec_src1(gate_w, sw.gate_node, cc) != GGML_PREC_Q4 ||
+            ggml_cuda_mmq_get_prec_src1(up_w, sw.up_node, cc) != GGML_PREC_Q4 ||
+            ggml_cuda_mmq_get_prec_src1(down_w, down_node, cc) != GGML_PREC_Q4) {
+        return false;
+    }
+
+    const int64_t K_gu = gate_w->ne[0];
+    const int64_t N_ff = gate_w->ne[1];
+    const int64_t E    = gate_w->ne[2];
+    const int64_t K_dn = down_w->ne[0];
+    const int64_t N_dn = down_w->ne[1];
+    const int64_t T    = x_in->ne[2];
+    if (T < 16 ||
+            K_gu < 256 || (K_gu % 256) != 0 ||
+            N_ff < 128 || (N_ff % 128) != 0 || N_ff > 4096 ||
+            up_w->ne[0] != K_gu || up_w->ne[1] != N_ff || up_w->ne[2] != E ||
+            K_dn != N_ff || (K_dn % 128) != 0 ||
+            N_dn < 128 || (N_dn % 128) != 0 || down_w->ne[2] != E ||
+            x_in->ne[0] != K_gu || ids->ne[0] != n_expert_used || ids->ne[1] != T ||
+            ids->nb[0] != sizeof(int32_t) || x_in->nb[0] != sizeof(float) || x_in->nb[2] % x_in->nb[1] != 0 ||
+            (uintptr_t(gate_w->data) & 15) != 0 || (uintptr_t(up_w->data) & 15) != 0 ||
+            (uintptr_t(down_w->data) & 15) != 0) {
+        return false;
+    }
+
+    const int64_t s01_g  = gate_w->nb[1] / ggml_type_size(gate_w->type);
+    const int64_t s02_g  = gate_w->nb[2] / ggml_type_size(gate_w->type);
+    const int64_t s01_u  = up_w->nb[1]   / ggml_type_size(up_w->type);
+    const int64_t s02_u  = up_w->nb[2]   / ggml_type_size(up_w->type);
+    const int64_t s01_dn = down_w->nb[1] / ggml_type_size(down_w->type);
+    const int64_t s02_dn = down_w->nb[2] / ggml_type_size(down_w->type);
+    if (s01_g != K_gu / QK_NVFP4 || s02_g != N_ff * s01_g ||
+            s01_u != K_gu / QK_NVFP4 || s02_u != N_ff * s01_u ||
+            s01_dn != K_dn / QK_NVFP4 || s02_dn != N_dn * s01_dn) {
+        return false;
+    }
+
+    const int64_t ne_get_rows = T * n_expert_used;
+    const int64_t ncols_expert = (ne_get_rows + E - 1) / E;
+    const int J = ncols_expert <= 20 ? 32 : (ncols_expert <= 64 ? 64 : 128);
+    const size_t req_smem = J == 32 ? sizeof(nvfp4_tma_sparse_storage<32>)
+                          : J == 64 ? sizeof(nvfp4_tma_sparse_storage<64>)
+                                    : sizeof(nvfp4_tma_sparse_storage<128>);
+    if (device.smpbo < req_smem) {
+        return false;
+    }
+
+    const int64_t K_gu_padded = GGML_PAD(K_gu, QK_FP4_MMQ);
+    const int64_t K_dn_padded = GGML_PAD(K_dn, QK_FP4_MMQ);
+    const int nty_gu = int(N_ff / 128);
+    const int nty_dn = int(N_dn / 128);
+    const uint3 nty_gu_fd = init_fastdiv_values(nty_gu);
+    const uint3 nty_dn_fd = init_fastdiv_values(nty_dn);
+    const size_t nbytes_gu_fp4 = size_t(ne_get_rows) * size_t(K_gu_padded) * sizeof(block_fp4_mmq) / QK_FP4_MMQ +
+        GGML_CUDA_MMQ_MAX_J * sizeof(block_q8_1_mmq);
+    const size_t nbytes_dn_fp4 = size_t(ne_get_rows) * size_t(K_dn_padded) * sizeof(block_fp4_mmq) / QK_FP4_MMQ +
+        GGML_CUDA_MMQ_MAX_J * sizeof(block_q8_1_mmq);
+
+    // Acquire all scratch buffers fallibly BEFORE enqueuing any kernel so VRAM pressure
+    // unwinds cleanly and falls back to the unfused per-node path.
+    try {
+        ggml_cuda_pool_alloc<int32_t>      ids_src1_inv(ctx.pool(), ne_get_rows);
+        ggml_cuda_pool_alloc<int32_t>      ids_dst(ctx.pool(), ne_get_rows);
+        ggml_cuda_pool_alloc<int32_t>      expert_bounds(ctx.pool(), E + 1);
+        ggml_cuda_pool_alloc<char>         gu_fp4(ctx.pool(), nbytes_gu_fp4);
+        ggml_cuda_pool_alloc<float>        gu_scale(ctx.pool(), ne_get_rows + GGML_CUDA_MMQ_MAX_J);
+        ggml_cuda_pool_alloc<unsigned int> tile_prefix_gu(ctx.pool(), E + 1);
+        ggml_cuda_pool_alloc<unsigned int> tile_prefix_dn_buf(ctx.pool());
+        if (nty_dn != nty_gu) {
+            tile_prefix_dn_buf.alloc(E + 1);
+        }
+        ggml_cuda_pool_alloc<unsigned int> work_counters(ctx.pool(), 3);
+        ggml_cuda_pool_alloc<nv_bfloat16>  compact_gate(ctx.pool(), size_t(ne_get_rows) * size_t(N_ff));
+        ggml_cuda_pool_alloc<nv_bfloat16>  compact_up(ctx.pool(), size_t(ne_get_rows) * size_t(N_ff));
+        ggml_cuda_pool_alloc<char>         dn_fp4(ctx.pool(), nbytes_dn_fp4);
+        ggml_cuda_pool_alloc<float>        dn_scale(ctx.pool(), ne_get_rows + GGML_CUDA_MMQ_MAX_J);
+
+        cudaStream_t stream = ctx.stream();
+
+        // 1. Single routing sort shared across gate, up, and down.
+        {
+            const int si1  = int(ids->nb[1] / sizeof(int32_t));
+            const int sis1 = int(x_in->nb[2] / x_in->nb[1]);
+            ggml_cuda_launch_mm_ids_helper(ctx.pool(), (const int32_t *) ids->data,
+                ids_src1_inv.get(), ids_dst.get(), expert_bounds.get(),
+                E, T, n_expert_used, 1, si1, sis1, /*write_inverse=*/true, stream);
+            CUDA_CHECK(cudaGetLastError());
+        }
+
+        // 2. Quantize & scatter input activations once for both gate and up.
+        {
+            const int64_t s12 = x_in->nb[2] / sizeof(float);
+            const bool use_aligned_float8 = ggml_cuda_is_aligned(x_in, 32);
+            quantize_scatter_mmq_fp4_cuda((const float *) x_in->data, ids_src1_inv.get(), gu_fp4.get(), gu_scale.ptr,
+                gate_w->type, use_aligned_float8, K_gu, s12, K_gu_padded, T, ne_get_rows, n_expert_used, stream);
+            CUDA_CHECK(cudaGetLastError());
+        }
+
+        // 3. Build shared gate/up tile prefix and zero all 3 work counters in one 12-byte memset.
+        CUDA_CHECK(cudaMemsetAsync(work_counters.get(), 0, 3 * sizeof(unsigned int), stream));
+        if (J == 32) {
+            build_sparse_tile_prefix<32><<<1, 128, 0, stream>>>(
+                expert_bounds.get(), tile_prefix_gu.get(), work_counters.get() + 0, int(E), nty_gu);
+        } else if (J == 64) {
+            build_sparse_tile_prefix<64><<<1, 128, 0, stream>>>(
+                expert_bounds.get(), tile_prefix_gu.get(), work_counters.get() + 0, int(E), nty_gu);
+        } else {
+            build_sparse_tile_prefix<128><<<1, 128, 0, stream>>>(
+                expert_bounds.get(), tile_prefix_gu.get(), work_counters.get() + 0, int(E), nty_gu);
+        }
+        CUDA_CHECK(cudaGetLastError());
+
+        // 4. gate and up -> L2-resident compact BF16 with per-expert scales folded in.
+        const int64_t s12_y = K_gu_padded * sizeof(block_fp4_mmq) / (QK_FP4_MMQ * sizeof(int));
+        {
+            const mmq_args args_g = {
+                (const char *) gate_w->data, gate_w->type, (const int *) gu_fp4.get(),
+                ids_dst.get(), expert_bounds.get(), reinterpret_cast<float *>(compact_gate.get()), gu_scale.ptr,
+                K_gu, N_ff, ne_get_rows, s01_g, ne_get_rows, N_ff,
+                E, E, s02_g, s12_y, N_ff * n_expert_used,
+                1, 1, 0, T * s12_y, 0,
+                T, T};
+            const bool ok_g = ggml_cuda_mmq_nvfp4_tma_sparse_compact_bf16(
+                ctx, args_g, J, tile_prefix_gu.get(), work_counters.get() + 0, nty_gu_fd, stream,
+                sw.gate_scale_table, nullptr);
+            GGML_ASSERT(ok_g);
+        }
+        {
+            const mmq_args args_u = {
+                (const char *) up_w->data, up_w->type, (const int *) gu_fp4.get(),
+                ids_dst.get(), expert_bounds.get(), reinterpret_cast<float *>(compact_up.get()), gu_scale.ptr,
+                K_gu, N_ff, ne_get_rows, s01_u, ne_get_rows, N_ff,
+                E, E, s02_u, s12_y, N_ff * n_expert_used,
+                1, 1, 0, T * s12_y, 0,
+                T, T};
+            const bool ok_u = ggml_cuda_mmq_nvfp4_tma_sparse_compact_bf16(
+                ctx, args_u, J, tile_prefix_gu.get(), work_counters.get() + 1, nty_gu_fd, stream,
+                sw.up_scale_table, nullptr);
+            GGML_ASSERT(ok_u);
+        }
+
+        // 5. Fused L2-resident BF16 SwiGLU -> NVFP4 activation quantization + zero reduced_dst.
+        swiglu_quantize_mmq_nvfp4_bf16_cuda(compact_gate.get(), compact_up.get(), dn_fp4.get(), dn_scale.ptr,
+            K_dn, K_dn_padded, ne_get_rows, stream,
+            nullptr, reduced_dst, N_dn * T, /*emit_pdl_lc=*/false);
+        CUDA_CHECK(cudaGetLastError());
+
+        // 6. down + fused atomicAdd weighted reduction directly into reduced_dst.
+        const unsigned int * tile_prefix_dn = tile_prefix_gu.get();
+        if (nty_dn != nty_gu) {
+            tile_prefix_dn = tile_prefix_dn_buf.get();
+            if (J == 32) {
+                build_sparse_tile_prefix<32><<<1, 128, 0, stream>>>(
+                    expert_bounds.get(), tile_prefix_dn_buf.get(), work_counters.get() + 2, int(E), nty_dn);
+            } else if (J == 64) {
+                build_sparse_tile_prefix<64><<<1, 128, 0, stream>>>(
+                    expert_bounds.get(), tile_prefix_dn_buf.get(), work_counters.get() + 2, int(E), nty_dn);
+            } else {
+                build_sparse_tile_prefix<128><<<1, 128, 0, stream>>>(
+                    expert_bounds.get(), tile_prefix_dn_buf.get(), work_counters.get() + 2, int(E), nty_dn);
+            }
+            CUDA_CHECK(cudaGetLastError());
+        }
+
+        const int64_t s12_dn = n_expert_used * K_dn_padded * sizeof(block_fp4_mmq) / (QK_FP4_MMQ * sizeof(int));
+        const mmq_args args_dn = {
+            (const char *) down_w->data, down_w->type, (const int *) dn_fp4.get(),
+            ids_dst.get(), expert_bounds.get(), reduced_dst, dn_scale.ptr,
+            K_dn, N_dn, ne_get_rows, s01_dn, ne_get_rows, N_dn,
+            E, E, s02_dn, s12_dn, N_dn * n_expert_used,
+            1, 1, 0, T * s12_dn, 0,
+            T, T};
+        const bool ok_dn = ggml_cuda_mmq_nvfp4_tma_sparse_reduce(
+            ctx, args_dn, J, tile_prefix_dn, work_counters.get() + 2, nty_dn_fd, stream,
+            down_scale_table, down_expert_scale, routing_weights, n_expert_used);
+        GGML_ASSERT(ok_dn);
+        return true;
+    } catch (const ggml_cuda_pool_alloc_failure &) {
+        return false;
+    }
+#else
+    GGML_UNUSED_VARS(ctx, sw, down_node, down_w, down_scale_table, down_expert_scale,
+        routing_weights, n_expert_used, reduced_dst);
+    return false;
+#endif
 }
