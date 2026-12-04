@@ -1073,8 +1073,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 // cuda buffer
 
 #if !defined(GGML_USE_HIP)
-// Set once any weight is uploaded in a Marlin layout; until then no graph can need canonicalizing.
+// Set once any weight is uploaded in a private repacked layout; until then no graph can need canonicalizing.
 static std::atomic<bool> ggml_cuda_marlin_any_repacked{false};
+static std::atomic<bool> ggml_cuda_humming_fp8_any_repacked{false};
 #endif
 
 struct ggml_backend_cuda_buffer_context {
@@ -1318,6 +1319,92 @@ static void ggml_cuda_canonicalize_unserved_marlin_weights(
             }
             GGML_LOG_WARN("%s: restoring canonical %s layout of '%s' for %s '%s' (src%d)\n",
                 __func__, ggml_type_name(repacked), owner->name, ggml_op_name(node->op), node->name, s);
+            auto * buf_ctx = static_cast<ggml_backend_cuda_buffer_context *>(src->buffer->context);
+            ggml_cuda_set_device(buf_ctx->device);
+            ggml_cuda_canonicalize_repacked(buf_ctx, owner);
+            restored = true;
+        }
+    }
+    if (restored) {
+        ggml_cuda_set_device(cuda_ctx->device);
+    }
+}
+
+static bool ggml_cuda_humming_fp8_owner_is_repacked(const ggml_tensor * tensor) {
+    if (tensor == nullptr || tensor->buffer == nullptr || !ggml_backend_buffer_is_cuda(tensor->buffer)) {
+        return false;
+    }
+    const auto * ctx = static_cast<const ggml_backend_cuda_buffer_context *>(tensor->buffer->context);
+    const ggml_tensor * owner = ggml_cuda_tensor_owner(tensor);
+    return ctx->humming_fp8_repacked.count(owner->data) != 0;
+}
+
+// A Humming-repacked E4M3 weight is only readable by the Humming FP8 executors.
+// Any other consumer in this graph (src[3] != nullptr static/channel/grouped/MXFP8,
+// unfused MUL_MAT, unsupported shape, view, copy, ...) would abort or misread private
+// bytes, so restore the canonical layout once before capture and execution.
+static void ggml_cuda_canonicalize_unserved_humming_fp8_weights(
+        ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph) {
+    if (!ggml_cuda_humming_fp8_any_repacked.load(std::memory_order_relaxed)) {
+        return;
+    }
+    static const bool disable_fusion =
+        getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION")) != 0;
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    const bool humming_enabled = ggml_cuda_humming_fp8_enabled();
+    bool restored = false;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (ggml_is_empty(node)) {
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            ggml_tensor * src = node->src[s];
+            if (src == nullptr || src->type != GGML_TYPE_F8_E4M3) {
+                continue;
+            }
+            if (!ggml_cuda_humming_fp8_owner_is_repacked(src)) {
+                continue;
+            }
+            ggml_tensor * owner = ggml_cuda_tensor_owner(src);
+            bool served = false;
+            if (humming_enabled && node->op == GGML_OP_MUL_MAT && s == 0 && src == owner &&
+                    node->src[3] == nullptr && node->src[1] != nullptr &&
+                    node->src[1]->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 &&
+                    src->ne[2] == 1 && src->ne[3] == 1 &&
+                    node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1 &&
+                    node->ne[2] == 1 && node->ne[3] == 1 &&
+                    ggml_is_contiguous(src) && ggml_is_contiguous(node->src[1]) && ggml_is_contiguous(node) &&
+                    node->src[1]->ne[0] == src->ne[0] &&
+                    node->ne[0] == src->ne[1] && node->ne[1] == node->src[1]->ne[1]) {
+                const int64_t k = src->ne[0];
+                const int64_t n = src->ne[1];
+                const int64_t m = node->src[1]->ne[1];
+                if (node->src[2] != nullptr) {
+                    const ggml_tensor * scale = node->src[2];
+                    served = scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) &&
+                        k % 128 == 0 && n % 128 == 0 &&
+                        scale->ne[0] == n / 128 && scale->ne[1] == k / 128 &&
+                        scale->ne[2] == 1 && scale->ne[3] == 1 &&
+                        ggml_cuda_humming_fp8_block_supports_shape(n, k, m, cc);
+                } else if (!disable_fusion && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        ggml_cuda_humming_fp8_supports_shape(n, k, m, cc) &&
+                        i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL) {
+                    const ggml_op ops[2] = { GGML_OP_MUL_MAT, GGML_OP_MUL };
+                    const int outs[1] = { i + 1 };
+                    const ggml_tensor * mul = cgraph->nodes[i + 1];
+                    const ggml_tensor * sc = (mul->src[0] == node) ? mul->src[1]
+                                           : (mul->src[1] == node) ? mul->src[0] : nullptr;
+                    served = sc != nullptr && sc->type == GGML_TYPE_BF16 && ggml_is_contiguous(sc) &&
+                        sc->ne[0] == n && sc->ne[1] == 1 && sc->ne[2] == 1 && sc->ne[3] == 1 &&
+                        ggml_can_fuse_subgraph(cgraph, i, 2, ops, outs, 1);
+                }
+            }
+            if (served) {
+                continue;
+            }
+            GGML_LOG_WARN("%s: restoring canonical F8_E4M3 layout of '%s' for %s '%s' (src%d)\n",
+                __func__, owner->name, ggml_op_name(node->op), node->name, s);
             auto * buf_ctx = static_cast<ggml_backend_cuda_buffer_context *>(src->buffer->context);
             ggml_cuda_set_device(buf_ctx->device);
             ggml_cuda_canonicalize_repacked(buf_ctx, owner);
@@ -1579,6 +1666,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
         CUDA_CHECK(cudaMemcpyAsync(tensor->data, repacked.data(), size, cudaMemcpyHostToDevice, cudaStreamPerThread));
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
         ctx->mark_repacked(ctx->humming_fp8_repacked, tensor->data);
+        ggml_cuda_humming_fp8_any_repacked.store(true, std::memory_order_relaxed);
         return;
     }
     if (ggml_cuda_marlin_q4_a32_enabled() && full_tensor && tensor->type == GGML_TYPE_Q4_A32 &&
@@ -1762,6 +1850,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 #if !defined(GGML_USE_HIP)
         if (src_repacked) {
             dst_ctx->mark_repacked(dst_ctx->humming_fp8_repacked, dst->data);
+            ggml_cuda_humming_fp8_any_repacked.store(true, std::memory_order_relaxed);
         }
         if (src_marlin_q4_repacked) {
             dst_ctx->mark_repacked(dst_ctx->marlin_q4_a32_repacked, dst->data);
@@ -2473,6 +2562,11 @@ static bool ggml_cuda_graph_needs_humming_init(ggml_backend_cuda_context * cuda_
                 needs_scale_cache = true;
             }
         }
+    }
+    // A cold scale cache already rules out graph capture for this step; skip
+    // optional multi-stream lock pre-provisioning so eager execution keeps VRAM.
+    if (needs_scale_cache) {
+        return true;
     }
     if (max_req_locks > 0) {
         static const int n_prov_streams = [] {
@@ -5579,6 +5673,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 #if !defined(GGML_USE_HIP)
     if (src_fp8_repacked) {
         buf_ctx_dst->mark_repacked(buf_ctx_dst->humming_fp8_repacked, dst->data);
+        ggml_cuda_humming_fp8_any_repacked.store(true, std::memory_order_relaxed);
     }
     if (src_marlin_q4_repacked) {
         buf_ctx_dst->mark_repacked(buf_ctx_dst->marlin_q4_a32_repacked, dst->data);
@@ -14446,7 +14541,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     cgraph, glu, ggml_cuda_info().devices[cuda_ctx->device].cc);
 
 #if !defined(GGML_USE_HIP)
-                if (ggml_cuda_mul_mat_humming_fp8(*cuda_ctx, src0, src1, ids,
+                if (up_n->src[3] == nullptr && gate_n->src[3] == nullptr &&
+                        ggml_cuda_mul_mat_humming_fp8(*cuda_ctx, src0, src1, ids,
                         cgraph->nodes[glu_idx], &fusion_data)) {
                     fused_mul_mat_vec = true;
                     fused_node_count  = n_ops;
@@ -16099,6 +16195,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     cuda_ctx->humming_prepared_active.clear();
 
     ggml_cuda_canonicalize_unserved_marlin_weights(cuda_ctx, cgraph);
+    ggml_cuda_canonicalize_unserved_humming_fp8_weights(cuda_ctx, cgraph);
 #endif
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (!cuda_ctx->external_capture) {
@@ -17151,11 +17248,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                         a->ne[2] == 1 && a->ne[3] == 1 && b->ne[2] == 1 && b->ne[3] == 1 &&
                         a->ne[0] % 32 == 0 && op->src[2]->ne[0] == a->ne[0] / 32 &&
                         op->src[2]->ne[1] == a->ne[1];
-                    const bool static_fp8 = op->src[2] == nullptr && a->type == GGML_TYPE_F8_E4M3
-#if !defined(GGML_USE_HIP)
-                        && !ggml_cuda_humming_fp8_is_repacked(a)
-#endif
-                        ;
+                    const bool static_fp8 = op->src[2] == nullptr && a->type == GGML_TYPE_F8_E4M3;
                     const bool channel_fp8 = a->type == GGML_TYPE_F8_E4M3 && op->src[2] != nullptr &&
                         (op->src[2]->type == GGML_TYPE_BF16 || op->src[2]->type == GGML_TYPE_F32) &&
                         ggml_is_contiguous(op->src[2]) &&

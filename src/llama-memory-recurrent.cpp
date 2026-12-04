@@ -897,8 +897,8 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
         p1 = std::numeric_limits<llama_pos>::max();
     }
 
-    if (seq_id >= 0 && (uint32_t) seq_id >= this->n_seq_max) {
-        LLAMA_LOG_ERROR("%s: invalid seq_id (%d) - larger than n_seq_max (%d)\n", __func__, seq_id, this->n_seq_max);
+    if (seq_id >= 0 && (uint32_t) seq_id >= this->seq_id_limit()) {
+        LLAMA_LOG_ERROR("%s: invalid seq_id (%d) - larger than seq_id_limit (%u)\n", __func__, seq_id, this->seq_id_limit());
         return false;
     }
 
@@ -1197,9 +1197,7 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
         return;
     }
 
-    assert(n_seq_max == rs_idx.size());
-
-    GGML_ASSERT((uint32_t) seq_id < n_seq_max);
+    GGML_ASSERT((uint32_t) seq_id < rs_idx.size());
     GGML_ASSERT(idx <= n_rs_seq);
 
     rs_idx[seq_id] = idx;
@@ -2411,8 +2409,8 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
                 llama_seq_id seq_id;
                 io.read(&seq_id, sizeof(seq_id));
 
-                if (seq_id < 0 || (uint32_t) seq_id >= this->n_seq_max) {
-                    LLAMA_LOG_ERROR("%s: invalid seq_id, %d is out of range [0, %u)\n", __func__, seq_id, this->n_seq_max);
+                if (seq_id < 0 || (uint32_t) seq_id >= this->seq_id_limit()) {
+                    LLAMA_LOG_ERROR("%s: invalid seq_id, %d is out of range [0, %u)\n", __func__, seq_id, this->seq_id_limit());
                     return false;
                 }
 

@@ -405,6 +405,11 @@ struct llama_memory_i {
     // Internal detectable copy path. Memory implementations whose seq_cp cannot fail use
     // this fallback; composite/recurrent memories override it to report transactional failure.
     virtual bool try_seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+        const uint32_t limit = seq_id_limit();
+        if (seq_id_src < 0 || (uint32_t) seq_id_src >= limit ||
+            seq_id_dst < 0 || (uint32_t) seq_id_dst >= limit) {
+            return false;
+        }
         seq_cp(seq_id_src, seq_id_dst, p0, p1);
         return true;
     }
