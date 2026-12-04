@@ -4690,7 +4690,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return;
         case ggml_cuda_mmid_dispatch::MMF:
             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
-            if (zero_foreign) {
+            if (zero_foreign && dst->ne[2] > 1) {
                 ggml_cuda_launch_zero_foreign_rows(ids, dst, 0, (int32_t) ne02, ctx.stream());
             }
             return;
