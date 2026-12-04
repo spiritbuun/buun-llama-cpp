@@ -243,7 +243,8 @@ static __global__ void rms_norm_mul_bcast_f32(const float * x,
                                               const int64_t stride_row,
                                               const int64_t stride_channel,
                                               const int64_t stride_sample,
-                                              const float   eps) {
+                                              const float   eps,
+                                              const int64_t mul_stride_row = 0) {
     ggml_cuda_pdl_lc();
     const int nrows     = gridDim.x;
     const int nchannels = gridDim.y;
@@ -254,6 +255,7 @@ static __global__ void rms_norm_mul_bcast_f32(const float * x,
     const int tid     = threadIdx.x;
 
     x   += sample*stride_sample + channel*stride_channel + row*stride_row;
+    mul += int64_t(row)*mul_stride_row;
     dst += ((sample*nchannels + channel)*nrows + row)*ncols;
 
     ggml_cuda_pdl_sync();
@@ -418,16 +420,20 @@ static void rms_norm_mul_bcast_bf16_cuda(
         const float * x, const float * mul, nv_bfloat16 * dst,
         int ncols, int nrows, int nchannels, int nsamples,
         int64_t stride_row, int64_t stride_channel, int64_t stride_sample,
+        int mul_nrows, int64_t mul_stride_row,
         float eps, cudaStream_t stream) {
     const dim3 blocks_num(nrows, nchannels, nsamples);
+    const int64_t eff_mul_stride_row = mul_nrows > 1 ? mul_stride_row : 0;
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    const bool vec4_ok = nrows >= 16 && (ncols % 16) == 0 && (ncols / 4) <= 576 &&
+    const int64_t total_rows = (int64_t) nrows * (int64_t) nchannels * (int64_t) nsamples;
+    const bool vec4_ok = total_rows >= 16 && (ncols % 16) == 0 && (ncols / 4) <= 576 &&
         (stride_row % 4) == 0 && (stride_channel % 4) == 0 && (stride_sample % 4) == 0 &&
+        (eff_mul_stride_row % 4) == 0 &&
         (((uintptr_t(x) | uintptr_t(mul) | uintptr_t(dst)) & 15) == 0);
     if (vec4_ok) {
         const ggml_cuda_kernel_launch_params lp{blocks_num, dim3(192, 1, 1), 0, stream};
         ggml_cuda_kernel_launch(rms_norm_mul_bcast_vec4<192, nv_bfloat16, 3>, lp,
-            x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps, int64_t(0));
+            x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps, eff_mul_stride_row);
         return;
     }
 #endif
@@ -437,13 +443,13 @@ static void rms_norm_mul_bcast_bf16_cuda(
     const ggml_cuda_kernel_launch_params launch_params{blocks_num, block_dims, nbytes_shared, stream};
     if (block_size == 128) {
         ggml_cuda_kernel_launch(rms_norm_mul_bcast_f32<128, nv_bfloat16>, launch_params,
-            x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+            x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps, eff_mul_stride_row);
     } else if (block_size == 256) {
         ggml_cuda_kernel_launch(rms_norm_mul_bcast_f32<256, nv_bfloat16>, launch_params,
-            x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+            x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps, eff_mul_stride_row);
     } else {
         ggml_cuda_kernel_launch(rms_norm_mul_bcast_f32<1024, nv_bfloat16>, launch_params,
-            x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+            x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps, eff_mul_stride_row);
     }
 }
 
@@ -917,23 +923,23 @@ static void rms_norm_mul_f32_cuda(const float *  x,
                 (ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_BLACKWELL ||
                  ggml_cuda_info().devices[ggml_cuda_get_device()].cc == 860)) {
             ggml_cuda_kernel_launch(rms_norm_mul_bcast_f32<1024, float, 5>, launch_params,
-                x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+                x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps, int64_t(0));
             return;
         }
         if (block_size == 1024 && ncols <= 3072) {
             ggml_cuda_kernel_launch(rms_norm_mul_bcast_f32<1024, float, 3>, launch_params,
-                x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+                x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps, int64_t(0));
             return;
         }
         if (block_size == 128) {
             ggml_cuda_kernel_launch(rms_norm_mul_bcast_f32<128>, launch_params,
-                x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+                x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps, int64_t(0));
         } else if (block_size == 256) {
             ggml_cuda_kernel_launch(rms_norm_mul_bcast_f32<256>, launch_params,
-                x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+                x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps, int64_t(0));
         } else {
             ggml_cuda_kernel_launch(rms_norm_mul_bcast_f32<1024>, launch_params,
-                x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps);
+                x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps, int64_t(0));
         }
         return;
         }
@@ -1271,10 +1277,11 @@ void ggml_cuda_op_rms_norm_fused(
     const int mul_nsamples  = mul_src->ne[3];
 
     if (retain_bf16_output) {
-        GGML_ASSERT(mul_nrows == 1 && mul_nchannels == 1 && mul_nsamples == 1 && mul_ncols == ne00);
+        GGML_ASSERT((mul_nrows == 1 || mul_nrows == ne01) &&
+            mul_nchannels == 1 && mul_nsamples == 1 && mul_ncols == ne00);
         rms_norm_mul_bcast_bf16_cuda(
             src0_d, mul_d, static_cast<nv_bfloat16 *>(mul_tensor->data),
-            ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
+            ne00, ne01, ne02, ne03, s01, s02, s03, mul_nrows, mul_s01, eps, stream);
         return;
     }
 

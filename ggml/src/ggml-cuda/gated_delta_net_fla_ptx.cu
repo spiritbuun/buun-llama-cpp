@@ -169,6 +169,7 @@ __global__ void pack_gdn_inputs_bf16(
 // destination. Eight warps normalize eight Q/K rows per CTA; the remaining
 // CTAs copy V. All three outputs land directly in the BF16 layout consumed by
 // the embedded FLA kernels.
+template <bool v_aligned_16>
 __global__ void pack_gdn_inputs_l2_bf16(
         const float * q, const float * k, const float * v,
         const float * g, const float * beta, const float * state,
@@ -215,7 +216,13 @@ __global__ void pack_gdn_inputs_l2_bf16(
             const int64_t d = vi % GDN_D;
             const int64_t h_native = (vi / GDN_D) % H;
             const int64_t t = vi / (GDN_D * H);
-            const float4 values = *reinterpret_cast<const float4 *>(v + d + h_native * sv1 + t * sv2);
+            const float * v_ptr = v + d + h_native * sv1 + t * sv2;
+            float4 values;
+            if constexpr (v_aligned_16) {
+                values = *reinterpret_cast<const float4 *>(v_ptr);
+            } else {
+                values = make_float4(v_ptr[0], v_ptr[1], v_ptr[2], v_ptr[3]);
+            }
             nv_bfloat162 * dst = reinterpret_cast<nv_bfloat162 *>(vp + (t * GDN_H + gdn_h_fla(h_native, HK)) * GDN_D + d);
             dst[0] = __floats2bfloat162_rn(values.x, values.y);
             dst[1] = __floats2bfloat162_rn(values.z, values.w);
@@ -651,7 +658,9 @@ void ggml_cuda_gdn_fla_ptx(
         constexpr int rows_per_block = 8;
         const int norm_blocks = 2 * int(n_tokens) * HK / rows_per_block;
         const int v_blocks = (std::max(n_v_dev / 4, n_state_dev) + threads - 1) / threads;
-        pack_gdn_inputs_l2_bf16<<<norm_blocks + v_blocks, threads, 0, stream>>>(
+        const bool v_aligned_16 = ((uintptr_t(v) & 15) == 0) && ((sv1 & 3) == 0) && ((sv2 & 3) == 0);
+        auto pack_kernel = v_aligned_16 ? pack_gdn_inputs_l2_bf16<true> : pack_gdn_inputs_l2_bf16<false>;
+        pack_kernel<<<norm_blocks + v_blocks, threads, 0, stream>>>(
             q, k, v, g, beta, state_in,
             q_p.get(), k_p.get(), v_p.get(), g_p.get(), beta_p.get(), state_in_p.get(),
             int(n_tokens), H, HK,

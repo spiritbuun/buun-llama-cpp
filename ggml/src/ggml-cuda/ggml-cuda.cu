@@ -13621,16 +13621,22 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     const ggml_tensor * v = gdn->src[2];
                     const bool same_conv = v && v->op == GGML_OP_VIEW &&
                         k_view->view_src == q_view->view_src && v->view_src == q_view->view_src;
-                    // Separate Q/K convolutions are otherwise dead after their norms;
-                    // deferral needs every node executed up to the GDN to leave them intact.
-                    bool live = same_conv;
-                    if (!same_conv && k_view->view_src != q_view->view_src) {
-                        live = true;
-                        for (int m = i + norm_nodes; live && m <= j; ++m) {
-                            const ggml_tensor * t = cgraph->nodes[m];
-                            live = ggml_cuda_is_view_or_noop(t) ||
-                                (!ggml_cuda_tensors_overlap(t, q_view) && !ggml_cuda_tensors_overlap(t, k_view));
+                    // V keeping a shared convolution allocation alive prevents allocator recycling,
+                    // not an explicit intervening write to Q/K. Always verify no intervening node
+                    // writes to a byte range overlapping either raw input span.
+                    bool live = same_conv || k_view->view_src != q_view->view_src;
+                    for (int m = i + norm_nodes; live && m <= j; ++m) {
+                        const ggml_tensor * t = cgraph->nodes[m];
+                        if (ggml_cuda_is_view_or_noop(t)) {
+                            continue;
                         }
+                        const bool writes_qk =
+                            ggml_cuda_tensors_overlap(t, q_view) || ggml_cuda_tensors_overlap(t, k_view) ||
+                            (t->op == GGML_OP_CPY && t->src[1] != nullptr &&
+                             (ggml_cuda_tensors_overlap(t->src[1], q_view) || ggml_cuda_tensors_overlap(t->src[1], k_view))) ||
+                            (t->op == GGML_OP_SET_ROWS && t->src[2] != nullptr &&
+                             (ggml_cuda_tensors_overlap(t->src[2], q_view) || ggml_cuda_tensors_overlap(t->src[2], k_view)));
+                        live = !writes_qk;
                     }
                     const bool supported = live &&
                         ggml_cuda_gdn_fla_prefill_prefix_len(
@@ -15929,51 +15935,143 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         bool retain_bf16 = false;
 #if !defined(GGML_USE_HIP)
         // The normalized activation is kept as BF16 when every consumer takes
-        // BF16 input directly: a BF16 GEMM (prefill widths only) or a Marlin
-        // executor for a contract it serves (any width, so decode skips one
-        // conversion launch per projection).
+        // BF16 input directly: a BF16 GEMM (prefill widths only), a Marlin
+        // executor for a contract it serves, or (via contiguous same-pointer
+        // RESHAPE aliases, e.g. Qwen4 HC pre-norm) a gated DSV4_HC_PRE alongside
+        // at least one BF16/Marlin projection.
         const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
-        int bf16_consumers = 0;
-        bool all_consumers_bf16_mm = !(mul->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+        const ggml_tensor * mul_src = (mul->src[0] == node) ? mul->src[1] : mul->src[0];
+        const bool mul_src_bcast_ok = mul_src != nullptr &&
+            mul_src->type == GGML_TYPE_F32 && mul_src->nb[0] == sizeof(float) &&
+            mul_src->ne[0] == node->src[0]->ne[0] &&
+            (mul_src->ne[1] == 1 || mul_src->ne[1] == node->src[0]->ne[1]) &&
+            mul_src->ne[2] == 1 && mul_src->ne[3] == 1;
+        bool all_consumers_bf16_ok = mul_src_bcast_ok &&
+            !(mul->flags & GGML_TENSOR_FLAG_OUTPUT) &&
             mul->type == GGML_TYPE_F32 && ggml_is_contiguous(mul) &&
             !ggml_cuda_tensors_overlap(mul, node->src[0]) &&
             bf16_mma_hardware_available(cc);
-        for (int j = i + 2; all_consumers_bf16_mm && j < cgraph->n_nodes; ++j) {
-            ggml_tensor * consumer = cgraph->nodes[j];
-            for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                if (consumer->src[s] != mul) {
-                    continue;
-                }
-                ++bf16_consumers;
-                const ggml_tensor * weight = consumer->src[0];
-                if (consumer->op != GGML_OP_MUL_MAT || s != 1 || weight == nullptr) {
-                    all_consumers_bf16_mm = false;
-                    break;
-                }
-                const bool bf16_gemm = weight->type == GGML_TYPE_BF16 && ggml_is_contiguous(weight) &&
-                    consumer->src[2] == nullptr && consumer->src[3] == nullptr &&
-                    ggml_cuda_cublas_bf16_compute_ok(cc, consumer) &&
-                    (mul->ne[1] > 16 ||
-                     (cc == GGML_CUDA_CC_BLACKWELL && mul->ne[1] >= 4 &&
-                      mul->ne[2] == 1 && mul->ne[3] == 1 &&
-                      weight->ne[2] == 1 && weight->ne[3] == 1 &&
-                      weight->ne[0] >= 1024 && weight->ne[1] < 32768));
-                const bool marlin =
-                    (weight->type == GGML_TYPE_Q4_A32 && ggml_cuda_marlin_q4_a32_is_repacked(weight) &&
-                     ggml_cuda_marlin_q4_a32_accepts_mul_mat(weight, mul, consumer->src[2], consumer, cc)) ||
-                    (weight->type == GGML_TYPE_Q8_0_G128 && ggml_cuda_marlin_q8_g128_is_repacked(weight) &&
-                     ggml_cuda_marlin_q8_g128_accepts_mul_mat(weight, mul, consumer->src[2], consumer, cc));
-                if (!bf16_gemm && !marlin) {
-                    all_consumers_bf16_mm = false;
-                    break;
+
+        constexpr int max_alias_nodes = 4;
+        const ggml_tensor * alias_tensors[max_alias_nodes];
+        int                 alias_indices[max_alias_nodes];
+        int                 alias_uses[max_alias_nodes];
+        int                 n_aliases = 0;
+        int                 max_consumer_idx = i + 1;
+        bool                has_bf16_mm = false;
+        if (all_consumers_bf16_ok) {
+            alias_tensors[0] = mul;
+            alias_indices[0] = i + 1;
+            alias_uses[0]    = 0;
+            n_aliases        = 1;
+        }
+
+        for (int a = 0; all_consumers_bf16_ok && a < n_aliases; ++a) {
+            const ggml_tensor * cur = alias_tensors[a];
+            const int cur_idx = alias_indices[a];
+            int total_uses_found = 0;
+            for (int j = cur_idx + 1; all_consumers_bf16_ok && j < cgraph->n_nodes; ++j) {
+                ggml_tensor * consumer = cgraph->nodes[j];
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (consumer->src[s] != cur) {
+                        continue;
+                    }
+                    ++total_uses_found;
+                    if (j > max_consumer_idx) {
+                        max_consumer_idx = j;
+                    }
+                    if (consumer->op == GGML_OP_RESHAPE) {
+                        if (s != 0 || (consumer->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                                consumer->data != mul->data ||
+                                consumer->type != GGML_TYPE_F32 ||
+                                !ggml_is_contiguous(consumer) ||
+                                ggml_nelements(consumer) != ggml_nelements(mul)) {
+                            all_consumers_bf16_ok = false;
+                            break;
+                        }
+                        bool already = false;
+                        for (int k = 0; k < n_aliases; ++k) {
+                            if (alias_tensors[k] == consumer) {
+                                already = true;
+                                break;
+                            }
+                        }
+                        if (!already) {
+                            if (n_aliases >= max_alias_nodes) {
+                                all_consumers_bf16_ok = false;
+                                break;
+                            }
+                            alias_tensors[n_aliases] = consumer;
+                            alias_indices[n_aliases] = j;
+                            alias_uses[n_aliases]    = 0;
+                            ++n_aliases;
+                        }
+                        continue;
+                    }
+#if !defined(GGML_USE_MUSA)
+                    if (consumer->op == GGML_OP_DSV4_HC_PRE) {
+                        if (s != 0 || consumer->src[1] == cur ||
+                                ggml_get_op_params_i32(consumer, 1) == 0) {
+                            all_consumers_bf16_ok = false;
+                            break;
+                        }
+                        ++alias_uses[a];
+                        continue;
+                    }
+#endif
+                    const ggml_tensor * weight = consumer->src[0];
+                    if (consumer->op != GGML_OP_MUL_MAT || s != 1 || weight == nullptr ||
+                            consumer->type != GGML_TYPE_F32 ||
+                            ggml_get_op_params_i32(consumer, 1) == GGML_HINT_SRC0_IS_HADAMARD ||
+                            ggml_cuda_mul_mat_bad_padding_clear(weight)) {
+                        all_consumers_bf16_ok = false;
+                        break;
+                    }
+                    const bool bf16_gemm = weight->type == GGML_TYPE_BF16 && ggml_is_contiguous(weight) &&
+                        consumer->src[2] == nullptr && consumer->src[3] == nullptr &&
+                        ggml_cuda_cublas_bf16_compute_ok(cc, consumer) &&
+                        (cur->ne[1] > 16 ||
+                         (cc == GGML_CUDA_CC_BLACKWELL && cur->ne[1] >= 4 &&
+                          cur->ne[2] == 1 && cur->ne[3] == 1 &&
+                          weight->ne[2] == 1 && weight->ne[3] == 1 &&
+                          weight->ne[0] >= 1024 && weight->ne[1] < 32768));
+                    const bool marlin =
+                        (weight->type == GGML_TYPE_Q4_A32 && ggml_cuda_marlin_q4_a32_is_repacked(weight) &&
+                         ggml_cuda_marlin_q4_a32_accepts_mul_mat(weight, cur, consumer->src[2], consumer, cc)) ||
+                        (weight->type == GGML_TYPE_Q8_0_G128 && ggml_cuda_marlin_q8_g128_is_repacked(weight) &&
+                         ggml_cuda_marlin_q8_g128_accepts_mul_mat(weight, cur, consumer->src[2], consumer, cc));
+                    if (!bf16_gemm && !marlin) {
+                        all_consumers_bf16_ok = false;
+                        break;
+                    }
+                    ++alias_uses[a];
+                    has_bf16_mm = true;
                 }
             }
+            if (total_uses_found != ggml_node_get_use_count(cgraph, cur_idx)) {
+                all_consumers_bf16_ok = false;
+            }
         }
-        retain_bf16 = all_consumers_bf16_mm && bf16_consumers > 0 &&
-            bf16_consumers == ggml_node_get_use_count(cgraph, i + 1);
+        // Ensure no intervening non-view node up to the last consumer overwrites mul's buffer.
+        for (int m = i + 2; all_consumers_bf16_ok && m <= max_consumer_idx; ++m) {
+            const ggml_tensor * t = cgraph->nodes[m];
+            if (ggml_cuda_is_view_or_noop(t)) {
+                continue;
+            }
+            if (ggml_cuda_tensors_overlap(t, mul) ||
+                    (t->op == GGML_OP_CPY && t->src[1] != nullptr && ggml_cuda_tensors_overlap(t->src[1], mul)) ||
+                    (t->op == GGML_OP_SET_ROWS && t->src[2] != nullptr && ggml_cuda_tensors_overlap(t->src[2], mul))) {
+                all_consumers_bf16_ok = false;
+            }
+        }
+        retain_bf16 = all_consumers_bf16_ok && has_bf16_mm;
         if (retain_bf16) {
-            const auto inserted = cuda_ctx->humming_bf16_activation_uses.emplace(mul, bf16_consumers);
-            GGML_ASSERT(inserted.second);
+            for (int a = 0; a < n_aliases; ++a) {
+                if (alias_uses[a] > 0) {
+                    const auto inserted = cuda_ctx->humming_bf16_activation_uses.emplace(alias_tensors[a], alias_uses[a]);
+                    GGML_ASSERT(inserted.second);
+                }
+            }
         }
 #endif
         ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, mul, retain_bf16);

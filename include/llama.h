@@ -1535,6 +1535,18 @@ extern "C" {
     LLAMA_API void    llama_set_dflash_inject_stage(struct llama_context * ctx, void * stage);
     LLAMA_API void    llama_set_dflash_inject_rows(struct llama_context * ctx, const int32_t * rows, int32_t n);
 
+    // MTP device-resident hidden-state staging: keeps t_h_nextn on GPU between
+    // target decode and draft process() on long prompt prefills, avoiding the
+    // GPU->Host->Host->GPU round-trip while preserving transparent host readback.
+    struct llama_mtp_h_override {
+        int32_t       row_idx;
+        const float * data;
+    };
+    LLAMA_API bool    llama_mtp_h_stage_init(struct llama_context * ctx_tgt, struct llama_context * ctx_dft);
+    LLAMA_API int32_t llama_mtp_h_stage_valid_n(const struct llama_context * ctx_tgt);
+    LLAMA_API void    llama_mtp_set_h_feed(struct llama_context * ctx_dft, struct llama_context * ctx_tgt,
+                                           const struct llama_mtp_h_override * overrides, int32_t n_overrides);
+
     // Upstream drafter single-graph fused cycle (phase C). The carry tensor (allocated by
     // stage_init when n_carry_rows > 0, TARGET ctx) holds deferred inject rows copied out
     // of the capture stage (D2D) so they survive the next target decode. The DRAFTER's

@@ -777,6 +777,11 @@ public:
     ggml_tensor * dflash_draft_stage_init(llama_context * ctx_dft, const int32_t * layer_ids, int32_t n_layers, int64_t n_embd_enc, int32_t n_carry_rows);
     // rows staged by the last decode (0 = host fallback was used)
     int32_t dflash_draft_stage_valid_n() const { return dflash_stage_valid_n; }
+
+    // MTP device-resident hidden-state staging (target -> draft GPU D2D on long prefills)
+    bool    mtp_h_stage_init(llama_context * ctx_dft);
+    int32_t mtp_h_stage_valid_n() const { return mtp_h_stage_valid_rows; }
+    void    set_mtp_h_feed(llama_context * src_ctx, const llama_mtp_h_override * overrides, int32_t n_overrides);
     // staged injection (this ctx = drafter): bind the target's stage + set rows
     void set_dflash_inject_stage(ggml_tensor * stage);
     void set_dflash_inject_rows(const int32_t * rows, int32_t n);
@@ -901,6 +906,20 @@ public:
     ggml_tensor *              mtp_chain_e       = nullptr;
     ggml_tensor *              mtp_chain_embd    = nullptr;
     static constexpr int32_t   mtp_chain_hist_max = 64; // history: tokens, then as many probs
+
+    // MTP device-resident t_h_nextn staging (target ctx) + D2D feed state (draft ctx)
+    ggml_context_ptr           mtp_h_stage_ctx;
+    ggml_backend_buffer_ptr    mtp_h_stage_buf;
+    ggml_tensor *              mtp_h_stage             = nullptr; // F32 [n_embd_out, n_batch]
+    ggml_backend_t             mtp_h_stage_backend     = nullptr;
+    int32_t                    mtp_h_stage_valid_rows  = 0;
+    bool                       mtp_h_stage_host_synced = true;
+    void                       ensure_embd_nextn_host(int32_t n_rows_override = -1);
+
+    struct mtp_h_feed_state {
+        llama_context *                   src_ctx = nullptr;
+        std::vector<llama_mtp_h_override> overrides;
+    } mtp_h_feed;
 
     std::vector<std::vector<dflash_layer_hidden_buf>> layer_hiddens;
     std::unique_ptr<dflash_capture_data> dflash_capture;

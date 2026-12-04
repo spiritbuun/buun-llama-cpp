@@ -2952,6 +2952,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // Row 0 corresponds to the sampled token, row N to the Nth accepted draft token.
     std::vector<std::vector<float>> verify_h;
     std::vector<int32_t> verify_h_rows;
+    int32_t verify_h_cap = 18;
 
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
@@ -2966,6 +2967,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // graph feeds the next through ctx_dft's stages and the tokens are read once.
     bool draft_chain_supported = false;
     bool draft_chain_active    = false;
+    bool mtp_h_stage_enabled   = false;
 
     void set_draft_chain(bool enable) {
         if (enable == draft_chain_active) {
@@ -3050,6 +3052,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // that the drafting algorithm actually depends on.
         is_mem_shared = llama_memory_has_shared_cells(llama_get_memory(ctx_dft));
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
+        if (!is_mem_shared) {
+            const char * host_stage_env = getenv("LLAMA_MTP_HOST_STAGE");
+            if (!(host_stage_env && atoi(host_stage_env) != 0)) {
+                mtp_h_stage_enabled = llama_mtp_h_stage_init(ctx_tgt, ctx_dft);
+            }
+        }
 
         // Tensor split drafts step by step (no draft chain), and each extra step costs
         // more than its acceptance returns, so a default depth drafts one token.
@@ -3098,6 +3106,61 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         verify_h.assign(n_seq, {});
         verify_h_rows.assign(n_seq, 0);
+
+        // Retain enough verify rows for EVERY enabled proposal source (e.g. ngram-simple
+        // proposing 32 tokens alongside MTP depth 3, or CopySpec/suffix extensions) so
+        // early rejection never loses the accepted token's hidden row on rollback.
+        {
+            int32_t max_draft_all = std::max<int32_t>(0, this->n_max);
+            for (const auto type : params.types) {
+                switch (type) {
+                    case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+                    case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+                    case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+                    case COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE:
+                    case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+                    case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+                        max_draft_all = std::max<int32_t>(max_draft_all, std::max<int32_t>(0, params.draft.n_max));
+                        break;
+                    case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+                        max_draft_all = std::max<int32_t>(max_draft_all, (int32_t) params.ngram_simple.size_m);
+                        break;
+                    case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+                        max_draft_all = std::max<int32_t>(max_draft_all, (int32_t) params.ngram_map_k.size_m);
+                        break;
+                    case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+                        max_draft_all = std::max<int32_t>(max_draft_all, (int32_t) params.ngram_map_k4v.size_m);
+                        break;
+                    case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+                        max_draft_all = std::max<int32_t>(max_draft_all, std::max<int32_t>(0, params.ngram_mod.n_max));
+                        break;
+                    case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                        max_draft_all = std::max<int32_t>(max_draft_all, 8);
+                        break;
+                    case COMMON_SPECULATIVE_TYPE_SUFFIX: {
+                        const int32_t suffix_cap = (int32_t) std::ceil(
+                            params.suffix_max_depth * std::max(1.0f, params.suffix_spec_factor) +
+                            std::max(0.0f, params.suffix_spec_offset));
+                        max_draft_all = std::max<int32_t>(max_draft_all,
+                            std::max<int32_t>(params.n_max, suffix_cap));
+                        break;
+                    }
+                    case COMMON_SPECULATIVE_TYPE_RECYCLE:
+                    case COMMON_SPECULATIVE_TYPE_DFLASH:
+                        max_draft_all = std::max<int32_t>(max_draft_all, std::max<int32_t>(0, params.n_max));
+                        break;
+                    case COMMON_SPECULATIVE_TYPE_COPYSPEC:
+                    case COMMON_SPECULATIVE_TYPE_NONE:
+                    case COMMON_SPECULATIVE_TYPE_COUNT:
+                        break;
+                }
+            }
+            if (params.has_type(COMMON_SPECULATIVE_TYPE_COPYSPEC)) {
+                // CopySpec can append a suffix to MTP's proposal; keep headroom for both.
+                max_draft_all += std::max<int32_t>(std::max<int32_t>(params.n_max, params.draft.n_max), 64);
+            }
+            verify_h_cap = std::max<int32_t>(max_draft_all, 16) + 2;
+        }
 
         // Exact p/q drafting is on by default (PQ1 shipped); LLAMA_SPEC_PQ=0
         // restores identity-match draft verification everywhere.
@@ -3229,6 +3292,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        const bool use_dev_h_stage = !is_mem_shared && mtp_h_stage_enabled &&
+            llama_mtp_h_stage_valid_n(ctx_tgt) == n_tokens;
+
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
             common_batch_clear(batch);
@@ -3237,12 +3303,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 common_batch_add(batch, batch_in.token[k], batch_in.pos[k], { batch_in.seq_id[k][0] }, 0);
             }
 
-            // shift the tgt embeddings to the right by one position
-            // assumes that the tokens in the batch are sequential for each sequence
-            // i.e. we cannot have seq_id like this: [0, 0, 0, 1, 1, 0, 1, 1]
-            //                                                       ^--- this is a problem
-            // TODO:this is generally true, but would be nice to assert it
-            {
+            std::vector<llama_mtp_h_override> dev_overrides;
+            if (!use_dev_h_stage) {
+                // shift the tgt embeddings to the right by one position
+                // assumes that the tokens in the batch are sequential for each sequence
+                // i.e. we cannot have seq_id like this: [0, 0, 0, 1, 1, 0, 1, 1]
+                //                                                       ^--- this is a problem
+                // TODO:this is generally true, but would be nice to assert it
                 const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
                 std::memcpy(batch.embd + (size_t) 1 * n_embd, h_tgt, row_bytes * (n_tokens-1));
             }
@@ -3263,7 +3330,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
                 }
                 GGML_ASSERT(mode != common_speculative_mtp_carry_lifecycle::process_mode::target_only);
-                set_h(i_batch_beg[seq_id], pending_h[seq_id].data());
+                if (use_dev_h_stage) {
+                    dev_overrides.push_back({ i_batch_beg[seq_id], pending_h[seq_id].data() });
+                } else {
+                    set_h(i_batch_beg[seq_id], pending_h[seq_id].data());
+                }
+            }
+
+            // On device-staged prefills, clear batch.embd temporarily so llama_batch_allocr
+            // skips allocating/copying 64 MiB of host embeddings and process_ubatch feeds
+            // the shifted rows directly GPU D2D from ctx_tgt's mtp_h_stage.
+            float * saved_batch_embd = batch.embd;
+            struct dev_h_feed_guard {
+                llama_context * ctx_dft;
+                llama_batch &   batch;
+                float *         saved_embd;
+                bool            active;
+                ~dev_h_feed_guard() {
+                    if (active) {
+                        llama_mtp_set_h_feed(ctx_dft, nullptr, nullptr, 0);
+                        batch.embd = saved_embd;
+                    }
+                }
+            } feed_guard { ctx_dft, batch, saved_batch_embd, use_dev_h_stage };
+            if (use_dev_h_stage) {
+                batch.embd = nullptr;
+                llama_mtp_set_h_feed(ctx_dft, ctx_tgt, dev_overrides.data(), (int32_t) dev_overrides.size());
             }
 
             auto * mem_dft = llama_get_memory(ctx_dft);
@@ -3298,18 +3390,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
-        // Only verify batches (size <= 1 + n_draft) can roll back via refresh_carry().
-        // Long prompt prefills (e.g. 2048 rows x 8192 floats = 64 MiB on HC=4 models)
+        // Retain per-row verify_h whenever this sequence's batch can be rolled back
+        // (short batches within any enabled drafter's max proposal length, or any
+        // multi-output verification batch with >1 requested logit rows).
+        // Pure long prompt prefills (single or zero output logits and n_rows > verify_h_cap)
         // only need the final row in pending_h — skip allocating/copying verify_h for them.
-        const int32_t max_verify_rows = std::max<int32_t>(params.n_max, 16) + 2;
-        const float * h_tgt_all = llama_get_embeddings_nextn(ctx_tgt);
+        // When device staging is active, avoid calling llama_get_embeddings_nextn() eagerly
+        // so only the single 32 KiB tail row is read back from GPU.
+        const float * h_tgt_all = use_dev_h_stage ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_end[seq_id] < 0) {
                 continue;
             }
 
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
-            if (n_rows <= max_verify_rows) {
+            int32_t n_logits = 0;
+            if (batch_in.logits != nullptr) {
+                for (int32_t k = i_batch_beg[seq_id]; k <= i_batch_end[seq_id]; ++k) {
+                    if (batch_in.seq_id[k][0] == seq_id && batch_in.logits[k] != 0) {
+                        ++n_logits;
+                    }
+                }
+            }
+            if (n_rows <= verify_h_cap || n_logits > 1) {
                 verify_h_rows[seq_id] = n_rows;
                 verify_h[seq_id].resize((size_t) n_rows * n_embd);
 
