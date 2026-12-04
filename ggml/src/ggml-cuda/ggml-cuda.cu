@@ -13728,8 +13728,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_nelements(beta_mm) == alpha_mm->src[0]->ne[1] * input->ne[1] &&
                 ggml_nelements(gate) == ggml_nelements(alpha_mm) &&
                 ggml_nelements(beta) == ggml_nelements(alpha_mm) &&
-                ggml_nelements(dt) == alpha_mm->src[0]->ne[1] &&
-                ggml_nelements(a) == alpha_mm->src[0]->ne[1];
+                dt->ne[0] == alpha_mm->src[0]->ne[1] && ggml_nelements(dt) == alpha_mm->src[0]->ne[1] &&
+                a->ne[0]  == alpha_mm->src[0]->ne[1] && ggml_nelements(a)  == alpha_mm->src[0]->ne[1];
             if (layout_ok) {
                 if ((input->ne[1] == 1 || alpha_mm->src[0]->type == GGML_TYPE_F16) &&
                         !cuda_ctx->is_retained_bf16_activation(input) &&

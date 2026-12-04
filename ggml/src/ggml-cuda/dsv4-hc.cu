@@ -1411,11 +1411,18 @@ bool ggml_cuda_op_ple_conv1d_dw_silu(
         return false;
     }
 
+    const int64_t gx = (C + 31) / 32;
+    const int64_t gy = (T + 31) / 32;
+    const int64_t gz = B;
+    if (gx > 2147483647LL || gy > 65535LL || gz > 65535LL) {
+        return false;
+    }
+
     cudaStream_t stream = ctx.stream();
     const float * padded_d = (const float *) padded->data;
     float * dst_d = (float *) dst->data;
 
-    const dim3 grid((unsigned) ((C + 31) / 32), (unsigned) ((T + 31) / 32), (unsigned) B);
+    const dim3 grid((unsigned) gx, (unsigned) gy, (unsigned) gz);
     const dim3 block(32, 8, 1);
     const bool round_bf16 = (compute_type == GGML_TYPE_BF16);
     auto launch = [&](auto w_tag, auto round_tag) {

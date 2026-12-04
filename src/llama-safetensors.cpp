@@ -1212,10 +1212,10 @@ llama_safetensors_quant_config llama_safetensors_quant_config::from_json(const l
                     throw std::runtime_error("non-string target in " + context);
                 }
                 const std::string t = target.get<std::string>();
-                if (t.rfind("re:", 0) == 0) {
+                if (t == "Linear" || t.rfind("re:", 0) == 0) {
                     result.rules_.push_back(make_rule(t, group_index));
                 } else if (t.find('*') != std::string::npos) {
-                    std::string pattern = "re:";
+                    std::string pattern = "re:^";
                     for (char c : t) {
                         if (c == '*') {
                             pattern += ".*";
@@ -1226,6 +1226,7 @@ llama_safetensors_quant_config llama_safetensors_quant_config::from_json(const l
                             pattern += c;
                         }
                     }
+                    pattern += R"((?:$|\.))";
                     result.rules_.push_back(make_rule(pattern, group_index));
                 } else {
                     result.rules_.push_back(make_rule(module_prefix_rule(t), group_index));

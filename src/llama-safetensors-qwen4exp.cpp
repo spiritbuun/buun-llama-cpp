@@ -990,8 +990,10 @@ gguf_context * llama_safetensors_qwen4exp_importer::build_metadata() const {
         generation_.contains("eos_token_id") ? generation_.at("eos_token_id") : text.at("eos_token_id"), "eos_token_id");
     const uint32_t bos = generation_.contains("bos_token_id") && !generation_.at("bos_token_id").is_null() ?
         llama_safetensors_first_token_id(generation_.at("bos_token_id"), "bos_token_id") : eos;
+    const bool ignore_merges = tokenizer_.contains("model") && tokenizer_.at("model").is_object() &&
+        tokenizer_.at("model").value("ignore_merges", false);
     llama_safetensors_emit_bpe_tokenizer(sink, tokenizer_, {
-        "qwen35", text.at("vocab_size").get<uint32_t>(), bos, eos,
+        ignore_merges ? "qwen4" : "qwen35", text.at("vocab_size").get<uint32_t>(), bos, eos,
         std::string("<|vision_pad|>"), true, { "<tts_" }, false,
     }, chat_template_);
     return sink.release();

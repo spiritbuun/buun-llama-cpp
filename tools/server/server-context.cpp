@@ -10337,8 +10337,6 @@ private:
         // (speculative compat probes, template detection) — keep the not-real-traffic
         // flag up for all of them; closed at the end of init
         llama_set_warmup(ctx_tgt, true);
-        ctx_tgt->set_preserve_raw_logits(
-            params_base.vbr_prompt_cache || !params_base.slot_save_path.empty());
 
         vocab = llama_model_get_vocab(model_tgt);
 
@@ -11927,6 +11925,11 @@ private:
                 }
             }
         }
+
+        // Configure multi-ubatch raw-logits preservation from the final
+        // effective VBR/slot-save state (after any automatic live_only fallback).
+        ctx_tgt->set_preserve_raw_logits(
+            params_base.vbr_prompt_cache || !params_base.slot_save_path.empty());
 
         if (cache_plan_obs) {
             SRV_INF("%s", "cache-debug enabled: observed cache decisions per request (JSON log + /slots.cache_plan)\n");

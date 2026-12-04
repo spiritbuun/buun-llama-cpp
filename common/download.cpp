@@ -799,11 +799,23 @@ static common_download_hf_plan safetensors_plan(
         "special_tokens_map.json", "added_tokens.json", "tokenizer.model", "vocab.json", "merges.txt",
         "chat_template.jinja", "chat_template.json", "quantization_config.json", "hf_quant_config.json",
         "quanto_qmap.json", "ngram_embedding.safetensors",
+        "preprocessor_config.json", "processor_config.json",
     };
     for (const auto & file : files) {
         const fs::path path(file.first);
         if (path.parent_path() == dir && companions.count(path.filename().string())) {
             selected.insert(file.first);
+        }
+    }
+    // Public HF Qwen4 exports store BPE compatibility tokenizer files under
+    // tokenizer-compat/ when absent from the model root; preserve root precedence.
+    for (const char * compat_name : { "tokenizer.json", "chat_template.jinja" }) {
+        const std::string root_path = (dir / compat_name).generic_string();
+        if (!files.count(root_path)) {
+            const std::string compat_path = (dir / "tokenizer-compat" / compat_name).generic_string();
+            if (files.count(compat_path)) {
+                selected.insert(compat_path);
+            }
         }
     }
     for (const auto & file : files) {
