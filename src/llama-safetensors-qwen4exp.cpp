@@ -889,8 +889,13 @@ llama_safetensors_qwen4exp_importer::llama_safetensors_qwen4exp_importer(
     }
     generation_ = std::filesystem::is_regular_file(model_dir_ / "generation_config.json") ?
         llama_safetensors_read_json(model_dir_ / "generation_config.json") : llama_safetensors_json::object();
-    tokenizer_ = llama_safetensors_read_tokenizer_json(model_dir_ / "tokenizer.json");
+    const auto tok_path = std::filesystem::is_regular_file(model_dir_ / "tokenizer.json") ?
+        (model_dir_ / "tokenizer.json") : (model_dir_ / "tokenizer-compat" / "tokenizer.json");
+    tokenizer_ = llama_safetensors_read_tokenizer_json(tok_path);
     chat_template_ = llama_safetensors_read_optional_text(model_dir_ / "chat_template.jinja");
+    if (!chat_template_) {
+        chat_template_ = llama_safetensors_read_optional_text(model_dir_ / "tokenizer-compat" / "chat_template.jinja");
+    }
     registry_ = llama_safetensors_registry::load(model_dir_, io_mode);
     quant_ = std::make_unique<llama_safetensors_quant_adapters>(config_, registry_);
     if (n_mtp_ != 0 && std::none_of(registry_.tensors().begin(), registry_.tensors().end(),
@@ -901,7 +906,8 @@ llama_safetensors_qwen4exp_importer::llama_safetensors_qwen4exp_importer(
 
 bool llama_safetensors_qwen4exp_importer::probe(const llama_safetensors_json & config) {
     const std::string model_type = config.value("model_type", std::string());
-    return model_type == "qwen4_exp" || model_type == "qwen4_exp_text";
+    return model_type == "qwen4_exp" || model_type == "qwen4_exp_text" ||
+           model_type == "qwen4_moe" || model_type == "qwen4_moe_text";
 }
 
 gguf_context * llama_safetensors_qwen4exp_importer::build_metadata() const {
@@ -1054,7 +1060,13 @@ bool llama_safetensors_qwen4exp_importer::describe(
             ".ple.ple_embedding.ngram_embedding.weight_scale";
         if (registry_.find(name) == nullptr) return false;   // only F8 tables carry a scale
         const auto & scale = require_tensor(registry_, name);
-        if (scale.dtype != llama_safetensors_dtype::BF16 || scale.shape != std::vector<uint64_t>{1}) {
+        const bool valid_scale_dtype =
+            scale.dtype == llama_safetensors_dtype::BF16 ||
+            scale.dtype == llama_safetensors_dtype::F16 ||
+            scale.dtype == llama_safetensors_dtype::F32;
+        const bool valid_scale_shape =
+            scale.shape.empty() || scale.shape == std::vector<uint64_t>{1};
+        if (!valid_scale_dtype || !valid_scale_shape) {
             throw std::runtime_error("invalid Qwen4 PLE scale contract");
         }
         type = GGML_TYPE_F32;
@@ -1144,6 +1156,7 @@ void llama_safetensors_qwen4exp_importer::bind(const std::string & target) const
         indexer_n_heads_, indexer_head_dim_, full_attention_interval_, text.at("num_experts").get<uint32_t>(), text.at("moe_intermediate_size").get<uint32_t>(), ple_layer_, ple_shards_ };
     const source_spec spec = map_target(registry_, *quant_, geometry, target);
     if (spec.quant) quant_->consume(*spec.quant);
+    for (const auto & binding : spec.stack_exl3)          quant_->consume(binding);
     for (const auto & binding : spec.stack_quant_weights) quant_->consume(binding);
     for (const auto & binding : spec.stack_quant_scales)  quant_->consume(binding);
 }
@@ -1275,7 +1288,12 @@ std::vector<uint8_t> llama_safetensors_qwen4exp_importer::materialize(
         if (spec.ple_scale) {
             const std::string name = model_prefix_ + ".layers." + std::to_string(ple_layer_) +
                 ".ple.ple_embedding.ngram_embedding.weight_scale";
-            std::vector<uint8_t> result = llama_safetensors_bf16_to_f32(registry_.read(require_tensor(registry_, name)));
+            const auto & desc = require_tensor(registry_, name);
+            std::vector<uint8_t> raw = registry_.read(desc);
+            std::vector<uint8_t> result =
+                desc.dtype == llama_safetensors_dtype::F32  ? std::move(raw) :
+                desc.dtype == llama_safetensors_dtype::BF16 ? llama_safetensors_bf16_to_f32(raw) :
+                                                              llama_safetensors_f16_to_f32(raw);
             if (target_type != GGML_TYPE_F32 || result.size() != target_size) {
                 throw std::runtime_error("Qwen4 PLE scale materialization has the wrong type or size");
             }

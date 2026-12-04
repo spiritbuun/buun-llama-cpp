@@ -1138,6 +1138,9 @@ void llama_safetensors_quant_adapters::validate() {
             } else {
                 ++summary_.gptq;
             }
+        } else if (ends_with(tensor.name, ".weight") &&
+                tensor.name.find(".ngram_embedding.shard_") != std::string::npos) {
+            continue;   // sharded PLE n-gram embedding table (table-level scale handled by architecture importer)
         } else if (ends_with(tensor.name, ".weight")) {
             module = tensor.name.substr(0, tensor.name.size() - std::string_view(".weight").size());
             const llama_safetensors_quant_group * group = match(module);
@@ -1739,7 +1742,8 @@ void llama_safetensors_quant_adapters::validate() {
                 group->e8m0_block_scale ?
                 scale.dtype == llama_safetensors_dtype::F8_E8M0 && scale.shape == std::vector<uint64_t>({
                     tensor.shape[0] / 128, tensor.shape[1] / 128 }) :
-                scale.dtype == llama_safetensors_dtype::BF16 && scale.shape == std::vector<uint64_t>({
+                (scale.dtype == llama_safetensors_dtype::BF16 || scale.dtype == llama_safetensors_dtype::F32) &&
+                scale.shape == std::vector<uint64_t>({
                     tensor.shape[0] / 128, tensor.shape[1] / 128 });
             if (!source_scale_valid) {
                 throw std::runtime_error("invalid 128x128 block-scale contract for source tensor '" + tensor.name + "'");
@@ -3652,6 +3656,9 @@ std::vector<uint8_t> llama_safetensors_quant_adapters::finalize(
         return data;
     }
     const llama_safetensors_tensor & source = require_tensor(registry_, binding.primary);
+    if (source.dtype == llama_safetensors_dtype::F32) {
+        return transpose_2d(data, source.shape[0], source.shape[1], sizeof(float));
+    }
     return llama_safetensors_bf16_to_f32(
         transpose_2d(data, source.shape[0], source.shape[1], sizeof(uint16_t)));
 }

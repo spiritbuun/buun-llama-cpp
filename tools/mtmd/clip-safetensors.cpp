@@ -41,7 +41,7 @@ uint32_t checked_u32(const llama_safetensors_json & object, const char * key) {
 }
 
 bool is_supported_model_type(const std::string & model_type) {
-    return model_type == "qwen4_exp" || model_type == "glm5_next";
+    return model_type == "qwen4_exp" || model_type == "qwen4_moe" || model_type == "glm5_next";
 }
 
 // Mirror the GGUF converter's preprocessor loading (conversion/base.py): the

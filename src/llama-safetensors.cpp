@@ -1211,7 +1211,25 @@ llama_safetensors_quant_config llama_safetensors_quant_config::from_json(const l
                 if (!target.is_string()) {
                     throw std::runtime_error("non-string target in " + context);
                 }
-                result.rules_.push_back(make_rule(target.get<std::string>(), group_index));
+                const std::string t = target.get<std::string>();
+                if (t.rfind("re:", 0) == 0) {
+                    result.rules_.push_back(make_rule(t, group_index));
+                } else if (t.find('*') != std::string::npos) {
+                    std::string pattern = "re:";
+                    for (char c : t) {
+                        if (c == '*') {
+                            pattern += ".*";
+                        } else {
+                            if (std::string_view(".^$|()[]{}+?\\").find(c) != std::string_view::npos) {
+                                pattern += '\\';
+                            }
+                            pattern += c;
+                        }
+                    }
+                    result.rules_.push_back(make_rule(pattern, group_index));
+                } else {
+                    result.rules_.push_back(make_rule(module_prefix_rule(t), group_index));
+                }
             }
         };
 
@@ -1269,7 +1287,14 @@ llama_safetensors_quant_config llama_safetensors_quant_config::from_json(const l
                 group.name     = name;
                 group.modelopt = true;
                 if (type == "float" && bits == 4 && !dynamic && weights.value("group_size", 0U) == 16U &&
-                    input.is_null()) {
+                    (input.is_null() ||
+                     (input.is_object() && input.value("type", std::string()) == "float" &&
+                      input.value("num_bits", 0U) == 4U && !input.value("dynamic", true) &&
+                      input.value("group_size", 0U) == 16U))) {
+                    if (input.is_object()) {
+                        LLAMA_LOG_WARN("%s: ModelOpt MIXED_PRECISION NVFP4 W4A4 group '%s': activation scales are ignored (activations stay unquantized)\n",
+                                       __func__, name.c_str());
+                    }
                     group.format          = llama_safetensors_quant_format::NVFP4_PACK;
                     group.group_size      = 16;
                     group.input_quantized = false;
