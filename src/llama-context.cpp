@@ -7762,11 +7762,11 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
                 "invalid DSpark f_rnn state header (magic=0x%08x, size=%u, expected=%zu)",
                 magic, nbytes, dspark_expected));
         }
-    } else {
+    } else if (model.arch == LLM_ARCH_DFLASH) {
+        // DSpark f_rnn payloads only exist on LLM_ARCH_DFLASH; non-DFlash architectures already
+        // failed arch validation above, and DFlash's KV memory always starts with a 4-byte stream count.
         uint32_t peek_magic = 0;
-        const bool can_peek_mandatory = (io.remaining_bytes() == SIZE_MAX) &&
-            (memory != nullptr) && (state_get_size() >= io.n_bytes() + sizeof(uint32_t));
-        const bool peeked = can_peek_mandatory
+        const bool peeked = (io.remaining_bytes() == SIZE_MAX && memory != nullptr)
             ? io.peek_unbounded(&peek_magic, sizeof(peek_magic))
             : io.peek(&peek_magic, sizeof(peek_magic));
         if (peeked && peek_magic == DSPARK_FRNN_MAGIC) {
@@ -7807,6 +7807,11 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 }
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    const uint32_t n_seq_domain = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
+    if (seq_id < 0 || (uint32_t) seq_id >= n_seq_domain) {
+        throw llama_dspark_state_incompatible_error(format(
+            "sequence id %d out of range [0, %u)", (int) seq_id, n_seq_domain));
+    }
     if (cparams.dspark_f_rnn != nullptr) {
         if (seq_id < 0 || seq_id >= cparams.dspark_f_rnn->ne[1]) {
             throw llama_dspark_state_incompatible_error(format(
@@ -7831,6 +7836,11 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    const uint32_t n_seq_domain = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
+    if (seq_id < 0 || (uint32_t) seq_id >= n_seq_domain) {
+        throw llama_dspark_state_incompatible_error(format(
+            "sequence id %d out of range [0, %u)", (int) seq_id, n_seq_domain));
+    }
     static constexpr uint32_t DSPARK_FRNN_MAGIC = 0x4E525344u; // "DSRN"
     size_t col_bytes = 0;
     size_t tensor_stream_bytes = 0;

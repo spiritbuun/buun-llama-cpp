@@ -2904,6 +2904,47 @@ static bool test_r5_regressions(ggml_backend_dev_t gpu_dev, ggml_backend_t cuda,
         ok &= check_close("r8_adj_indexed_bf16_glu", { got0 }, { ref0 }, 1e-4f, 1e-4f);
     }
 
+    // R9-#2: Sorted indexed BF16 GLU (K=258 rejected by direct MMF, falls through to SORTED
+    // which gathers X into BF16) must match standalone unfused indexed execution.
+    {
+        const int64_t K = 258, M = 256, E = 4, T = 1;
+        std::vector<float> hwg(K * M * E, 0.0f), hwu(K * M * E, 0.0f), hx(K * T, 0.0f);
+        hwg[0] = 64.0f; hwg[1] = -64.0f;
+        hwu[0] = 1.0f;
+        hx[0] = 1.0f + ldexpf(1.0f, -9);
+        hx[1] = 1.0f;
+        std::vector<int32_t> hids = { 0 };
+
+        auto run_iglu_sorted = [&](bool force_unfused) {
+            ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+            ggml_tensor * wg  = ggml_new_tensor_3d(ctx, GGML_TYPE_BF16, K, M, E);
+            ggml_tensor * wu  = ggml_new_tensor_3d(ctx, GGML_TYPE_BF16, K, M, E);
+            ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, T);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, T);
+            ggml_tensor * g   = ggml_mul_mat_id(ctx, wg, x, ids);
+            ggml_tensor * u   = ggml_mul_mat_id(ctx, wu, x, ids);
+            if (force_unfused) {
+                ggml_set_output(g);
+                ggml_set_output(u);
+            }
+            ggml_tensor * out = ggml_swiglu_split(ctx, g, u);
+            ggml_set_output(out);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+            set_tensor_f32(wg, hwg); set_tensor_f32(wu, hwu); set_tensor_f32(x, hx);
+            ggml_backend_tensor_set(ids, hids.data(), 0, hids.size() * sizeof(int32_t));
+            GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(cuda);
+            float v0 = get_tensor_f32(out)[0];
+            ggml_backend_buffer_free(buf); ggml_free(ctx);
+            return v0;
+        };
+        const float got0 = run_iglu_sorted(false);
+        const float ref0 = run_iglu_sorted(true);
+        ok &= check_close("r9_02_sorted_indexed_bf16_glu", { got0 }, { ref0 }, 1e-4f, 1e-4f);
+    }
+
     return ok;
 }
 

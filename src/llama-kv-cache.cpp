@@ -1056,11 +1056,10 @@ llama_kv_cache::llama_kv_cache(
     // source cache's layout — either way this cache's streams must fit inside the vector
     GGML_ASSERT(v_cells.size() >= n_stream);
 
-    // by default, all sequence ids are mapped to the 0th stream
-    seq_to_stream.resize(LLAMA_MAX_SEQ, 0);
+    // Map each logical sequence id in the configured domain to its physical stream.
+    seq_to_stream.resize(unified ? LLAMA_MAX_SEQ : n_seq_max, 0);
 
     if (n_stream > 1) {
-        seq_to_stream.resize(n_stream, 0);
         for (uint32_t s = 0; s < n_stream; ++s) {
             seq_to_stream[s] = s;
         }
@@ -2427,8 +2426,9 @@ bool llama_kv_cache::seq_rm_impl(
         return true;
     }
 
-    // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
-    GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+    if (seq_id != -1 && (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size())) {
+        return true;
+    }
 
     if (p0 < 0) {
         p0 = 0;
@@ -2558,8 +2558,22 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     seq_cp_impl(seq_id_src, seq_id_dst, p0, p1, true);
 }
 
+bool llama_kv_cache::try_seq_cp(
+        llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    if (seq_id_src < 0 || seq_id_dst < 0 ||
+            (size_t) seq_id_src >= seq_to_stream.size() || (size_t) seq_id_dst >= seq_to_stream.size()) {
+        return false;
+    }
+    seq_cp_impl(seq_id_src, seq_id_dst, p0, p1, true);
+    return true;
+}
+
 bool llama_kv_cache::try_seq_cp_transient(
         llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    if (seq_id_src < 0 || seq_id_dst < 0 ||
+            (size_t) seq_id_src >= seq_to_stream.size() || (size_t) seq_id_dst >= seq_to_stream.size()) {
+        return false;
+    }
     seq_cp_impl(seq_id_src, seq_id_dst, p0, p1, false);
     return true;
 }
@@ -2667,8 +2681,12 @@ void llama_kv_cache::seq_cp_impl(
         return;
     }
 
-    GGML_ASSERT(seq_id_src >= 0 && (size_t) seq_id_src < seq_to_stream.size());
-    GGML_ASSERT(seq_id_dst >= 0 && (size_t) seq_id_dst < seq_to_stream.size());
+    if (seq_id_src < 0 || seq_id_dst < 0 ||
+            (size_t) seq_id_src >= seq_to_stream.size() || (size_t) seq_id_dst >= seq_to_stream.size()) {
+        LLAMA_LOG_ERROR("%s: sequence id out of range (src=%d, dst=%d, domain=%zu)\n",
+                __func__, (int) seq_id_src, (int) seq_id_dst, seq_to_stream.size());
+        return;
+    }
 
     const auto s0 = seq_to_stream[seq_id_src];
     const auto s1 = seq_to_stream[seq_id_dst];
@@ -3001,7 +3019,9 @@ llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
         return other->seq_pos_min(seq_id);
     }
 
-    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return -1;
+    }
 
     const auto & cells = v_cells[seq_to_stream[seq_id]];
 
@@ -3014,7 +3034,9 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
         return other->seq_pos_max(seq_id);
     }
 
-    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return -1;
+    }
 
     const auto & cells = v_cells[seq_to_stream[seq_id]];
 
@@ -13070,8 +13092,9 @@ const slot_info_vec_t *   sinfos_in) try {
 
     GGML_UNUSED(flags);
 
-    // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
-    GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+    if (seq_id != -1 && (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size())) {
+        throw std::runtime_error(format("sequence id %d out of range [0, %zu)", (int) seq_id, seq_to_stream.size()));
+    }
 
     if (sinfos_out) {
         sinfos_out->assign(n_stream, slot_info{});
