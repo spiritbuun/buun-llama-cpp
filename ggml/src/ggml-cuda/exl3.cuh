@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "mmvf.cuh"
 
 // EXL3 (exllamav3) trellis-coded weights.  See docs/development/exl3-format-plan.md.
 // Tensor: [k, n] with type GGML_TYPE_EXL3_{K}; data = 16x16 tiles in n-tile-major order
@@ -22,6 +23,13 @@ static inline int ggml_cuda_exl3_codebook(ggml_type type) {
 bool ggml_cuda_exl3_supports_mul_mat(const ggml_tensor * dst);
 // Also admits a batched MUL_MAT: w [k, n, planes] against src1/dst planes, svh [n, planes], suh [k, planes].
 bool ggml_cuda_exl3_supports_mul_mat_batched(const ggml_tensor * dst);
+// Validates EXL3 MUL_MAT_ID weights, activations, routing IDs, and F16 svh/suh scale banks.
+// When allow_bare_probe is true, admits a loader support probe with both svh == nullptr && suh == nullptr.
+bool ggml_cuda_exl3_supports_mul_mat_id(const ggml_tensor * dst, bool allow_bare_probe = false);
+// Pre-allocate and zero persistent EXL3 int8 counters outside graph capture for any EXL3 graph.
+void ggml_cuda_exl3_prepare_capture(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
+// Production INT8 activation row cutoff for the given device and EXL3 bit-width (0 if INT8 disabled).
+int  ggml_cuda_exl3_int8_max_m(int device, int bits);
 
 // Only admit the measured Turing image: older PTX may have no tiled GEMM body.
 static inline bool ggml_cuda_exl3_turing_gemm_supported(int cc, int compiled_cc, int m, int n, int k) {
@@ -37,14 +45,43 @@ void ggml_cuda_mul_mat_exl3(ggml_backend_cuda_context & ctx, const ggml_tensor *
 bool ggml_cuda_mul_mat_exl3_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, ggml_tensor * dst,
         const ggml_tensor * residual = nullptr, ggml_tensor * sum = nullptr);
 
+// dst = MUL_MAT(exl3, a * b) for single-token int8 decode, fusing elementwise MUL into input load,
+// and optionally fusing a trailing T==1 static short_conv (+ residual add) epilogue when sc != nullptr.
+bool ggml_cuda_mul_mat_exl3_mul_in(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * dst,
+        const ggml_cuda_mmvf_short_conv_epilogue * sc = nullptr);
+
 // Pair independent dense projections sharing an input, preserving both outputs.
 // Caller validates graph dependencies and memory ranges; false retains ordinary execution.
 bool ggml_cuda_exl3_bundle(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b);
+
+// Batch up to EXL3_MULTI_MAX (6) single-token same-type dense EXL3 projections (allowing distinct src[1]
+// inputs) into one launch, optionally applying sigmoid to the last projection into sigmoid_dst.
+constexpr int GGML_CUDA_EXL3_MULTI_MAX = 6;
+bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
+        ggml_tensor * sigmoid_dst = nullptr);
 
 // MUL_MAT_ID with EXL3 experts: grouped kernel (no host sync) for decode shapes; src[3] = svh
 // [n, n_expert], src[4] = suh [k, n_expert].
 bool ggml_cuda_exl3_mul_mat_id_fast(const ggml_tensor * dst);
 void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_exl3_mul_mat_id_window(const ggml_tensor * dst);
+
+// Grouped tensor-core prefill for sorted EXL3 MUL_MAT_ID (replaces per-expert reconstruct+cuBLAS/gemv loop).
+// Returns false (nothing launched) if unsupported; caller falls back to per-expert loop.
+bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0, const ggml_tensor * dst,
+    const float * src1_sorted, float * dst_sorted,
+    const int32_t * tokens_per_expert, int64_t n_experts, int64_t ne_active_rows);
+
+// Non-persistent fused EXL3 4-bit MoE gate + up + Inkling-2 SITU for T == 1 decode.
+bool ggml_cuda_exl3_moe_gate_up_situ(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * gate_mm, const ggml_tensor * up_mm,
+    const float situ_s[4], const float situ_b[4], ggml_tensor * dst);
+
+// Non-persistent 2-stage fused EXL3 4-bit down_exps + weighted expert combine + static short_conv (+ residual).
+bool ggml_cuda_exl3_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * down_mm, const ggml_cuda_moe_reduce_short_conv_args & args);
 
 // Whole decode-sized mul1 MoE layer in one launch: up/gate MUL_MAT_ID -> swiglu (clamped when limit > 0)
 // -> down MUL_MAT_ID -> router-weighted expert sum into dst [k, n_tokens]. sh_up/sh_gate/sh_down (all or

@@ -43,6 +43,9 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+    uint32_t seq_id_limit() const override {
+        return std::min(kv_base->seq_id_limit(), kv_idx->seq_id_limit());
+    }
 
     void clear(bool data) override;
 

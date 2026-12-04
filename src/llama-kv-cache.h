@@ -191,6 +191,7 @@ public:
     bool get_can_shift() const override;
     bool get_has_shared_cells() const override { return other != nullptr; }
     bool can_seq_rm_partial() const override { return true; }
+    uint32_t seq_id_limit() const override { return (uint32_t) seq_to_stream.size(); }
 
     llama_memory_vbr_representation_identity
     vbr_representation_identity() const override {
@@ -205,6 +206,7 @@ public:
     bool seq_rm_transient(llama_seq_id seq_id,                       llama_pos p0, llama_pos p1) override;
     bool seq_rm_attn_transient(llama_seq_id seq_id,                  llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
+    bool try_seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     bool try_share_attn_prefix(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos n_tokens) override;
     bool can_share_attn_prefix(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos n_tokens) const override;
     bool can_share_attn_prefix_rows(llama_seq_id src, llama_seq_id dst,
@@ -510,6 +512,8 @@ public:
 
     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_k_pos     (ggml_tensor * dst, llama_seq_id seq_id) const;
 
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;
@@ -1615,6 +1619,7 @@ private:
 
     bool v_trans = true;  // the value tensor is transposed
 
+    const bool     unified   = false;
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
 
@@ -1853,6 +1858,8 @@ public:
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_k_pos     (ggml_tensor * dst, llama_seq_id seq_id) const;
 
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;

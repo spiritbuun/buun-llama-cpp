@@ -764,6 +764,8 @@ extern "C" {
     LLAMA_API int32_t llama_model_dflash_target_layer_ids (const struct llama_model * model, int32_t * layer_ids, int32_t capacity);
     // true if a dflash-arch drafter carries the DSpark Markov-head tensors (markov_w1/w2)
     LLAMA_API bool    llama_model_dspark_has_markov_head  (const struct llama_model * model);
+    LLAMA_API bool    llama_model_dspark_has_dflare       (const struct llama_model * model);
+    LLAMA_API bool    llama_model_dspark_has_rnn_markov   (const struct llama_model * model);
 
     // Returns true if the model contains an encoder that requires llama_encode() call
     LLAMA_API bool llama_model_has_encoder(const struct llama_model * model);
@@ -1541,7 +1543,9 @@ extern "C" {
     // one constant-topology graph per generation cycle. n_inject = 0 disables (default).
     LLAMA_API void *  llama_dflash_draft_stage_carry_tensor(struct llama_context * ctx);
     LLAMA_API bool    llama_dflash_draft_stage_carry(struct llama_context * ctx, int32_t src_row0, int32_t n_rows, int32_t dst_row0);
+    LLAMA_API bool    llama_dflash_draft_stage_carry_on(struct llama_context * ctx, struct llama_context * ctx_dft, int32_t src_row0, int32_t n_rows, int32_t dst_row0);
     LLAMA_API void    llama_set_dflash_oneg_inject(struct llama_context * ctx, void * carry, int32_t n_inject);
+    LLAMA_API void    llama_dspark_f_rnn_seq_cp(struct llama_context * ctx, llama_seq_id seq_id_src, llama_seq_id seq_id_dst);
 
     // true when the dflash drafter runs on the DeepSeek-V4 DSpark backbone (its fused
     // single-graph cycle has its own kill switch, GGML_DFLASH_ONEGRAPH_DSV4)

@@ -1688,52 +1688,59 @@ llama_safetensors_registry llama_safetensors_registry::load(
         const std::filesystem::path & model_dir, llama_safetensors_io_mode io_mode) {
     llama_safetensors_registry result;
     result.io_mode_ = io_mode;
-    const auto                 index_path = model_dir / "model.safetensors.index.json";
 
+    std::filesystem::path base_dir = model_dir;
     std::map<std::string, std::string> expected_shards;
     std::set<std::string>              shard_names;
-    if (std::filesystem::is_regular_file(index_path)) {
-        expected_shards = read_weight_map(index_path);
-        for (const auto & [tensor_name, shard_name] : expected_shards) {
-            (void) tensor_name;
-            shard_names.insert(shard_name);
-        }
-    } else if (std::filesystem::is_regular_file(model_dir / "model.safetensors")) {
-        shard_names.insert("model.safetensors");
+    std::set<std::string>              side_shards;
+
+    if (std::filesystem::is_regular_file(model_dir) && model_dir.extension() == ".safetensors") {
+        base_dir = model_dir.parent_path();
+        shard_names.insert(model_dir.filename().string());
     } else {
-        // no index and no single file: every *.safetensors in the directory is a shard
-        bool any = false;
-        for (const auto & entry : std::filesystem::directory_iterator(model_dir)) {
-            if (entry.is_regular_file() && entry.path().extension() == ".safetensors") {
-                shard_names.insert(entry.path().filename().string());
-                any = true;
+        const auto index_path = model_dir / "model.safetensors.index.json";
+        if (std::filesystem::is_regular_file(index_path)) {
+            expected_shards = read_weight_map(index_path);
+            for (const auto & [tensor_name, shard_name] : expected_shards) {
+                (void) tensor_name;
+                shard_names.insert(shard_name);
+            }
+        } else if (std::filesystem::is_regular_file(model_dir / "model.safetensors")) {
+            shard_names.insert("model.safetensors");
+        } else {
+            // no index and no single file: every *.safetensors in the directory is a shard
+            bool any = false;
+            for (const auto & entry : std::filesystem::directory_iterator(model_dir)) {
+                if (entry.is_regular_file() && entry.path().extension() == ".safetensors") {
+                    shard_names.insert(entry.path().filename().string());
+                    any = true;
+                }
+            }
+            if (!any) {
+                throw std::runtime_error("model directory has neither model.safetensors nor model.safetensors.index.json");
             }
         }
-        if (!any) {
-            throw std::runtime_error("model directory has neither model.safetensors nor model.safetensors.index.json");
+        // Side files outside the index (exllamav3's ngram_embedding.safetensors, MTP patches, ...):
+        // any other *.safetensors in the directory joins the registry; their tensors are accepted
+        // when the index does not already name them.
+        for (const auto & entry : std::filesystem::directory_iterator(model_dir)) {
+            if (!entry.is_regular_file() || entry.path().extension() != ".safetensors") {
+                continue;
+            }
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("model", 0) == 0 || shard_names.count(name)) {
+                continue;   // index shards (or the single model file) are already covered
+            }
+            shard_names.insert(name);
+            side_shards.insert(name);
         }
-    }
-    // Side files outside the index (exllamav3's ngram_embedding.safetensors, MTP patches, ...):
-    // any other *.safetensors in the directory joins the registry; their tensors are accepted
-    // when the index does not already name them.
-    std::set<std::string> side_shards;
-    for (const auto & entry : std::filesystem::directory_iterator(model_dir)) {
-        if (!entry.is_regular_file() || entry.path().extension() != ".safetensors") {
-            continue;
-        }
-        const std::string name = entry.path().filename().string();
-        if (name.rfind("model", 0) == 0 || shard_names.count(name)) {
-            continue;   // index shards (or the single model file) are already covered
-        }
-        shard_names.insert(name);
-        side_shards.insert(name);
     }
 
     size_t recovered_tensors = 0;
     std::string first_recovered;
     for (const std::string & shard_name : shard_names) {
         const uint32_t shard_index = result.shards_.size();
-        parsed_shard   parsed      = parse_shard(checked_shard_path(model_dir, shard_name), shard_index);
+        parsed_shard   parsed      = parse_shard(checked_shard_path(base_dir, shard_name), shard_index);
         result.shards_.push_back(std::move(parsed.shard));
 
         for (const auto & [key, value] : parsed.metadata) {

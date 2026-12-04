@@ -2758,7 +2758,9 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
     // DSV4_HC_PARAMS is currently implemented only by CPU and CUDA. Claiming it
     // unconditionally can route a fused graph to an unsupported remote backend,
     // preventing the generic graph from being selected during model probing.
-    if (op->op == GGML_OP_DSV4_HC_PARAMS) {
+    if (op->op == GGML_OP_DSV4_HC_PARAMS ||
+        op->op == GGML_OP_KQ_MASK_POS ||
+        op->op == GGML_OP_HOST_FEED) {
         return false;
     }
     return true;

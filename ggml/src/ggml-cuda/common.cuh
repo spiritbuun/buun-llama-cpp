@@ -43,6 +43,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <atomic>
 #include <vector>
 
 #if !defined(GGML_USE_HIP)
@@ -1339,6 +1340,7 @@ struct ggml_cuda_pool {
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+    virtual bool is_vmm() const { return false; }
 };
 
 // Plain device allocation (defined in ggml-cuda.cu): used for context-owned persistent buffers
@@ -1455,8 +1457,11 @@ struct ggml_cuda_graph {
     // owning backend context's fattn scratch-allocation epoch at last capture
     unsigned long long fattn_scratch_epoch_at_capture = 0;
 
-    // the last evaluation waited on a deferred input (see ggml_backend_cuda_context::deferred_input)
-    bool deferred_input_wait = false;
+    // identity of the deferred-input wait baked into the captured graph (see ggml_backend_cuda_context::deferred_input)
+    int         deferred_input_at    = -1;
+    cudaEvent_t deferred_input_event = nullptr;
+    // number of completed captures for this cache entry (distinguishes replay from in-place update)
+    uint64_t    capture_count        = 0;
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
@@ -1722,6 +1727,7 @@ struct ggml_backend_cuda_context {
         int                 dev  = -1;           // device the buffer was allocated on
         const ggml_tensor * src1 = nullptr;      // key: tensor identity ...
         const void *        data = nullptr;      // ... and its data pointer
+        size_t              src_bytes = 0;       // source byte extent captured by value (never dereference src1 later)
         uint64_t            epoch = 0;           // valid only within this graph eval
         size_t              size = 0;            // quantized bytes
         int64_t             ne10_padded = 0;     // layout keys
@@ -1821,6 +1827,17 @@ struct ggml_backend_cuda_context {
     bool consume_int8_channel_activation(const ggml_tensor * tensor) {
         return int8_channel_activations.erase(tensor) != 0;
     }
+
+    bool is_retained_bf16_activation(const ggml_tensor * tensor) const {
+        return tensor != nullptr &&
+               (humming_bf16_activations.count(tensor) != 0 ||
+                humming_bf16_activation_uses.count(tensor) != 0);
+    }
+#else
+    bool is_retained_bf16_activation(const ggml_tensor * tensor) const {
+        GGML_UNUSED(tensor);
+        return false;
+    }
 #endif
 
 #ifdef USE_CUDA_GRAPH
@@ -1830,27 +1847,45 @@ struct ggml_backend_cuda_context {
     std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
     // Offloaded MoE models can have nearly 100 splits before accounting for
     // speculative widths. A 64-entry LRU churns even across consecutive steps.
-    static constexpr size_t max_cuda_graphs = 256;
+    // EXP GGML_CUDA_GRAPH_MAX / GGML_CUDA_GRAPH_TTL_MS: capacity and idle age before the sweep evicts (256, 10 s)
+    static int64_t graph_env(const char * name, int64_t def) {
+        const char * v = getenv(name);
+        return v ? std::max<int64_t>(16, atoll(v)) : def;
+    }
+    const size_t  max_cuda_graphs  = (size_t) graph_env("GGML_CUDA_GRAPH_MAX", 256);
+    const int64_t cuda_graph_ttl_us = graph_env("GGML_CUDA_GRAPH_TTL_MS", 10'000) * 1000;
 
     int64_t last_graph_eviction_sweep = 0;
+
+    // EXP GGML_CUDA_GRAPH_STATS: per-device graph cache churn and host time per outcome
+    struct graph_stats_t {
+        uint64_t calls = 0, n_new = 0, n_evict_lru = 0, n_evict_sweep = 0, n_evict_inst = 0, n_resets = 0;
+        uint64_t n[6] = {}; // replay, capture, warmup/changed, uncapturable, disabled, external
+        int64_t  us[6] = {};
+        int64_t  us_evict = 0;
+    } graph_stats;
 
     ggml_cuda_graph * cuda_graph(uint64_t graph_key) {
         const int64_t time_now = ggml_time_us();
 
-        // sweep every 5s, evicting cuda graphs unused for >=10s
+        // sweep every 5s, evicting cuda graphs unused for >= cuda_graph_ttl_us (never the active graph_key)
         if (time_now - last_graph_eviction_sweep >= 5'000'000) {
             last_graph_eviction_sweep = time_now;
             for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
-                if (time_now - it->second->last_used_time >= 10'000'000) {
+                if (it->first != graph_key && time_now - it->second->last_used_time >= cuda_graph_ttl_us) {
+                    graph_stats.n_evict_sweep++;
+                    graph_stats.n_evict_inst += it->second->instance != nullptr;
                     it = cuda_graphs.erase(it);
                 } else {
                     ++it;
                 }
             }
+            graph_stats.us_evict += ggml_time_us() - time_now;
         }
 
         auto it = cuda_graphs.find(graph_key);
         if (it == cuda_graphs.end()) {
+            const int64_t t_evict = ggml_time_us();
             while (cuda_graphs.size() >= max_cuda_graphs) {
                 auto lru = cuda_graphs.begin();
                 for (auto current = cuda_graphs.begin(); current != cuda_graphs.end(); ++current) {
@@ -1858,8 +1893,12 @@ struct ggml_backend_cuda_context {
                         lru = current;
                     }
                 }
+                graph_stats.n_evict_lru++;
+                graph_stats.n_evict_inst += lru->second->instance != nullptr;
                 cuda_graphs.erase(lru);
             }
+            graph_stats.us_evict += ggml_time_us() - t_evict;
+            graph_stats.n_new++;
             it = cuda_graphs.emplace(graph_key, std::make_unique<ggml_cuda_graph>()).first;
         }
         it->second->last_used_time = time_now;
@@ -1963,11 +2002,89 @@ struct ggml_backend_cuda_context {
 
     // EXL3 reductions can overlap across backend contexts and streams.
     int * exl3_int8_counter_storage[GGML_CUDA_MAX_STREAMS] = {};
+    bool  exl3_int8_counter_init[GGML_CUDA_MAX_STREAMS]    = {};
 
     // ggml_cuda_block_ticket counters, one per ggml_cuda_ticket_slot, so that launches on other
     // contexts and streams of the same device cannot take each other's tickets.
     unsigned int * ticket_counter_storage[GGML_CUDA_MAX_STREAMS] = {};
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Context-owned packed BF16 multi-GEMM weight slices and cached converted weights (FP16/BF16).
+    // Invalidated automatically (together with live captured CUDA graphs) whenever
+    // ggml_cuda_weight_buffer_epoch() advances.
+    struct bf16_packed_weight_entry {
+        std::vector<const void *> ptrs;
+        std::vector<int64_t>      rows;
+        int64_t                   cols            = 0;
+        nv_bfloat16 *             dev_ptr         = nullptr;
+        size_t                    nbytes          = 0;
+        cudaStream_t              producer_stream = nullptr;
+        cudaEvent_t               ready_event     = nullptr;
+    };
+    struct cached_weight_key {
+        const void * p0   = nullptr;
+        const void * p1   = nullptr;
+        const void * p2   = nullptr;
+        int64_t      ne   = 0;
+        uint8_t      kind = 0; // 0=f16_wd, 1=f16_wd_batch3, 2=bf16_loop_ctrl, 3=bf16_router
+        bool operator==(const cached_weight_key & o) const {
+            return p0 == o.p0 && p1 == o.p1 && p2 == o.p2 && ne == o.ne && kind == o.kind;
+        }
+    };
+    struct cached_weight_key_hash {
+        size_t operator()(const cached_weight_key & k) const noexcept {
+            size_t h = std::hash<const void *>{}(k.p0);
+            h ^= std::hash<const void *>{}(k.p1) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<const void *>{}(k.p2) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<int64_t>{}(k.ne)      + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<uint8_t>{}(k.kind)    + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    struct cached_weight_entry {
+        void *       dev_ptr         = nullptr; // nullptr = verified incompatible (skip retry)
+        cudaStream_t producer_stream = nullptr;
+        cudaEvent_t  ready_event     = nullptr;
+    };
+    struct retired_weight_resource {
+        uint64_t    epoch = 0;
+        void *      ptr   = nullptr;
+        cudaEvent_t event = nullptr;
+    };
+    std::vector<bf16_packed_weight_entry>                                              bf16_packed_weights;
+    size_t                                                                             bf16_packed_weights_bytes = 0;
+    std::unordered_map<cached_weight_key, cached_weight_entry, cached_weight_key_hash> loop_ctrl_wd_f16_cache;
+    std::vector<retired_weight_resource>                                               retired_weight_resources;
+    std::unordered_map<uint64_t, int>                                                  step_graph_epoch_refs;
+    uint64_t                                                                           cached_weight_epoch = 0;
+
+    void clear_weight_caches();
+    void reclaim_retired_weight_caches(bool force_all = false);
+
+    static inline void wait_cached_weight_ready(
+            cudaStream_t & producer_stream, cudaEvent_t ready_event, cudaStream_t consumer_stream) {
+        if (producer_stream == nullptr || producer_stream == consumer_stream || ready_event == nullptr) {
+            return;
+        }
+        const cudaError_t q = cudaEventQuery(ready_event);
+        if (q == cudaSuccess) {
+            producer_stream = nullptr;
+            return;
+        }
+        if (q != cudaErrorNotReady) {
+            CUDA_CHECK(q);
+        }
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool capturing = (cudaStreamIsCapturing(consumer_stream, &cap_status) == cudaSuccess &&
+                                cap_status != cudaStreamCaptureStatusNone);
+        CUDA_CHECK(cudaStreamWaitEvent(consumer_stream, ready_event, capturing ? cudaEventWaitExternal : 0));
+    }
+#endif
 };
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+std::atomic<uint64_t> & ggml_cuda_weight_buffer_epoch();
+#endif
 
 enum ggml_cuda_ticket_slot {
     GGML_CUDA_TICKET_ROUTER_TOPK_MOE,

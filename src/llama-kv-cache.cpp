@@ -221,15 +221,18 @@ bool llama_kv_cache::vbr_hard_seal_step_blocked(
 // Tensor-split step graphs benefit from fewer read-extent shape changes. Scope
 // that policy to this cache's model; creating another model must not change it.
 uint32_t llama_kv_cache::get_pad_floor() const {
-    static const uint32_t env_cells = [] {
+    static const int env_raw = [] {
         const char * env = getenv("LLAMA_KV_PAD");
-        uint32_t v = env != nullptr ? (uint32_t) atoi(env) : 256u;
-        if (v < 256u || (v & (v - 1)) != 0) {
-            v = 256u;
+        if (env == nullptr) {
+            return -1;
         }
-        return v;
+        int v = atoi(env);
+        return (v >= 256 && (v & (v - 1)) == 0) ? v : 256;
     }();
-    return std::max(env_cells, model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ? 2048u : 256u);
+    const uint32_t arch_default =
+        (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_DFLASH) ? 512u : 256u;
+    const uint32_t base_cells = env_raw > 0 ? (uint32_t) env_raw : arch_default;
+    return std::max(base_cells, model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ? 2048u : base_cells);
 }
 
 // Resolve a ladder step to its codec-owned representation type. Movability is defined by
@@ -951,7 +954,7 @@ llama_kv_cache::llama_kv_cache(
     const llama_memory_vbr_params & vbr,
              const char *   name_tag) :
     model(model), hparams(hparams), vbr_params_(vbr), v_trans(v_trans),
-    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type),
+    unified(unified), n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : kv_cells_make(unified ? 1 : n_seq_max, kv_size)),
     v_cells(*v_cells_impl) {
@@ -1053,11 +1056,10 @@ llama_kv_cache::llama_kv_cache(
     // source cache's layout — either way this cache's streams must fit inside the vector
     GGML_ASSERT(v_cells.size() >= n_stream);
 
-    // by default, all sequence ids are mapped to the 0th stream
-    seq_to_stream.resize(LLAMA_MAX_SEQ, 0);
+    // Map each logical sequence id in the configured domain to its physical stream.
+    seq_to_stream.resize(unified ? LLAMA_MAX_SEQ : n_seq_max, 0);
 
     if (n_stream > 1) {
-        seq_to_stream.resize(n_stream, 0);
         for (uint32_t s = 0; s < n_stream; ++s) {
             seq_to_stream[s] = s;
         }
@@ -2424,8 +2426,9 @@ bool llama_kv_cache::seq_rm_impl(
         return true;
     }
 
-    // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
-    GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+    if (seq_id != -1 && (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size())) {
+        return true;
+    }
 
     if (p0 < 0) {
         p0 = 0;
@@ -2555,8 +2558,22 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     seq_cp_impl(seq_id_src, seq_id_dst, p0, p1, true);
 }
 
+bool llama_kv_cache::try_seq_cp(
+        llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    if (seq_id_src < 0 || seq_id_dst < 0 ||
+            (size_t) seq_id_src >= seq_to_stream.size() || (size_t) seq_id_dst >= seq_to_stream.size()) {
+        return false;
+    }
+    seq_cp_impl(seq_id_src, seq_id_dst, p0, p1, true);
+    return true;
+}
+
 bool llama_kv_cache::try_seq_cp_transient(
         llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    if (seq_id_src < 0 || seq_id_dst < 0 ||
+            (size_t) seq_id_src >= seq_to_stream.size() || (size_t) seq_id_dst >= seq_to_stream.size()) {
+        return false;
+    }
     seq_cp_impl(seq_id_src, seq_id_dst, p0, p1, false);
     return true;
 }
@@ -2664,8 +2681,12 @@ void llama_kv_cache::seq_cp_impl(
         return;
     }
 
-    GGML_ASSERT(seq_id_src >= 0 && (size_t) seq_id_src < seq_to_stream.size());
-    GGML_ASSERT(seq_id_dst >= 0 && (size_t) seq_id_dst < seq_to_stream.size());
+    if (seq_id_src < 0 || seq_id_dst < 0 ||
+            (size_t) seq_id_src >= seq_to_stream.size() || (size_t) seq_id_dst >= seq_to_stream.size()) {
+        LLAMA_LOG_ERROR("%s: sequence id out of range (src=%d, dst=%d, domain=%zu)\n",
+                __func__, (int) seq_id_src, (int) seq_id_dst, seq_to_stream.size());
+        return;
+    }
 
     const auto s0 = seq_to_stream[seq_id_src];
     const auto s1 = seq_to_stream[seq_id_dst];
@@ -2998,7 +3019,9 @@ llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
         return other->seq_pos_min(seq_id);
     }
 
-    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return -1;
+    }
 
     const auto & cells = v_cells[seq_to_stream[seq_id]];
 
@@ -3011,7 +3034,9 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
         return other->seq_pos_max(seq_id);
     }
 
-    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return -1;
+    }
 
     const auto & cells = v_cells[seq_to_stream[seq_id]];
 
@@ -12438,6 +12463,120 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
     //LLAMA_LOG_ERROR("%s: kq mask time: %0.3f ms\n", __func__, (t_end - t_start)/1000.0);
 }
 
+void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
+    GGML_ASSERT(dst->type == GGML_TYPE_I32);
+    const int64_t n_kv = dst->ne[0];
+    const uint32_t n_tokens = ubatch->n_tokens;
+    const size_t n_elems = (size_t) n_kv * n_tokens;
+
+    const bool direct_host = dst->buffer && ggml_backend_buffer_is_host(dst->buffer);
+    thread_local std::vector<int32_t> scratch;
+    int32_t * out = nullptr;
+    if (direct_host) {
+        out = (int32_t *) dst->data;
+    } else {
+        if (scratch.size() < n_elems) {
+            scratch.resize(n_elems);
+        }
+        out = scratch.data();
+    }
+
+    // Fast path for contiguous single-stream prefix (matches set_input_kq_mask_contiguous):
+    // avoids O(n_tokens * n_kv) cell metadata lookups and lets the compiler vectorize row fills.
+    bool fast_ok = n_tokens >= 32 && n_kv > 0 && extent <= (uint32_t) INT32_MAX;
+    uint32_t common_strm = 0;
+    if (fast_ok) {
+        common_strm = seq_to_stream.at(ubatch->seq_id[0][0]);
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            if (seq_to_stream.at(ubatch->seq_id[i][0]) != common_strm || ubatch->pos[i] < 0) {
+                fast_ok = false;
+                break;
+            }
+        }
+    }
+    if (fast_ok) {
+        const auto & cells = v_cells.at(common_strm);
+        if (cells.is_empty(0) || cells.pos_get(0) < 0) {
+            fast_ok = false;
+        } else {
+            const int64_t first = cells.pos_get(0);
+            int64_t used = 0;
+            while (used < n_kv && !cells.is_empty(used)) {
+                if (cells.pos_get(used) != first + used) {
+                    fast_ok = false;
+                    break;
+                }
+                ++used;
+            }
+            if (fast_ok) {
+                for (int64_t j = used; j < n_kv; ++j) {
+                    if (!cells.is_empty(j)) {
+                        fast_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (fast_ok) {
+                const int32_t ext_i32 = (int32_t) extent;
+                for (uint32_t i = 0; i < n_tokens; ++i) {
+                    const int64_t q     = ubatch->pos[i];
+                    const int64_t end   = std::clamp(q + 1 - first, int64_t(0), used);
+                    const int64_t begin = std::clamp(q - int64_t(extent) + 1 - first, int64_t(0), end);
+                    int32_t * row = out + (int64_t) i * n_kv;
+                    std::fill_n(row, begin, ext_i32);
+                    int32_t d = (int32_t) (q - first - begin);
+                    for (int64_t j = begin; j < end; ++j) {
+                        row[j] = d--;
+                    }
+                    std::fill_n(row + end, n_kv - end, ext_i32);
+                }
+            }
+        }
+    }
+
+    if (!fast_ok) {
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
+            int32_t * row = out + (int64_t) i * n_kv;
+            const int64_t pi = int64_t(ubatch->pos[i]);
+            for (int64_t j = 0; j < n_kv; ++j) {
+                const int64_t distance = cells.is_empty(j) ? -1 : pi - cells.pos_get(j);
+                row[j] = distance >= 0 && distance < int64_t(extent) ? (int32_t) distance : (int32_t) extent;
+            }
+        }
+    }
+
+    if (!direct_host) {
+        ggml_backend_tensor_set(dst, out, 0, ggml_nbytes(dst));
+    }
+}
+
+void llama_kv_cache::set_input_k_pos(ggml_tensor * dst, llama_seq_id seq_id) const {
+    GGML_ASSERT(dst->type == GGML_TYPE_I32);
+    const int64_t n_kv = dst->ne[0];
+    const auto & cells = v_cells.at(seq_to_stream.at(seq_id));
+
+    const bool direct_host = dst->buffer && ggml_backend_buffer_is_host(dst->buffer);
+    thread_local std::vector<int32_t> scratch;
+    int32_t * out = nullptr;
+    if (direct_host) {
+        out = (int32_t *) dst->data;
+    } else {
+        if ((int64_t) scratch.size() < n_kv) {
+            scratch.resize((size_t) n_kv);
+        }
+        out = scratch.data();
+    }
+
+    for (int64_t j = 0; j < n_kv; ++j) {
+        out[j] = (cells.is_empty(j) || !cells.seq_has(j, seq_id)) ? -1 : (int32_t) cells.pos_get(j);
+    }
+
+    if (!direct_host) {
+        ggml_backend_tensor_set(dst, out, 0, ggml_nbytes(dst));
+    }
+}
+
 void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     const int64_t n_tokens = ubatch->n_tokens;
 
@@ -12822,7 +12961,9 @@ void llama_kv_cache::state_write_range(llama_io_write_i & io, llama_seq_id seq_i
         return;
     }
 
-    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        throw std::runtime_error(format("sequence id %d out of range [0, %zu)", (int) seq_id, seq_to_stream.size()));
+    }
 
     if (p0 < 0 || p1 <= p0) {
         throw std::runtime_error("invalid kv cache position range");
@@ -12880,7 +13021,9 @@ void llama_kv_cache::state_append_range(llama_io_read_i & io, llama_seq_id seq_i
         return;
     }
 
-    GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        throw std::runtime_error(format("sequence id %d out of range [0, %zu)", (int) seq_id, seq_to_stream.size()));
+    }
 
     if (p0 < 0 || p1 <= p0) {
         throw std::runtime_error("invalid kv cache position range");
@@ -12953,8 +13096,9 @@ const slot_info_vec_t *   sinfos_in) try {
 
     GGML_UNUSED(flags);
 
-    // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
-    GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+    if (seq_id != -1 && (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size())) {
+        throw std::runtime_error(format("sequence id %d out of range [0, %zu)", (int) seq_id, seq_to_stream.size()));
+    }
 
     if (sinfos_out) {
         sinfos_out->assign(n_stream, slot_info{});
@@ -13027,6 +13171,12 @@ const slot_info_vec_t *   sinfos_in) try {
         imported = true;
     }
 
+    // A valid empty per-sequence checkpoint (0 cells across all streams) must replace an
+    // occupied destination sequence with empty KV without disturbing other sequences.
+    if (seq_id != -1 && !imported) {
+        seq_rm(seq_id, -1, -1);
+    }
+
     // state_read_data adopts bytes in their native current tier (including mixed-tier caches).
     // Count the completed adoption once, independently of how many streams it populated.
     if (imported) {
@@ -13096,7 +13246,8 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
         for (uint32_t i = range.first; i < range.second; ++i) {
             std::vector<llama_seq_id> seq_ids;
 
-            for (llama_seq_id cur = 0; cur < (int) n_seq_max; ++cur) {
+            const int n_seq_domain = unified ? LLAMA_MAX_SEQ : (int) n_seq_max;
+            for (llama_seq_id cur = 0; cur < n_seq_domain; ++cur) {
                 if (cur == seq_id || seq_id == -1) {
                     if (cells.seq_has(i, cur)) {
                         seq_ids.push_back(cur);
@@ -13400,6 +13551,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             io.read(&pos,      sizeof(pos));
             io.read(&n_seq_id, sizeof(n_seq_id));
 
+            if (n_seq_id == 0) {
+                LLAMA_LOG_ERROR("%s: serialized live kv cell %u has zero sequence owners\n", __func__, i);
+                return false;
+            }
+
             cells.pos_set(i, pos);
 
             if (has_cell_ext()) {
@@ -13408,12 +13564,13 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                 cells.ext_set(i, ext);
             }
 
+            const uint32_t n_seq_domain = unified ? (uint32_t) LLAMA_MAX_SEQ : n_seq_max;
             for (uint32_t j = 0; j < n_seq_id; ++j) {
                 llama_seq_id seq_id;
                 io.read(&seq_id, sizeof(seq_id));
 
-                if (seq_id < 0 || (uint32_t) seq_id >= n_seq_max) {
-                    LLAMA_LOG_ERROR("%s: invalid seq_id, %d is out of range [0, %u)\n", __func__, seq_id, n_seq_max);
+                if (seq_id < 0 || (uint32_t) seq_id >= n_seq_domain) {
+                    LLAMA_LOG_ERROR("%s: invalid seq_id, %d is out of range [0, %u)\n", __func__, seq_id, n_seq_domain);
                     return false;
                 }
 
@@ -13976,6 +14133,14 @@ void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ub
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_pos_bucket(dst, ubatch);
+}
+
+void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
+    kv->set_input_relative_pos(dst, ubatch, extent);
+}
+
+void llama_kv_cache_context::set_input_k_pos(ggml_tensor * dst, llama_seq_id seq_id) const {
+    kv->set_input_k_pos(dst, seq_id);
 }
 
 void llama_kv_cache_context::set_input_k_rot(ggml_tensor * dst) const {

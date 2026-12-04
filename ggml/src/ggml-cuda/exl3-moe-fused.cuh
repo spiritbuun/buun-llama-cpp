@@ -29,6 +29,7 @@ constexpr int MAX_TOKENS = 8;
 struct proj {
     const uint8_t * B; size_t s;
     const half * suh; const half * svh;
+    const void * const * table;          // device-routed experts: per-expert weights, else B + expert * s
 };
 
 struct args {
@@ -134,21 +135,24 @@ __device__ __forceinline__ void load_group(uint32_t * dst, const uint32_t * src,
 
 // prime the warp's SLOTS group buffers with the strip's first groups; dot_tile streams the rest
 template <int bits, int NG, int SLOTS>
-__device__ __forceinline__ void load_weights(uint32_t * sw, const uint32_t * src, int lane) {
+__device__ __forceinline__ void load_weights(uint32_t * sw, const uint32_t * src, int lane, int ng = NG) {
 #pragma unroll
-    for (int g = 0; g < (NG < SLOTS ? NG : SLOTS); ++g) load_group<bits>(sw + g * 64 * bits, src + g * 64 * bits, lane);
+    for (int g = 0; g < (NG < SLOTS ? NG : SLOTS); ++g) {
+        if (g < ng) load_group<bits>(sw + g * 64 * bits, src + g * 64 * bits, lane);
+    }
 }
 
-// one warp: 16 columns x NG groups; sa pre-splatted; lane g < NG holds gs = group g scales
+// one warp: 16 columns x ng <= NG groups; sa pre-splatted; lane g < ng holds gs = group g scales
 template <int bits, int NG, int SLOTS>
-__device__ __forceinline__ float2 dot_tile(uint32_t * sw, const uint32_t * src, const uint32_t * sa, float2 gs, int lane) {
+__device__ __forceinline__ float2 dot_tile(uint32_t * sw, const uint32_t * src, const uint32_t * sa, float2 gs, int lane, int ng = NG) {
     static_assert(NG <= 5 && SLOTS >= 1, "cp.async wait depth");
     constexpr int TW = 8 * bits;
     const int t0 = lane << 3;
     float f0 = 0.0f, f1 = 0.0f;
 #pragma unroll
     for (int g = 0; g < NG; ++g) {
-        cp_async_wait_n(min(SLOTS, NG - g) - 1);
+        if (g >= ng) break;
+        cp_async_wait_n(min(SLOTS, ng - g) - 1);
         __syncwarp();
         const uint32_t * sg = sw + (g % SLOTS) * 8 * TW;
         int a0 = 0, a1 = 0;
@@ -169,7 +173,7 @@ __device__ __forceinline__ float2 dot_tile(uint32_t * sw, const uint32_t * src, 
         const float qk = __shfl_sync(0xffffffffu, gs.x, g);
         f0 += qk * float(a0);
         f1 += qk * float(a1);
-        if (g + SLOTS < NG) {
+        if (g + SLOTS < ng) {
             // every lane is done reading the slot before the next group lands in it
             __syncwarp();
             load_group<bits>(sw + (g % SLOTS) * 8 * TW, src + (g + SLOTS) * 8 * TW, lane);
@@ -177,7 +181,7 @@ __device__ __forceinline__ float2 dot_tile(uint32_t * sw, const uint32_t * src, 
     }
     f0 += __shfl_xor_sync(0xffffffffu, f0, 1); f0 += __shfl_xor_sync(0xffffffffu, f0, 2);
     f1 += __shfl_xor_sync(0xffffffffu, f1, 1); f1 += __shfl_xor_sync(0xffffffffu, f1, 2);
-    float bsum = lane < NG ? gs.y : 0.0f;
+    float bsum = lane < ng ? gs.y : 0.0f;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) bsum += __shfl_xor_sync(0xffffffffu, bsum, o);
     return make_float2(f0 + bsum, f1 + bsum);
@@ -223,7 +227,7 @@ __global__ void __launch_bounds__(THREADS, MIN_BLOCKS) moe(const args a) {
     const int k1 = a.k1, n1 = a.n1, P = a.pairs, NS = BS ? a.n_tok : 0;
     uint32_t * sw = sw_all + warp * C::WW;
     const int NB1 = n1 / 128, KW1 = k1 / 128 / NG1;
-    const int NB2 = k1 / 128, KW2 = n1 / 128 / NG2;
+    const int NB2 = k1 / 128, KW2 = (NB1 + NG2 - 1) / NG2;   // the last down item may hold fewer groups
     // per pair: G gate/up items, then Cp glu items + Dp down items issued lag pairs later; E items last
     const int G = 2 * NB1 * KW1, Cp = (NB1 + 7) / 8, Dp = NB2 * KW2, CD = Cp + Dp;
     const int lag = min(LAG, P);
@@ -264,7 +268,7 @@ __global__ void __launch_bounds__(THREADS, MIN_BLOCKS) moe(const args a) {
             const int nb = r / KW1, wk = r - nb * KW1;
             if (expert >= 0) {
                 const proj & p = a.m[sh][mat];
-                const uint8_t * B = p.B + size_t(expert) * p.s;
+                const uint8_t * B = p.table ? static_cast<const uint8_t *>(p.table[expert]) : p.B + size_t(expert) * p.s;
                 const int nt = nb * 8 + warp, kt0 = wk * NG1 * 8;
                 if (BS && sh) load_weights<BSX, NG1, C::SLOTS1>(sw, strip<BSX>(B, nt, k1 / 16, kt0), lane);
                 else          load_weights<BG,  NG1, NG1>      (sw, strip<BG> (B, nt, k1 / 16, kt0), lane);
@@ -342,20 +346,20 @@ __global__ void __launch_bounds__(THREADS, MIN_BLOCKS) moe(const args a) {
             const int nb = r / KW2, wk = r - nb * KW2;
             if (expert >= 0) {
                 const proj & p = a.m[sh][2];
-                const uint8_t * B = p.B + size_t(expert) * p.s;
-                const int nt = nb * 8 + warp, kt0 = wk * NG2 * 8;
-                if (BS && sh) load_weights<BSX, NG2, C::SLOTS2>(sw, strip<BSX>(B, nt, n1 / 16, kt0), lane);
-                else          load_weights<BD,  NG2, NG2>      (sw, strip<BD> (B, nt, n1 / 16, kt0), lane);
+                const uint8_t * B = p.table ? static_cast<const uint8_t *>(p.table[expert]) : p.B + size_t(expert) * p.s;
+                const int nt = nb * 8 + warp, kt0 = wk * NG2 * 8, ng = min(NG2, NB1 - wk * NG2);
+                if (BS && sh) load_weights<BSX, NG2, C::SLOTS2>(sw, strip<BSX>(B, nt, n1 / 16, kt0), lane, ng);
+                else          load_weights<BD,  NG2, NG2>      (sw, strip<BD> (B, nt, n1 / 16, kt0), lane, ng);
                 if (threadIdx.x == 0) wait_ge(ctr_c + pair, NB1);
                 __syncthreads();
                 const uint32_t * xsrc = a.xq2 + (size_t(pair) * NB1 + wk * NG2) * 128;
-                for (int i = threadIdx.x * 4; i < NG2 * 128; i += 4 * THREADS) exl3_int8::cp_async16(sa + i, xsrc + i);
+                for (int i = threadIdx.x * 4; i < ng * 128; i += 4 * THREADS) exl3_int8::cp_async16(sa + i, xsrc + i);
                 exl3_int8::cp_async_commit();
-                const float2 gs = lane < NG2 ? __ldcg(a.xs2 + size_t(pair) * NB1 + wk * NG2 + lane) : make_float2(0.0f, 0.0f);
+                const float2 gs = lane < ng ? __ldcg(a.xs2 + size_t(pair) * NB1 + wk * NG2 + lane) : make_float2(0.0f, 0.0f);
                 exl3_int8::cp_async_wait<0>();
                 __syncthreads();
-                const float2 f = BS && sh ? dot_tile<BSX, NG2, C::SLOTS2>(sw, strip<BSX>(B, nt, n1 / 16, kt0), sa, gs, lane)
-                                          : dot_tile<BD,  NG2, NG2>      (sw, strip<BD> (B, nt, n1 / 16, kt0), sa, gs, lane);
+                const float2 f = BS && sh ? dot_tile<BSX, NG2, C::SLOTS2>(sw, strip<BSX>(B, nt, n1 / 16, kt0), sa, gs, lane, ng)
+                                          : dot_tile<BD,  NG2, NG2>      (sw, strip<BD> (B, nt, n1 / 16, kt0), sa, gs, lane, ng);
                 if (KW2 == 1) {
                     // whole k range: finish the 128 columns here, pre-scaled by the router weight
                     store_tile(sfin + warp * 16, f, lane);

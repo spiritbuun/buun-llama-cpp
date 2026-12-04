@@ -80,7 +80,7 @@ template <int n_expert_used_template>
 __launch_bounds__(ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mm_ids_helper(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
-        const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse) {
+        const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, const bool use_smem) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
     const int expert = blockIdx.x;
@@ -88,83 +88,123 @@ static __global__ void mm_ids_helper(
     extern __shared__ char data_mm_ids_helper[];
     mm_ids_helper_store * store = (mm_ids_helper_store *) data_mm_ids_helper;
 
-    int nex_prev   = 0; // Number of columns for experts with a lower index.
-    int it_compact = 0; // Running index for the compact slice of this expert.
+    const unsigned long long lane_lt_mask = (1ULL << threadIdx.x) - 1ULL;
+    auto warp_ballot = [](bool pred) -> unsigned long long {
+#if defined(GGML_USE_HIP)
+        return (unsigned long long) __ballot_sync(~0ULL, pred);
+#else
+        return (unsigned long long) __ballot_sync(0xFFFFFFFFU, pred);
+#endif
+    };
+
+    int nex_prev   = 0; // Number of columns for experts with a lower index (counting every slot, incl. duplicates).
+    int it_compact = 0; // Running index for the compact slice of this expert (counting every slot, incl. duplicates).
 
     if constexpr (n_expert_used_template == 0) {
-        // Generic implementation:
+        // Generic implementation: count and store every matching (it, iex) slot.
         for (int it = 0; it < n_tokens; ++it) {
-            int iex_used = -1; // The index at which the expert is used, if any.
-            for (int iex = threadIdx.x; iex < n_expert_used; iex += warp_size) {
-                int expert_used = ids[it*si1 + iex];
-                if (expert_used < 0) {
-                    expert_used = INT_MAX; // expert-parallel window: routed elsewhere, never matches
+            for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
+                const int iex = iex0 + threadIdx.x;
+                int expert_used = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
+                if (iex < n_expert_used && (expert_used < 0 || expert_used >= (int) gridDim.x)) {
+                    if (write_inverse && expert == 0) {
+                        ids_src1[it*n_expert_used + iex] = -1;
+                    }
+                    expert_used = INT_MAX; // masked / expert-parallel window: routed elsewhere, never matches
                 }
                 nex_prev += expert_used < expert;
-                if (expert_used == expert) {
-                    iex_used = iex;
+                const bool match = (expert_used == expert);
+                const unsigned long long mask = warp_ballot(match);
+                if (use_smem && match) {
+                    const int rank = __popcll(mask & lane_lt_mask);
+                    store[it_compact + rank] = mm_ids_helper_store(it, iex);
                 }
-            }
-
-            if (iex_used != -1) {
-                store[it_compact] = mm_ids_helper_store(it, iex_used);
-            }
-
-            if (warp_reduce_any<warp_size>(iex_used != -1)) {
-                it_compact++;
+                it_compact += __popcll(mask);
             }
         }
     } else {
-        // Implementation optimized for specific numbers of experts used:
-        // a warp holds a whole number of token slots, so the slot count is padded to a power of 2
+        // Specialized path: a warp holds a whole number of token slots, padded to a power of 2.
         constexpr int neu_padded = mm_ids_pow2<n_expert_used_template>::value;
         static_assert(neu_padded <= warp_size && warp_size % neu_padded == 0, "bad n_expert_used");
         for (int it0 = 0; it0 < n_tokens; it0 += warp_size/neu_padded) {
-            const int it = it0 + threadIdx.x / neu_padded;
-
-            const int iex = threadIdx.x % neu_padded; // The index at which the expert is used, if any.
-            int expert_used = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
-                ids[it*si1 + iex] : INT_MAX;
-            if (expert_used < 0) {
-                expert_used = INT_MAX; // expert-parallel window: routed elsewhere, never matches
-            }
-            const int iex_used = expert_used == expert ? iex : -1;
-            nex_prev += expert_used < expert;
-
-            // Whether the threads at this token position have used the expert:
-            const int it_compact_add_self = warp_reduce_any<neu_padded>(iex_used != -1);
-
-            // Do a scan over threads at lower token positions in warp to get the correct index for writing data:
-            int it_compact_add_lower = 0;
-#pragma unroll
-            for (int offset = neu_padded; offset < warp_size; offset += neu_padded) {
-                const int tmp = __shfl_up_sync(0xFFFFFFFFULL, it_compact_add_self, offset, warp_size);
-                if (threadIdx.x >= static_cast<unsigned int>(offset)) {
-                    it_compact_add_lower += tmp;
+            const int it  = it0 + threadIdx.x / neu_padded;
+            const int iex = threadIdx.x % neu_padded;
+            const bool valid_slot = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens;
+            int expert_used = valid_slot ? ids[it*si1 + iex] : INT_MAX;
+            if (valid_slot && (expert_used < 0 || expert_used >= (int) gridDim.x)) {
+                if (write_inverse && expert == 0) {
+                    ids_src1[it*n_expert_used + iex] = -1;
                 }
+                expert_used = INT_MAX; // masked / expert-parallel window: routed elsewhere, never matches
             }
-
-            if (iex_used != -1) {
-                store[it_compact + it_compact_add_lower] = mm_ids_helper_store(it, iex_used);
+            nex_prev += expert_used < expert;
+            const bool match = (expert_used == expert);
+            const unsigned long long mask = warp_ballot(match);
+            if (use_smem && match) {
+                const int rank = __popcll(mask & lane_lt_mask);
+                store[it_compact + rank] = mm_ids_helper_store(it, iex);
             }
-
-            // The thread with the highest index in the warp always has the sum over the whole warp, use it to increment all threads:
-            it_compact += __shfl_sync(0xFFFFFFFFULL, it_compact_add_lower + it_compact_add_self, warp_size - 1, warp_size);
+            it_compact += __popcll(mask);
         }
     }
     nex_prev = warp_reduce_sum<warp_size>(nex_prev);
     ggml_cuda_syncwarp();
 
-    for (int itc = threadIdx.x; itc < it_compact; itc += warp_size) {
-        const mm_ids_helper_store store_it = store[itc];
-        const int it       = store_it.it();
-        const int iex_used = store_it.iex_used();
-        ids_dst[nex_prev + itc] = it*n_expert_used + iex_used;
-        // ids_src1 holds the forward map, or the inverse map (token slot -> compact row) for quant dedup
-        if (write_inverse) {
-            ids_src1[it*n_expert_used + iex_used] = nex_prev + itc;
+    if (use_smem) {
+        for (int itc = threadIdx.x; itc < it_compact; itc += warp_size) {
+            const mm_ids_helper_store store_it = store[itc];
+            const int it       = store_it.it();
+            const int iex_used = store_it.iex_used();
+            ids_dst[nex_prev + itc] = it*n_expert_used + iex_used;
+            // ids_src1 holds the forward map, or the inverse map (token slot -> compact row) for quant dedup
+            if (write_inverse) {
+                ids_src1[it*n_expert_used + iex_used] = nex_prev + itc;
+            } else {
+                ids_src1[nex_prev + itc] = it*sis1 + iex_used % nchannels_y;
+            }
+        }
+    } else if (it_compact > 0) {
+        // Large-batch fallback when n_tokens * n_expert_used * 4 exceeds smpbo: 2nd pass writes directly.
+        int it_out = 0;
+        if constexpr (n_expert_used_template == 0) {
+            for (int it = 0; it < n_tokens; ++it) {
+                for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
+                    const int iex = iex0 + threadIdx.x;
+                    int expert_used = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
+                    const bool match = (expert_used == expert);
+                    const unsigned long long mask = warp_ballot(match);
+                    if (match) {
+                        const int itc = it_out + __popcll(mask & lane_lt_mask);
+                        ids_dst[nex_prev + itc] = it*n_expert_used + iex;
+                        if (write_inverse) {
+                            ids_src1[it*n_expert_used + iex] = nex_prev + itc;
+                        } else {
+                            ids_src1[nex_prev + itc] = it*sis1 + iex % nchannels_y;
+                        }
+                    }
+                    it_out += __popcll(mask);
+                }
+            }
         } else {
-            ids_src1[nex_prev + itc] = it*sis1 + iex_used % nchannels_y;
+            constexpr int neu_padded = mm_ids_pow2<n_expert_used_template>::value;
+            for (int it0 = 0; it0 < n_tokens; it0 += warp_size/neu_padded) {
+                const int it  = it0 + threadIdx.x / neu_padded;
+                const int iex = threadIdx.x % neu_padded;
+                int expert_used = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
+                    ids[it*si1 + iex] : INT_MAX;
+                const bool match = (expert_used == expert);
+                const unsigned long long mask = warp_ballot(match);
+                if (match) {
+                    const int itc = it_out + __popcll(mask & lane_lt_mask);
+                    ids_dst[nex_prev + itc] = it*n_expert_used + iex;
+                    if (write_inverse) {
+                        ids_src1[it*n_expert_used + iex] = nex_prev + itc;
+                    } else {
+                        ids_src1[nex_prev + itc] = it*sis1 + iex % nchannels_y;
+                    }
+                }
+                it_out += __popcll(mask);
+            }
         }
     }
 
@@ -195,14 +235,17 @@ static void launch_mm_ids_helper(
 
     const dim3 num_blocks(n_experts, 1, 1);
     const dim3 block_size(warp_size, 1, 1);
-    const size_t nbytes_shared = n_tokens*sizeof(mm_ids_helper_store);
-    GGML_ASSERT(nbytes_shared <= smpbo);
-    // Slots routed to another device (expert-parallel window) produce no compact row, so the maps are not fully
-    // written: the inverse map marks such slots -1, and the forward map's unused tail points at row 0 so the
-    // consumers that walk all n_tokens*n_expert_used rows (the activation quantizers) gather a valid row.
-    CUDA_CHECK(cudaMemsetAsync(ids_src1, write_inverse ? 0xFF : 0, (size_t) n_tokens*n_expert_used_var*sizeof(int32_t), stream));
-    mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
-        (ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse);
+    const size_t max_store_bytes = size_t(n_tokens) * size_t(n_expert_used_var) * sizeof(mm_ids_helper_store);
+    const bool use_smem = max_store_bytes <= smpbo;
+    const size_t nbytes_shared = use_smem ? max_store_bytes : 0;
+    // When write_inverse is true, mm_ids_helper writes every slot directly (-1 for masked/OOB slots in block 0),
+    // avoiding a cudaMemsetAsync stall before every MoE layer. For the forward map, zero the unused tail so
+    // activation quantizers that walk all n_tokens*n_expert_used rows gather a valid row.
+    if (!write_inverse) {
+        CUDA_CHECK(cudaMemsetAsync(ids_src1, 0, (size_t) n_tokens*n_expert_used_var*sizeof(int32_t), stream));
+    }
+    mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>(
+        ids, ids_src1, ids_dst, expert_bounds, n_tokens, n_expert_used_var, nchannels_y, si1, sis1, write_inverse, use_smem);
 }
 
 void ggml_cuda_launch_mm_ids_helper(
@@ -236,10 +279,148 @@ void ggml_cuda_launch_mm_ids_helper(
     }
 }
 
+static __global__ void mm_ids_hist_blocks(
+        const int32_t * __restrict__ ids,
+        int32_t * __restrict__ block_counts,
+        const int pairs,
+        const int n_experts,
+        const int n_expert_used,
+        const int si1) {
+    extern __shared__ int32_t s_cnt[];
+    const int tid = threadIdx.x;
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        s_cnt[e] = 0;
+    }
+    __syncthreads();
+
+    const int nblocks = gridDim.x;
+    const int chunk   = (pairs + nblocks - 1) / nblocks;
+    const int start   = blockIdx.x * chunk;
+    const int stop    = min(pairs, start + chunk);
+
+    for (int idx = start + tid; idx < stop; idx += blockDim.x) {
+        const int it  = idx / n_expert_used;
+        const int iex = idx % n_expert_used;
+        const int e   = ids[it * si1 + iex];
+        if (e >= 0 && e < n_experts) {
+            atomicAdd(&s_cnt[e], 1);
+        }
+    }
+    __syncthreads();
+
+    int32_t * dst = block_counts + blockIdx.x * n_experts;
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        dst[e] = s_cnt[e];
+    }
+}
+
+static __global__ void mm_ids_prefix_blocks(
+        int32_t * __restrict__ block_counts,
+        int32_t * __restrict__ expert_bounds,
+        const int nblocks,
+        const int n_experts) {
+    extern __shared__ int32_t s_tot[];
+    const int tid = threadIdx.x;
+
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        int32_t sum = 0;
+        for (int b = 0; b < nblocks; ++b) {
+            const int32_t c = block_counts[b * n_experts + e];
+            block_counts[b * n_experts + e] = sum;
+            sum += c;
+        }
+        s_tot[e] = sum;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int32_t running = 0;
+        for (int e = 0; e < n_experts; ++e) {
+            expert_bounds[e] = running;
+            running += s_tot[e];
+        }
+        expert_bounds[n_experts] = running;
+    }
+    __syncthreads();
+
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        const int32_t base = expert_bounds[e];
+        for (int b = 0; b < nblocks; ++b) {
+            block_counts[b * n_experts + e] += base;
+        }
+    }
+}
+
+static __global__ void mm_ids_scatter_blocks(
+        const int32_t * __restrict__ ids,
+        const int32_t * __restrict__ block_offsets,
+        const int32_t * __restrict__ expert_bounds,
+        int32_t * __restrict__ ids_src1,
+        int32_t * __restrict__ ids_dst,
+        const int pairs,
+        const int n_experts,
+        const int n_expert_used,
+        const int nchannels_y,
+        const int si1,
+        const int sis1,
+        const bool write_inverse) {
+    extern __shared__ int32_t s_off[];
+    const int tid = threadIdx.x;
+    const int32_t * src_off = block_offsets + blockIdx.x * n_experts;
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        s_off[e] = src_off[e];
+    }
+    __syncthreads();
+
+    const int nblocks = gridDim.x;
+    const int chunk   = (pairs + nblocks - 1) / nblocks;
+    const int start   = blockIdx.x * chunk;
+    const int stop    = min(pairs, start + chunk);
+
+    for (int idx = start + tid; idx < stop; idx += blockDim.x) {
+        const int it  = idx / n_expert_used;
+        const int iex = idx % n_expert_used;
+        const int e   = ids[it * si1 + iex];
+        if (e >= 0 && e < n_experts) {
+            const int32_t pos = atomicAdd(&s_off[e], 1);
+            ids_dst[pos] = idx;
+            if (write_inverse) {
+                ids_src1[idx] = pos;
+            } else {
+                ids_src1[pos] = it * sis1 + iex % nchannels_y;
+            }
+        } else if (write_inverse) {
+            ids_src1[idx] = -1;
+        }
+    }
+
+    if (!write_inverse) {
+        const int32_t valid_total = expert_bounds[n_experts];
+        for (int idx = valid_total + blockIdx.x * blockDim.x + tid; idx < pairs; idx += gridDim.x * blockDim.x) {
+            ids_src1[idx] = 0;
+        }
+    }
+}
+
 void ggml_cuda_launch_mm_ids_helper(
         ggml_cuda_pool & pool,
         const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds,
         int n_experts, int n_tokens, int n_expert_used, int nchannels_y, int si1, int sis1, bool write_inverse, cudaStream_t stream) {
+    const int pairs = n_tokens * n_expert_used;
+    if (n_experts >= 32 && n_experts <= 1024 && pairs >= 1024) {
+        const int nblocks = std::min(64, (pairs + 255) / 256);
+        const size_t smem = size_t(n_experts) * sizeof(int32_t);
+        ggml_cuda_pool_alloc<int32_t> block_counts(pool, size_t(nblocks) * size_t(n_experts));
+        mm_ids_hist_blocks<<<nblocks, 256, smem, stream>>>(
+            ids, block_counts.get(), pairs, n_experts, n_expert_used, si1);
+        mm_ids_prefix_blocks<<<1, 256, smem, stream>>>(
+            block_counts.get(), expert_bounds, nblocks, n_experts);
+        mm_ids_scatter_blocks<<<nblocks, 256, smem, stream>>>(
+            ids, block_counts.get(), expert_bounds, ids_src1, ids_dst,
+            pairs, n_experts, n_expert_used, nchannels_y, si1, sis1, write_inverse);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 #if defined(GGML_CUDA_USE_CUB) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     // Long 512-expert batches otherwise scan every route once per expert.
     // Stable radix sorting preserves token/slot order within each expert.

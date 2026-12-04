@@ -61,6 +61,9 @@ public:
     bool can_seq_rm_partial() const override {
         return mem_attn->can_seq_rm_partial() && mem_recr->can_seq_rm_partial();
     }
+    uint32_t seq_id_limit() const override {
+        return std::min(mem_attn->seq_id_limit(), mem_recr->seq_id_limit());
+    }
 
     double kv_bpv() const override { return mem_attn->kv_bpv(); }
 

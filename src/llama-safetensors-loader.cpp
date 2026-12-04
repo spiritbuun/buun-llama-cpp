@@ -8,6 +8,7 @@
 #include "llama-safetensors-qwen4exp.h"
 #include "llama-safetensors-deepseek4.h"
 #include "llama-safetensors-glm5next.h"
+#include "llama-safetensors-inkling2.h"
 #include "llama-model-source.h"
 #include "llama-repack-cache.h"
 #include "llama.h"
@@ -71,16 +72,32 @@ std::unique_ptr<llama_safetensors_importer> create_glm5next_importer(
     return std::make_unique<llama_safetensors_glm5next_importer>(model_dir, config, io_mode);
 }
 
+std::unique_ptr<llama_safetensors_importer> create_inkling2_importer(
+        const std::filesystem::path & model_dir,
+        const llama_safetensors_json & config,
+        llama_safetensors_io_mode io_mode) {
+    return std::make_unique<llama_safetensors_inkling2_importer>(model_dir, config, io_mode);
+}
+
 std::unique_ptr<llama_safetensors_importer> select_importer(
         const std::filesystem::path & model_dir,
         llama_safetensors_io_mode io_mode) {
+    if (std::filesystem::is_regular_file(model_dir) && model_dir.extension() == ".safetensors") {
+        const llama_safetensors_json config = llama_safetensors_read_model_config(model_dir.parent_path());
+        if (llama_safetensors_inkling2_dspark_importer::probe(config)) {
+            return std::make_unique<llama_safetensors_inkling2_dspark_importer>(model_dir, config, io_mode);
+        }
+        throw std::runtime_error(
+            "unsupported single-file safetensors draft model '" + model_dir.string() + "'");
+    }
     const llama_safetensors_json config = llama_safetensors_read_model_config(model_dir);
-    static constexpr std::array<importer_registration, 5> importers = { {
+    static constexpr std::array<importer_registration, 6> importers = { {
         { "qwen3", llama_safetensors_qwen3_importer::probe, create_qwen3_importer },
         { "qwen3_5", llama_safetensors_qwen35_importer::probe, create_qwen35_importer },
         { "qwen4_exp", llama_safetensors_qwen4exp_importer::probe, create_qwen4exp_importer },
         { "deepseek_v4", llama_safetensors_deepseek4_importer::probe, create_deepseek4_importer },
         { "glm5_next", llama_safetensors_glm5next_importer::probe, create_glm5next_importer },
+        { "inkling2", llama_safetensors_inkling2_importer::probe, create_inkling2_importer },
     } };
 
     const importer_registration * match = nullptr;

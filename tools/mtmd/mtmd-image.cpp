@@ -1905,3 +1905,49 @@ mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess(const cl
     output.append(hparams, resized_image, true);
     return output;
 }
+
+//
+// mtmd_image_preprocessor_inkling2v
+//
+
+mtmd_image_preproc_out mtmd_image_preprocessor_inkling2v::preprocess(const clip_image_u8 & input) const {
+    const int align = hparams.patch_size * hparams.n_merge;
+    auto size = input.get_size();
+    clip_image_u8 resized;
+    const bool too_large = hparams.image_max_pixels > 0 &&
+        int64_t(CLIP_ALIGN(size.width, align)) * int64_t(CLIP_ALIGN(size.height, align)) > hparams.image_max_pixels;
+    if (too_large) {
+        // the reference does not resize; this only bounds the number of image tokens
+        // enforce the cap in aligned grid cells so wide/tall strips never exceed the token budget
+        const int64_t cell_area = int64_t(align) * int64_t(align);
+        const int64_t max_cells = std::max<int64_t>(1, int64_t(hparams.image_max_pixels) / cell_area);
+        const double  aspect    = size.height > 0 ? double(size.width) / double(size.height) : 1.0;
+        const int64_t cells_h   = std::clamp<int64_t>((int64_t) std::floor(std::sqrt(double(max_cells) / aspect)), 1, max_cells);
+        const int64_t cells_w   = std::max<int64_t>(1, max_cells / cells_h);
+        size = clip_image_size{ int(cells_w * align), int(cells_h * align) };
+        img_tool::resize(input, resized, size, hparams.image_resize_algo, PAD_NONE);
+    }
+    const clip_image_u8 & img = too_large ? resized : input;
+    const int width  = CLIP_ALIGN(size.width,  align);
+    const int height = CLIP_ALIGN(size.height, align);
+    clip_image_f32 padded;
+    padded.set_size({width, height}, img.is_placeholder(), false);
+    if (!img.is_placeholder()) {
+        std::vector<float> pixels(size_t(width) * height * 3, -1.0f);
+        const auto & src = img.get_ro_buf();
+        for (int y = 0; y < size.height; ++y) {
+            std::copy_n(src.begin() + size_t(y) * size.width * 3, size_t(size.width) * 3, pixels.begin() + size_t(y) * width * 3);
+        }
+        padded.cpy_buf(pixels);
+        // Match the reference's fused rescale and normalization, including negative padding.
+        float mean[3], std[3];
+        for (int c = 0; c < 3; ++c) {
+            mean[c] = hparams.image_mean[c] * 255.0f;
+            std[c] = hparams.image_std[c] * 255.0f;
+        }
+        padded.normalize(mean, std);
+    }
+    mtmd_image_preproc_out result;
+    result.append(hparams, padded, false);
+    return result;
+}

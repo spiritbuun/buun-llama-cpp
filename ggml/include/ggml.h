@@ -754,6 +754,9 @@ extern "C" {
 
         GGML_OP_GLU,
 
+        GGML_OP_KQ_MASK_POS,
+        GGML_OP_HOST_FEED,
+
         GGML_OP_COUNT,
     };
 
@@ -2695,9 +2698,32 @@ extern "C" {
     GGML_API bool ggml_flash_attn_ext_get_sparse_mask(
             const struct ggml_tensor * a);
 
-    GGML_API void ggml_flash_attn_ext_add_sinks(
+    GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
+
+    GGML_DEPRECATED(GGML_API void ggml_flash_attn_ext_add_sinks(
+            struct ggml_tensor * a,
+            struct ggml_tensor * sinks),
+        "use ggml_flash_attn_ext_set_sinks() instead");
+
+    // Set an additive per-query-key bias on FLASH_ATTN_EXT, applied in F32 before the ALiBi slope.
+    // When bias_idxs is non-NULL, adds bias[bias_idxs[key, query], head, query] with queries
+    // from all streams flattened in stream order; indices must be in [0, bias->ne[0]).
+    GGML_API void ggml_flash_attn_ext_set_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * bias,
+            struct ggml_tensor * bias_idxs);
+
+    GGML_DEPRECATED(GGML_API bool ggml_flash_attn_ext_has_indexed_bias(
+            const struct ggml_tensor * a),
+        "internal helper; use ggml_flash_attn_ext_set_bias() instead");
+
+    GGML_DEPRECATED(GGML_API void ggml_flash_attn_ext_add_indexed_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * bias,
+            struct ggml_tensor * bias_idxs),
+        "use ggml_flash_attn_ext_set_bias() instead");
 
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
@@ -2873,6 +2899,65 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             int                   direction);
+
+    // Build causal / SWA KQ attention mask [n_kv, n_tokens, 1, 1] (F16 or F32) directly from
+    // 1D I32 key positions k_pos[n_kv] (-1 = empty/masked) and query positions q_pos[n_tokens].
+    // swa_type matches llama_swa_type: 0=NONE, 1=STANDARD, 2=CHUNKED, 3=SYMMETRIC.
+    GGML_API struct ggml_tensor * ggml_kq_mask_pos(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * k_pos,
+            struct ggml_tensor  * q_pos,
+            enum ggml_type        type,
+            int32_t               n_swa,
+            int32_t               swa_type,
+            int32_t               causal);
+
+    // Build relative position distance index matrix [n_kv, n_tokens] (I32) directly from
+    // 1D I32 key positions k_pos[n_kv] (-1 = empty) and query positions q_pos[n_tokens]:
+    // dst[i, j] = (k_pos[j] >= 0 && q_pos[i] >= k_pos[j] && q_pos[i] - k_pos[j] < extent)
+    //           ? (q_pos[i] - k_pos[j]) : extent.
+    GGML_API struct ggml_tensor * ggml_rel_pos_matrix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * k_pos,
+            struct ggml_tensor  * q_pos,
+            int32_t               extent);
+
+    // Host feed: data a host thread produces while the graph runs, without splitting the graph.
+    // The producer writes slot seq % n_slot of a ring and publishes seq; GGML_OP_HOST_FEED waits for
+    // that seq, copies the slot into its result and acknowledges it. The ring lives in host memory that
+    // every consuming device maps at the same address (pinned memory under unified addressing).
+    // A consumer is a device index, the CPU backend is GGML_HOST_FEED_CPU; a slot is reused only once
+    // every consumer that ever ran an op on the feed has acknowledged it.
+#define GGML_HOST_FEED_MAX_SLOTS     8
+#define GGML_HOST_FEED_MAX_CONSUMERS 32
+#define GGML_HOST_FEED_CPU           (GGML_HOST_FEED_MAX_CONSUMERS - 1)
+
+    struct ggml_host_feed_ring {
+        volatile int32_t ready[GGML_HOST_FEED_MAX_SLOTS];      // seq last published to the slot
+        volatile int32_t done[GGML_HOST_FEED_MAX_CONSUMERS];   // seq last copied by the consumer
+        volatile int32_t users[GGML_HOST_FEED_MAX_CONSUMERS];  // 1 once the consumer launched an op
+        int32_t          n_slot;
+        size_t           slot_size;
+        char           * data; // n_slot*slot_size bytes
+    };
+
+    // bytes of host memory for a feed (header included); init places the feed at the start of mem
+    GGML_API size_t                   ggml_host_feed_size(size_t slot_size, int n_slot);
+    GGML_API struct ggml_host_feed_ring  * ggml_host_feed_init(void * mem, size_t slot_size, int n_slot);
+    // producer: wait until the slot of seq (> 0, increasing) is free and return it, then publish it
+    GGML_API void                   * ggml_host_feed_acquire(struct ggml_host_feed_ring * feed, int32_t seq);
+    GGML_API void                     ggml_host_feed_publish(struct ggml_host_feed_ring * feed, int32_t seq);
+    // consumer side for a host backend: wait for seq and return its slot, then acknowledge it
+    GGML_API const void             * ggml_host_feed_wait(struct ggml_host_feed_ring * feed, int consumer, int32_t seq);
+    GGML_API void                     ggml_host_feed_ack (struct ggml_host_feed_ring * feed, int consumer, int32_t seq);
+
+    // F32 [ne0, ne1] read from the slot of seq (I32 [1], a graph input set to the producer's seq)
+    GGML_API struct ggml_tensor * ggml_host_feed(
+            struct ggml_context   * ctx,
+            struct ggml_host_feed_ring * feed,
+            struct ggml_tensor    * seq,
+            int64_t                 ne0,
+            int64_t                 ne1);
 
     // DSA lightning indexer
     //

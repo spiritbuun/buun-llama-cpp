@@ -174,6 +174,11 @@ void llama_safetensors_metadata_sink::set_f32_array(std::string_view key, const 
     gguf_set_arr_data(context_, key_string.c_str(), GGUF_TYPE_FLOAT32, values, count);
 }
 
+void llama_safetensors_metadata_sink::set_bool_array(std::string_view key, const bool * values, size_t count) {
+    const std::string key_string(key);
+    gguf_set_arr_data(context_, key_string.c_str(), GGUF_TYPE_BOOL, values, count);
+}
+
 void llama_safetensors_metadata_sink::set_i32_array(std::string_view key, const int32_t * values, size_t count) {
     const std::string key_string(key);
     gguf_set_arr_data(context_, key_string.c_str(), GGUF_TYPE_INT32, values, count);

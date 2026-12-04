@@ -13,6 +13,7 @@ struct ggml_cuda_topk_moe_args {
     bool delayed_softmax{};
     bool prob_bias{};
     bool norm{};
+    bool norm_bias{};    // the weight sum gets SCALE (sum + bias) instead of CLAMP
     bool scale{};
 };
 

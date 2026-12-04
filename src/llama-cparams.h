@@ -30,6 +30,7 @@ struct llama_cparams {
     enum llama_moe_cache_mode moe_cache_mode;
     size_t moe_cache_budget_mib;
     int32_t moe_cache_max_devices;
+    ggml_backend_dev_t moe_cache_device; // with max_devices: the device running the routed experts' layers
     int32_t moe_cache_expert_parallel;
     int32_t moe_cache_cpu_overlap;
     std::string moe_cache_profile_path;
@@ -150,6 +151,11 @@ struct llama_cparams {
     // graph topology stable across generation cycles (gf_res_prev + CUDA graph reuse).
     ggml_tensor * dflash_oneg_stage    = nullptr;
     int32_t       dflash_oneg_n_inject = 0;
+
+    // Inkling-2 DSpark recurrent Markov head per-sequence context vector f_rnn:
+    // [n_embd, n_seq_max] F32 on the drafter's primary backend, updated whenever
+    // target features are injected (prefill embd batch or fused oneg inject).
+    ggml_tensor * dspark_f_rnn         = nullptr;
 
     // DFlash drafter: number of concurrent slots the batched drafter graph is reserved
     // for. ctx_len in the drafter graph = dflash_n_slots * LLAMA_DFLASH_PER_SLOT_CTX,

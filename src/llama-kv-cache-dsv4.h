@@ -123,6 +123,9 @@ public:
     bool get_can_shift() const override;
     // Compressed caches support only state-dependent suffix removals, not arbitrary ranges.
     bool can_seq_rm_partial() const override { return false; }
+    uint32_t seq_id_limit() const override {
+        return std::min({ kv_raw->seq_id_limit(), kv_csa->seq_id_limit(), kv_hca->seq_id_limit(), kv_lid->seq_id_limit() });
+    }
 
     // VBR params are threaded to all four children (footprint-weighted split in the ctor),
     // so each child's controller gets its breathe tick
@@ -164,7 +167,12 @@ public:
     const std::vector<uint32_t> & get_rs_idx() const;
     void reset_rs_idx_for_ubatches(const std::vector<llama_ubatch> & ubatches);
 
+    // state the model graph keeps per cache (one per context), created by the graph on first use
+    std::shared_ptr<void> & get_graph_state() const { return graph_state; }
+
 private:
+    mutable std::shared_ptr<void> graph_state;
+
     llama_hparams hparams_raw;
     llama_hparams hparams_csa;
     llama_hparams hparams_hca;
@@ -393,6 +401,8 @@ public:
     const comp_plan & get_lid_plan(const llama_ubatch & ubatch) const;
 
     int32_t get_comp_read_layer(int32_t il) const;
+
+    const llama_kv_cache_dsv4 * get_kv() const { return kv; }
 
 private:
     size_t i_next = 0;

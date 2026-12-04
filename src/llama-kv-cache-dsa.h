@@ -49,6 +49,9 @@ public:
     bool can_seq_rm_partial() const override {
         return kv_mla->can_seq_rm_partial() && kv_lid->can_seq_rm_partial();
     }
+    uint32_t seq_id_limit() const override {
+        return std::min(kv_mla->seq_id_limit(), kv_lid->seq_id_limit());
+    }
 
     // no VBR params are threaded to the children today, so this is a no-op — kept for
     // coverage symmetry with get_vbr_epoch should that ever change

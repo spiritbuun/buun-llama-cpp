@@ -101,6 +101,7 @@ public:
     bool get_has_shared_cells() const override;
     // A bounded SWA cache does not retain enough history for arbitrary partial removal.
     bool can_seq_rm_partial() const override { return swa_full; }
+    uint32_t seq_id_limit() const override { return std::min(kv_base->seq_id_limit(), kv_swa->seq_id_limit()); }
 
     double kv_bpv() const override; // value-weighted combination of the base and SWA caches
 
@@ -201,6 +202,7 @@ public:
     bool seq_rm_transient(llama_seq_id seq_id,                       llama_pos p0, llama_pos p1) override;
     bool seq_rm_attn_transient(llama_seq_id seq_id,                  llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
+    bool try_seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     bool try_seq_cp_transient(
             llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;

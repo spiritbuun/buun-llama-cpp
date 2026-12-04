@@ -629,6 +629,9 @@ private:
     // reuse the batch_allocr to avoid unnecessary memory allocations
     std::unique_ptr<llama_batch_allocr> balloc;
 
+    // tracks whether scheduled async compute/transfers have already been synchronized
+    bool is_synchronized = true;
+
     uint32_t n_input_tensors = 0; // number of tensors marked as input during the last graph reserve
     uint32_t n_outputs = 0; // number of actually-used outputs in the current ubatch or last logical batch
 
@@ -720,6 +723,26 @@ private:
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
 
+    // EXP: LLAMA_DECODE_TRACE=N logs this context's host time per decode phase,
+    // averaged over N single-ubatch decodes (see decode())
+    enum { DTR_GAP, DTR_SYNC, DTR_PREP, DTR_MEM, DTR_INIT, DTR_APPLY, DTR_REUSE, DTR_BUILD,
+           DTR_INPUT, DTR_PREFETCH, DTR_COMPUTE, DTR_OUT, DTR_TAIL,
+           DTR_ROWS, DTR_COLD, DTR_SEEN, // LLAMA_PREFETCH_STATS row counts, not times
+           DTR_COUNT };
+    int     dtr_every = 0;
+    int     dtr_n     = 0;
+    int     dtr_ubatches = 0;
+    int     dtr_builds   = 0;
+    int64_t dtr_tokens   = 0;
+    int64_t dtr_t = 0;
+    int64_t dtr_cur[DTR_COUNT] = {};
+    int64_t dtr_win[DTR_COUNT] = {};
+    std::vector<std::pair<const char *, int64_t>> dtr_inputs_cur;
+    std::vector<std::pair<const char *, int64_t>> dtr_inputs_win;
+    void dtr_mark(int phase);
+    void dtr_begin();
+    void dtr_end(uint32_t n_tokens);
+
 public:
     // --- fork: DFlash / tree speculative decoding ---
 
@@ -759,10 +782,11 @@ public:
     // the stage so they survive the next target decode (D2D; the caller must fence
     // this ctx's capture decode first — process() syncs before its per-seq loop)
     ggml_tensor * dflash_draft_stage_carry_tensor() const { return dflash_stage_carry; }
-    bool dflash_draft_stage_carry(int32_t src_row0, int32_t n_rows, int32_t dst_row0);
+    bool dflash_draft_stage_carry(int32_t src_row0, int32_t n_rows, int32_t dst_row0, llama_context * ctx_dft = nullptr);
     // (this ctx = drafter): arm/disarm the fused decode for the next graph build
     void set_dflash_oneg_inject(ggml_tensor * carry, int32_t n_inject);
     void set_dflash_n_slots(int n);
+    void dspark_f_rnn_seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst);
 
     void dflash_reset_hidden_capture();
     void dflash_ensure_recurrent_setup();
@@ -836,9 +860,18 @@ public:
     ggml_context_ptr           dflash_stage_ctx;
     ggml_backend_buffer_ptr    dflash_stage_buf;
     int32_t                    dflash_stage_valid_n = 0;
+    // the stage as the drafter sees it: the stage itself, or under tensor split its
+    // replica on the drafter's device
+    ggml_tensor *              dflash_stage_dft     = nullptr;
 
-    // phase-C carry: deferred-inject row storage
+    // phase-C carry: deferred-inject row storage (drafter-side, like dflash_stage_dft)
     ggml_tensor *              dflash_stage_carry   = nullptr;
+    ggml_backend_t             dflash_stage_writer  = nullptr; // simple backend writing dflash_stage_dft (incl. meta replica)
+    ggml_backend_event_t       dflash_carry_event   = nullptr;
+
+    // Inkling-2 DSpark persistent per-sequence f_rnn state (drafter ctx)
+    ggml_context_ptr           dspark_f_rnn_ctx;
+    ggml_backend_buffer_ptr    dspark_f_rnn_buf;
 
     // greedy MTP draft chain stages + pinned token history
     ggml_context_ptr           mtp_chain_ctx;

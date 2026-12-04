@@ -187,6 +187,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         llama_build_and_test(test-safetensors-dflash.cpp)
         target_include_directories(test-safetensors-dflash PRIVATE ${PROJECT_SOURCE_DIR}/src)
         target_link_libraries(test-safetensors-dflash PRIVATE ggml-cpu)
+        llama_build_and_test(test-safetensors-inkling2.cpp)
+        target_include_directories(test-safetensors-inkling2 PRIVATE ${PROJECT_SOURCE_DIR}/src)
+        target_link_libraries(test-safetensors-inkling2 PRIVATE ggml-cpu)
         llama_build_and_test(test-draft-shared-tensors.cpp)
         target_include_directories(test-draft-shared-tensors PRIVATE ${PROJECT_SOURCE_DIR}/src)
         target_link_libraries(test-draft-shared-tensors PRIVATE ggml-cpu)
@@ -650,6 +653,8 @@ llama_build_and_test(test-cuda-q8-mmv-selector.cpp)
 llama_build_and_test(test-backend-expert-transfer.cpp)
 target_include_directories(test-backend-expert-transfer PRIVATE ../ggml/src)
 llama_build_and_test(test-exl3-cpu.cpp)
+llama_build(bench-exl3-cpu-gemv.cpp)
+llama_build(bench-exl3-cpu-expert.cpp)
 if ((TARGET ggml-cuda OR TARGET ggml-hip) AND NOT GGML_BACKEND_DL)
     llama_build(test-cuda-fa-combine.cpp)
     if (TARGET ggml-hip)
@@ -945,6 +950,69 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
                 CUDA_STANDARD 17 CUDA_ARCHITECTURES "${MOE_SHARE_CUDA_ARCHITECTURES}")
             llama_test(test-cuda-moe-cpu-share LABEL "main;backend")
             set_tests_properties(test-cuda-moe-cpu-share PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
+            add_executable(test-inkling2-wave2 test-inkling2-wave2.cu)
+            target_include_directories(test-inkling2-wave2 PRIVATE ../ggml/src ../ggml/src/ggml-cuda)
+            get_target_property(INKLING2_W2_CUDA_DEFS ggml-cuda COMPILE_DEFINITIONS)
+            if (INKLING2_W2_CUDA_DEFS)
+                target_compile_definitions(test-inkling2-wave2 PRIVATE ${INKLING2_W2_CUDA_DEFS})
+            endif()
+            get_directory_property(INKLING2_W2_CUDA_DIR_DEFS DIRECTORY ../ggml/src/ggml-cuda COMPILE_DEFINITIONS)
+            if (INKLING2_W2_CUDA_DIR_DEFS)
+                target_compile_definitions(test-inkling2-wave2 PRIVATE ${INKLING2_W2_CUDA_DIR_DEFS})
+            endif()
+            target_link_libraries(test-inkling2-wave2 PRIVATE ggml CUDA::cudart)
+            set_target_properties(test-inkling2-wave2 PROPERTIES
+                CUDA_STANDARD 17 CUDA_ARCHITECTURES "${MOE_SHARE_CUDA_ARCHITECTURES}"
+                CUDA_RUNTIME_LIBRARY Shared)
+            llama_test(test-inkling2-wave2 LABEL "main;backend")
+            set_tests_properties(test-inkling2-wave2 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+            llama_test(test-inkling2-wave2 NAME test-inkling2-wave2-disable-graphs
+                LABEL "main;backend" ARGS --case deferred_replay_b_to_a)
+            set_tests_properties(test-inkling2-wave2-disable-graphs PROPERTIES
+                SKIP_RETURN_CODE 77 TIMEOUT 120 ENVIRONMENT "GGML_CUDA_DISABLE_GRAPHS=1")
+            llama_test(test-inkling2-wave2 NAME test-inkling2-wave2-seg-recapture
+                LABEL "main;backend" ARGS --case failed_recapture_retry_seg)
+            set_tests_properties(test-inkling2-wave2-seg-recapture PROPERTIES
+                SKIP_RETURN_CODE 77 TIMEOUT 120 ENVIRONMENT "GGML_CUDA_GRAPH_SEGMENTS=2")
+            llama_test(test-inkling2-wave2 NAME test-inkling2-wave2-seg-expiry
+                LABEL "main;backend" ARGS --case active_graph_expiry)
+            set_tests_properties(test-inkling2-wave2-seg-expiry PROPERTIES
+                SKIP_RETURN_CODE 77 TIMEOUT 120 ENVIRONMENT "GGML_CUDA_GRAPH_SEGMENTS=2")
+            llama_test(test-inkling2-wave2 NAME test-inkling2-wave2-ragged
+                LABEL "main;backend" ARGS --case kv_hooks)
+            set_tests_properties(test-inkling2-wave2-ragged PROPERTIES
+                SKIP_RETURN_CODE 77 TIMEOUT 120 ENVIRONMENT "TURBO_RAGGED_SCHEDULE=default=t4")
+
+            add_executable(test-inkling2-wave3 test-inkling2-wave3.cu)
+            target_include_directories(test-inkling2-wave3 PRIVATE ../ggml/src ../ggml/src/ggml-cuda)
+            if (INKLING2_W2_CUDA_DEFS)
+                target_compile_definitions(test-inkling2-wave3 PRIVATE ${INKLING2_W2_CUDA_DEFS})
+            endif()
+            if (INKLING2_W2_CUDA_DIR_DEFS)
+                target_compile_definitions(test-inkling2-wave3 PRIVATE ${INKLING2_W2_CUDA_DIR_DEFS})
+            endif()
+            target_link_libraries(test-inkling2-wave3 PRIVATE ggml CUDA::cudart)
+            set_target_properties(test-inkling2-wave3 PROPERTIES
+                CUDA_STANDARD 17 CUDA_ARCHITECTURES "${MOE_SHARE_CUDA_ARCHITECTURES}"
+                CUDA_RUNTIME_LIBRARY Shared)
+            llama_test(test-inkling2-wave3 LABEL "main;backend")
+            set_tests_properties(test-inkling2-wave3 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
+            add_executable(test-inkling2-wave4 test-inkling2-wave4.cu)
+            target_include_directories(test-inkling2-wave4 PRIVATE ../ggml/src ../ggml/src/ggml-cuda)
+            if (INKLING2_W2_CUDA_DEFS)
+                target_compile_definitions(test-inkling2-wave4 PRIVATE ${INKLING2_W2_CUDA_DEFS})
+            endif()
+            if (INKLING2_W2_CUDA_DIR_DEFS)
+                target_compile_definitions(test-inkling2-wave4 PRIVATE ${INKLING2_W2_CUDA_DIR_DEFS})
+            endif()
+            target_link_libraries(test-inkling2-wave4 PRIVATE ggml CUDA::cudart)
+            set_target_properties(test-inkling2-wave4 PROPERTIES
+                CUDA_STANDARD 17 CUDA_ARCHITECTURES "${MOE_SHARE_CUDA_ARCHITECTURES}"
+                CUDA_RUNTIME_LIBRARY Shared)
+            llama_test(test-inkling2-wave4 LABEL "main;backend")
+            set_tests_properties(test-inkling2-wave4 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
         endif()
         llama_build(test-cuda-moe-cache-flat-hits.cpp)
         target_link_libraries(test-cuda-moe-cache-flat-hits PRIVATE ggml-cuda CUDA::cudart)

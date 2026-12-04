@@ -4,6 +4,7 @@
 #include "llama-graph.h"
 #include "llama-memory.h"
 
+#include <algorithm>
 #include <map>
 #include <set>
 #include <tuple>
@@ -67,6 +68,9 @@ public:
 
     bool get_can_shift() const override;
     bool can_seq_rm_partial() const override { return n_rs_seq > 0; }
+    uint32_t seq_id_limit() const override {
+        return std::min<uint32_t>(n_seq_max, std::min<uint32_t>(size, (uint32_t) rollback_valid_depth.size()));
+    }
 
     // state write/load
 

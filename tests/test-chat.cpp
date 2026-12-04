@@ -7993,6 +7993,135 @@ static void test_msg_diffs_compute() {
     }
 }
 
+static void test_inkling_media_finalization() {
+    const std::string marker = "<__media_test_nonce_42__>";
+    const std::string sys_prefix = "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>";
+
+    for (const auto & [tmpl_path, gen_suffix] : std::vector<std::pair<std::string, std::string>>{
+        { "models/templates/thinkingmachines-Inkling.jinja",         "<|message_model|>" },
+        { "models/templates/thinkingmachines-Inkling-2-Small.jinja", "" },
+    }) {
+        auto tmpls = read_templates(tmpl_path);
+
+        // 1. Exact full-output comparison for all three adversarial delimiter-quoting cases around a typed attachment,
+        // in both normal and force_pure_content (--skip-chat-parsing) modes.
+        const std::vector<std::pair<std::string, std::string>> adversarial = {
+            { "Quote <|end_message|> before ",         " after <|end_message|> end" },
+            { "How does <|content_text|> work?",       "Please explain." },
+            { "Look:",                                 "Explain <|message_user|> literally." },
+        };
+        for (const auto & [before, after] : adversarial) {
+            for (bool pure : { false, true }) {
+                common_chat_templates_inputs inputs;
+                inputs.use_jinja             = true;
+                inputs.force_pure_content    = pure;
+                inputs.add_generation_prompt = true;
+
+                common_chat_msg msg;
+                msg.role = "user";
+                msg.content_parts.push_back({ "text", before });
+                msg.content_parts.push_back({ "media_marker", marker });
+                msg.content_parts.push_back({ "text", after });
+                inputs.messages = { msg };
+
+                const auto res = common_chat_templates_apply(tmpls.get(), inputs);
+                const std::string expected =
+                    sys_prefix +
+                    "<|message_user|><|content_text|>" + before + "<|end_message|>" +
+                    "<|message_user|>" + marker + "<|end_message|>" +
+                    "<|message_user|><|content_text|>" + after + "<|end_message|>" + gen_suffix;
+                assert_equals(expected, res.prompt);
+            }
+        }
+
+        // 2. Literal <__media__> in BOTH typed text parts AND ordinary string msg.content must remain literal text.
+        for (bool use_typed : { false, true }) {
+            for (bool pure : { false, true }) {
+                common_chat_templates_inputs inputs;
+                inputs.use_jinja             = true;
+                inputs.force_pure_content    = pure;
+                inputs.add_generation_prompt = true;
+
+                common_chat_msg msg;
+                msg.role = "user";
+                if (use_typed) {
+                    msg.content_parts.push_back({ "text", "Literal <__media__> token in text" });
+                } else {
+                    msg.content = "Literal <__media__> token in text";
+                }
+                inputs.messages = { msg };
+
+                const auto res = common_chat_templates_apply(tmpls.get(), inputs);
+                const std::string expected =
+                    sys_prefix +
+                    "<|message_user|><|content_text|>Literal <__media__> token in text<|end_message|>" + gen_suffix;
+                assert_equals(expected, res.prompt);
+            }
+        }
+
+        // 3. Tool declaration containing placeholder-looking literal "__INKLING_PART_T0__" alongside a typed image
+        // must remain byte-identical (no silent JSON corruption), in both normal and pure-content modes.
+        for (bool pure : { false, true }) {
+            common_chat_tool tool;
+            tool.name        = "inspect_tag";
+            tool.description = "Preserves literal __INKLING_PART_T0__ and __INKLING_PART_M0__ tokens";
+            tool.parameters  = R"({"type":"object","properties":{"q":{"type":"string"}}})";
+
+            common_chat_templates_inputs inputs;
+            inputs.use_jinja             = true;
+            inputs.force_pure_content    = pure;
+            inputs.add_generation_prompt = true;
+            inputs.tools                 = { tool };
+
+            common_chat_msg msg;
+            msg.role = "user";
+            msg.content_parts.push_back({ "text", R"(say "hello")" });
+            msg.content_parts.push_back({ "media_marker", marker });
+            inputs.messages = { msg };
+
+            const auto res = common_chat_templates_apply(tmpls.get(), inputs);
+            const std::string expected_tool_decl =
+                R"(<|message_system|>tool_declare<|content_xml|>[{"description":"Preserves literal __INKLING_PART_T0__ and __INKLING_PART_M0__ tokens","name":"inspect_tag","parameters":{"properties":{"q":{"type":"string"}},"type":"object"},"type":"function"}]<|end_message|>)";
+            const std::string expected =
+                expected_tool_decl +
+                sys_prefix +
+                R"(<|message_user|><|content_text|>say "hello"<|end_message|>)" +
+                "<|message_user|>" + marker + "<|end_message|>" + gen_suffix;
+            assert_equals(expected, res.prompt);
+        }
+
+        // 4. Many-span (512 text spans + 1 typed image) linear-time restoration equality check.
+        {
+            common_chat_templates_inputs inputs;
+            inputs.use_jinja             = true;
+            inputs.add_generation_prompt = true;
+            std::string expected = sys_prefix;
+            for (int k = 0; k < 256; ++k) {
+                common_chat_msg u;
+                u.role    = "user";
+                u.content = "u" + std::to_string(k);
+                inputs.messages.push_back(u);
+                expected += "<|message_user|><|content_text|>" + u.content + "<|end_message|>";
+
+                common_chat_msg a;
+                a.role    = "assistant";
+                a.content = "a" + std::to_string(k);
+                inputs.messages.push_back(a);
+                expected += "<|message_model|><|content_text|>" + a.content + "<|end_message|><|content_model_end_sampling|>";
+            }
+            common_chat_msg final_u;
+            final_u.role = "user";
+            final_u.content_parts.push_back({ "media_marker", marker });
+            final_u.content_parts.push_back({ "text", "last" });
+            inputs.messages.push_back(final_u);
+            expected += "<|message_user|>" + marker + "<|end_message|><|message_user|><|content_text|>last<|end_message|>" + gen_suffix;
+
+            const auto res = common_chat_templates_apply(tmpls.get(), inputs);
+            assert_equals(expected, res.prompt);
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -8077,6 +8206,7 @@ int main(int argc, char ** argv) {
         test_reasoning_effort_caps();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();
+        test_inkling_media_finalization();
         test_template_output_peg_parsers(detailed_debug);
         std::cout << "\n[chat] All tests passed!" << '\n';
     }

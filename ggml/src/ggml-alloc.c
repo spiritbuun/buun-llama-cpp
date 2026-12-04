@@ -764,63 +764,110 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
 
     // allocate tensors
     for (int i = 0; i < graph->n_nodes; i++) {
-        struct ggml_tensor * node = graph->nodes[i];
-        int buffer_id = get_node_buffer_id(node_buffer_ids, i);
-
-        // allocate parents (only leafs need to be allocated at this point)
-        for (int j = 0; j < GGML_MAX_SRC; j++) {
-            struct ggml_tensor * parent = node->src[j];
-            if (parent == NULL) {
-                continue;
-            }
-            ggml_gallocr_allocate_node(galloc, parent, buffer_id);
-        }
-
-        // allocate node
-        ggml_gallocr_allocate_node(galloc, node, buffer_id);
-
-        AT_PRINTF("exec: %s (%s) <= ", ggml_op_desc(node), node->name);
-        for (int j = 0; j < GGML_MAX_SRC; j++) {
-            struct ggml_tensor * parent = node->src[j];
-            if (parent == NULL) {
-                continue;
-            }
-            AT_PRINTF("%s", parent->name);
-            if (j < GGML_MAX_SRC - 1 && node->src[j + 1] != NULL) {
-                AT_PRINTF(", ");
-            }
-        }
-        AT_PRINTF("\n");
-
-        // update parents
-        for (int j = 0; j < GGML_MAX_SRC; j++) {
-            struct ggml_tensor * parent = node->src[j];
-            if (parent == NULL) {
-                continue;
-            }
-            struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
-            p_hn->n_children -= 1;
-
-            AT_PRINTF("parent %s: %d children, %d views, allocated: %d\n",
-                parent->name, p_hn->n_children, p_hn->n_views, p_hn->allocated);
-
-            if (p_hn->n_children == 0 && p_hn->n_views == 0) {
-                if (ggml_impl_is_view(parent)) {
-                    struct ggml_tensor * view_src = parent->view_src;
-                    struct hash_node * view_src_hn = ggml_gallocr_hash_get(galloc, view_src);
-                    view_src_hn->n_views -= 1;
-                    AT_PRINTF("view_src %s: %d children, %d views\n",
-                        view_src->name, view_src_hn->n_children, view_src_hn->n_views);
-                    if (view_src_hn->n_views == 0 && view_src_hn->n_children == 0 && view_src_hn->allocated) {
-                        ggml_gallocr_free_node(galloc, view_src);
+        // Keep src[1] buffers alive across a run of consecutive BF16 MUL_MATs (2 <= T <= 16)
+        // so backends can fuse multi-src[1] projections (e.g. Loop-1 V/K/Q/R/sinks/Gate) without
+        // an earlier dead src[1] being recycled into a later projection's output buffer.
+        int run_end = i + 1;
+        {
+            struct ggml_tensor * n0 = graph->nodes[i];
+            int buf0 = get_node_buffer_id(node_buffer_ids, i);
+            if (n0->op == GGML_OP_MUL_MAT && n0->type == GGML_TYPE_F32 &&
+                    n0->src[0] != NULL && n0->src[0]->type == GGML_TYPE_BF16 &&
+                    n0->src[1] != NULL && n0->src[1]->type == GGML_TYPE_F32 &&
+                    n0->src[2] == NULL && n0->src[1]->ne[1] >= 2 && n0->src[1]->ne[1] <= 16 &&
+                    n0->src[1]->ne[2] == 1 && n0->src[1]->ne[3] == 1) {
+                const int64_t K0 = n0->src[1]->ne[0];
+                const int64_t T0 = n0->src[1]->ne[1];
+                while (run_end < graph->n_nodes && run_end - i < 8) {
+                    struct ggml_tensor * nk = graph->nodes[run_end];
+                    if (nk->op != GGML_OP_MUL_MAT || nk->type != GGML_TYPE_F32 ||
+                            get_node_buffer_id(node_buffer_ids, run_end) != buf0 ||
+                            nk->src[0] == NULL || nk->src[0]->type != GGML_TYPE_BF16 ||
+                            nk->src[1] == NULL || nk->src[1]->type != GGML_TYPE_F32 ||
+                            nk->src[2] != NULL ||
+                            nk->src[1]->ne[0] != K0 || nk->src[1]->ne[1] != T0 ||
+                            nk->src[1]->ne[2] != 1 || nk->src[1]->ne[3] != 1) {
+                        break;
                     }
+                    bool dep_on_run = false;
+                    for (int p = i; p < run_end; p++) {
+                        if (nk->src[1] == graph->nodes[p] || nk->src[1]->view_src == graph->nodes[p] ||
+                                nk->src[0] == graph->nodes[p]) {
+                            dep_on_run = true;
+                            break;
+                        }
+                    }
+                    if (dep_on_run) {
+                        break;
+                    }
+                    run_end++;
                 }
-                else if (p_hn->allocated) {
-                    ggml_gallocr_free_node(galloc, parent);
+            }
+        }
+
+        for (int k = i; k < run_end; k++) {
+            struct ggml_tensor * node = graph->nodes[k];
+            int buffer_id = get_node_buffer_id(node_buffer_ids, k);
+
+            // allocate parents (only leafs need to be allocated at this point)
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                struct ggml_tensor * parent = node->src[j];
+                if (parent == NULL) {
+                    continue;
+                }
+                ggml_gallocr_allocate_node(galloc, parent, buffer_id);
+            }
+
+            // allocate node
+            ggml_gallocr_allocate_node(galloc, node, buffer_id);
+
+            AT_PRINTF("exec: %s (%s) <= ", ggml_op_desc(node), node->name);
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                struct ggml_tensor * parent = node->src[j];
+                if (parent == NULL) {
+                    continue;
+                }
+                AT_PRINTF("%s", parent->name);
+                if (j < GGML_MAX_SRC - 1 && node->src[j + 1] != NULL) {
+                    AT_PRINTF(", ");
                 }
             }
             AT_PRINTF("\n");
         }
+
+        // update parents
+        for (int k = i; k < run_end; k++) {
+            struct ggml_tensor * node = graph->nodes[k];
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                struct ggml_tensor * parent = node->src[j];
+                if (parent == NULL) {
+                    continue;
+                }
+                struct hash_node * p_hn = ggml_gallocr_hash_get(galloc, parent);
+                p_hn->n_children -= 1;
+
+                AT_PRINTF("parent %s: %d children, %d views, allocated: %d\n",
+                    parent->name, p_hn->n_children, p_hn->n_views, p_hn->allocated);
+
+                if (p_hn->n_children == 0 && p_hn->n_views == 0) {
+                    if (ggml_impl_is_view(parent)) {
+                        struct ggml_tensor * view_src = parent->view_src;
+                        struct hash_node * view_src_hn = ggml_gallocr_hash_get(galloc, view_src);
+                        view_src_hn->n_views -= 1;
+                        AT_PRINTF("view_src %s: %d children, %d views\n",
+                            view_src->name, view_src_hn->n_children, view_src_hn->n_views);
+                        if (view_src_hn->n_views == 0 && view_src_hn->n_children == 0 && view_src_hn->allocated) {
+                            ggml_gallocr_free_node(galloc, view_src);
+                        }
+                    }
+                    else if (p_hn->allocated) {
+                        ggml_gallocr_free_node(galloc, parent);
+                    }
+                }
+                AT_PRINTF("\n");
+            }
+        }
+        i = run_end - 1;
     }
 }
 

@@ -27,6 +27,7 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-moe-store.h"
 
 #include <algorithm>
 #include <cctype>
@@ -309,6 +310,10 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_openai_moe(params);
         case LLM_ARCH_FALCON_H1:
             return new llama_model_falcon_h1(params);
+        case LLM_ARCH_INKLING2:
+            return new llama_model_inkling2(params);
+        case LLM_ARCH_INKLING2_LOOP:
+            return new llama_model_inkling2_loop(params);
         case LLM_ARCH_LFM2:
             return new llama_model_lfm2(params);
         case LLM_ARCH_LFM2MOE:
@@ -771,10 +776,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
 
         // output
+        // DSv4 included: a draft model sharing this head gets its own contiguous copy (llama_model_share_tensors)
         if (std::regex_match(tensor_name, pattern_output_weight)) {
-            if (is_dsv4) {
-                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
-            }
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
         }
         if (tensor->ne[0] > 1 && std::regex_match(tensor_name, pattern_output_scale)) {
@@ -2133,8 +2136,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         splits[i] /= split_sum;
     }
 
-    const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
-    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
+    const int n_layer_w = n_layer_weight();
+    const int i_gpu_start = std::max(n_layer_w + 1 - n_gpu_layers, 0);
+    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_w + 1);
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
         const bool is_swa = il < n_layer_all && hparams.is_swa(il);
         if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
@@ -2148,17 +2152,29 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     };
 
     // assign the input layer
-    // there is very little benefit to offloading the input layer, so always keep it on the CPU
+    // keep on CPU by default for partial offload or tight VRAM, but offload to GPU when all layers
+    // are on GPU and ample VRAM is free (eliminates per-pass CPU GET_ROWS + pageable H2D copies).
     pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
+    if (!devices.empty() && act_gpu_layers == n_layer_w + 1) {
+        size_t free_mem = 0, total_mem = 0;
+        ggml_backend_dev_memory(devices[0].dev, &free_mem, &total_mem);
+        if (free_mem > (4ULL << 30)) {
+            pimpl->dev_input = get_layer_buft_list(0);
+        }
+    }
 
     // assign the repeating layers to the devices according to the splits
+    // looped architectures share physical weights across later virtual visit slots
     pimpl->dev_layer.resize(n_layer_all);
-    for (int il = 0; il < n_layer_all; ++il) {
+    for (int il = 0; il < n_layer_w; ++il) {
         pimpl->dev_layer[il] = get_layer_buft_list(il);
+    }
+    for (int il = n_layer_w; il < n_layer_all; ++il) {
+        pimpl->dev_layer[il] = pimpl->dev_layer[layer_weight_idx(il)];
     }
 
     // assign the output layer
-    pimpl->dev_output = get_layer_buft_list(n_layer_all);
+    pimpl->dev_output = get_layer_buft_list(n_layer_w);
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 
@@ -2378,6 +2394,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (!layer.wkv_a_mqa_s && layer.wkv_a_mqa) {
                 layer.wkv_a_mqa_s = load_weight_scale(tn(LLM_TENSOR_ATTN_KV_A_MQA, "scale", i), layer.wkv_a_mqa);
             }
+            if (!layer.attn_rel_s && layer.attn_rel) {
+                layer.attn_rel_s = load_weight_scale(tn(LLM_TENSOR_ATTN_REL, "scale", i), layer.attn_rel);
+            }
 
             // dense FFN weight scales (per-tensor, shape {1})
             if (!layer.ffn_gate_s && layer.ffn_gate) {
@@ -2411,6 +2430,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             if (!layer.ffn_up_exps_s && layer.ffn_up_exps) {
                 layer.ffn_up_exps_s = create_expert_side(tn(LLM_TENSOR_FFN_UP_EXPS, "scale", i), n_expert);
+                if (layer.ffn_up_exps_s && layer.ffn_gate_up_exps) {
+                    throw std::runtime_error(format("ffn_up_exps.scale and ffn_gate_up_exps.weight both exist for layer %d", i));
+                }
+            }
+            if (!layer.ffn_up_exps_s && layer.ffn_gate_up_exps) {
+                layer.ffn_up_exps_s = create_expert_side(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "scale", i), n_expert);
             }
 
             // recurrent / linear-attention weight scales (per-tensor, shape {1})
@@ -2460,6 +2485,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             validate_weight_scale(layer.ffn_gate_exps, layer.ffn_gate_exps_s);
             validate_weight_scale(layer.ffn_down_exps, layer.ffn_down_exps_s);
             validate_weight_scale(layer.ffn_up_exps, layer.ffn_up_exps_s);
+            if (layer.ffn_gate_up_exps) {
+                validate_weight_scale(layer.ffn_gate_up_exps, layer.ffn_up_exps_s);
+            }
             validate_weight_scale(layer.ssm_in, layer.ssm_in_s);
             validate_weight_scale(layer.ssm_out, layer.ssm_out_s);
             validate_weight_scale(layer.ssm_alpha, layer.ssm_alpha_s);
@@ -2497,6 +2525,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (!layer.wkv_a_mqa_in_s && layer.wkv_a_mqa) {
                 layer.wkv_a_mqa_in_s = create_input_scale(tn(LLM_TENSOR_ATTN_KV_A_MQA, "input_scale", i), layer.wkv_a_mqa);
             }
+            if (!layer.attn_rel_in_s && layer.attn_rel) {
+                layer.attn_rel_in_s = create_input_scale(tn(LLM_TENSOR_ATTN_REL, "input_scale", i), layer.attn_rel);
+            }
             if (!layer.ffn_gate_in_s && layer.ffn_gate) {
                 layer.ffn_gate_in_s = create_input_scale(tn(LLM_TENSOR_FFN_GATE, "input_scale", i), layer.ffn_gate);
             }
@@ -2514,6 +2545,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             if (!layer.ffn_up_exps_in_s && layer.ffn_up_exps) {
                 layer.ffn_up_exps_in_s = create_expert_side(tn(LLM_TENSOR_FFN_UP_EXPS, "input_scale", i), n_expert);
+            }
+            if (!layer.ffn_up_exps_in_s && layer.ffn_gate_up_exps) {
+                layer.ffn_up_exps_in_s = create_expert_side(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "input_scale", i), n_expert);
             }
             if (!layer.ffn_gate_shexp_in_s && layer.ffn_gate_shexp) {
                 layer.ffn_gate_shexp_in_s = create_input_scale(tn(LLM_TENSOR_FFN_GATE_SHEXP, "input_scale", i), layer.ffn_gate_shexp);
@@ -2576,22 +2610,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
         validate_weight_scale(output, output_s);
+        post_arch_tensors(ml);
     }
 
     ml.done_getting_tensors();
-
-    std::vector<ggml_tensor *> lookup_tables = { per_layer_tok_embd };
-    for (const auto & layer : layers) {
-        lookup_tables.push_back(layer.engram_embd);
-        lookup_tables.push_back(layer.engram_embd_s);
-    }
-    for (ggml_tensor * t : lookup_tables) {
-        if (t && ml.lazy.has(t)) {
-            LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, t->name);
-
-            can_prefetch.insert(t);
-        }
-    }
 
     // Tied NVFP4 output is valid when no separate LM-head scale tensors are present.
     // If sidecar scales exist, the output weight must be an actual output tensor.
@@ -2611,6 +2633,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     ml.init_mappings(params.mmap_prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr,
                      params.progress_callback, params.progress_callback_user_data);
     pimpl->mappings.reserve(ml.mappings.size());
+
+    // lookup tables read from file pages get a per-ubatch readahead of their gathered rows
+    std::vector<ggml_tensor *> lookup_tables = { per_layer_tok_embd };
+    for (const auto & layer : layers) {
+        lookup_tables.push_back(layer.engram_embd);
+        lookup_tables.push_back(layer.engram_embd_s);
+    }
 
     // create the backend buffers
     std::vector<std::pair<ggml_context *, llama_buf_map>> ctx_buf_maps;
@@ -2664,6 +2693,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
                 bufs.emplace_back(buf);
                 buf_map.emplace(idx, buf);
+            }
+            for (ggml_tensor * t : lookup_tables) {
+                if (t && ggml_get_tensor(ctx, t->name) == t) {
+                    LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, t->name);
+
+                    can_prefetch.insert(t);
+                }
             }
         } else {
             ggml_backend_buffer_t buf;
@@ -2743,6 +2779,36 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
         ml.validate_source_complete();
+
+        // A lookup table gathers a few random rows per token. When it is small, copy it to anonymous memory,
+        // where page-cache reclaim cannot evict it, instead of reading rows back from the file every ubatch.
+        static const bool resident = !getenv("LLAMA_RESIDENT_TABLES") || atoi(getenv("LLAMA_RESIDENT_TABLES")) != 0;
+        const size_t room = ggml_moe_store_host_room();
+        if (resident && !use_mlock && room != SIZE_MAX) {
+            const int64_t t_start = ggml_time_us();
+            size_t total = 0;
+            for (ggml_tensor * t : lookup_tables) {
+                const size_t n = t ? ggml_nbytes(t) : 0;
+                if (!t || !can_prefetch.count(t) || n > room/32 || total + n > room/16) {
+                    continue;
+                }
+                for (size_t idx = 0; idx < ml.mappings.size(); ++idx) {
+                    const auto & m = ml.mappings[idx];
+                    const size_t off = (const char *) t->data - (const char *) m->addr();
+                    if ((const char *) t->data >= (const char *) m->addr() && off + n <= m->size()) {
+                        if (m->make_resident(ml.files[idx].get(), off, off + n)) {
+                            can_prefetch.erase(t);
+                            total += n;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (total > 0) {
+                LLAMA_LOG_INFO("%s: %.2f GiB of lookup tables copied to resident memory in %.2f s\n",
+                        __func__, total / 1073741824.0, (ggml_time_us() - t_start) / 1e6);
+            }
+        }
 
         if (use_mmap_buffer) {
             for (auto & mapping : ml.mappings) {
@@ -3405,8 +3471,15 @@ bool llama_model::supports_turbo_vbr() const {
         const uint32_t head_v = hparams.n_embd_head_v(il);
         const uint32_t padded_k = ((head_k + 127u) / 128u) * 128u;
         const uint32_t padded_v = ((head_v + 127u) / 128u) * 128u;
-        if (padded_k != padded_v ||
-                (padded_k != 128u && padded_k != 256u && padded_k != 512u)) {
+        if (padded_k != padded_v) {
+            return false;
+        }
+        if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+            // Indexed FA on CUDA currently supports head width 128 only under Turbo padding.
+            if (padded_k != 128u) {
+                return false;
+            }
+        } else if (padded_k != 128u && padded_k != 256u && padded_k != 512u) {
             return false;
         }
     }
@@ -3779,7 +3852,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     // a null filter_idx means the GGUF has no indexer tensors
                     llama_memory_hybrid::layer_filter_cb filter_idx  = nullptr;
                     const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP);
-                    if (arch == LLM_ARCH_FALCON_H1) {
+                    if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
                         filter_attn = [&](uint32_t) { return true; };
                         filter_recr = [&](uint32_t) { return true; };
                     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
@@ -4268,6 +4341,8 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_GLM5_NEXT:
+        case LLM_ARCH_INKLING2:
+        case LLM_ARCH_INKLING2_LOOP:
             return LLAMA_ROPE_TYPE_NONE;
 
         // use what we call a normal RoPE, operating on pairs of consecutive head values
@@ -4448,6 +4523,8 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
     // width and must retain its own tensors.
     const bool share_embd = src->tok_embd != nullptr &&
         (dst->tok_embd == nullptr || dst->tok_embd == src->tok_embd);
+    const bool share_tok_norm = share_embd && src->tok_norm != nullptr &&
+        (dst->tok_norm == nullptr || dst->tok_norm == src->tok_norm);
     const bool share_out = src->output != nullptr &&
         (dst->output == nullptr || dst->output == src->output);
     if (!share_embd && !share_out) {
@@ -4463,10 +4540,11 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
         bool share;
     };
     std::vector<attachment> attachments = {
-        { &dst->tok_embd,    src->tok_embd,    share_embd },
-        { &dst->output,      src->output,      share_out  },
-        { &dst->output_s,    src->output_s,    share_out  },
-        { &dst->output_in_s, src->output_in_s, share_out  },
+        { &dst->tok_embd,    src->tok_embd,    share_embd     },
+        { &dst->tok_norm,    src->tok_norm,    share_tok_norm },
+        { &dst->output,      src->output,      share_out      },
+        { &dst->output_s,    src->output_s,    share_out      },
+        { &dst->output_in_s, src->output_in_s, share_out      },
     };
 
     // Folded weights must carry their transforms into the draft graph. Treat
@@ -4534,6 +4612,118 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
     for (const auto & a : attachments) {
         copying |= a.share && needs_copy(a.src);
     }
+    auto finish_dspark_shared = [&]() {
+        if (share_out && dst->output != nullptr) {
+            const int64_t n_vocab_src = (int64_t) src->vocab.n_tokens();
+            if (n_vocab_src > 0 && n_vocab_src <= dst->output->ne[1]) {
+                dst->dspark_real_vocab = n_vocab_src;
+            }
+        }
+        // Pre-fold lm_head[:n_vocab_real] @ hidden_out (+ bias) once on the drafter's
+        // device so each recurrent Markov step does a [rank, n_vocab_real] GEMV instead
+        // of [n_embd, n_vocab_real] (9x faster for Inkling-2-Mini: rank=256 vs n_embd=2304).
+        if (!share_out || dst->output == nullptr || dst->dspark_hidden_out == nullptr ||
+                dst->dspark_fold_w != nullptr || dst->hparams.no_alloc ||
+                dst->output_s != nullptr || dst->output_in_s != nullptr ||
+                dst->hadamard_rotations.count(dst->output) > 0) {
+            return;
+        }
+        const int64_t n_embd = dst->output->ne[0];
+        const int64_t n_vocab_real = dst->dspark_real_vocab > 0 ? dst->dspark_real_vocab : dst->output->ne[1];
+        const int64_t rank = dst->dspark_hidden_out->ne[0];
+        if (dst->dspark_hidden_out->ne[1] != n_embd || rank <= 0 || n_vocab_real <= 0) {
+            return;
+        }
+
+        ggml_backend_buffer_type_t fold_buft = dst->devices.empty()
+            ? ggml_backend_cpu_buffer_type()
+            : ggml_backend_dev_buffer_type(dst->devices[0].dev);
+
+        ggml_init_params fip = { 4 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr fctx_ptr { ggml_init(fip) };
+        ggml_context * fctx = fctx_ptr.get();
+
+        ggml_tensor * fold_w = ggml_new_tensor_2d(fctx, GGML_TYPE_BF16, rank, n_vocab_real);
+        ggml_set_name(fold_w, "dspark.fold_w");
+        ggml_tensor * fold_b = nullptr;
+        if (dst->dspark_hidden_out_b != nullptr) {
+            fold_b = ggml_new_tensor_1d(fctx, GGML_TYPE_F32, n_vocab_real);
+            ggml_set_name(fold_b, "dspark.fold_b");
+        }
+        ggml_backend_buffer_t fbuf = ggml_backend_alloc_ctx_tensors_from_buft(fctx, fold_buft);
+        if (!fbuf) {
+            LLAMA_LOG_WARN("%s: failed to allocate folded DSpark Markov projection (%.1f MiB); falling back to unfolded\n",
+                    __func__, (rank * n_vocab_real * 2 + n_vocab_real * 4) / (1024.0 * 1024.0));
+            return;
+        }
+
+        // Build and execute a 2-node compute graph on the drafter's backend (+ CPU fallback)
+        std::vector<ggml_backend_ptr> fold_backends;
+        std::vector<ggml_backend_t>   sched_backends;
+        std::vector<ggml_backend_buffer_type_t> sched_bufts;
+        for (const auto & d : dst->devices) {
+            if (d.dev && !d.is_meta) {
+                ggml_backend_t b = ggml_backend_dev_init(d.dev, nullptr);
+                if (b) {
+                    sched_backends.push_back(b);
+                    sched_bufts.push_back(ggml_backend_get_default_buffer_type(b));
+                    fold_backends.emplace_back(b);
+                }
+            }
+        }
+        {
+            ggml_backend_t b_cpu = ggml_backend_cpu_init();
+            sched_backends.push_back(b_cpu);
+            sched_bufts.push_back(ggml_backend_cpu_buffer_type());
+            fold_backends.emplace_back(b_cpu);
+        }
+
+        ggml_backend_sched_ptr sched {
+            ggml_backend_sched_new(sched_backends.data(), sched_bufts.data(), (int) sched_backends.size(), 128, false, true)
+        };
+        std::vector<uint8_t> gmem(ggml_tensor_overhead() * 64 + ggml_graph_overhead());
+        ggml_init_params gip = { gmem.size(), gmem.data(), true };
+        ggml_context_ptr gctx_ptr { ggml_init(gip) };
+        ggml_context * gctx = gctx_ptr.get();
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+
+        ggml_tensor * out_slice = n_vocab_real < dst->output->ne[1]
+            ? ggml_view_2d(gctx, dst->output, n_embd, n_vocab_real, dst->output->nb[1], 0)
+            : dst->output;
+        ggml_tensor * h_f32 = ggml_cast(gctx, dst->dspark_hidden_out, GGML_TYPE_F32);
+        ggml_tensor * h_t   = ggml_cont(gctx, ggml_transpose(gctx, h_f32)); // [n_embd, rank]
+        ggml_tensor * w_vr  = ggml_mul_mat(gctx, out_slice, h_t);            // [n_vocab_real, rank]
+        if (dst->output_s != nullptr) {
+            w_vr = ggml_mul(gctx, w_vr, dst->output_s);
+        }
+        ggml_tensor * w_rv = ggml_cont(gctx, ggml_transpose(gctx, w_vr));    // [rank, n_vocab_real]
+        ggml_build_forward_expand(gf, ggml_cpy(gctx, w_rv, fold_w));
+
+        if (fold_b != nullptr) {
+            ggml_tensor * b_f32 = ggml_cast(gctx, dst->dspark_hidden_out_b, GGML_TYPE_F32);
+            ggml_tensor * b_v   = ggml_mul_mat(gctx, out_slice, ggml_reshape_2d(gctx, b_f32, n_embd, 1));
+            if (dst->output_s != nullptr) {
+                b_v = ggml_mul(gctx, b_v, dst->output_s);
+            }
+            ggml_build_forward_expand(gf, ggml_cpy(gctx, ggml_reshape_1d(gctx, b_v, n_vocab_real), fold_b));
+        }
+
+        if (ggml_backend_sched_alloc_graph(sched.get(), gf) &&
+                ggml_backend_sched_graph_compute(sched.get(), gf) == GGML_STATUS_SUCCESS) {
+            ggml_backend_sched_synchronize(sched.get());
+            dst->dspark_fold_w = fold_w;
+            dst->dspark_fold_b = fold_b;
+            dst->adopt_buffer(std::move(fctx_ptr), ggml_backend_buffer_ptr(fbuf));
+            LLAMA_LOG_INFO("%s: folded DSpark Markov projection [%" PRId64 ", %" PRId64 "] BF16 (%.1f MiB on %s)\n",
+                    __func__, rank, n_vocab_real,
+                    ggml_backend_buffer_get_size(fbuf) / (1024.0 * 1024.0),
+                    ggml_backend_buft_name(fold_buft));
+        } else {
+            LLAMA_LOG_WARN("%s: failed to compute folded DSpark Markov projection; falling back to unfolded\n", __func__);
+            ggml_backend_buffer_free(fbuf);
+        }
+    };
+
     if (!copying) {
         for (const auto & a : attachments) {
             if (a.share) {
@@ -4541,6 +4731,7 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
             }
         }
         attach_transforms();
+        finish_dspark_shared();
         return;
     }
 
@@ -4604,6 +4795,8 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
 
     dst->adopt_buffer(std::move(ctx_ptr), ggml_backend_buffer_ptr(buf));
 
+    finish_dspark_shared();
+
     LLAMA_LOG_INFO("%s: target tensors not drafter-schedulable — %s %zu shared tensors on %s (%.1f MiB)\n",
             __func__,
             dst->hparams.no_alloc ? "projected" : "gathered",
@@ -4639,6 +4832,14 @@ int32_t llama_model_dflash_target_layer_ids(const llama_model * model, int32_t *
 
 bool llama_model_dspark_has_markov_head(const llama_model * model) {
     return model->dspark_markov_w1 != nullptr;
+}
+
+bool llama_model_dspark_has_dflare(const llama_model * model) {
+    return model->dspark_fuse_weight != nullptr;
+}
+
+bool llama_model_dspark_has_rnn_markov(const llama_model * model) {
+    return model->dspark_rnn_proj_state != nullptr;
 }
 
 extern "C" LLAMA_API bool llama_model_dflash2_has_selector(const llama_model * model) {

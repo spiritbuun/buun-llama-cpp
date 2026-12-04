@@ -59,6 +59,9 @@ struct ggml_moe_cache_config {
     // 0 selects the provider policy; otherwise the session keeps at most this many
     // devices, preferring those with the most free memory.
     int32_t max_devices;
+    // with max_devices, kept ahead of the others: the device that runs the context's expert layers,
+    // the only one the scheduler asks to route them
+    ggml_backend_dev_t preferred_device;
     // 1 when the device route also serves file-mapped experts (the RAM tier is on).
     int32_t route_mapped;
     const char * profile_path;
@@ -193,6 +196,11 @@ struct ggml_moe_cache_api {
     // op's shape and the session, so a reused graph keeps a valid assignment.
     int (*route_supported)(void * session, void * backend, const struct ggml_tensor * op);
 
+    // Asks the provider to serve file-mapped experts on the device route (its RAM tier) unless
+    // the user configured that tier. Call before sessions exist. Returns 1 when the route now
+    // serves mapped experts.
+    int (*route_mapped_default)(int enable);
+
     // Scheduler compute buffers. alloc_scope brackets the scheduler's buffer allocations so the
     // provider can back them with memory it can alias into its pools. Before each evaluation's
     // inputs are written, prepare reports the bytes of buffer the evaluation uses from its base;
@@ -210,10 +218,32 @@ GGML_API const struct ggml_type_traits_cpu * (*ggml_moe_cache_cpu_traits)(enum g
 // type's vec_dot_type. Uses the CPU's batched row kernels where the type has them.
 GGML_API void (*ggml_moe_cache_cpu_rows)(enum ggml_type type, int n, float * const * dst,
         const void * w, size_t stride, int64_t rows, const void * const * act, int nr);
+// The CPU's int8 kernel for EXL3 mul1 matrices (ggml-cpu/exl3.h), null where it is not built.
+struct ggml_moe_cache_exl3_int8_api {
+    bool (*supports)(enum ggml_type type);
+    int  (*prepare)(const float * x, const ggml_fp16_t * suh, int64_t k, float * work, int32_t * splat, float * q, int32_t * sum);
+    void (*dot)(enum ggml_type type, const void * w, int64_t k, int rows, const int32_t * splat,
+            int64_t block, int64_t kt0, int64_t kt1, int32_t * raw);
+    void (*dot_rows)(enum ggml_type type, const void * w, int64_t k, int nx, const int32_t * const * xs,
+            int64_t block, int64_t kt0, int64_t kt1, int32_t * raw);
+    void (*finish)(const int32_t * raw, int rows, const float * q, const int32_t * sum, const ggml_fp16_t * svh, float * out);
+};
+GGML_API struct ggml_moe_cache_exl3_int8_api ggml_moe_cache_exl3_int8;
+// Host cores (first hardware thread of a physical core) that a device provider's pinned threads
+// own, e.g. a CPU expert lane. The CPU backend re-places its pinned workers and the main thread
+// off them and their hyperthread siblings on the next graph, runs its graphs on no more threads than
+// the budget leaves after the reservations, and lets idle workers sleep instead of polling; the
+// generation counts reservations.
+GGML_API void ggml_cpu_reserve_core(int cpu);
+GGML_API bool ggml_cpu_core_reserved(int cpu);
+GGML_API int  ggml_cpu_reserve_generation(void);
+GGML_API int  ggml_cpu_reserved_count(void);
+// CPUs this process may keep busy at once: the cpus it may run on, capped by a cgroup cpu quota.
+GGML_API int  ggml_cpu_budget(void);
 GGML_API void ggml_moe_cache_unregister(const void * owner);
 GGML_API void ggml_backend_sched_set_moe_cache(
         ggml_backend_sched_t sched, enum ggml_moe_cache_mode mode,
-        size_t budget_mib, int max_devices, int expert_parallel, int cpu_overlap,
+        size_t budget_mib, int max_devices, ggml_backend_dev_t preferred_device, int expert_parallel, int cpu_overlap,
         const char * profile_path);
 GGML_API void ggml_backend_sched_set_moe_cache_warmup(ggml_backend_sched_t sched, bool warmup);
 // Resolved provider admission, including no_alloc graph reservation. A session

@@ -204,6 +204,17 @@ public:
         return size_t(offset_);
     }
 
+    size_t remaining_bytes() const override {
+        return offset_ <= source_.size() ? size_t(source_.size() - offset_) : 0;
+    }
+
+    bool peek(void * dst, size_t size) const override {
+        if ((!dst && size != 0) || offset_ > source_.size() || size > source_.size() - offset_) {
+            return false;
+        }
+        return size == 0 || source_.read(offset_, static_cast<uint8_t *>(dst), size);
+    }
+
 private:
     const artifact_segment_chain & source_;
     std::vector<uint8_t> scratch_;

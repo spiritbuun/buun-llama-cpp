@@ -21,6 +21,7 @@
 #include "llama-memory-recurrent.h"
 
 #include <cassert>
+#include <typeinfo>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -612,29 +613,34 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+static bool can_reuse_rs(
+        const llm_graph_input_rs * inp_rs,
+        const llama_memory_recurrent_context * mctx_r,
+        const llama_ubatch & ubatch) {
+    bool res = true;
+
+    res &= inp_rs->s_copy->ne[0] == mctx_r->get_n_rs();
+    res &= inp_rs->s_copy_main->ne[0] == ubatch.n_seqs;
+    res &= inp_rs->head == mctx_r->get_head();
+    res &= inp_rs->rs_z == mctx_r->get_rs_z();
+    res &= inp_rs->tensor_binding_epoch == mctx_r->get_tensor_binding_epoch();
+
+    // If this graph baked a direct state view (build_rs_in fast-path), it is only valid to reuse
+    // while the new ubatch is still a contiguous-identity gather; otherwise the frozen view would
+    // read the wrong (remapped) state rows. head/rs_z above don't catch a pure src0 reorder.
+    if (inp_rs->view_path) {
+        res &= mctx_r->states_are_contiguous_identity(ubatch.n_seqs);
+    }
+
+    return res;
+}
+
 bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_memory_recurrent_context *>(params.mctx);
 
     this->mctx = mctx;
 
-    bool res = true;
-
-    res &= s_copy->ne[0] == mctx->get_n_rs();
-
-    res &= s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= head == mctx->get_head();
-    res &= rs_z == mctx->get_rs_z();
-    res &= tensor_binding_epoch == mctx->get_tensor_binding_epoch();
-
-    // If this graph baked a direct state view (build_rs_in fast-path), it is only valid to reuse
-    // while the new ubatch is still a contiguous-identity gather; otherwise the frozen view would
-    // read the wrong (remapped) state rows. head/rs_z above don't catch a pure src0 reorder.
-    if (view_path) {
-        res &= mctx->states_are_contiguous_identity(params.ubatch.n_seqs);
-    }
-
-    return res;
+    return can_reuse_rs(this, mctx, params.ubatch);
 }
 
 void llm_graph_input_cross_embd::set_input(const llama_ubatch * ubatch) {
@@ -1198,6 +1204,15 @@ static void dsv4_set_comp_inputs(
     }
 }
 
+// EXP: LLAMA_REUSE_TRACE=1 logs why a graph could not be reused
+static bool reuse_trace() {
+    static const bool on = []() {
+        const char * env = getenv("LLAMA_REUSE_TRACE");
+        return env && atoi(env) > 0;
+    }();
+    return on;
+}
+
 static bool dsv4_can_reuse_tensor_1d(ggml_tensor * t, int64_t ne0) {
     return (t == nullptr && ne0 == 0) || (t != nullptr && t->ne[0] == ne0);
 }
@@ -1350,9 +1365,38 @@ bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
         res &= dsv4_can_reuse_raw_kq_mask(inp_raw->self_kq_mask, raw_ctx, params.ubatch, n_stream);
     }
 
-    res &= dsv4_can_reuse_comp_input(inp_csa, plan_csa, params.ubatch.n_tokens, n_stream);
-    res &= dsv4_can_reuse_comp_input(inp_hca, plan_hca, params.ubatch.n_tokens, n_stream);
-    res &= dsv4_can_reuse_comp_input(inp_lid, plan_lid, params.ubatch.n_tokens, n_stream);
+    const bool raw_ok = res;
+    const bool csa_ok = dsv4_can_reuse_comp_input(inp_csa, plan_csa, params.ubatch.n_tokens, n_stream);
+    const bool hca_ok = dsv4_can_reuse_comp_input(inp_hca, plan_hca, params.ubatch.n_tokens, n_stream);
+    const bool lid_ok = dsv4_can_reuse_comp_input(inp_lid, plan_lid, params.ubatch.n_tokens, n_stream);
+    res = raw_ok && csa_ok && hca_ok && lid_ok;
+
+    if (!res && reuse_trace()) {
+        const auto sz = [](const llm_graph_input_dsv4::comp_input & inp, const llama_kv_cache_dsv4_context::comp_plan & plan) {
+            const auto ne = [](ggml_tensor * t) { return t ? (long long) t->ne[0] : 0LL; };
+            char buf[512];
+            snprintf(buf, sizeof(buf), "pos %lld/%zu pers %lld/%zu rest %lld/%zu snap %lld/%zu read %lld/%zu write %lld/%zu wpos %lld/%zu kv %lld/%lld",
+                    ne(inp.state_pos), plan.state_pos.size(),
+                    ne(inp.state_persist_src_idxs), plan.state_persist_src_idxs.size(),
+                    ne(inp.state_restore_src_idxs), plan.state_restore_src_idxs.size(),
+                    ne(inp.state_snapshot_src_idxs), plan.state_snapshot_src_idxs.size(),
+                    ne(inp.state_read_idxs), plan.state_read_idxs.size(),
+                    ne(inp.state_write_idxs), plan.state_write_idxs.size(),
+                    ne(inp.state_write_pos), plan.state_write_pos.size(),
+                    ne(inp.kq_mask), (long long) plan.n_kv);
+            return std::string(buf);
+        };
+        LLAMA_LOG_WARN("reuse-trace dsv4 n_tokens=%u pos0=%d raw=%d csa=%d hca=%d lid=%d\n", params.ubatch.n_tokens,
+                params.ubatch.pos ? params.ubatch.pos[0] : -1, raw_ok, csa_ok, hca_ok, lid_ok);
+        if (!raw_ok) {
+            LLAMA_LOG_WARN("reuse-trace   raw idxs %lld/%u mask %lld/%u\n",
+                    inp_raw->self_k_idxs ? (long long) inp_raw->self_k_idxs->ne[0] : -1LL, raw_ctx->get_n_write(),
+                    inp_raw->self_kq_mask ? (long long) inp_raw->self_kq_mask->ne[0] : -1LL, (unsigned) raw_ctx->get_n_kv());
+        }
+        if (!csa_ok) { LLAMA_LOG_WARN("reuse-trace   csa %s\n", sz(inp_csa, plan_csa).c_str()); }
+        if (!hca_ok) { LLAMA_LOG_WARN("reuse-trace   hca %s\n", sz(inp_hca, plan_hca).c_str()); }
+        if (!lid_ok) { LLAMA_LOG_WARN("reuse-trace   lid %s\n", sz(inp_lid, plan_lid).c_str()); }
+    }
 
     return res;
 }
@@ -1433,14 +1477,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= can_reuse_kq_mask(inp_attn->self_kq_mask, mctx->get_attn(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->tensor_binding_epoch ==
-        mctx->get_recr()->get_tensor_binding_epoch();
+    res &= can_reuse_rs(inp_rs.get(), mctx->get_recr(), params.ubatch);
 
     return res;
 }
@@ -1477,14 +1514,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= can_reuse_kq_mask(inp_attn->self_kq_mask, mctx->get_attn(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
-
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
-
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->tensor_binding_epoch ==
-        mctx->get_recr()->get_tensor_binding_epoch();
+    res &= can_reuse_rs(inp_rs.get(), mctx->get_recr(), params.ubatch);
 
     return res;
 }
@@ -1568,14 +1598,163 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= can_reuse_kq_mask(inp_attn->self_kq_mask_swa, attn_ctx->get_swa(), params.ubatch, params.cparams);
 
-    res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+    res &= can_reuse_rs(inp_rs.get(), mctx->get_recr(), params.ubatch);
 
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
+    return res;
+}
 
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
-    res &= inp_rs->tensor_binding_epoch ==
-        mctx->get_recr()->get_tensor_binding_epoch();
+static bool can_use_kq_mask_pos_op(
+        const llama_ubatch  & ubatch,
+        const llama_cparams & cparams,
+        const llama_hparams & hparams,
+        uint32_t              extent,
+        uint32_t              extent_swa) {
+    if (ubatch.n_tokens < 4 || !cparams.causal_attn || hparams.use_alibi || ubatch.is_pos_2d()) {
+        return false;
+    }
+    if (extent > (uint32_t) INT32_MAX || extent_swa > (uint32_t) INT32_MAX || hparams.n_swa > (uint32_t) INT32_MAX) {
+        return false;
+    }
+    const int64_t n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+    if (n_stream != 1 || ubatch.n_seqs_unq != 1 || !ubatch.seq_id) {
+        return false;
+    }
+    if (!ubatch.equal_seqs()) {
+        const llama_seq_id s0 = ubatch.seq_id[0][0];
+        for (uint32_t i = 1; i < ubatch.n_tokens; ++i) {
+            if (ubatch.seq_id[i][0] != s0) {
+                return false;
+            }
+        }
+    }
+    switch (hparams.swa_type) {
+        case LLAMA_SWA_TYPE_NONE:
+        case LLAMA_SWA_TYPE_STANDARD:
+        case LLAMA_SWA_TYPE_CHUNKED:
+        case LLAMA_SWA_TYPE_SYMMETRIC:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch) {
+    const auto * attn_ctx = mctx->get_attn();
+
+    // base tensors may not be allocated if there are no non-SWA attention layers
+    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
+        attn_ctx->get_base()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
+        attn_ctx->get_base()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    }
+
+    // swa tensors may not be allocated if there are no SWA attention layers
+    if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
+        attn_ctx->get_swa()->set_input_k_idxs(inp_attn->self_k_idxs_swa, ubatch);
+        attn_ctx->get_swa()->set_input_v_idxs(inp_attn->self_v_idxs_swa, ubatch);
+    }
+
+    if (use_pos_op) {
+        const llama_seq_id seq_id = ubatch->seq_id[0][0];
+        if (self_q_pos && self_q_pos->buffer) {
+            static_assert(sizeof(llama_pos) == sizeof(int32_t), "llama_pos must be 32-bit");
+            if (ggml_backend_buffer_is_host(self_q_pos->buffer)) {
+                memcpy(self_q_pos->data, ubatch->pos, ubatch->n_tokens * sizeof(int32_t));
+            } else {
+                ggml_backend_tensor_set(self_q_pos, ubatch->pos, 0, ubatch->n_tokens * sizeof(int32_t));
+            }
+        }
+        if (self_k_pos && self_k_pos->buffer) {
+            attn_ctx->get_base()->set_input_k_pos(self_k_pos, seq_id);
+        }
+        if (self_k_pos_swa && self_k_pos_swa->buffer) {
+            attn_ctx->get_swa()->set_input_k_pos(self_k_pos_swa, seq_id);
+        }
+    } else {
+        if (inp_attn->self_kq_mask && inp_attn->self_kq_mask->buffer) {
+            attn_ctx->get_base()->set_input_kq_mask(inp_attn->self_kq_mask, ubatch, cparams.causal_attn);
+        }
+
+        if (self_rel_pos && self_rel_pos->buffer) {
+            attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
+        }
+
+        if (inp_attn->self_kq_mask_swa && inp_attn->self_kq_mask_swa->buffer) {
+            attn_ctx->get_swa()->set_input_kq_mask(inp_attn->self_kq_mask_swa, ubatch, cparams.causal_attn);
+        }
+
+        if (self_rel_pos_swa && self_rel_pos_swa->buffer) {
+            attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+        }
+    }
+
+    if (inp_attn->self_k_rot && inp_attn->self_k_rot->buffer) {
+        attn_ctx->get_base()->set_input_k_rot(inp_attn->self_k_rot);
+    }
+
+    if (inp_attn->self_v_rot && inp_attn->self_v_rot->buffer) {
+        attn_ctx->get_base()->set_input_v_rot(inp_attn->self_v_rot);
+    }
+
+    if (inp_attn->self_k_rot_swa && inp_attn->self_k_rot_swa->buffer) {
+        attn_ctx->get_swa()->set_input_k_rot(inp_attn->self_k_rot_swa);
+    }
+
+    if (inp_attn->self_v_rot_swa && inp_attn->self_v_rot_swa->buffer) {
+        attn_ctx->get_swa()->set_input_v_rot(inp_attn->self_v_rot_swa);
+    }
+
+    turbo_vmean_fill(inp_attn->self_vmean, inp_attn->turbo_vmean_data);
+
+    const int64_t n_rs = mctx->get_recr()->get_n_rs();
+
+    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
+        int32_t * data = (int32_t *) inp_rs->s_copy->data;
+
+        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
+        for (uint32_t i = 0; i < n_rs; ++i) {
+            data[i] = mctx->get_recr()->s_copy(i);
+        }
+    }
+}
+
+bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & params) {
+    const auto * mctx = static_cast<const llama_memory_hybrid_iswa_context *>(params.mctx);
+
+    this->mctx = mctx;
+
+    bool res = true;
+
+    const auto * attn_ctx = mctx->get_attn();
+
+    // base tensors may not be allocated if there are no non-SWA attention layers
+    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
+        res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
+    }
+
+    res &= can_reuse_kq_mask(inp_attn->self_kq_mask, attn_ctx->get_base(), params.ubatch, params.cparams);
+
+    res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
+    res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
+
+    // swa tensors may not be allocated if there are no SWA attention layers
+    if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
+        res &= inp_attn->self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
+    }
+
+    res &= can_reuse_kq_mask(inp_attn->self_kq_mask_swa, attn_ctx->get_swa(), params.ubatch, params.cparams);
+
+    res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
+    res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+
+    res &= can_reuse_rs(inp_rs.get(), mctx->get_recr(), params.ubatch);
+
+    res &= (use_pos_op == can_use_kq_mask_pos_op(params.ubatch, params.cparams, params.hparams, extent, extent_swa));
+    if (use_pos_op) {
+        res &= self_q_pos && self_q_pos->ne[0] == params.ubatch.n_tokens;
+        res &= self_k_pos && self_k_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
+        res &= self_k_pos_swa && self_k_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
+    }
 
     return res;
 }
@@ -1776,6 +1955,12 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
 
 bool llm_graph_result::can_reuse(const llm_graph_params & params) {
     if (!this->params.allow_reuse(params)) {
+        if (reuse_trace()) {
+            LLAMA_LOG_WARN("reuse-trace params n_tokens %u/%u n_seq_tokens %u/%u n_outputs %d/%d\n",
+                    this->params.ubatch.n_tokens, params.ubatch.n_tokens,
+                    this->params.ubatch.n_seq_tokens, params.ubatch.n_seq_tokens,
+                    (int) this->params.n_outputs, (int) params.n_outputs);
+        }
         if (debug > 1) {
             LLAMA_LOG_DEBUG("%s: cannot reuse graph due to incompatible graph parameters\n", __func__);
         }
@@ -1787,6 +1972,9 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
     // K/V views and set_rows dst with no shape change any input can see (e.g. a mid-decode
     // promote or a free-VRAM-clamp degrade wave). One fence here covers every input class.
     if (params.mctx != nullptr && vbr_epoch != params.mctx->get_vbr_epoch()) {
+        if (reuse_trace()) {
+            LLAMA_LOG_WARN("reuse-trace vbr epoch\n");
+        }
         if (debug > 1) {
             LLAMA_LOG_DEBUG("%s: cannot reuse graph due to a VBR tier flip\n", __func__);
         }
@@ -1802,6 +1990,10 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
 
     for (auto & input : inputs) {
         const bool cur = input->can_reuse(params);
+
+        if (!cur && reuse_trace()) {
+            LLAMA_LOG_WARN("reuse-trace input %s n_tokens=%u\n", typeid(*input).name(), params.ubatch.n_tokens);
+        }
 
         if (debug > 1) {
             LLAMA_LOG_DEBUG("%s: can_reuse = %d\n", "placeholder", cur);
@@ -1988,10 +2180,15 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
           ggml_tensor * w_s,
-          ggml_tensor * in_s) const {
+          ggml_tensor * in_s,
+          ggml_prec     prec) const {
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
 
     ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
+
+    if (prec != GGML_PREC_DEFAULT) {
+        ggml_prec_set_acc(res, prec);
+    }
 
     if (in_s) {
         const bool fp8_scale = w->type == GGML_TYPE_F8_E4M3 &&
@@ -2018,7 +2215,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         prec_policy->apply(res);
     }
 
-    if (w->type == GGML_TYPE_NVFP4) {
+    if (w->type == GGML_TYPE_NVFP4 && prec == GGML_PREC_DEFAULT) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
     }
 
@@ -2680,10 +2877,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * logits = nullptr;
 
     if (probs_in == nullptr) {
-        logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
-        if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS) {
-            ggml_mul_mat_set_prec(logits, GGML_PREC_F32);
-        }
+        const ggml_prec router_prec =
+            (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS || hparams.expert_router_f32)
+                ? GGML_PREC_F32 : GGML_PREC_DEFAULT;
+        logits = build_lora_mm(gate_inp, cur, nullptr, nullptr, router_prec); // [n_expert, n_tokens]
         cb(logits, "ffn_moe_logits", il);
     } else {
         logits = probs_in;
@@ -2798,6 +2995,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (arch == LLM_ARCH_DEEPSEEK41) {
             // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
+        } else if (hparams.expert_weights_norm_eps > 0.0f) {
+            weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
         } else {
             // Avoid division by zero, clamp to smallest number representable by F16
             weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
@@ -2927,6 +3126,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 GGML_ASSERT(has_gate);
                 const float beta = hparams.situ_beta;
                 const float lb   = hparams.situ_linear_beta;
+
+                // Keep separate up projection ahead of the SITU chain so backends can fuse SITU cleanly.
+                if (!gate_up_exps) {
+                    ggml_build_forward_expand(gf, up);
+                }
 
                 ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
                 act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
@@ -3343,7 +3547,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
              int64_t   n_kv_max,
                float   kq_scale,
                  int   il,
-                bool   sparse_mask) const {
+                bool   sparse_mask,
+         ggml_tensor * bias_idxs) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3366,9 +3571,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     ggml_tensor * cur;
 
-    const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
+    const bool use_flash_attn = cparams.flash_attn && (!kq_b || bias_idxs);
     if (use_flash_attn) {
-        GGML_ASSERT(kq_b == nullptr && "Flash attention does not support KQ bias yet");
+        GGML_ASSERT(!kq_b || bias_idxs);
 
         if (v_trans) {
             v = ggml_transpose(ctx0, v);
@@ -3387,7 +3592,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                                   hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
         res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
-        ggml_flash_attn_ext_add_sinks(cur, sinks);
+        ggml_flash_attn_ext_set_bias(cur, kq_b, bias_idxs);
+        ggml_flash_attn_ext_set_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_flash_attn_ext_set_prec (cur, GGML_PREC_F32);
@@ -3417,6 +3623,18 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
     } else {
+        if (kq_b && bias_idxs) {
+            // convert the indexed bias to dense and add to kq_mask (matching FA bias scaling)
+            ggml_tensor * bias_table = ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 1, 0, 2, 3));
+            ggml_tensor * bias_dense = ggml_get_rows(ctx0, bias_table, bias_idxs);
+            bias_dense = ggml_reshape_4d(ctx0, bias_dense, q->ne[2], bias_idxs->ne[0], q->ne[1], n_stream);
+            bias_dense = ggml_permute(ctx0, bias_dense, 2, 0, 1, 3);
+            bias_dense = ggml_cast(ctx0, bias_dense, kq_mask->type);
+            cb(bias_dense, "kq_bias", il);
+            kq_mask = ggml_add(ctx0, bias_dense, kq_mask);
+            cb(kq_mask, "kq_mask_bias", il);
+        }
+
         ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
         cb(kq, "kq", il);
 
@@ -3446,7 +3664,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cb(kq, "kq_scaled_2", il);
         }
 
-        if (kq_b) {
+        if (kq_b && !bias_idxs) {
             kq = ggml_add(ctx0, kq, kq_b);
             cb(kq, "kq_plus_kq_b", il);
         }
@@ -4463,6 +4681,67 @@ ggml_tensor * llm_graph_context::build_rs_in(
     return build_rs(inp, s, state_size, n_seqs);
 }
 
+void llm_graph_context::build_conv_state_store(
+        llm_graph_input_rs * inp,
+        ggml_tensor * s,
+        ggml_tensor * conv_x,
+            int64_t   n_cols,
+             size_t   offs) const {
+    const auto * mctx_cur = inp->mctx;
+
+    const int64_t n        = conv_x->ne[0] - n_cols; // n_seq_tokens
+    const int64_t channels = conv_x->ne[1];
+    const int64_t n_seqs   = conv_x->ne[2];
+
+    const size_t row_size  = s->nb[1];
+    const size_t cell_offs = mctx_cur->get_head()*row_size + offs;
+
+    if (cparams.n_rs_seq == 0) {
+        ggml_tensor * last = ggml_view_3d(ctx0, conv_x,
+                n_cols, channels, n_seqs,
+                conv_x->nb[1], conv_x->nb[2],
+                ggml_row_size(conv_x->type, n));
+
+        ggml_tensor * cell = ggml_view_2d(ctx0, s,
+                n_cols*channels, n_seqs,
+                row_size, cell_offs);
+
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, last, cell));
+        return;
+    }
+
+    // [TAG_RECURRENT_ROLLBACK_SPLITS]
+    // this logic assumes that the last (n_rs_seq + 1) tokens of a sequence in a batch are inside
+    //   the same ubatch, which `split_equal()` guarantees via its n_keep_tail argument
+    // a rollback of k tokens reads slot k, and the memory allows k < n only (see rs_max), so slots from n on are left unwritten
+    const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
+    const int64_t Kw = std::min(n, K);
+
+    // each conv layer builds its own slot order {K-1, ..., 0}, on the device of the layer, and takes its tail
+    // {Kw-1, ..., 0}; the size K never depends on the ubatch, so the reserved graph covers them all
+    ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
+    s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
+    s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
+    cb(s_slot_rev, "s_slot_rev", -1);
+
+    ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+
+    // window w starts at column n - (Kw - 1) + w (ascending time) and is rollback slot Kw - 1 - w,
+    // consecutive windows start one element apart, so they overlap
+    ggml_tensor * windows = ggml_view_4d(ctx0, conv_x,
+            n_cols, Kw, channels, n_seqs,
+            ggml_element_size(conv_x), conv_x->nb[1], conv_x->nb[2],
+            ggml_row_size(conv_x->type, n - (Kw - 1)));
+
+    // [n_cols, slot, channel, seq] view of the cells of this ubatch
+    ggml_tensor * slots = ggml_view_4d(ctx0, s,
+            n_cols, K, channels, n_seqs,
+            (size_t) mctx_cur->get_size()*row_size, ggml_row_size(s->type, n_cols), row_size,
+            cell_offs);
+
+    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
+}
+
 ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(
     llm_graph_input_rs * inp,
     const llama_ubatch & ubatch,
@@ -4555,6 +4834,217 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
     return (llm_graph_input_mem_hybrid_iswa *) res->add_input(std::move(inp));
+}
+
+llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_iswa_rel(
+        uint32_t extent,
+        uint32_t extent_swa) const {
+    const auto * mctx_cur = static_cast<const llama_memory_hybrid_iswa_context *>(mctx);
+
+    auto inp_rs = build_rs_inp_impl(ctx0, ubatch, mctx_cur->get_recr());
+
+    const auto * attn_ctx = mctx_cur->get_attn();
+
+    auto inp_attn = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, attn_ctx);
+
+    const bool use_pos_op = can_use_kq_mask_pos_op(ubatch, cparams, hparams, extent, extent_swa);
+    const ggml_type mask_type = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    ggml_tensor * self_q_pos     = nullptr;
+    ggml_tensor * self_k_pos     = nullptr;
+    ggml_tensor * self_k_pos_swa = nullptr;
+
+    if (use_pos_op) {
+        self_q_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(self_q_pos);
+        cb(self_q_pos, "self_q_pos", -1);
+
+        self_k_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv());
+        ggml_set_input(self_k_pos);
+        cb(self_k_pos, "self_k_pos", -1);
+
+        self_k_pos_swa = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv());
+        ggml_set_input(self_k_pos_swa);
+        cb(self_k_pos_swa, "self_k_pos_swa", -1);
+    }
+
+    {
+        inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch);
+        inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
+
+        if (use_pos_op) {
+            inp_attn->self_kq_mask = ggml_kq_mask_pos(ctx0, self_k_pos, self_q_pos, mask_type, 0, LLAMA_SWA_TYPE_NONE, 1);
+            ggml_set_name(inp_attn->self_kq_mask, "attn_inp_kq_mask");
+        } else {
+            inp_attn->self_kq_mask = build_attn_inp_kq_mask(ctx0, attn_ctx->get_base(), ubatch, cparams);
+        }
+        inp_attn->self_kq_mask_cnv = inp_attn->self_kq_mask;
+    }
+
+    {
+        inp_attn->self_k_idxs_swa = attn_ctx->get_swa()->build_input_k_idxs(ctx0, ubatch);
+        inp_attn->self_v_idxs_swa = attn_ctx->get_swa()->build_input_v_idxs(ctx0, ubatch);
+
+        if (use_pos_op) {
+            inp_attn->self_kq_mask_swa = ggml_kq_mask_pos(ctx0, self_k_pos_swa, self_q_pos, mask_type,
+                    (int32_t) hparams.n_swa, (int32_t) hparams.swa_type, 1);
+            ggml_set_name(inp_attn->self_kq_mask_swa, "attn_inp_kq_mask");
+        } else {
+            inp_attn->self_kq_mask_swa = build_attn_inp_kq_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams);
+        }
+        inp_attn->self_kq_mask_swa_cnv = inp_attn->self_kq_mask_swa;
+    }
+
+    inp_attn->self_k_rot = attn_ctx->get_base()->build_input_k_rot(ctx0);
+    inp_attn->self_v_rot = attn_ctx->get_base()->build_input_v_rot(ctx0);
+
+    inp_attn->self_k_rot_swa = attn_ctx->get_swa()->build_input_k_rot(ctx0);
+    inp_attn->self_v_rot_swa = attn_ctx->get_swa()->build_input_v_rot(ctx0);
+
+    const auto meansub_refs = turbo_vmean_refs(hparams, attn_ctx);
+    {
+        int64_t vm_pdim = 0;
+        inp_attn->turbo_vmean_data = turbo_vmean_table(hparams, meansub_refs, vm_pdim);
+        if (inp_attn->turbo_vmean_data) {
+            inp_attn->self_vmean = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, vm_pdim, hparams.n_layer_all);
+            ggml_set_input(inp_attn->self_vmean);
+        }
+    }
+
+    auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(
+            cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
+
+    inp->use_pos_op     = use_pos_op;
+    inp->self_q_pos     = self_q_pos;
+    inp->self_k_pos     = self_k_pos;
+    inp->self_k_pos_swa = self_k_pos_swa;
+
+    if (use_pos_op) {
+        inp->self_rel_pos = ggml_rel_pos_matrix(ctx0, self_k_pos, self_q_pos, (int32_t) extent);
+        cb(inp->self_rel_pos, "self_rel_pos", -1);
+
+        inp->self_rel_pos_swa = ggml_rel_pos_matrix(ctx0, self_k_pos_swa, self_q_pos, (int32_t) extent_swa);
+        cb(inp->self_rel_pos_swa, "self_rel_pos_swa", -1);
+
+        // Emit mask and rel_pos ops up front so they never split layer 0's attention fusion chain.
+        if (inp->inp_attn->self_kq_mask && attn_ctx->get_base()->get_n_kv() > 0) {
+            ggml_build_forward_expand(gf, inp->inp_attn->self_kq_mask);
+            ggml_build_forward_expand(gf, inp->self_rel_pos);
+        }
+        if (inp->inp_attn->self_kq_mask_swa && attn_ctx->get_swa()->get_n_kv() > 0) {
+            ggml_build_forward_expand(gf, inp->inp_attn->self_kq_mask_swa);
+            ggml_build_forward_expand(gf, inp->self_rel_pos_swa);
+        }
+    } else {
+        inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), n_tokens);
+        ggml_set_input(inp->self_rel_pos);
+        cb(inp->self_rel_pos, "self_rel_pos", -1);
+
+        inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), n_tokens);
+        ggml_set_input(inp->self_rel_pos_swa);
+        cb(inp->self_rel_pos_swa, "self_rel_pos_swa", -1);
+    }
+
+    return (llm_graph_input_mem_hybrid_iswa_rel *) res->add_input(std::move(inp));
+}
+
+ggml_tensor * llm_graph_context::build_attn(
+        llm_graph_input_mem_hybrid_iswa_rel * inp,
+        ggml_tensor * wo,
+        ggml_tensor * wo_b,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        ggml_tensor * bias,
+        ggml_tensor * sinks,
+            float     kq_scale,
+            int       il) const {
+    const bool is_swa = hparams.is_swa(il);
+    auto * attn = inp->get_attn();
+
+    auto * k_rot = is_swa ? attn->self_k_rot_swa : attn->self_k_rot;
+    auto * v_rot = is_swa ? attn->self_v_rot_swa : attn->self_v_rot;
+
+    if (k_rot) {
+        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
+        if (k_cur) {
+            k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
+        }
+    }
+    if (v_rot) {
+        if (v_cur) {
+            v_cur = llama_mul_mat_hadamard(ctx0, v_cur, v_rot);
+        }
+    }
+
+    ggml_build_forward_expand(gf, q_cur);
+    if (k_cur) {
+        ggml_build_forward_expand(gf, k_cur);
+    }
+    if (v_cur) {
+        ggml_build_forward_expand(gf, v_cur);
+    }
+
+    const auto * mctx_iswa = attn->mctx;
+    const auto * mctx_cur  = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
+
+    const bool use_kv_cur = cparams.training && k_cur && v_cur;
+    if (use_kv_cur) {
+        GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
+    }
+
+    const bool store_kv = !use_kv_cur || hparams.n_layer_kv_from_start >= 0;
+
+    if (store_kv && k_cur) {
+        const auto & k_idxs = is_swa ? attn->get_k_idxs_swa() : attn->get_k_idxs();
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+    }
+
+    if (store_kv && v_cur) {
+        const auto & v_idxs = is_swa ? attn->get_v_idxs_swa() : attn->get_v_idxs();
+        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+    }
+
+    const auto & kq_mask = is_swa ? attn->get_kq_mask_swa() : attn->get_kq_mask();
+    ggml_tensor * bias_idxs = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+
+    ggml_tensor * q = q_cur;
+    ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
+    ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
+
+    // Pad Q to match K's padded head_dim (turbo FWHT requires 128-aligned heads)
+    const int64_t orig_head_v = hparams.n_embd_head_v(il);
+    const int64_t n_head_q    = q->ne[1];
+    if (q->ne[0] < k->ne[0]) {
+        q = ggml_pad(ctx0, q, k->ne[0] - q->ne[0], 0, 0, 0);
+    }
+
+    ggml_tensor * cur = build_attn_mha(q, k, v, bias, kq_mask, sinks, nullptr, 0, kq_scale, il, false, bias_idxs);
+    cb(cur, "kqv_out", il);
+
+    // V-mean tap assumes attention weights over real V rows sum to 1 (invalid when sinks take probability mass).
+    cur = build_attn_v_unrotate(cur, v, v_rot, (use_kv_cur || sinks != nullptr) ? nullptr : attn->self_vmean, il);
+
+    // Crop V output back to original head_dim_v independently of K padding / V layout.
+    const int64_t actual_head_v = n_head_q > 0 ? cur->ne[0] / n_head_q : orig_head_v;
+    if (actual_head_v > orig_head_v) {
+        const int64_t n_tok = cur->ne[1];
+        cur = ggml_reshape_3d(ctx0, cur, actual_head_v, n_head_q, n_tok);
+        cur = ggml_view_3d(ctx0, cur,
+            orig_head_v, n_head_q, n_tok,
+            cur->nb[1], cur->nb[2], 0);
+        cur = ggml_cont(ctx0, cur);
+        cur = ggml_reshape_2d(ctx0, cur, orig_head_v * n_head_q, n_tok);
+    }
+
+    if (wo) {
+        cur = build_lora_mm(wo, cur);
+    }
+    if (wo_b) {
+        cur = ggml_add(ctx0, cur, wo_b);
+    }
+
+    return cur;
 }
 
 void llm_graph_context::build_dense_out(

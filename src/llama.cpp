@@ -499,10 +499,25 @@ struct llama_model * llama_load_model_from_file(
     return llama_model_load_from_file(path_model, params);
 }
 
+static bool llama_is_safetensors_path(const char * path, std::error_code & ec) {
+    if (path == nullptr) {
+        return false;
+    }
+    const std::filesystem::path p(path);
+    if (std::filesystem::is_directory(p, ec)) {
+        return true;
+    }
+    if (!ec && std::filesystem::is_regular_file(p, ec) && p.extension() == ".safetensors") {
+        return true;
+    }
+    return false;
+}
+
 gguf_context * llama_model_load_metadata(const char * path) {
     if (!path) return nullptr;
     try {
-        if (std::filesystem::is_directory(path)) {
+        std::error_code ec;
+        if (llama_is_safetensors_path(path, ec)) {
             return llama_safetensors_load_metadata(path);
         }
         return gguf_init_from_file(path, {/*no_alloc*/ true, /*ctx*/ nullptr});
@@ -516,11 +531,11 @@ struct llama_model * llama_model_load_from_file(
         const char * path_model,
         struct llama_model_params params) {
     std::error_code ec;
-    if (path_model != nullptr && std::filesystem::is_directory(path_model, ec)) {
+    if (llama_is_safetensors_path(path_model, ec)) {
         try {
             return llama_model_load_from_safetensors_dir(path_model, params);
         } catch (const std::exception & error) {
-            LLAMA_LOG_ERROR("%s: failed to load safetensors directory '%s': %s\n",
+            LLAMA_LOG_ERROR("%s: failed to load safetensors '%s': %s\n",
                             __func__, path_model, error.what());
             return nullptr;
         }

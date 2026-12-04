@@ -1,16 +1,51 @@
 #include "common.cuh"
 
 #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
+#define MMVQ_MULTI_MAX        8 // Max. same-type quantized matrices batched in one fused launch.
+#define MMVQ_MULTI_MAX_TOKENS 4
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
+bool ggml_cuda_mul_mat_id_uses_mmvq(const ggml_tensor * dst, int cc);
+// Whether a non-EXL3 MUL_MAT_ID has the layout its direct executors (MMVQ, MMVF, MMQ, MMF) read.
+bool ggml_cuda_mul_mat_id_direct_layout(const ggml_tensor * dst);
 bool ggml_cuda_q8_0_mmv_post_silu_supported(int cc, int64_t ncols_x);
+bool ggml_cuda_mul_mat_vec_q_multi_supported(const ggml_tensor * mm, const ggml_tensor * src1);
+void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
+        const ggml_tensor * sigmoid = nullptr);
+
+// Fused merged gate_up MUL_MAT_ID (+ optional NVFP4 expert scale) + Inkling-2 SITU activation.
+void ggml_cuda_mul_mat_vec_q_situ(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * gate_up, const ggml_tensor * src1, const ggml_tensor * ids,
+        const ggml_tensor * expert_scale, const float * situ_s, const float * situ_b, ggml_tensor * dst);
+
+struct ggml_cuda_mmvf_short_conv_epilogue;
+struct ggml_cuda_moe_reduce_short_conv_args;
+
+// Fused quantized MoE down_exps + weighted expert combine + static short_conv [+ residual add] for T == 1.
+bool ggml_cuda_mmvq_moe_down_reduce_short_conv_supported(ggml_type type);
+bool ggml_cuda_mmvq_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * down_w, const ggml_tensor * down_x, const ggml_tensor * down_ids,
+        const ggml_cuda_moe_reduce_short_conv_args & args);
+
+// Fused elementwise multiply (src1 * src1_mul) into q8_1 quantization + quantized GEMV.
+void ggml_cuda_mul_mat_vec_q_mul_in(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src1_mul, ggml_tensor * dst);
+
+// Fused elementwise multiply (src1 * src1_mul) -> q8_1 quant -> quantized GEMV
+// -> static short_conv(Ts=1, S=1, kw=1) [+ optional residual add]. Returns false if unsupported.
+bool ggml_cuda_mul_mat_vec_q_mul_in_sc_supported(ggml_type type);
+bool ggml_cuda_mul_mat_vec_q_mul_in_sc(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src1_mul,
+        const ggml_cuda_mmvf_short_conv_epilogue & sc);
 
 // Shared-quantize cache (q8_cache in common.cuh): ggml_cuda_q8_cacheable says whether a q8_1
 // activation of q8_bytes may be cached on the current stream; ggml_cuda_q8_cache_claim keys the
 // cache on (src1 tensor, data pointer, src0 type layout, size, ne10_padded, graph epoch).
+size_t ggml_cuda_tensor_span_bytes(const ggml_tensor * t);
 bool   ggml_cuda_q8_cacheable(const ggml_backend_cuda_context & ctx, size_t q8_bytes);
 char * ggml_cuda_q8_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type_src0,
                                 size_t q8_bytes, int64_t ne10_padded);
+void   ggml_cuda_q8_cache_invalidate_range(ggml_backend_cuda_context & ctx, const void * data, size_t nbytes);
 
 void ggml_cuda_mul_mat_vec_q_fwht(ggml_backend_cuda_context & ctx,
     const ggml_tensor * input, const ggml_tensor * signs, ggml_tensor * dst);
