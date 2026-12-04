@@ -1323,3 +1323,101 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 #undef DSV4_HC_MIX_CASE
     CUDA_CHECK(cudaGetLastError());
 }
+
+// Fused dilated depthwise 1D causal conv + transpose + SiLU for Qwen4 PLE prefill:
+// padded layout: [L_in, C, B] F32 (time contiguous on dim 0), L_in = T + (K - 1) * dil
+// weight layout: [K, 1, C] F32 or BF16
+// output layout: [C, T, B] F32 (channel contiguous on dim 0)
+template <typename WType, int K_static>
+static __global__ void ple_conv1d_dw_silu_tiled_kernel(
+        const float * __restrict__ padded, const WType * __restrict__ w, float * __restrict__ dst,
+        const int64_t L_in, const int64_t C, const int64_t T,
+        const int K_arg, const int dil) {
+    // 32x32 shared-memory transpose tile: coalesced reads along time t, coalesced writes along channel c.
+    __shared__ float tile[32][33];
+
+    const int64_t c0 = (int64_t) blockIdx.x * 32;
+    const int64_t t0 = (int64_t) blockIdx.y * 32;
+    const int64_t b  = blockIdx.z;
+    const int tx = threadIdx.x; // 0..31
+    const int ty = threadIdx.y; // 0..7
+    const int K  = K_static > 0 ? K_static : K_arg;
+
+    const int64_t t = t0 + tx;
+    if (t < T) {
+#pragma unroll
+        for (int dc = 0; dc < 32; dc += 8) {
+            const int lc = ty + dc;
+            const int64_t c = c0 + lc;
+            if (c < C) {
+                const float * x_row = padded + (b * C + c) * L_in + t;
+                const WType * w_row = w + c * K;
+                float acc = 0.0f;
+#pragma unroll
+                for (int k = 0; k < K; ++k) {
+                    const float wv = std::is_same_v<WType, nv_bfloat16> ? __bfloat162float(w_row[k]) : float(w_row[k]);
+                    acc += wv * x_row[k * dil];
+                }
+                tile[lc][tx] = acc / (1.0f + expf(-acc));
+            }
+        }
+    }
+    __syncthreads();
+
+    const int64_t c_out = c0 + tx;
+    if (c_out < C) {
+#pragma unroll
+        for (int dt = 0; dt < 32; dt += 8) {
+            const int lt = ty + dt;
+            const int64_t t_out = t0 + lt;
+            if (t_out < T) {
+                dst[(b * T + t_out) * C + c_out] = tile[tx][lt];
+            }
+        }
+    }
+}
+
+bool ggml_cuda_op_ple_conv1d_dw_silu(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * padded, const ggml_tensor * w, ggml_tensor * dst,
+        int64_t C, int64_t T, int64_t B, int64_t K, int64_t dil) {
+    // Only fuse prefill batches (T >= 32), where IM2COL + batched SGEMM + PERMUTE + CONT
+    // dominates (~11.5 ms on pp2048); keep T < 32 on the stock path for exact decode/verify parity.
+    if (!padded || !w || !dst || padded->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            (w->type != GGML_TYPE_F32 && w->type != GGML_TYPE_BF16) ||
+            !ggml_is_contiguous(padded) || !ggml_is_contiguous(w) || !ggml_is_contiguous(dst) ||
+            C < 1 || T < 32 || B < 1 || K < 1 || K > 16 || dil < 1) {
+        return false;
+    }
+    const int64_t L_in = padded->ne[0];
+    if (L_in != T + (K - 1) * dil || ggml_nelements(padded) != L_in * C * B ||
+            ggml_nelements(w) != K * C || ggml_nelements(dst) != C * T * B) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const float * padded_d = (const float *) padded->data;
+    float * dst_d = (float *) dst->data;
+
+    const dim3 grid((unsigned) ((C + 31) / 32), (unsigned) ((T + 31) / 32), (unsigned) B);
+    const dim3 block(32, 8, 1);
+    if (w->type == GGML_TYPE_BF16) {
+        if (K == 4) {
+            ple_conv1d_dw_silu_tiled_kernel<nv_bfloat16, 4><<<grid, block, 0, stream>>>(
+                padded_d, (const nv_bfloat16 *) w->data, dst_d, L_in, C, T, 4, (int) dil);
+        } else {
+            ple_conv1d_dw_silu_tiled_kernel<nv_bfloat16, 0><<<grid, block, 0, stream>>>(
+                padded_d, (const nv_bfloat16 *) w->data, dst_d, L_in, C, T, (int) K, (int) dil);
+        }
+    } else {
+        if (K == 4) {
+            ple_conv1d_dw_silu_tiled_kernel<float, 4><<<grid, block, 0, stream>>>(
+                padded_d, (const float *) w->data, dst_d, L_in, C, T, 4, (int) dil);
+        } else {
+            ple_conv1d_dw_silu_tiled_kernel<float, 0><<<grid, block, 0, stream>>>(
+                padded_d, (const float *) w->data, dst_d, L_in, C, T, (int) K, (int) dil);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}

@@ -26,3 +26,10 @@ void ggml_cuda_op_hc_combine_fused(
         const ggml_tensor * residual, const ggml_tensor * block,
         const ggml_tensor * repeated, const ggml_tensor * inject,
         ggml_tensor * dst, bool use_repeated_block);
+
+// Fused dilated depthwise 1D causal conv + transpose + SiLU for Qwen4 PLE:
+// padded [L_in, C, B] (F32, L_in = T + (K-1)*dil) x w [K, 1, C] (F32 or BF16) -> dst [C, T, B] (F32).
+bool ggml_cuda_op_ple_conv1d_dw_silu(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * padded, const ggml_tensor * w, ggml_tensor * dst,
+        int64_t C, int64_t T, int64_t B, int64_t K, int64_t dil);

@@ -14157,6 +14157,59 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // Qwen4 PLE dilated depthwise 1D causal conv + transpose + SiLU:
+    // IM2COL -> RESHAPE -> MUL_MAT -> PERMUTE -> CONT -> RESHAPE -> UNARY(SILU).
+    if (node->op == GGML_OP_IM2COL && i + 6 < fuse_end) {
+        const enum ggml_op ops[] = {
+            GGML_OP_IM2COL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT,
+            GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_RESHAPE, GGML_OP_UNARY,
+        };
+        const int output_idx = i + 6;
+        if (ggml_can_fuse_subgraph(cgraph, i, 7, ops, &output_idx, 1)) {
+            const ggml_tensor * im       = cgraph->nodes[i + 0];
+            const ggml_tensor * x        = cgraph->nodes[i + 1];
+            const ggml_tensor * y        = cgraph->nodes[i + 2];
+            const ggml_tensor * y_perm   = cgraph->nodes[i + 3];
+            const ggml_tensor * y_cont   = cgraph->nodes[i + 4];
+            const ggml_tensor * conv_out = cgraph->nodes[i + 5];
+            ggml_tensor       * silu_out = cgraph->nodes[i + 6];
+            const ggml_tensor * kshape   = im->src[0];
+            const ggml_tensor * padded2  = im->src[1];
+            const ggml_tensor * w        = y->src[0];
+
+            const int32_t s0    = ((const int32_t *) im->op_params)[0];
+            const int32_t s1    = ((const int32_t *) im->op_params)[1];
+            const int32_t p0    = ((const int32_t *) im->op_params)[2];
+            const int32_t p1    = ((const int32_t *) im->op_params)[3];
+            const int32_t d0    = ((const int32_t *) im->op_params)[4];
+            const int32_t d1    = ((const int32_t *) im->op_params)[5];
+            const bool    is_2d = ((const int32_t *) im->op_params)[6] == 1;
+
+            const int64_t K = kshape ? kshape->ne[0] : 0;
+            const int64_t T = x->ne[1];
+            const int64_t C = x->ne[2];
+            const int64_t B = x->ne[3];
+
+            if (kshape && padded2 && w && !is_2d && s0 == 1 && s1 == 0 && p0 == 0 && p1 == 0 && d0 >= 1 && d1 == 0 &&
+                    kshape->ne[1] == 1 && padded2->ne[1] == 1 && padded2->ne[2] == C * B && padded2->ne[3] == 1 &&
+                    im->type == GGML_TYPE_F32 && x->src[0] == im && x->ne[0] == K &&
+                    y->src[1] == x && y->src[2] == nullptr && y->src[3] == nullptr &&
+                    w->ne[0] == K && w->ne[1] == 1 && w->ne[2] == C && w->ne[3] == 1 &&
+                    y_perm->src[0] == y && y_perm->ne[0] == C && y_perm->ne[1] == T &&
+                    y_perm->ne[2] == 1 && y_perm->ne[3] == B &&
+                    y_perm->nb[0] == y->nb[2] && y_perm->nb[1] == y->nb[1] &&
+                    y_perm->nb[2] == y->nb[0] && y_perm->nb[3] == y->nb[3] &&
+                    y_cont->src[0] == y_perm && conv_out->src[0] == y_cont &&
+                    silu_out->src[0] == conv_out && ggml_get_unary_op(silu_out) == GGML_UNARY_OP_SILU &&
+                    !ggml_cuda_tensors_overlap(silu_out, padded2) &&
+                    !ggml_cuda_tensors_overlap(silu_out, w) &&
+                    ggml_cuda_op_ple_conv1d_dw_silu(*cuda_ctx, padded2, w, silu_out, C, T, B, K, d0)) {
+                ggml_cuda_q8_cache_invalidate_range(*cuda_ctx, silu_out->data, ggml_cuda_tensor_span_bytes(silu_out));
+                return 6;
+            }
+        }
+    }
+
     if (const int n = ggml_cuda_try_fuse_mul_mm(cuda_ctx, cgraph, i, fuse_end)) {
         return n;
     }
@@ -16802,6 +16855,25 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             ggml_tensor * shexp = mul->src[0] == sig ? mul->src[1] : mul->src[0];
             params->add_alloc_dep(params->user_data, mm->src[1], add);
             params->add_alloc_dep(params->user_data, shexp, add);
+        }
+        // Keep padded conv input live across the fused PLE dilated conv+SiLU subgraph.
+        for (int i = 0; i + 6 < cgraph->n_nodes; ++i) {
+            if (cgraph->nodes[i]->op != GGML_OP_IM2COL) {
+                continue;
+            }
+            const enum ggml_op ops[] = {
+                GGML_OP_IM2COL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT,
+                GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_RESHAPE, GGML_OP_UNARY,
+            };
+            const int out_idx = i + 6;
+            if (!ggml_can_fuse_subgraph(cgraph, i, 7, ops, &out_idx, 1)) {
+                continue;
+            }
+            ggml_tensor * im = cgraph->nodes[i];
+            ggml_tensor * silu_out = cgraph->nodes[i + 6];
+            if (im->src[1] && ggml_get_unary_op(silu_out) == GGML_UNARY_OP_SILU) {
+                params->add_alloc_dep(params->user_data, im->src[1], silu_out);
+            }
         }
     }
 

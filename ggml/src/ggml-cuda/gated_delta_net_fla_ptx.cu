@@ -131,11 +131,10 @@ static fla_modules & get_modules(int device, int cc) {
 
 // The imported FLA kernels are compiled for the whole model's head layout (GDN_H v-heads, GDN_HK q/k-heads:
 // strides are constexpr) but each kernel block handles the single head named by its grid y index. A device
-// holding only H of the heads (tensor split: H = 3*HK, H <= GDN_H) therefore keeps the packed buffers in the
-// GDN_H/GDN_HK-strided layout, fills only heads < H (the rest is never read) and launches grid.y = H.
-// The FLA head order groups the three v-heads of one q/k-head; llama's native order is h_native = hk + HK*j.
-__device__ __forceinline__ int64_t gdn_h_native(int64_t h, int HK) {
-    return h / 3 + int64_t(HK) * (h % 3);
+// holding H v-heads and HK q/k-heads with 1 <= H/HK <= 3 (e.g. 3:1 Qwen3.5 or 2:1 Qwen4) maps each native
+// v-head h_native = hk + HK*j onto FLA slot h_fla = 3*hk + j, leaving unused slots (j >= H/HK) zero-padded.
+__device__ __forceinline__ int64_t gdn_h_fla(int64_t h_native, int HK) {
+    return (h_native % HK) * 3 + h_native / HK;
 }
 
 __global__ void pack_gdn_inputs_bf16(
@@ -158,9 +157,9 @@ __global__ void pack_gdn_inputs_bf16(
     }
     if (i < n_v) {
         const int64_t d = i % GDN_D;
-        const int64_t h = (i / GDN_D) % H;
+        const int64_t h_native = (i / GDN_D) % H;
         const int64_t t = i / (GDN_D * H);
-        vp[(t * GDN_H + h) * GDN_D + d] = v[d + gdn_h_native(h, HK) * sv1 + t * sv2];
+        vp[(t * GDN_H + gdn_h_fla(h_native, HK)) * GDN_D + d] = v[d + h_native * sv1 + t * sv2];
     }
     GGML_UNUSED(sq3);
     GGML_UNUSED(sv3);
@@ -214,10 +213,10 @@ __global__ void pack_gdn_inputs_l2_bf16(
         const int64_t vi = 4 * i;
         if (vi < n_v) {
             const int64_t d = vi % GDN_D;
-            const int64_t h = (vi / GDN_D) % H;
+            const int64_t h_native = (vi / GDN_D) % H;
             const int64_t t = vi / (GDN_D * H);
-            const float4 values = *reinterpret_cast<const float4 *>(v + d + gdn_h_native(h, HK) * sv1 + t * sv2);
-            nv_bfloat162 * dst = reinterpret_cast<nv_bfloat162 *>(vp + (t * GDN_H + h) * GDN_D + d);
+            const float4 values = *reinterpret_cast<const float4 *>(v + d + h_native * sv1 + t * sv2);
+            nv_bfloat162 * dst = reinterpret_cast<nv_bfloat162 *>(vp + (t * GDN_H + gdn_h_fla(h_native, HK)) * GDN_D + d);
             dst[0] = __floats2bfloat162_rn(values.x, values.y);
             dst[1] = __floats2bfloat162_rn(values.z, values.w);
         }
@@ -225,16 +224,16 @@ __global__ void pack_gdn_inputs_l2_bf16(
         constexpr int64_t state_stride = int64_t(GDN_D) * GDN_D;
         const int64_t n_state = int64_t(H) * state_stride;
         if (i < n_g) {
-            const int64_t h = i % H;
+            const int64_t h_native = i % H;
             const int64_t t = i / H;
-            const int64_t h_native = gdn_h_native(h, HK);
-            gp[t * GDN_H + h]    = g[t * H + h_native];
-            betap[t * GDN_H + h] = beta[t * H + h_native];
+            const int64_t h_fla = gdn_h_fla(h_native, HK);
+            gp[t * GDN_H + h_fla]    = g[i];
+            betap[t * GDN_H + h_fla] = beta[i];
         }
         if (i < n_state) {
             const int64_t inner = i % state_stride;
-            const int64_t h = i / state_stride;
-            statep[i] = state[gdn_h_native(h, HK) * state_stride + inner];
+            const int64_t h_native = i / state_stride;
+            statep[gdn_h_fla(h_native, HK) * state_stride + inner] = state[i];
         }
     }
     GGML_UNUSED(sq3);
@@ -286,11 +285,11 @@ __global__ void pack_gdn_compact_conv_l2_bf16(
         const int64_t vi = 4 * i;
         if (vi < n_v) {
             const int64_t d = vi % GDN_D;
-            const int64_t h = (vi / GDN_D) % H;
+            const int64_t h_native = (vi / GDN_D) % H;
             const int64_t t = vi / (GDN_D * H);
             const nv_bfloat162 * src = reinterpret_cast<const nv_bfloat162 *>(
-                conv + t * channels + 2 * qk_channels + gdn_h_native(h, HK) * GDN_D + d);
-            nv_bfloat162 * dst = reinterpret_cast<nv_bfloat162 *>(vp + (t * GDN_H + h) * GDN_D + d);
+                conv + t * channels + 2 * qk_channels + h_native * GDN_D + d);
+            nv_bfloat162 * dst = reinterpret_cast<nv_bfloat162 *>(vp + (t * GDN_H + gdn_h_fla(h_native, HK)) * GDN_D + d);
             dst[0] = src[0];
             dst[1] = src[1];
         }
@@ -298,16 +297,16 @@ __global__ void pack_gdn_compact_conv_l2_bf16(
         constexpr int64_t state_stride = int64_t(GDN_D) * GDN_D;
         const int64_t n_state = int64_t(H) * state_stride;
         if (i < n_g) {
-            const int64_t h = i % H;
+            const int64_t h_native = i % H;
             const int64_t t = i / H;
-            const int64_t h_native = gdn_h_native(h, HK);
-            gp[t * GDN_H + h]    = g[t * H + h_native];
-            betap[t * GDN_H + h] = beta[t * H + h_native];
+            const int64_t h_fla = gdn_h_fla(h_native, HK);
+            gp[t * GDN_H + h_fla]    = g[i];
+            betap[t * GDN_H + h_fla] = beta[i];
         }
         if (i < n_state) {
             const int64_t inner = i % state_stride;
-            const int64_t h = i / state_stride;
-            statep[i] = state[gdn_h_native(h, HK) * state_stride + inner];
+            const int64_t h_native = i / state_stride;
+            statep[gdn_h_fla(h_native, HK) * state_stride + inner] = state[i];
         }
     }
 }
@@ -320,16 +319,16 @@ __global__ void pack_gdn_heads_f32(
     constexpr int64_t state_stride = int64_t(GDN_D) * GDN_D;
     const int64_t n_state = int64_t(H) * state_stride;
     if (i < n_g) {
-        const int64_t h = i % H;
+        const int64_t h_native = i % H;
         const int64_t t = i / H;
-        const int64_t h_native = gdn_h_native(h, HK);
-        gp[t * GDN_H + h]    = g[t * H + h_native];
-        betap[t * GDN_H + h] = beta[t * H + h_native];
+        const int64_t h_fla = gdn_h_fla(h_native, HK);
+        gp[t * GDN_H + h_fla]    = g[i];
+        betap[t * GDN_H + h_fla] = beta[i];
     }
     if (i < n_state) {
         const int64_t inner = i % state_stride;
-        const int64_t h = i / state_stride;
-        statep[i] = state[gdn_h_native(h, HK) * state_stride + inner];
+        const int64_t h_native = i / state_stride;
+        statep[gdn_h_fla(h_native, HK) * state_stride + inner] = state[i];
     }
 }
 
@@ -342,14 +341,14 @@ __global__ void unpack_gdn_heads_f32(
     const int64_t n_state = int64_t(H) * state_stride;
     if (i < n_v) {
         const int64_t d = i % GDN_D;
-        const int64_t h = (i / GDN_D) % H;
+        const int64_t h_native = (i / GDN_D) % H;
         const int64_t t = i / (GDN_D * H);
-        dst[(t * H + gdn_h_native(h, HK)) * GDN_D + d] = src[(t * GDN_H + h) * GDN_D + d];
+        dst[i] = src[(t * GDN_H + gdn_h_fla(h_native, HK)) * GDN_D + d];
     }
     if (i < n_state) {
         const int64_t inner = i % state_stride;
-        const int64_t h = i / state_stride;
-        state_dst[gdn_h_native(h, HK) * state_stride + inner] = state_src[i];
+        const int64_t h_native = i / state_stride;
+        state_dst[i] = state_src[gdn_h_fla(h_native, HK) * state_stride + inner];
     }
 }
 
@@ -359,8 +358,8 @@ __global__ void unpack_gdn_state_f32(const float * src, float * dst, int H, int 
     const int64_t n_state = int64_t(H) * state_stride;
     if (i < n_state) {
         const int64_t inner = i % state_stride;
-        const int64_t h = i / state_stride;
-        dst[gdn_h_native(h, HK) * state_stride + inner] = src[i];
+        const int64_t h_native = i / state_stride;
+        dst[i] = src[gdn_h_fla(h_native, HK) * state_stride + inner];
     }
 }
 
@@ -549,10 +548,11 @@ bool ggml_cuda_gdn_fla_ptx_supported(
     const bool supported_device = available && (cc == 800 || cc == 860 || cc == 1200);
     const bool supported_length = cc == 1200 ? n_tokens >= 508 :
                                   n_tokens >= 512 && n_tokens % GDN_BT == 0;
-    // Keep SM120 on its validated full-head layout. Ampere also supports
-    // per-device subsets with the compiled 3:1 ratio and paired I8 heads.
-    const bool supported_heads = cc == 1200 ? H == GDN_H && H_k == GDN_HK :
-                                 H > 0 && H == 3 * H_k && H <= GDN_H && H % 2 == 0;
+    // SM120 supports both full 3:1 (H=48, HK=16) and 2:1 (H=32, HK=16, e.g. Qwen4-35B-A3B,
+    // zero-padding the 3rd v-head slot of each group). Ampere keeps the compiled 3:1 ratio.
+    const bool supported_heads = cc == 1200
+        ? (H_k == GDN_HK && (H == GDN_H || H == 2 * GDN_HK))
+        : (H > 0 && H == 3 * H_k && H <= GDN_H && H % 2 == 0);
     return supported_device && !kda && !keep_rs && S_v == GDN_D &&
            supported_heads && supported_length && n_seqs == 1;
 }
@@ -574,9 +574,10 @@ void ggml_cuda_gdn_fla_ptx(
     fla_modules & m = get_modules(ctx.device, cc);
 
     GGML_ASSERT(n_tokens > 0 && n_tokens <= INT_MAX);
-    GGML_ASSERT(H64 > 0 && H64 == 3 * HK64 && H64 <= GDN_H && H64 % 2 == 0);
+    GGML_ASSERT(H64 > 0 && HK64 > 0 && H64 % HK64 == 0 && H64 <= 3 * HK64 && 3 * HK64 <= GDN_H && H64 % 2 == 0);
     const int H  = int(H64);
     const int HK = int(HK64);
+    const int H_fla = 3 * HK;
     const int n_chunks         = int((n_tokens + GDN_BT - 1) / GDN_BT);
     const int64_t n_qk         = n_tokens * GDN_HK * GDN_D;
     const int64_t n_v          = n_tokens * GDN_H  * GDN_D;
@@ -603,6 +604,15 @@ void ggml_cuda_gdn_fla_ptx(
     ggml_cuda_pool_alloc<int>         cu_seqlens(ctx.pool(), 2);
     ggml_cuda_pool_alloc<int>         chunk_indices(ctx.pool(), 2 * n_chunks);
     ggml_cuda_pool_alloc<int64_t>     chunk_offsets(ctx.pool(), 2);
+
+    if (H < H_fla) {
+        // Zero-pad unused v-head slots (e.g. slot 2 of each 3-head group for 2:1 models)
+        // so dummy heads never see uninitialized NaN/Inf values.
+        CUDA_CHECK(cudaMemsetAsync(v_p.get(),        0, n_v     * sizeof(nv_bfloat16), stream));
+        CUDA_CHECK(cudaMemsetAsync(g_p.get(),        0, n_g     * sizeof(float),       stream));
+        CUDA_CHECK(cudaMemsetAsync(beta_p.get(),     0, n_g     * sizeof(float),       stream));
+        CUDA_CHECK(cudaMemsetAsync(state_in_p.get(), 0, n_state * sizeof(float),       stream));
+    }
 
     constexpr int threads = 256;
     // element counts of this device's heads (the packed buffers above are sized for GDN_H)
@@ -645,7 +655,7 @@ void ggml_cuda_gdn_fla_ptx(
 
     void * cumsum_args[] = { &g_p.ptr, &g_cum.ptr, &cu_seqlens.ptr, &chunk_indices.ptr, &T, &null_ptr, &null_ptr };
     const bool sm80 = cc == 800;
-    const unsigned Hu = (unsigned) H;
+    const unsigned Hu = (unsigned) H_fla;
     const bool sm120 = cc == 1200;
     launch(m.funcs[K_CUMSUM], {(unsigned) n_chunks, Hu, 1}, {sm120 ? 64u : sm80 ? 128u : 256u, 1, 1}, 8, cu_stream, cumsum_args);
     void * kkt_args[] = { &k_p.ptr, &beta_p.ptr, &g_cum.ptr, &A.ptr, &cu_seqlens.ptr, &chunk_indices.ptr, &T, &null_ptr, &null_ptr };
