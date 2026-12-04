@@ -954,7 +954,7 @@ llama_kv_cache::llama_kv_cache(
     const llama_memory_vbr_params & vbr,
              const char *   name_tag) :
     model(model), hparams(hparams), vbr_params_(vbr), v_trans(v_trans),
-    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type),
+    unified(unified), n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : kv_cells_make(unified ? 1 : n_seq_max, kv_size)),
     v_cells(*v_cells_impl) {
@@ -13219,7 +13219,7 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
         for (uint32_t i = range.first; i < range.second; ++i) {
             std::vector<llama_seq_id> seq_ids;
 
-            const int n_seq_domain = (int) seq_to_stream.size();
+            const int n_seq_domain = unified ? LLAMA_MAX_SEQ : (int) n_seq_max;
             for (llama_seq_id cur = 0; cur < n_seq_domain; ++cur) {
                 if (cur == seq_id || seq_id == -1) {
                     if (cells.seq_has(i, cur)) {
@@ -13524,6 +13524,11 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             io.read(&pos,      sizeof(pos));
             io.read(&n_seq_id, sizeof(n_seq_id));
 
+            if (n_seq_id == 0) {
+                LLAMA_LOG_ERROR("%s: serialized live kv cell %u has zero sequence owners\n", __func__, i);
+                return false;
+            }
+
             cells.pos_set(i, pos);
 
             if (has_cell_ext()) {
@@ -13532,7 +13537,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                 cells.ext_set(i, ext);
             }
 
-            const uint32_t n_seq_domain = (uint32_t) seq_to_stream.size();
+            const uint32_t n_seq_domain = unified ? (uint32_t) LLAMA_MAX_SEQ : n_seq_max;
             for (uint32_t j = 0; j < n_seq_id; ++j) {
                 llama_seq_id seq_id;
                 io.read(&seq_id, sizeof(seq_id));

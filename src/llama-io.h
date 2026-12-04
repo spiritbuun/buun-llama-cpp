@@ -48,5 +48,11 @@ public:
         return false;
     }
 
+    // lookahead permitted even on deprecated unsized host readers when the caller has proven
+    // the destination format mandates at least `size` upcoming bytes
+    virtual bool peek_unbounded(void * dst, size_t size) const {
+        return peek(dst, size);
+    }
+
     void read_string(std::string & str);
 };

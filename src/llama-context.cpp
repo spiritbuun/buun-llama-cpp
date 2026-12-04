@@ -6654,6 +6654,14 @@ public:
         return true;
     }
 
+    bool peek_unbounded(void * dst, size_t size) const override {
+        if (bounded && size > buf_size) {
+            return false;
+        }
+        memcpy(dst, ptr, size);
+        return true;
+    }
+
 private:
     const uint8_t * ptr;
     size_t buf_size = 0;
@@ -7305,6 +7313,13 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
         const size_t n_read = state_read_data(io);
 
         if (n_read != n_state_size_cur) {
+            io.discard();
+            if (memory) {
+                memory->clear(true);
+            }
+            if (dspark_f_rnn_buf) {
+                ggml_backend_buffer_clear(dspark_f_rnn_buf.get(), 0);
+            }
             LLAMA_LOG_ERROR("%s: did not read all of the session file data! size %zu, got %zu\n", __func__, n_state_size_cur, n_read);
             return false;
         }
@@ -7539,6 +7554,7 @@ size_t llama_context::state_seq_apply_file_snapshot(
         // only for that exact zero-byte payload; all partial/nonempty reads
         // still fail the equality check.
         if (nread != state_size) {
+            io.discard();
             throw std::runtime_error(format("sequence state payload length mismatch: expected %zu, read %zu",
                                             state_size, nread));
         }
@@ -7555,6 +7571,15 @@ size_t llama_context::state_seq_apply_file_snapshot(
             // other implementations or an invalid destination ID.
             memory->clear(true);
             cleared_all = true;
+        }
+        if (cparams.dspark_f_rnn != nullptr) {
+            if (cleared_all && dspark_f_rnn_buf) {
+                ggml_backend_buffer_clear(dspark_f_rnn_buf.get(), 0);
+            } else if (seq_id >= 0 && seq_id < cparams.dspark_f_rnn->ne[1]) {
+                const size_t col_bytes = cparams.dspark_f_rnn->nb[1];
+                std::vector<uint8_t> zeros(col_bytes, 0);
+                ggml_backend_tensor_set(cparams.dspark_f_rnn, zeros.data(), (size_t) seq_id * col_bytes, col_bytes);
+            }
         }
         LLAMA_LOG_ERROR("%s: failed to restore sequence state; %s cleared: %s\n",
                         __func__, cleared_all ? "all sequence memory" : "destination sequence", err.what());
@@ -7739,7 +7764,12 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
         }
     } else {
         uint32_t peek_magic = 0;
-        if (io.peek(&peek_magic, sizeof(peek_magic)) && peek_magic == DSPARK_FRNN_MAGIC) {
+        const bool can_peek_mandatory = (io.remaining_bytes() == SIZE_MAX) &&
+            (memory != nullptr) && (state_get_size() >= io.n_bytes() + sizeof(uint32_t));
+        const bool peeked = can_peek_mandatory
+            ? io.peek_unbounded(&peek_magic, sizeof(peek_magic))
+            : io.peek(&peek_magic, sizeof(peek_magic));
+        if (peeked && peek_magic == DSPARK_FRNN_MAGIC) {
             throw llama_dspark_state_incompatible_error(
                 "DSpark state payload cannot be loaded into a context without DSpark f_rnn");
         }
