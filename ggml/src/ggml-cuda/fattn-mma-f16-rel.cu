@@ -1024,12 +1024,13 @@ static __global__ void flash_attn_ext_f16_rel_kernel(
         }
 #pragma unroll
         for (int col = 0; col < 2; ++col) {
-            const half2 s_h2 = make_half2(vkq_sink_scale[col], vkq_sink_scale[col]);
+            const float sc = vkq_sink_scale[col];
 #pragma unroll
             for (int i = 0; i < (REL_DV / 2) / T_C_VKQ::J; ++i) {
 #pragma unroll
                 for (int l0 = 0; l0 < T_C_VKQ::ne; l0 += 2) {
-                    VKQ_C[i].x[l0 + col] *= s_h2;
+                    const float2 vf = __half22float2(VKQ_C[i].x[l0 + col]);
+                    VKQ_C[i].x[l0 + col] = __floats2half2_rn(vf.x * sc, vf.y * sc);
                 }
             }
         }
@@ -1920,10 +1921,7 @@ static __global__ void flash_attn_ext_gqa_splitk_combine_f16(
 
     float w_lane = 0.0f;
     if (lane < n_splits && ml.y > 0.0f) {
-        const float diff = ml.x - m_max;
-        if (diff >= SOFTMAX_FTZ_THRESHOLD) {
-            w_lane = ml.y * __expf(diff);
-        }
+        w_lane = ml.y * __expf(ml.x - m_max);
     }
     float l_tot = w_lane;
 #pragma unroll

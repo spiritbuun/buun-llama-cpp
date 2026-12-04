@@ -37,5 +37,9 @@ public:
     // remaining unread bytes in the underlying source, or SIZE_MAX if unknown
     virtual size_t remaining_bytes() const { return SIZE_MAX; }
 
+    // whether read_tensor() consumes tensor payload bytes from this stream
+    // (false for on-device readers whose tensor copies live in separate device buffers)
+    virtual bool tensors_in_stream() const { return true; }
+
     void read_string(std::string & str);
 };

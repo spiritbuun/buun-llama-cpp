@@ -2239,7 +2239,7 @@ static bool test_r4_regressions(ggml_backend_dev_t gpu_dev, ggml_backend_t cuda,
         ggml_tensor * B  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, NBINS, NH, T);
         ggml_tensor * Bidx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, K, T);
         ggml_tensor * fa = ggml_flash_attn_ext(ctx, Q, Kt, Vt, M, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_add_sinks(fa, S);
+        ggml_flash_attn_ext_set_sinks(fa, S);
         ggml_flash_attn_ext_set_bias(fa, B, Bidx);
         ggml_set_output(fa);
         ggml_cgraph * gf = ggml_new_graph(ctx);
@@ -2514,6 +2514,141 @@ static bool test_r4_regressions(ggml_backend_dev_t gpu_dev, ggml_backend_t cuda,
     return ok;
 }
 
+// ----------------------------------------------------------------------------
+// R5-#5, #6, #7: Split-K/non-split deep-negative sink mass, CUBLAS_COMPUTE_TYPE=f32
+// softcap parity, and strided gate bias in MUL_MAT + ADD + SwiGLU
+// ----------------------------------------------------------------------------
+static bool test_r5_regressions(ggml_backend_t cuda, ggml_backend_t cpu) {
+    printf("[r5_regressions]\n");
+    bool ok = true;
+
+    // R5-#5a (split-K T=4, score=-21 -> ~0.2034) and R5-#5b (non-split T=16, score=-26 -> ~0.00137)
+    struct r5_fa_case {
+        const char * name;
+        int64_t      T;
+        float        score;
+    };
+    for (const r5_fa_case & tc : {
+            r5_fa_case{ "r5_05a_splitk_sink_score_m21",   4,  -21.0f },
+            r5_fa_case{ "r5_05b_nonsplit_sink_score_m26", 16, -26.0f } }) {
+        const int64_t D = 128, K = 4096, NH = 1, NKV = 1, NBINS = 1;
+        const float scale = 1.0f / sqrtf(float(D));
+        std::vector<float> hQ(D * tc.T * NH, 0.0f), hK(D * K * NKV, 0.0f), hV(D * K * NKV, 65504.0f);
+        std::vector<float> hM(K * tc.T, 0.0f), hB(NBINS * NH * tc.T, tc.score), hS(NH, 0.0f);
+        std::vector<int32_t> hIdx(K * tc.T, 0);
+
+        ggml_context * ctx = ggml_init({ 32 * 1024 * 1024, nullptr, true });
+        ggml_tensor * Q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, tc.T, NH, 1);
+        ggml_tensor * Kt = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, K, NKV, 1);
+        ggml_tensor * Vt = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, K, NKV, 1);
+        ggml_tensor * M  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, K, tc.T, 1, 1);
+        ggml_tensor * S  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, NH);
+        ggml_tensor * B  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, NBINS, NH, tc.T);
+        ggml_tensor * Bidx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, K, tc.T);
+        ggml_tensor * fa = ggml_flash_attn_ext(ctx, Q, Kt, Vt, M, scale, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_sinks(fa, S);
+        ggml_flash_attn_ext_set_bias(fa, B, Bidx);
+        ggml_set_output(fa);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, fa);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+        set_tensor_f32(Q, hQ); set_tensor_f32(Kt, hK); set_tensor_f32(Vt, hV);
+        set_tensor_f32(M, hM); set_tensor_f32(S, hS); set_tensor_f32(B, hB);
+        ggml_backend_tensor_set(Bidx, hIdx.data(), 0, ggml_nbytes(Bidx));
+        GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(cuda);
+        auto got = get_tensor_f32(fa);
+        const float mass = float(K) * expf(tc.score);
+        const float expected = (mass / (mass + 1.0f)) * 65504.0f;
+        std::vector<float> ref(got.size(), expected);
+        ok &= check_close(tc.name, got, ref, 2e-2f, 2e-4f);
+        ggml_backend_buffer_free(buf); ggml_free(ctx);
+    }
+
+    // R5-#6: GGML_CUDA_CUBLAS_COMPUTE_TYPE=f32 on M=32768, K=1024, T=1 must NOT round X to BF16 in fused softcap
+    {
+        const int64_t K = 1024, N = 32768, T = 1;
+        std::vector<float> hw(K * N, 0.0f), hx(K * T, 0.0f);
+        hw[0] = 64.0f; hw[1] = -64.0f;
+        hx[0] = 1.0f + ldexpf(1.0f, -9);
+        hx[1] = 1.0f;
+
+        const char * prev_env = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
+        std::string saved_env = prev_env ? prev_env : "";
+        setenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE", "f32", 1);
+
+        ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, K, N);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+        ggml_tensor * y = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, ggml_mul_mat(ctx, w, x), 1.0f)), 1.0f);
+        ggml_set_output(y);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, y);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
+        set_tensor_f32(w, hw); set_tensor_f32(x, hx);
+        GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(cuda);
+        auto got = get_tensor_f32(y);
+
+        if (prev_env) {
+            setenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE", saved_env.c_str(), 1);
+        } else {
+            unsetenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
+        }
+
+        const float exp0 = tanhf(64.0f * ldexpf(1.0f, -9));
+        if (fabsf(got[0] - exp0) > 1e-4f) {
+            fprintf(stderr, "FAIL [r5_06_cublas_compute_f32_softcap]: got[0]=%g (expected %g)\n", got[0], exp0);
+            ok = false;
+        } else {
+            printf("  PASS [r5_06_cublas_compute_f32_softcap]\n");
+        }
+        ggml_backend_buffer_free(buf); ggml_free(ctx);
+    }
+
+    // R5-#7: Strided gate bias (nb[0]=8) in MUL_MAT + ADD + SwiGLU must NOT be fused densely
+    {
+        const int64_t K = 256, N = 128;
+        std::vector<float> hwg(K * N, 0.0f), hwu(K * N, 0.0f), hx(K, 0.0f);
+        std::vector<float> hb_up(N, 1.0f), hb_gate2d(2 * N);
+        for (int64_t i = 0; i < N; ++i) {
+            hb_gate2d[2 * i + 0] = 0.25f + 0.01f * float(i % 17);
+            hb_gate2d[2 * i + 1] = -9.0f; // intervening garbage that dense read would pick up
+        }
+
+        auto run_glu = [&](ggml_backend_t bk) {
+            ggml_context * ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+            ggml_tensor * wg = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, K, N);
+            ggml_tensor * wu = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, K, N);
+            ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
+            ggml_tensor * bu = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, 1);
+            ggml_tensor * bg2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, N);
+            ggml_tensor * bg_col = ggml_view_2d(ctx, bg2, 1, N, bg2->nb[1], 0);
+            ggml_tensor * bg = ggml_transpose(ctx, bg_col); // shape [N, 1], nb[0] = 8
+            ggml_tensor * g = ggml_add(ctx, ggml_mul_mat(ctx, wg, x), bg);
+            ggml_tensor * u = ggml_add(ctx, ggml_mul_mat(ctx, wu, x), bu);
+            ggml_tensor * out = ggml_swiglu_split(ctx, g, u);
+            ggml_set_output(out);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, bk);
+            set_tensor_f32(wg, hwg); set_tensor_f32(wu, hwu); set_tensor_f32(x, hx);
+            set_tensor_f32(bu, hb_up); set_tensor_f32(bg2, hb_gate2d);
+            GGML_ASSERT(ggml_backend_graph_compute(bk, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(bk);
+            auto res = get_tensor_f32(out);
+            ggml_backend_buffer_free(buf); ggml_free(ctx);
+            return res;
+        };
+
+        auto got = run_glu(cuda);
+        auto ref = run_glu(cpu);
+        ok &= check_close("r5_07_strided_bias_glu_fusion", got, ref, 1e-4f, 1e-4f);
+    }
+
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     std::string only_case;
     for (int i = 1; i < argc; ++i) {
@@ -2567,6 +2702,7 @@ int main(int argc, char ** argv) {
     if (want("r2_14_20_proj_moe"))    ok &= test_r2_14_15_17_19_20_projections_and_moe(gpu_dev, cuda, cpu);
     if (want("r3_regressions"))       ok &= test_r3_regressions(gpu_dev, cuda, cpu);
     if (want("r4_regressions"))       ok &= test_r4_regressions(gpu_dev, cuda, cpu);
+    if (want("r5_regressions"))       ok &= test_r5_regressions(cuda, cpu);
 
     ggml_backend_free(cpu);
     ggml_backend_free(cuda);
