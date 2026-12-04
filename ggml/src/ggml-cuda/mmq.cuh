@@ -1030,7 +1030,7 @@ static __global__ void build_sparse_tile_prefix(
         return;
     }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (n_experts <= 128 && blockDim.x == 128) {
+    if (n_experts <= 256 && blockDim.x == 256) {
         const int tid  = threadIdx.x;
         const int lane = tid & 31;
         const int warp = tid >> 5;
@@ -1046,14 +1046,14 @@ static __global__ void build_sparse_tile_prefix(
                 v += up;
             }
         }
-        __shared__ unsigned int s_warp[4];
+        __shared__ unsigned int s_warp[8];
         if (lane == 31) {
             s_warp[warp] = v;
         }
         __syncthreads();
         unsigned int warp_off = 0;
 #pragma unroll
-        for (int w = 0; w < 4; ++w) {
+        for (int w = 0; w < 8; ++w) {
             if (w < warp) {
                 warp_off += s_warp[w];
             }
@@ -1095,6 +1095,11 @@ static constexpr __device__ int mmq_sparse_occupancy(ggml_type type, int J, bool
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
     if ((type == GGML_TYPE_Q2_0 || mmq_sm86_narrow_sparse(type)) && J <= 64 && !fallback) {
         // Two blocks fit when this sparse specialization stays within128 registers.
+        return 2;
+    }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+    if ((type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) && J == 32 && !fallback) {
+        // Two 256-thread blocks (~44 KiB smem each) fit in SM120's 99 KiB shmem and 128 regs/thread.
         return 2;
     }
 #endif
@@ -1768,7 +1773,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
                     ggml_cuda_pool_alloc<unsigned int> tile_prefix(ctx.pool(), args.nchannels_y + 1);
                     ggml_cuda_pool_alloc<unsigned int> work_counter(ctx.pool(), 1);
                     const uint3 nty_fd = init_fastdiv_values(nty);
-                    build_sparse_tile_prefix<J><<<1, 128, 0, stream>>>(
+                    build_sparse_tile_prefix<J><<<1, 256, 0, stream>>>(
                         args.expert_bounds, tile_prefix.get(), work_counter.get(), args.nchannels_y, nty);
                     if constexpr (type == GGML_TYPE_NVFP4 && prec_src1 == GGML_PREC_Q4 && (J == 32 || J == 64 || J == 128) && !fallback) {
                         if (ggml_cuda_mmq_nvfp4_tma_sparse(ctx, args, J, tile_prefix.get(), work_counter.get(), nty_fd, stream)) {
@@ -1780,8 +1785,10 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
                             return;
                         }
                     }
-                    // SM86 J <= 64 (Q2_0 and narrow types) measured fastest with two blocks per SM.
-                    const int sparse_blocks = nsm * (cc == 860 && J <= 64 ? 2 : std::max(1, config.occupancy));
+                    // SM86 J <= 64 (Q2_0 and narrow types) and SM120 Q4_K/Q6_K J == 32 run two resident blocks per SM.
+                    const bool sm120_occ2 = cc == GGML_CUDA_CC_BLACKWELL && !fallback && J == 32 &&
+                        (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K);
+                    const int sparse_blocks = nsm * ((cc == 860 && J <= 64) || sm120_occ2 ? 2 : std::max(1, config.occupancy));
                     mul_mat_q_sparse_persistent<type, J, fallback, prec_src1><<<sparse_blocks, block_dims, nbytes_shared + persistent_header, stream>>>
                         (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, tile_prefix.get(), work_counter.get(), args.y_scale,
                          blocks_per_ne00_fd, args.nrows_x, args.stride_row_x, args.ncols_y, args.nrows_dst,

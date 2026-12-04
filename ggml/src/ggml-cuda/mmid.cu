@@ -333,6 +333,39 @@ static __global__ void mm_ids_prefix_blocks(
     }
     __syncthreads();
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (n_experts <= 256 && blockDim.x == 256) {
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        int32_t v = tid < n_experts ? s_tot[tid] : 0;
+        const int32_t orig = v;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int32_t up = __shfl_up_sync(0xffffffff, v, off);
+            if (lane >= off) {
+                v += up;
+            }
+        }
+        __shared__ int32_t s_warp[8];
+        if (lane == 31) {
+            s_warp[warp] = v;
+        }
+        __syncthreads();
+        int32_t warp_off = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp) {
+                warp_off += s_warp[w];
+            }
+        }
+        if (tid < n_experts) {
+            expert_bounds[tid] = v - orig + warp_off;
+        }
+        if (tid == n_experts - 1) {
+            expert_bounds[n_experts] = v + warp_off;
+        }
+    } else
+#endif
     if (tid == 0) {
         int32_t running = 0;
         for (int e = 0; e < n_experts; ++e) {
