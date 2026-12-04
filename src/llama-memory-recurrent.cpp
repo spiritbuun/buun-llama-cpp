@@ -162,7 +162,7 @@ class vbr_recurrent_prepared_image final :
             const llama_memory_recurrent & target,
             llama_seq_id destination, size_t & physical,
             uint32_t & row) noexcept {
-        if (destination < 0 || uint32_t(destination) >= target.n_seq_max ||
+        if (destination < 0 || uint32_t(destination) >= target.seq_id_limit() ||
             target.used == 0) {
             return false;
         }
@@ -252,7 +252,7 @@ class vbr_recurrent_prepared_image final :
                 parsed_base.get());
             if (!target || !parsed || parsed->target != target ||
                 destination < 0 ||
-                uint32_t(destination) >= target->n_seq_max ||
+                uint32_t(destination) >= target->seq_id_limit() ||
                 (target->used != 0 ||
                   std::any_of(target->cells.begin(), target->cells.end(),
                       [](const llama_memory_recurrent::mem_cell & cell) {
@@ -315,7 +315,7 @@ class vbr_recurrent_prepared_image final :
             const vbr_recurrent_parsed_image & expected) noexcept {
         try {
             if (destination < 0 ||
-                uint32_t(destination) >= target.n_seq_max ||
+                uint32_t(destination) >= target.seq_id_limit() ||
                 expected.target != &target ||
                 expected.r.size() != target.r_l.size() ||
                 expected.p.size() != target.p_l.size() ||
@@ -449,7 +449,7 @@ class vbr_recurrent_prepared_image final :
             const llama_memory_recurrent & target,
             llama_seq_id destination) noexcept {
         return destination >= 0 &&
-            uint32_t(destination) < target.n_seq_max &&
+            uint32_t(destination) < target.seq_id_limit() &&
             size_t(destination) < target.cells.size() &&
             target.cells[size_t(destination)].tail < 0 &&
             std::none_of(target.cells.begin(), target.cells.end(),
@@ -995,6 +995,14 @@ bool llama_memory_recurrent::try_seq_cp(
         llama_seq_id seq_id_dst,
         llama_pos    p0,
         llama_pos    p1) {
+    const uint32_t limit = seq_id_limit();
+    if (seq_id_dst < 0 || seq_id_src < 0 ||
+        (uint32_t) seq_id_dst >= limit || (uint32_t) seq_id_src >= limit) {
+        LLAMA_LOG_ERROR("%s: invalid sequence ids for copy: src = %d, dst = %d, limit = %u\n",
+                __func__, seq_id_src, seq_id_dst, limit);
+        return false;
+    }
+
     if (seq_id_src == seq_id_dst) {
         return true;
     }
@@ -1005,12 +1013,6 @@ bool llama_memory_recurrent::try_seq_cp(
 
     if (p1 < 0) {
         p1 = std::numeric_limits<llama_pos>::max();
-    }
-
-    if ((uint32_t) seq_id_dst >= size || (uint32_t) seq_id_src >= size) {
-        LLAMA_LOG_ERROR("%s: invalid sequence ids for copy: src = %d, dst = %d, size = %u\n",
-                __func__, seq_id_src, seq_id_dst, size);
-        return false;
     }
 
     auto & tail_src_meta = cells[seq_id_src];

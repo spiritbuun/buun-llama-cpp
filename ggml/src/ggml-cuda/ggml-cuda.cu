@@ -1218,6 +1218,8 @@ static void ggml_cuda_canonicalize_repacked(
 
     if (ctx->humming_fp8_repacked.erase(owner->data) != 0) {
         transitioned = true;
+        // Wait for any queued async weight copies or readers on non-blocking backend streams.
+        CUDA_CHECK(cudaDeviceSynchronize());
         std::vector<uint8_t> repacked(size);
         std::vector<uint8_t> canonical(size);
         CUDA_CHECK(cudaMemcpyAsync(
@@ -1393,11 +1395,37 @@ static void ggml_cuda_canonicalize_unserved_humming_fp8_weights(
                     const ggml_op ops[2] = { GGML_OP_MUL_MAT, GGML_OP_MUL };
                     const int outs[1] = { i + 1 };
                     const ggml_tensor * mul = cgraph->nodes[i + 1];
-                    const ggml_tensor * sc = (mul->src[0] == node) ? mul->src[1]
-                                           : (mul->src[1] == node) ? mul->src[0] : nullptr;
-                    served = sc != nullptr && sc->type == GGML_TYPE_BF16 && ggml_is_contiguous(sc) &&
+                    const ggml_tensor * sc = (mul->src[0] == node) ? mul->src[1] : nullptr;
+                    served = mul->type == GGML_TYPE_F32 && ggml_is_contiguous(mul) &&
+                        ggml_are_same_shape(mul, node) &&
+                        sc != nullptr && sc->type == GGML_TYPE_BF16 && ggml_is_contiguous(sc) &&
                         sc->ne[0] == n && sc->ne[1] == 1 && sc->ne[2] == 1 && sc->ne[3] == 1 &&
                         ggml_can_fuse_subgraph(cgraph, i, 2, ops, outs, 1);
+                    if (served) {
+                        // If a downstream paired GLU consumes this scaled projection, Humming only
+                        // supports paired SwiGLU where both weights are repacked E4M3 with BF16 scales.
+                        for (int j = i + 2; j < cgraph->n_nodes && j <= i + 4; ++j) {
+                            const ggml_tensor * gn = cgraph->nodes[j];
+                            if (gn->op == GGML_OP_GLU && (gn->src[0] == mul || gn->src[1] == mul)) {
+                                if (ggml_get_glu_op(gn) != GGML_GLU_OP_SWIGLU) {
+                                    served = false;
+                                } else {
+                                    const ggml_tensor * peer = (gn->src[0] == mul) ? gn->src[1] : gn->src[0];
+                                    const ggml_tensor * peer_mm = (peer && peer->op == GGML_OP_MUL) ? peer->src[0] : nullptr;
+                                    const ggml_tensor * peer_sc = (peer && peer->op == GGML_OP_MUL) ? peer->src[1] : nullptr;
+                                    if (!peer_mm || peer_mm->op != GGML_OP_MUL_MAT || !peer_mm->src[0] ||
+                                            peer_mm->src[0]->type != GGML_TYPE_F8_E4M3 ||
+                                            !ggml_cuda_humming_fp8_owner_is_repacked(peer_mm->src[0]) ||
+                                            !ggml_are_same_shape(peer_mm->src[0], src) ||
+                                            !ggml_are_same_stride(peer_mm->src[0], src) ||
+                                            !peer_sc || peer_sc->type != GGML_TYPE_BF16) {
+                                        served = false;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             if (served) {
@@ -3866,6 +3894,11 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, cons
     const ggml_tensor * dst  = tensor;
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+#if !defined(GGML_USE_HIP)
+    if (ggml_cuda_humming_fp8_is_repacked(src0) || (gate != nullptr && ggml_cuda_humming_fp8_is_repacked(gate))) {
+        return false;
+    }
+#endif
     if (tensor->op == GGML_OP_MUL_MAT_ID) {
         if (ggml_mmid_window_n_local(tensor) != 0 || !ggml_cuda_mul_mat_id_uses_mmvq(tensor, cc)) {
             return false; // expert-parallel windows and non-MMVQ layouts must match the underlying executor
@@ -4304,7 +4337,16 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
 #if !defined(GGML_USE_HIP)
     if (ggml_cuda_humming_fp8_is_repacked(src0)) {
-        GGML_ABORT("repacked E4M3 tensor reached an unfused MUL_MAT");
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool capturing = ctx.external_capture ||
+            (cudaStreamIsCapturing(ctx.stream(), &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone);
+        if (capturing) {
+            GGML_ABORT("repacked E4M3 tensor reached an unfused MUL_MAT during graph capture");
+        }
+        auto * buf_ctx = static_cast<ggml_backend_cuda_buffer_context *>(src0->buffer->context);
+        ggml_cuda_set_device(buf_ctx->device);
+        ggml_cuda_canonicalize_repacked(buf_ctx, const_cast<ggml_tensor *>(src0));
+        ggml_cuda_set_device(ctx.device);
     }
 #endif
 
