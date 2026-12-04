@@ -1047,16 +1047,13 @@ void ggml_cuda_op_hc_combine_fused(
 }
 
 // hc_mix: the gated pre-mix of one hyper-connection for a few tokens (decode and MTP verify).
-// Three PDL-overlapped launches:
-//  1. hc_norm computes the grouped RMSNorm * gamma once into an L2-hot [hc_dim, nt] buffer.
-//  2. hc_down computes w_down_inject * xn with 1 row per block (8 warps/row, split-K=2 for nt<=2)
-//     so all 260 rows (520 blocks with split-K=2) saturate wide GPUs (e.g. 188-SM Blackwell).
-//  3. hc_up computes w_up * lo + sigmoid gate + stream mean directly from L2-hot xn,
-//     folding the split-K=2 reduction + SiLU into shared memory when split-K=2 is active.
+// Two launches. The down + inject matvec folds in the per-stream RMSNorm: the warps of a block
+// split hc_dim, so the block sees every stream whole and scales its partial dot products by the
+// stream's norm. The up matvec applies the sigmoid gate and the stream mean. The bf16 weights
+// are read once for all tokens.
 
-static constexpr int DSV4_HC_MIX_DOWN_WARPS = 8;
+static constexpr int DSV4_HC_MIX_DOWN_WARPS = 8; // split hc_dim, DSV4_HC_MIX_DOWN_WARPS/DSV4_HC per stream
 static constexpr int DSV4_HC_MIX_UP_WARPS   = 8;
-static constexpr int DSV4_HC_MIX_UP_COLS    = 1; // 256 blocks for n_embd=2048
 
 static __device__ __forceinline__ void dsv4_hc_bf16x8(const uint4 v, float * f) {
     const uint32_t u[4] = { v.x, v.y, v.z, v.w };
@@ -1067,230 +1064,185 @@ static __device__ __forceinline__ void dsv4_hc_bf16x8(const uint4 v, float * f) 
     }
 }
 
-static __device__ __forceinline__ uint4 dsv4_hc_ldcs_u4(const uint4 * p) {
+static __device__ __forceinline__ uint4 dsv4_hc_stream_weight(const uint4 * p) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     return *p;
 #else
-    uint4 r;
+    uint4 v;
     asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
-    return r;
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
 #endif
 }
 
 template <int nt>
-static __global__ void dsv4_hc_mix_norm_f32(
-        const float * __restrict__ x, const float * __restrict__ gamma, float * __restrict__ xn,
-        const int n_embd, const float eps) {
-    ggml_cuda_pdl_lc();
-    const int h = blockIdx.x % DSV4_HC;
-    const int t = blockIdx.x / DSV4_HC;
-    const float4 * x4   = (const float4 *) (x  + (int64_t)(t * DSV4_HC + h) * n_embd);
-    const float4 * g4   = (const float4 *) (gamma + (int64_t) h * n_embd);
-    float4 *       dst4 = (float4 *)       (xn + (int64_t)(t * DSV4_HC + h) * n_embd);
-
-    const int n4 = n_embd / 4;
-    float ss = 0.0f;
-    ggml_cuda_pdl_sync();
-    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
-        const float4 v = x4[i];
-        ss += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
-    }
-    ss = warp_reduce_sum(ss);
-
-    constexpr int nwarps = 256 / WARP_SIZE;
-    __shared__ float s_ss[nwarps];
-    const int warp = threadIdx.x / WARP_SIZE;
-    const int lane = threadIdx.x % WARP_SIZE;
-    if (lane == 0) {
-        s_ss[warp] = ss;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        float v = lane < nwarps ? s_ss[lane] : 0.0f;
-        v = warp_reduce_sum(v);
-        if (lane == 0) {
-            s_ss[0] = rsqrtf(v / n_embd + eps);
+static __device__ __noinline__ float dsv4_hc_mix_norm_first_dot(
+        const float * x, const float * gamma, const uint4 * w,
+        const float (*ss)[nt], int t, int n_embd, float eps) {
+    constexpr int parts = DSV4_HC_MIX_DOWN_WARPS / DSV4_HC;
+    float sum = 0.0f;
+    for (int h = 0; h < DSV4_HC; ++h) {
+        float sq = 0.0f;
+        for (int p = h*parts; p < (h + 1)*parts; ++p) {
+            sq += ss[p][t];
+        }
+        const float s = rsqrtf(sq/n_embd + eps);
+        for (int i = h*n_embd; i < (h + 1)*n_embd; i += 8) {
+            float wf[8];
+            dsv4_hc_bf16x8(dsv4_hc_stream_weight(w + i/8), wf);
+            for (int k = 0; k < 8; ++k) {
+                sum += wf[k] * ((s*x[i+k])*gamma[i+k]);
+            }
         }
     }
-    __syncthreads();
-
-    const float sc = s_ss[0];
-    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
-        const float4 v = x4[i];
-        const float4 g = g4[i];
-        dst4[i] = make_float4(sc * v.x * g.x, sc * v.y * g.y, sc * v.z * g.z, sc * v.w * g.w);
-    }
+    return sum;
 }
 
-template <int nt, bool SPLIT_K2>
+template <int nt>
 static __global__ void dsv4_hc_mix_down_bf16(
-        const float * __restrict__ xn,
-        const uint4 * __restrict__ w_down, const uint4 * __restrict__ w_inject,
-        float * __restrict__ lo, float * __restrict__ inject, float * __restrict__ partials,
-        const int hc_dim, const int r, const int n_rows,
-        const int64_t sw_down, const int64_t sw_inject, const float scale) {
-    constexpr int W = DSV4_HC_MIX_DOWN_WARPS;
-    const int warp = threadIdx.x / WARP_SIZE;
-    const int lane = threadIdx.x % WARP_SIZE;
-    const int row  = blockIdx.x;
-    if (row >= n_rows) {
-        return;
-    }
-    const int k_split = SPLIT_K2 ? blockIdx.y : 0;
-    const uint4 * wr = row < r ? w_down + (int64_t) row * sw_down : w_inject + (int64_t)(row - r) * sw_inject;
-    const float4 * x4 = (const float4 *) xn;
-    const int n8 = hc_dim / 8;
-    const int j_mid   = n8 / 2;
-    const int j_start = SPLIT_K2 ? (k_split == 0 ? 0 : j_mid) : 0;
-    const int j_end   = SPLIT_K2 ? (k_split == 0 ? j_mid : n8) : n8;
-
-    float acc[nt] = {};
+        const float * x, const float * gamma, const uint4 * w_down, const uint4 * w_inject,
+        float * lo, float * inject, float * rs,
+        const int n_embd, const int r,
+        const int64_t sw_down, const int64_t sw_inject, const float eps, const float scale) {
+    constexpr int W     = DSV4_HC_MIX_DOWN_WARPS;
+    constexpr int parts = W/DSV4_HC;
     ggml_cuda_pdl_sync();
-#pragma unroll
-    for (int j = j_start + warp * WARP_SIZE + lane; j < j_end; j += W * WARP_SIZE) {
+    ggml_cuda_pdl_lc();
+
+    const int warp   = threadIdx.x / WARP_SIZE;
+    const int lane   = threadIdx.x % WARP_SIZE;
+    const int row    = blockIdx.x;
+    const int hc_dim = DSV4_HC*n_embd;
+    const int n8w    = hc_dim/8/W;
+
+    const uint4 * w = row < r ? w_down + row*sw_down : w_inject + (row - r)*sw_inject;
+
+    const float4 * x4 = (const float4 *) x;
+    const float4 * g4 = (const float4 *) gamma;
+    float acc[nt] = {};
+    float ss[nt] = {};
+#pragma unroll 2
+    for (int j = warp*n8w + lane; j < (warp + 1)*n8w; j += WARP_SIZE) {
         float wf[8];
-        dsv4_hc_bf16x8(dsv4_hc_ldcs_u4(&wr[j]), wf);
+        dsv4_hc_bf16x8(dsv4_hc_stream_weight(w + j), wf);
+        const float4 ga = g4[2*j + 0];
+        const float4 gb = g4[2*j + 1];
 #pragma unroll
         for (int t = 0; t < nt; ++t) {
-            const float4 a = x4[t * (hc_dim / 4) + 2*j + 0];
-            const float4 b = x4[t * (hc_dim / 4) + 2*j + 1];
-            acc[t] += wf[0]*a.x + wf[1]*a.y + wf[2]*a.z + wf[3]*a.w
-                    + wf[4]*b.x + wf[5]*b.y + wf[6]*b.z + wf[7]*b.w;
+            const float4 a = x4[t*(hc_dim/4) + 2*j + 0];
+            const float4 b = x4[t*(hc_dim/4) + 2*j + 1];
+            ss[t] += a.x*a.x + a.y*a.y + a.z*a.z + a.w*a.w + b.x*b.x + b.y*b.y + b.z*b.z + b.w*b.w;
+            const float xg[8] = { a.x*ga.x, a.y*ga.y, a.z*ga.z, a.w*ga.w, b.x*gb.x, b.y*gb.y, b.z*gb.z, b.w*gb.w };
+            acc[t] += wf[0]*xg[0] + wf[1]*xg[1] + wf[2]*xg[2] + wf[3]*xg[3]
+                    + wf[4]*xg[4] + wf[5]*xg[5] + wf[6]*xg[6] + wf[7]*xg[7];
         }
     }
 
     __shared__ float s_acc[W][nt];
+    __shared__ float s_ss[W][nt];
 #pragma unroll
     for (int t = 0; t < nt; ++t) {
         acc[t] = warp_reduce_sum(acc[t]);
+        ss[t] = warp_reduce_sum(ss[t]);
     }
     if (lane == 0) {
 #pragma unroll
         for (int t = 0; t < nt; ++t) {
             s_acc[warp][t] = acc[t];
+            s_ss[warp][t] = ss[t];
         }
     }
     __syncthreads();
 
-    if (warp == 0 && lane < nt) {
-        float sum = 0.0f;
+    if (threadIdx.x >= nt) {
+        return;
+    }
+    const int t = threadIdx.x;
+    float sum = 0.0f;
 #pragma unroll
-        for (int wp = 0; wp < W; ++wp) {
-            sum += s_acc[wp][lane];
+    for (int h = 0; h < DSV4_HC; ++h) {
+        float sq = 0.0f;
+        float d  = 0.0f;
+#pragma unroll
+        for (int p = h*parts; p < (h + 1)*parts; ++p) {
+            sq += s_ss[p][t];
+            d  += s_acc[p][t];
         }
-        if constexpr (SPLIT_K2) {
-            partials[(int64_t)(k_split * n_rows + row) * nt + lane] = sum;
-        } else {
-            if (row < r) {
-                const float v = scale * sum;
-                lo[lane * r + row] = v / (1.0f + expf(-v));
-            } else {
-                inject[lane * DSV4_HC + row - r] = sum;
-            }
+        const float s = rsqrtf(sq/n_embd + eps);
+        sum += s*d;
+        if (row == 0) {
+            rs[t*DSV4_HC + h] = s;
         }
     }
-    ggml_cuda_pdl_lc();
+
+    // Applying RMS after the dot can overflow an intermediate even when the normalized dot is finite.
+    if (!isfinite(sum)) {
+        sum = dsv4_hc_mix_norm_first_dot<nt>(x + t*hc_dim, gamma, w, s_ss, t, n_embd, eps);
+    }
+    if (row < r) {
+        const float v = scale*sum;
+        lo[t*r + row] = v/(1.0f + expf(-v));
+    } else {
+        inject[t*DSV4_HC + row - r] = sum;
+    }
 }
 
-template <int nt, bool REDUCE_SPLIT2>
+template <int nt>
 static __global__ void dsv4_hc_mix_up_bf16(
-        const float * __restrict__ xn, const float * __restrict__ lo,
-        const float * __restrict__ partials, float * __restrict__ inject,
-        const uint4 * __restrict__ w_up, float * __restrict__ mixed,
-        const int n_embd, const int r, const int n_rows, const int n_inject,
-        const int64_t sw_up, const float scale) {
-    constexpr int COLS = DSV4_HC_MIX_UP_COLS;
+        const float * x, const float * gamma, const float * rs, const float * lo, const uint4 * w_up,
+        float * mixed, const int n_embd, const int r, const int64_t sw_up, const float scale) {
     const int warp = threadIdx.x / WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
     const int h    = lane / 8; // lanes 8h..8h+7 reduce the gate row of stream h
     const int sub  = lane % 8;
-    const int hc_dim = DSV4_HC * n_embd;
-    const int i0 = (blockIdx.x * DSV4_HC_MIX_UP_WARPS + warp) * COLS;
-
-    // xn is already normalized and L2-hot; preload it before waiting on lo/partials via PDL
-    float xv[COLS][nt];
-#pragma unroll
-    for (int c = 0; c < COLS; ++c) {
-        const int i = min(i0 + c, n_embd - 1) + n_embd * h;
-#pragma unroll
-        for (int t = 0; t < nt; ++t) {
-            xv[c][t] = xn[t * hc_dim + i];
-        }
-    }
+    const int hc_dim = DSV4_HC*n_embd;
+    const int i = blockIdx.x*DSV4_HC_MIX_UP_WARPS + warp;
+    const int ih = i + n_embd*h;
 
     ggml_cuda_pdl_sync();
+    float xv[nt];
+    const float gv = gamma[ih];
+#pragma unroll
+    for (int t = 0; t < nt; ++t) {
+        xv[t] = x[t*hc_dim + ih];
+    }
 
-    extern __shared__ float lo_s[]; // [nt * r]
-    if constexpr (REDUCE_SPLIT2) {
-        for (int k = threadIdx.x; k < nt * r; k += blockDim.x) {
-            const int t   = k / r;
-            const int row = k % r;
-            const float sum = partials[(int64_t) row * nt + t] + partials[(int64_t)(n_rows + row) * nt + t];
-            const float v   = scale * sum;
-            lo_s[k] = v / (1.0f + expf(-v));
-        }
-        if (n_inject > 0 && blockIdx.x == 0 && threadIdx.x < n_inject * nt) {
-            const int t   = threadIdx.x / n_inject;
-            const int c   = threadIdx.x % n_inject;
-            const int row = r + c;
-            inject[t * DSV4_HC + c] = partials[(int64_t) row * nt + t] + partials[(int64_t)(n_rows + row) * nt + t];
-        }
-    } else {
-        float4 *       lo_s4 = (float4 *) lo_s;
-        const float4 * lo4   = (const float4 *) lo;
-        for (int k = threadIdx.x; k < nt * r / 4; k += blockDim.x) {
-            lo_s4[k] = lo4[k];
-        }
+    extern __shared__ float4 lo_s4[]; // [nt][r/4]
+    const float4 * lo4 = (const float4 *) lo;
+    for (int k = threadIdx.x; k < nt*r/4; k += blockDim.x) {
+        lo_s4[k] = lo4[k];
     }
     __syncthreads();
-    const float4 * lo_s4 = (const float4 *) lo_s;
 
-    const uint4 * w[COLS];
-#pragma unroll
-    for (int c = 0; c < COLS; ++c) {
-        w[c] = w_up + (int64_t)(min(i0 + c, n_embd - 1) + n_embd * h) * sw_up;
-    }
-
-    float acc[COLS][nt] = {};
-#pragma unroll 4
-    for (int j = sub; j < r / 8; j += 8) {
-        float wf[COLS][8];
-#pragma unroll
-        for (int c = 0; c < COLS; ++c) {
-            dsv4_hc_bf16x8(dsv4_hc_ldcs_u4(&w[c][j]), wf[c]);
-        }
+    const uint4 * w = w_up + ih*sw_up;
+    float acc[nt] = {};
+#pragma unroll 5
+    for (int j = sub; j < r/8; j += 8) {
+        float wf[8];
+        dsv4_hc_bf16x8(dsv4_hc_stream_weight(w + j), wf);
 #pragma unroll
         for (int t = 0; t < nt; ++t) {
-            const float4 a = lo_s4[t * (r / 4) + 2*j + 0];
-            const float4 b = lo_s4[t * (r / 4) + 2*j + 1];
-#pragma unroll
-            for (int c = 0; c < COLS; ++c) {
-                acc[c][t] += wf[c][0]*a.x + wf[c][1]*a.y + wf[c][2]*a.z + wf[c][3]*a.w
-                           + wf[c][4]*b.x + wf[c][5]*b.y + wf[c][6]*b.z + wf[c][7]*b.w;
-            }
+            const float4 a = lo_s4[t*(r/4) + 2*j + 0];
+            const float4 b = lo_s4[t*(r/4) + 2*j + 1];
+            acc[t] += wf[0]*a.x + wf[1]*a.y + wf[2]*a.z + wf[3]*a.w
+                    + wf[4]*b.x + wf[5]*b.y + wf[6]*b.z + wf[7]*b.w;
         }
     }
 
 #pragma unroll
-    for (int c = 0; c < COLS; ++c) {
-        const int i = i0 + c;
-        if (i >= n_embd) {
-            break;
-        }
-#pragma unroll
-        for (int t = 0; t < nt; ++t) {
-            float g = acc[c][t];
-            g += __shfl_xor_sync(0xffffffff, g, 4, 8);
-            g += __shfl_xor_sync(0xffffffff, g, 2, 8);
-            g += __shfl_xor_sync(0xffffffff, g, 1, 8);
-            const float p  = __fmul_rn(xv[c][t], 1.0f / (1.0f + expf(-g)));
-            const float p1 = __shfl_sync(0xffffffff, p,  8, WARP_SIZE);
-            const float p2 = __shfl_sync(0xffffffff, p, 16, WARP_SIZE);
-            const float p3 = __shfl_sync(0xffffffff, p, 24, WARP_SIZE);
-            if (lane == 0) {
-                mixed[t * n_embd + i] = scale * __fadd_rn(__fadd_rn(__fadd_rn(p, p1), p2), p3);
-            }
+    for (int t = 0; t < nt; ++t) {
+        float g = acc[t];
+        g += __shfl_xor_sync(0xffffffff, g, 4, 8);
+        g += __shfl_xor_sync(0xffffffff, g, 2, 8);
+        g += __shfl_xor_sync(0xffffffff, g, 1, 8);
+        // same product and stream order as dsv4_hc_pre_f32<true>
+        const float xn = rs[t*DSV4_HC + h]*xv[t]*gv;
+        const float p  = __fmul_rn(xn, 1.0f/(1.0f + expf(-g)));
+        const float p1 = __shfl_sync(0xffffffff, p,  8, WARP_SIZE);
+        const float p2 = __shfl_sync(0xffffffff, p, 16, WARP_SIZE);
+        const float p3 = __shfl_sync(0xffffffff, p, 24, WARP_SIZE);
+        if (lane == 0) {
+            mixed[t*n_embd + i] = scale*__fadd_rn(__fadd_rn(__fadd_rn(p, p1), p2), p3);
         }
     }
 }
@@ -1298,30 +1250,20 @@ static __global__ void dsv4_hc_mix_up_bf16(
 template <int nt>
 static void dsv4_hc_mix_launch(
         cudaStream_t stream, const float * x, const float * gamma, const uint4 * w_down, const uint4 * w_inject,
-        const uint4 * w_up, float * xn, float * lo_or_partials, float * mixed, float * inject,
-        int n_embd, int r, int n_inject,
+        const uint4 * w_up, float * lo, float * rs, float * mixed, float * inject, int n_embd, int r, int n_inject,
         int64_t sw_down, int64_t sw_inject, int64_t sw_up, float eps, float scale) {
-    const int hc_dim = DSV4_HC * n_embd;
     const int n_rows = r + n_inject;
-    constexpr bool split_k2 = (nt <= 2);
+    const ggml_cuda_kernel_launch_params down(dim3(n_rows),
+            dim3(DSV4_HC_MIX_DOWN_WARPS*WARP_SIZE), 0, stream);
+    ggml_cuda_kernel_launch(dsv4_hc_mix_down_bf16<nt>, down,
+            x, gamma, w_down, w_inject, lo, inject, rs, n_embd, r, sw_down, sw_inject, eps, scale);
 
-    const ggml_cuda_kernel_launch_params norm_params(dim3(DSV4_HC * nt), dim3(256), 0, stream);
-    ggml_cuda_kernel_launch(dsv4_hc_mix_norm_f32<nt>, norm_params, x, gamma, xn, n_embd, eps);
-
-    const dim3 down_grid(n_rows, split_k2 ? 2 : 1);
-    const ggml_cuda_kernel_launch_params down_params(down_grid, dim3(DSV4_HC_MIX_DOWN_WARPS * WARP_SIZE), 0, stream);
-    ggml_cuda_kernel_launch(dsv4_hc_mix_down_bf16<nt, split_k2>, down_params,
-            xn, w_down, w_inject, lo_or_partials, inject, lo_or_partials,
-            hc_dim, r, n_rows, sw_down, sw_inject, scale);
-
-    const int cols_per_block = DSV4_HC_MIX_UP_WARPS * DSV4_HC_MIX_UP_COLS;
-    const ggml_cuda_kernel_launch_params up_params(
-            dim3((n_embd + cols_per_block - 1) / cols_per_block),
-            dim3(DSV4_HC_MIX_UP_WARPS * WARP_SIZE),
-            (size_t) nt * r * sizeof(float), stream);
-    ggml_cuda_kernel_launch(dsv4_hc_mix_up_bf16<nt, split_k2>, up_params,
-            xn, lo_or_partials, lo_or_partials, inject, w_up, mixed,
-            n_embd, r, n_rows, n_inject, sw_up, scale);
+    // The support predicate requires n_embd divisible by 16, hence every output warp is live.
+    static_assert(16 % DSV4_HC_MIX_UP_WARPS == 0);
+    const ggml_cuda_kernel_launch_params up(dim3(n_embd/DSV4_HC_MIX_UP_WARPS),
+            dim3(DSV4_HC_MIX_UP_WARPS*WARP_SIZE), nt*r*sizeof(float), stream);
+    ggml_cuda_kernel_launch(dsv4_hc_mix_up_bf16<nt>, up,
+            x, gamma, rs, lo, w_up, mixed, n_embd, r, sw_up, scale);
 }
 
 bool ggml_cuda_dsv4_hc_mix_supported(const ggml_tensor * op) {
@@ -1347,29 +1289,26 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const ggml_tensor * w_up     = dst->src[3];
     const ggml_tensor * w_inject = dst->src[4];
 
-    const int n_embd   = x->ne[0];
-    const int hc       = x->ne[1];
-    const int nt       = x->ne[2];
-    const int r        = w_down->ne[1];
-    const int n_inject = w_inject ? hc : 0;
-    const int n_rows   = r + n_inject;
+    const int n_embd = x->ne[0];
+    const int hc     = x->ne[1];
+    const int nt     = x->ne[2];
+    const int r      = w_down->ne[1];
 
     const float eps   = ggml_get_op_params_f32(dst, 0);
     const float scale = ggml_get_op_params_f32(dst, 1);
 
     cudaStream_t stream = ctx.stream();
-    ggml_cuda_pool_alloc<float> xn(ctx.pool(), (size_t) hc * n_embd * nt);
-    const size_t scratch_elems = nt <= 2 ? (size_t) 2 * n_rows * nt : (size_t) r * nt;
-    ggml_cuda_pool_alloc<float> lo_or_partials(ctx.pool(), scratch_elems);
+    ggml_cuda_pool_alloc<float> lo(ctx.pool(), (size_t) r*nt);
+    ggml_cuda_pool_alloc<float> rs(ctx.pool(), (size_t) hc*nt);
 
     float * mixed  = (float *) dst->data;
-    float * inject = mixed + (int64_t) n_embd * nt;
-    const uint4 * wi  = w_inject ? (const uint4 *) w_inject->data : nullptr;
-    const int64_t swi = w_inject ? w_inject->nb[1] / 16 : 0;
+    float * inject = mixed + (int64_t) n_embd*nt;
+    const uint4 * wi = w_inject ? (const uint4 *) w_inject->data : nullptr;
+    const int64_t swi = w_inject ? w_inject->nb[1]/16 : 0;
 
 #define DSV4_HC_MIX_CASE(N) case N: dsv4_hc_mix_launch<N>(stream, (const float *) x->data, (const float *) w_norm->data, \
-        (const uint4 *) w_down->data, wi, (const uint4 *) w_up->data, xn.get(), lo_or_partials.get(), mixed, inject, \
-        n_embd, r, n_inject, w_down->nb[1]/16, swi, w_up->nb[1]/16, eps, scale); break;
+        (const uint4 *) w_down->data, wi, (const uint4 *) w_up->data, lo.get(), rs.get(), mixed, inject, n_embd, r, \
+        w_inject ? hc : 0, w_down->nb[1]/16, swi, w_up->nb[1]/16, eps, scale); break;
     switch (nt) {
         DSV4_HC_MIX_CASE(1)
         DSV4_HC_MIX_CASE(2)

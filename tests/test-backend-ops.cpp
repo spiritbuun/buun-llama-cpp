@@ -6609,6 +6609,28 @@ struct test_dsv4_hc_mix : public test_dsv4_hc {
     }
 };
 
+struct test_dsv4_hc_mix_overflow : public test_dsv4_hc_mix {
+    std::string vars() override { return test_dsv4_hc_mix::vars() + ",overflow=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_dsv4_hc_mix::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = ggml_get_name(t);
+            if (name == "x" || name == "w_norm") {
+                const std::vector<float> v(ggml_nelements(t), name == "x" ? 0x1p40f : 1.0f);
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else if (name == "w_inject") {
+                // Normalizing first gives 1; multiplying first gives inf - inf.
+                std::vector<ggml_bf16_t> v(ggml_nelements(t), ggml_fp32_to_bf16(0.0f));
+                v[0] = ggml_fp32_to_bf16(0x1p100f);
+                v[1] = ggml_fp32_to_bf16(-0x1p100f);
+                v[2] = ggml_fp32_to_bf16(1.0f);
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            }
+        }
+    }
+};
+
 // GGML_OP_DFLASH2_CONV
 struct test_dflash2_conv : public test_case {
     const ggml_type base_type;
@@ -13381,6 +13403,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_dsv4_hc_mix(GGML_TYPE_BF16, 2560, 320, 1, false));
     test_cases.emplace_back(new test_dsv4_hc_mix(GGML_TYPE_F16, 64, 16, 1));
+    test_cases.emplace_back(new test_dsv4_hc_mix_overflow());
 
     for (ggml_type base_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_dflash2_conv(base_type, 80,  8, 16,  8, 0));
