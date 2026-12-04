@@ -3,8 +3,19 @@
 
 void ggml_cuda_op_dsv4_hc_params(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
-void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool w_is_bf16 = false);
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_op_dsv4_hc_post_rms_norm_inject(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * post,
+        const ggml_tensor * rms,
+        ggml_tensor * mul,
+        const ggml_tensor * mul_src,
+        bool retain_bf16,
+        const ggml_tensor * w_inject = nullptr,
+        ggml_tensor * inject_dst = nullptr,
+        void * xn_dst_override = nullptr,
+        float * inject_tmp = nullptr);
 void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_dsv4_hc_mix_supported(const ggml_tensor * op);
 bool ggml_cuda_dsv4_hc_pre_fused_supported(const ggml_tensor * rms, const ggml_tensor * mm, const ggml_tensor * params);

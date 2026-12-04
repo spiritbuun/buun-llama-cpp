@@ -1787,6 +1787,13 @@ struct ggml_backend_cuda_context {
     std::unordered_map<const ggml_tensor *, int> mmq_q8_reuse_requests;
     std::unordered_set<const ggml_tensor *> humming_bf16_activations;
     std::unordered_map<const ggml_tensor *, int> humming_bf16_activation_uses;
+    std::unordered_map<const ggml_tensor *, void *> humming_bf16_activation_ptrs;
+    struct {
+        void *              ptr    = nullptr;
+        size_t              cap    = 0;
+        int                 in_use = 0;
+        std::vector<void *> retired;
+    } hc_bf16_sidecar;
     // Graph-proven single-consumer recurrent outputs may be normalized,
     // gated, and row-quantized directly into their F32-sized allocation.
     std::unordered_set<const ggml_tensor *> int8_channel_activations;
@@ -1821,10 +1828,48 @@ struct ggml_backend_cuda_context {
             GGML_ASSERT(it->second > 0);
             if (--it->second == 0) {
                 humming_bf16_activation_uses.erase(it);
+                if (humming_bf16_activation_ptrs.erase(tensor) != 0) {
+                    GGML_ASSERT(hc_bf16_sidecar.in_use > 0);
+                    --hc_bf16_sidecar.in_use;
+                }
             }
             return true;
         }
         return humming_bf16_activations.erase(tensor) != 0;
+    }
+
+    const void * retained_bf16_activation_data(const ggml_tensor * tensor) const {
+        if (tensor == nullptr) {
+            return nullptr;
+        }
+        auto it = humming_bf16_activation_ptrs.find(tensor);
+        return it != humming_bf16_activation_ptrs.end() ? it->second : tensor->data;
+    }
+
+    void * acquire_hc_bf16_sidecar(size_t nbytes, cudaStream_t stream) {
+        if (hc_bf16_sidecar.in_use > 0 || nbytes == 0) {
+            return nullptr;
+        }
+        if (hc_bf16_sidecar.ptr != nullptr && hc_bf16_sidecar.cap >= nbytes) {
+            return hc_bf16_sidecar.ptr;
+        }
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                cap_status != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+        ggml_cuda_set_device(device);
+        void * new_ptr = nullptr;
+        if (cudaMalloc(&new_ptr, nbytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        if (hc_bf16_sidecar.ptr != nullptr) {
+            hc_bf16_sidecar.retired.push_back(hc_bf16_sidecar.ptr);
+        }
+        hc_bf16_sidecar.ptr = new_ptr;
+        hc_bf16_sidecar.cap = nbytes;
+        return new_ptr;
     }
 
     bool consume_int8_channel_activation(const ggml_tensor * tensor) {

@@ -15,6 +15,7 @@ struct ggml_cuda_gated_delta_net_fused_cache {
     const float * rms_weight = nullptr;
     const float * rms_gate   = nullptr;
     bool          rms_gate_bf16 = false;
+    bool          rms_gate_sigmoid = false;
     float *       rms_output = nullptr;
     bool          rms_output_bf16 = false;
     bool          rms_output_int8 = false;

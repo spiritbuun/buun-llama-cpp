@@ -803,7 +803,8 @@ static void ggml_cuda_op_gated_delta_net_impl(
                               cache != nullptr ? cache->rms_output_bf16 : false,
                               cache != nullptr ? cache->rms_output_int8 : false,
                               cache != nullptr ? cache->rms_output_scale : nullptr,
-                              cache != nullptr ? cache->rms_eps : 0.0f);
+                              cache != nullptr ? cache->rms_eps : 0.0f,
+                              cache != nullptr ? cache->rms_gate_sigmoid : false);
         return;
     }
 

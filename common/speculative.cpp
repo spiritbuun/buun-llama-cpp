@@ -3226,20 +3226,30 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const int32_t n_tokens = batch_in.n_tokens;
 
-        // remember the frist and last batch index for each sequence
+        // Track exact batch row indices for each sequence so both rollback carry
+        // selection and catch-up hidden shifting remain exact on interleaved batches.
         std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
         std::fill(i_batch_end.begin(), i_batch_end.end(), -1);
+        std::vector<std::vector<int32_t>> seq_rows(n_seq);
 
         for (int k = 0; k < n_tokens; ++k) {
-            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                GGML_ASSERT(batch_in.n_seq_id[k] == 1);
-
-                if (batch_in.seq_id[k][0] == seq_id) {
-                    i_batch_end[seq_id] = k;
-                    if (i_batch_beg[seq_id] < 0) {
-                        i_batch_beg[seq_id] = k;
-                    }
+            GGML_ASSERT(batch_in.n_seq_id[k] == 1);
+            const llama_seq_id seq_id = batch_in.seq_id[k][0];
+            if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+                seq_rows[seq_id].push_back(k);
+                i_batch_end[seq_id] = k;
+                if (i_batch_beg[seq_id] < 0) {
+                    i_batch_beg[seq_id] = k;
                 }
+            }
+        }
+
+        bool all_contiguous = true;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (!seq_rows[seq_id].empty() &&
+                    (int32_t) seq_rows[seq_id].size() != i_batch_end[seq_id] - i_batch_beg[seq_id] + 1) {
+                all_contiguous = false;
+                break;
             }
         }
 
@@ -3252,7 +3262,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // image. A restored/rewound nonzero frontier therefore cannot replay
         // this target batch into the draft model: the predecessor target-hidden
         // row is unavailable. Use this verified target batch as a recovery
-        const bool use_dev_h_stage = !is_mem_shared && mtp_h_stage_enabled &&
+        // Device-staged catch-up assumes contiguous per-sequence spans (shift-by-1);
+        // interleaved multi-sequence batches use the host path with per-sequence predecessors.
+        const bool use_dev_h_stage = all_contiguous && !is_mem_shared && mtp_h_stage_enabled &&
             llama_mtp_h_stage_valid_n(ctx_tgt) == n_tokens;
 
         // Retain per-row verify_h whenever a sequence's batch can be rolled back
@@ -3267,14 +3279,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             std::vector<uint8_t> seq_needs_verify_h(n_seq, 0);
             bool any_needs_verify_h = false;
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                if (i_batch_end[seq_id] < 0) {
+                if (seq_rows[seq_id].empty()) {
                     continue;
                 }
-                const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+                const int32_t n_rows = (int32_t) seq_rows[seq_id].size();
                 int32_t n_logits = 0;
                 if (batch_in.logits != nullptr) {
-                    for (int32_t k = i_batch_beg[seq_id]; k <= i_batch_end[seq_id]; ++k) {
-                        if (batch_in.seq_id[k][0] == seq_id && batch_in.logits[k] != 0) {
+                    for (const int32_t k : seq_rows[seq_id]) {
+                        if (batch_in.logits[k] != 0) {
                             ++n_logits;
                         }
                     }
@@ -3293,23 +3305,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                if (i_batch_end[seq_id] < 0) {
+                if (seq_rows[seq_id].empty()) {
                     continue;
                 }
-                const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+                const auto & rows = seq_rows[seq_id];
+                const int32_t n_rows = (int32_t) rows.size();
                 if (seq_needs_verify_h[seq_id]) {
                     verify_h_rows[seq_id] = n_rows;
                     verify_h[seq_id].resize((size_t) n_rows * n_embd);
-                    std::memcpy(verify_h[seq_id].data(),
-                            h_tgt_all + (size_t) i_batch_beg[seq_id] * n_embd,
-                            row_bytes * (size_t) n_rows);
+                    if (all_contiguous) {
+                        std::memcpy(verify_h[seq_id].data(),
+                                h_tgt_all + (size_t) rows.front() * n_embd,
+                                row_bytes * (size_t) n_rows);
+                    } else {
+                        for (int32_t r = 0; r < n_rows; ++r) {
+                            std::memcpy(verify_h[seq_id].data() + (size_t) r * n_embd,
+                                    h_tgt_all + (size_t) rows[r] * n_embd,
+                                    row_bytes);
+                        }
+                    }
                     std::memcpy(pending_h[seq_id].data(),
                             verify_h[seq_id].data() + (size_t) (n_rows - 1) * n_embd, row_bytes);
                 } else {
                     verify_h_rows[seq_id] = 0;
                     const float * h_last = h_tgt_all != nullptr
-                        ? (h_tgt_all + (size_t) i_batch_end[seq_id] * n_embd)
-                        : llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_end[seq_id]);
+                        ? (h_tgt_all + (size_t) rows.back() * n_embd)
+                        : llama_get_embeddings_nextn_ith(ctx_tgt, rows.back());
                     if (!h_last) {
                         return false;
                     }
@@ -3392,16 +3413,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 dev_feed_bound = llama_mtp_set_h_feed(ctx_dft, ctx_tgt, dev_overrides.data(), (int32_t) dev_overrides.size());
             }
             if (!dev_feed_bound) {
-                // Host fallback: shift the target embeddings to the right by one position
-                // and apply sequence-start pending_h overrides.
+                // Host fallback: feed each token the previous target hidden row of its
+                // own sequence (or pending_h for the sequence's first row in this batch).
                 const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
                 if (!h_tgt) {
                     return false;
                 }
-                std::memcpy(batch.embd + (size_t) 1 * n_embd, h_tgt, row_bytes * (n_tokens - 1));
-                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                    if (i_batch_beg[seq_id] >= 0) {
-                        set_h(i_batch_beg[seq_id], pending_h[seq_id].data());
+                if (all_contiguous) {
+                    std::memcpy(batch.embd + (size_t) 1 * n_embd, h_tgt, row_bytes * (n_tokens - 1));
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                        if (i_batch_beg[seq_id] >= 0) {
+                            set_h(i_batch_beg[seq_id], pending_h[seq_id].data());
+                        }
+                    }
+                } else {
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                        const auto & rows = seq_rows[seq_id];
+                        if (rows.empty()) {
+                            continue;
+                        }
+                        set_h(rows[0], pending_h[seq_id].data());
+                        for (size_t r = 1; r < rows.size(); ++r) {
+                            set_h(rows[r], h_tgt + (size_t) rows[r - 1] * n_embd);
+                        }
                     }
                 }
             }

@@ -28,4 +28,4 @@ void ggml_cuda_gdn_fla_ptx(
         bool rms_gate_bf16 = false,
         float * rms_output = nullptr, bool rms_output_bf16 = false,
         bool rms_output_int8 = false, float * rms_output_scale = nullptr,
-        float rms_eps = 0.0f);
+        float rms_eps = 0.0f, bool rms_gate_sigmoid = false);

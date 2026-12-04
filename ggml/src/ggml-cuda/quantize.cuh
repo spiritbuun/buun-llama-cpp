@@ -154,7 +154,8 @@ void swiglu_quantize_mmq_nvfp4_bf16_cuda(
         unsigned int *      work_counter = nullptr,
         float *             zero_buf = nullptr,
         int64_t             zero_count = 0,
-        bool                emit_pdl_lc = false);
+        bool                emit_pdl_lc = false,
+        const int32_t *     n_valid_rows_ptr = nullptr);
 
 struct ggml_cuda_nvfp4_moe_gu_args {
     const ggml_tensor * gate_up_node;

@@ -400,7 +400,8 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
 bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
-    res &= (dev_h_input == params.cparams.mtp_h_dev_input);
+    const ggml_tensor * expected_dev_h = params.ubatch.embd == nullptr ? params.cparams.mtp_h_dev_input : nullptr;
+    res &= (dev_h_input == expected_dev_h);
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd)  || (embd   && embd->ne[1]   == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd)  || (h      && h->ne[1]      == params.ubatch.n_tokens);

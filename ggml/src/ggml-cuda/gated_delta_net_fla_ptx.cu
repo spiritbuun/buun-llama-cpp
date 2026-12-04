@@ -370,7 +370,7 @@ __global__ void unpack_gdn_state_f32(const float * src, float * dst, int H, int 
     }
 }
 
-template <bool fuse_gate, bool gate_bf16 = false, bool output_bf16 = false, int rows_per_block = 1>
+template <bool fuse_gate, bool gate_bf16 = false, bool output_bf16 = false, int rows_per_block = 1, bool gate_sigmoid = false>
 __global__ void unpack_gdn_rms_f32(
         const nv_bfloat16 * src, const float * weight, const float * gate, float * dst, float eps, int H, int HK) {
     const int group = threadIdx.x / GDN_D;
@@ -416,7 +416,10 @@ __global__ void unpack_gdn_rms_f32(
         const float gate_value = rows_per_block > 1 ? prefetched_gate : gate_bf16
             ? __bfloat162float(reinterpret_cast<const nv_bfloat16 *>(gate)[output_idx])
             : gate[output_idx];
-        const float result = ggml_cuda_op_silu_single(gate_value) * normalized;
+        const float gate_act = gate_sigmoid
+            ? (1.0f / (1.0f + expf(-gate_value)))
+            : ggml_cuda_op_silu_single(gate_value);
+        const float result = gate_act * normalized;
         if constexpr (output_bf16) {
             reinterpret_cast<nv_bfloat16 *>(dst)[output_idx] = result;
         } else {
@@ -595,7 +598,7 @@ void ggml_cuda_gdn_fla_ptx(
         ggml_cuda_gdn_norm l2_norm,
         const float * rms_weight, const float * rms_gate, bool rms_gate_bf16,
         float * rms_output, bool rms_output_bf16,
-        bool rms_output_int8, float * rms_output_scale, float rms_eps) {
+        bool rms_output_int8, float * rms_output_scale, float rms_eps, bool rms_gate_sigmoid) {
     cudaStream_t stream = ctx.stream();
     fla_modules & m = get_modules(ctx.device, cc);
 
@@ -715,7 +718,33 @@ void ggml_cuda_gdn_fla_ptx(
                     reinterpret_cast<int8_t *>(rms_output), rms_output_scale, rms_eps, H, HK);
             }
         } else if (rms_gate != nullptr) {
-            if (rms_gate_bf16) {
+            if (rms_gate_sigmoid) {
+                if (rms_gate_bf16) {
+                    if (rms_output_bf16) {
+                        unpack_gdn_rms_f32<true, true, true, 1, true><<<n_g_dev, GDN_D, 32 * sizeof(float), stream>>>(
+                            out.get(), rms_weight, rms_gate, rms_output, rms_eps, H, HK);
+                    } else {
+                        unpack_gdn_rms_f32<true, true, false, 1, true><<<n_g_dev, GDN_D, 32 * sizeof(float), stream>>>(
+                            out.get(), rms_weight, rms_gate, rms_output, rms_eps, H, HK);
+                    }
+                } else {
+                    if (rms_output_bf16) {
+                        if (sm120 && (n_g_dev % 2) == 0) {
+                            unpack_gdn_rms_f32<true, false, true, 2, true><<<n_g_dev / 2, 2 * GDN_D, 8 * sizeof(float), stream>>>(
+                                out.get(), rms_weight, rms_gate, rms_output, rms_eps, H, HK);
+                        } else {
+                            unpack_gdn_rms_f32<true, false, true, 1, true><<<n_g_dev, GDN_D, 32 * sizeof(float), stream>>>(
+                                out.get(), rms_weight, rms_gate, rms_output, rms_eps, H, HK);
+                        }
+                    } else if (sm120 && (n_g_dev % 2) == 0) {
+                        unpack_gdn_rms_f32<true, false, false, 2, true><<<n_g_dev / 2, 2 * GDN_D, 8 * sizeof(float), stream>>>(
+                            out.get(), rms_weight, rms_gate, rms_output, rms_eps, H, HK);
+                    } else {
+                        unpack_gdn_rms_f32<true, false, false, 1, true><<<n_g_dev, GDN_D, 32 * sizeof(float), stream>>>(
+                            out.get(), rms_weight, rms_gate, rms_output, rms_eps, H, HK);
+                    }
+                }
+            } else if (rms_gate_bf16) {
                 if (rms_output_bf16) {
                     unpack_gdn_rms_f32<true, true, true><<<n_g_dev, GDN_D, 32 * sizeof(float), stream>>>(
                         out.get(), rms_weight, rms_gate, rms_output, rms_eps, H, HK);
@@ -760,6 +789,6 @@ int64_t ggml_cuda_gdn_fla_prefill_prefix_len(int, bool, int, int64_t, int64_t, i
 void ggml_cuda_gdn_fla_ptx(ggml_backend_cuda_context &, int, const float *, const float *, const float *,
         const float *, const float *, const float *, float *, float *, int64_t, int64_t, int64_t, int64_t, int64_t,
         int64_t, int64_t, int64_t, int64_t, const void *, ggml_cuda_gdn_norm, const float *, const float *, bool, float *, bool,
-        bool, float *, float) { GGML_ABORT("FLA PTX is CUDA-only"); }
+        bool, float *, float, bool) { GGML_ABORT("FLA PTX is CUDA-only"); }
 
 #endif

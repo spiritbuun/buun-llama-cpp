@@ -533,7 +533,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
         inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_out(), n_tokens);
         ggml_set_input(inp->embd);
 
-        if (cparams.mtp_h_dev_input != nullptr) {
+        if (cparams.mtp_h_dev_input != nullptr && ubatch.embd == nullptr) {
             GGML_ASSERT(cparams.mtp_h_dev_input->type == GGML_TYPE_F32);
             GGML_ASSERT(cparams.mtp_h_dev_input->ne[0] == hparams.n_embd_out());
             GGML_ASSERT(cparams.mtp_h_dev_input->ne[1] >= n_tokens);
@@ -747,6 +747,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
 
+    // When w_inject is separate from w_down (e.g. HF safetensors), evaluate it right
+    // after xn so CUDA can fuse it into DSV4_HC_POST + RMS_NORM + MUL while xn is
+    // still in registers (and release xn's buffer immediately after hc_pre).
+    if (inject && !w_down_inject) {
+        *inject = build_lora_mm(w_inject, xn);
+        cb(*inject, "hc_inject", il);
+        ggml_build_forward_expand(gf, *inject);
+    }
+
     ggml_tensor * lo = nullptr;
     if (inject && w_down_inject) {
         // one matmul for both: the hc_down rows, then the unscaled hc_inject rows
@@ -791,11 +800,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
         mixed = ggml_scale(ctx0, mixed, 1.0f / (float) hc);
     }
     cb(mixed, "hc_mixed", il);
-
-    if (inject && !w_down_inject) {
-        *inject = build_lora_mm(w_inject, xn);
-        cb(*inject, "hc_inject", il);
-    }
 
     return mixed;
 }
@@ -1525,6 +1529,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     auto qkvz = build_qkvz(cur, il);
     ggml_tensor * qkv_mixed = qkvz.first;
     ggml_tensor * z         = qkvz.second;
+    if (!model.layers[il].wqkv_z && z != nullptr) {
+        // Schedule z before GDN so CUDA FLA unpack can fuse sigmoid(z) and BF16 output.
+        ggml_build_forward_expand(gf, z);
+    }
 
     ggml_tensor * beta  = nullptr;
     ggml_tensor * alpha = nullptr;

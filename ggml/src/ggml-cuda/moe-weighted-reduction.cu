@@ -112,7 +112,7 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <typename w_t>
+template <typename w_t, bool round_x_bf16 = false>
 static __global__ void shared_expert_gate_add_f32(const w_t * __restrict__ w,
                                                   const float * x,
                                                   const float * shexp,
@@ -151,7 +151,14 @@ static __global__ void shared_expert_gate_add_f32(const w_t * __restrict__ w,
             tw = make_float2(float(w[2 * col2 + 0]), float(w[2 * col2 + 1]));
 #endif
         }
-        const float2 tx = x2[col2];
+        float2 tx = x2[col2];
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if constexpr (round_x_bf16) {
+            tx = make_float2(
+                __bfloat162float(__float2bfloat16(tx.x)),
+                __bfloat162float(__float2bfloat16(tx.y)));
+        }
+#endif
         ggml_cuda_mad(sumf, tw.x, tx.x);
         ggml_cuda_mad(sumf, tw.y, tx.y);
     }
@@ -202,7 +209,8 @@ bool ggml_cuda_op_shared_expert_gate_add(ggml_backend_cuda_context & ctx,
                                          const ggml_tensor *         x,
                                          const ggml_tensor *         shexp,
                                          const ggml_tensor *         moe_out,
-                                         ggml_tensor *               dst) {
+                                         ggml_tensor *               dst,
+                                         bool                        round_x_bf16) {
     if (!w || !x || !shexp || !moe_out || !dst) {
         return false;
     }
@@ -211,6 +219,9 @@ bool ggml_cuda_op_shared_expert_gate_add(ggml_backend_cuda_context & ctx,
     const bool w_is_bf16 = w->type == GGML_TYPE_BF16;
 #else
     const bool w_is_bf16 = false;
+    if (round_x_bf16) {
+        return false;
+    }
 #endif
     if ((!w_is_f32 && !w_is_bf16) || x->type != GGML_TYPE_F32 ||
             shexp->type != GGML_TYPE_F32 || moe_out->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
@@ -235,7 +246,7 @@ bool ggml_cuda_op_shared_expert_gate_add(ggml_backend_cuda_context & ctx,
     const dim3 blocks((unsigned) n_tokens, 1, 1);
     const dim3 threads(256, 1, 1);
     if (w_is_f32) {
-        shared_expert_gate_add_f32<float><<<blocks, threads, 0, ctx.stream()>>>(
+        shared_expert_gate_add_f32<float, false><<<blocks, threads, 0, ctx.stream()>>>(
             (const float *) w->data,
             (const float *) x->data,
             (const float *) shexp->data,
@@ -248,17 +259,31 @@ bool ggml_cuda_op_shared_expert_gate_add(ggml_backend_cuda_context & ctx,
             dst->nb[1] / sizeof(float));
     } else {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-        shared_expert_gate_add_f32<nv_bfloat16><<<blocks, threads, 0, ctx.stream()>>>(
-            (const nv_bfloat16 *) w->data,
-            (const float *) x->data,
-            (const float *) shexp->data,
-            (const float *) moe_out->data,
-            (float *) dst->data,
-            n_embd,
-            x->nb[1] / sizeof(float),
-            shexp->nb[1] / sizeof(float),
-            moe_out->nb[1] / sizeof(float),
-            dst->nb[1] / sizeof(float));
+        if (round_x_bf16) {
+            shared_expert_gate_add_f32<nv_bfloat16, true><<<blocks, threads, 0, ctx.stream()>>>(
+                (const nv_bfloat16 *) w->data,
+                (const float *) x->data,
+                (const float *) shexp->data,
+                (const float *) moe_out->data,
+                (float *) dst->data,
+                n_embd,
+                x->nb[1] / sizeof(float),
+                shexp->nb[1] / sizeof(float),
+                moe_out->nb[1] / sizeof(float),
+                dst->nb[1] / sizeof(float));
+        } else {
+            shared_expert_gate_add_f32<nv_bfloat16, false><<<blocks, threads, 0, ctx.stream()>>>(
+                (const nv_bfloat16 *) w->data,
+                (const float *) x->data,
+                (const float *) shexp->data,
+                (const float *) moe_out->data,
+                (float *) dst->data,
+                n_embd,
+                x->nb[1] / sizeof(float),
+                shexp->nb[1] / sizeof(float),
+                moe_out->nb[1] / sizeof(float),
+                dst->nb[1] / sizeof(float));
+        }
 #endif
     }
     CUDA_CHECK(cudaGetLastError());

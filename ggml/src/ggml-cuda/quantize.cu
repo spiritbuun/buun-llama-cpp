@@ -1428,9 +1428,10 @@ static __global__ void swiglu_quantize_mmq_nvfp4_bf16(
         const int64_t ne00, const int64_t ne0, const int64_t ne1,
         unsigned int * __restrict__ work_counter,
         float * __restrict__        zero_buf,
-        const int64_t zero_count) {
+        const int64_t zero_count,
+        const int32_t * __restrict__ n_valid_rows_ptr) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
-    extern __shared__ float s_act[];
+    extern __shared__ float4 s_act4[];
     __shared__ float warp_amax[BLOCK_SIZE / WARP_SIZE];
 
     const int tid  = threadIdx.x;
@@ -1462,9 +1463,12 @@ static __global__ void swiglu_quantize_mmq_nvfp4_bf16(
         ggml_cuda_pdl_lc();
     }
 
+    if (n_valid_rows_ptr != nullptr && int64_t(blockIdx.x) >= int64_t(*n_valid_rows_ptr)) {
+        return;
+    }
+
     const uint2 * GGML_CUDA_RESTRICT gate4 = reinterpret_cast<const uint2 *>(compact_gate + int64_t(blockIdx.x) * ne00);
     const uint2 * GGML_CUDA_RESTRICT up4   = reinterpret_cast<const uint2 *>(compact_up   + int64_t(blockIdx.x) * ne00);
-    float4 * s_act4 = reinterpret_cast<float4 *>(s_act);
 
     auto eval_swiglu = [] __device__ (float g, float u) -> float {
         return __fmul_rn(__fdividef(g, 1.0f + __expf(-g)), u);
@@ -1624,7 +1628,7 @@ static __global__ void swiglu_quantize_mmq_nvfp4_bf16(
     }
 #else
     GGML_UNUSED_VARS(compact_gate, compact_up, vy, scale, ne00, ne0, ne1,
-        work_counter, zero_buf, zero_count);
+        work_counter, zero_buf, zero_count, n_valid_rows_ptr);
     NO_DEVICE_CODE;
 #endif
 }
@@ -1641,7 +1645,8 @@ void swiglu_quantize_mmq_nvfp4_bf16_cuda(
         unsigned int *      work_counter,
         float *             zero_buf,
         const int64_t       zero_count,
-        const bool          emit_pdl_lc) {
+        const bool          emit_pdl_lc,
+        const int32_t *     n_valid_rows_ptr) {
     GGML_ASSERT(scale);
     GGML_ASSERT(ne0 > 0 && ne00 > 0 && ne00 % QK_NVFP4 == 0);
     const int64_t n4 = ne00 / 4;
@@ -1656,26 +1661,26 @@ void swiglu_quantize_mmq_nvfp4_bf16_cuda(
     if (use_128) {
         if (emit_pdl_lc) {
             ggml_cuda_kernel_launch(swiglu_quantize_mmq_nvfp4_bf16<128, true>, lp,
-                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count);
+                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count, n_valid_rows_ptr);
         } else {
             ggml_cuda_kernel_launch(swiglu_quantize_mmq_nvfp4_bf16<128, false>, lp,
-                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count);
+                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count, n_valid_rows_ptr);
         }
     } else if (use_96) {
         if (emit_pdl_lc) {
             ggml_cuda_kernel_launch(swiglu_quantize_mmq_nvfp4_bf16<96, true>, lp,
-                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count);
+                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count, n_valid_rows_ptr);
         } else {
             ggml_cuda_kernel_launch(swiglu_quantize_mmq_nvfp4_bf16<96, false>, lp,
-                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count);
+                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count, n_valid_rows_ptr);
         }
     } else {
         if (emit_pdl_lc) {
             ggml_cuda_kernel_launch(swiglu_quantize_mmq_nvfp4_bf16<CUDA_QUANTIZE_BLOCK_SIZE_MMQ, true>, lp,
-                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count);
+                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count, n_valid_rows_ptr);
         } else {
             ggml_cuda_kernel_launch(swiglu_quantize_mmq_nvfp4_bf16<CUDA_QUANTIZE_BLOCK_SIZE_MMQ, false>, lp,
-                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count);
+                compact_gate, compact_up, vy, scale, ne00, ne0, ne1, work_counter, zero_buf, zero_count, n_valid_rows_ptr);
         }
     }
 }

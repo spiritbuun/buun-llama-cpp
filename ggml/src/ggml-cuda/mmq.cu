@@ -599,13 +599,16 @@ bool ggml_cuda_mul_mat_q_nvfp4_reduce(
     if (ne00 < 128 || (ne00 % 128) != 0 || (ne01 % 128) != 0 || ne10 != ne00 ||
             ids->ne[0] != n_expert_used || ids->ne[1] != ne12 ||
             (situ_quant == nullptr && src1->nb[0] != sizeof(float)) ||
-            src1->nb[2] % src1->nb[1] != 0 || ids->nb[0] != sizeof(int32_t)) {
+            src1->nb[1] == 0 || src1->nb[2] % src1->nb[1] != 0 || ids->nb[0] != sizeof(int32_t)) {
         return false;
     }
     if (situ_quant != nullptr && (ne11 != n_expert_used || (ne10 % QK_NVFP4) != 0 || ne10 > 4096)) {
         return false;
     }
 
+    if (!ggml_is_contiguous(src0)) {
+        return false;
+    }
     const int64_t s01 = src0->nb[1] / ggml_type_size(src0->type);
     const int64_t s02 = src0->nb[2] / ggml_type_size(src0->type);
     if (s01 != ne00 / QK_NVFP4 || s02 != ne01 * s01) {
@@ -901,10 +904,14 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
             K_dn < 128 || (K_dn % 128) != 0 || K_dn > 4096 || (N_dn % 128) != 0 ||
             down_w->ne[2] != E || x_in->ne[0] != K_gu ||
             ids->ne[0] != n_expert_used || ids->ne[1] != T ||
-            ids->nb[0] != sizeof(int32_t) || x_in->nb[0] != sizeof(float) || x_in->nb[2] % x_in->nb[1] != 0) {
+            ids->nb[0] != sizeof(int32_t) || x_in->nb[0] != sizeof(float) ||
+            x_in->nb[1] == 0 || x_in->nb[2] % x_in->nb[1] != 0) {
         return false;
     }
 
+    if (!ggml_is_contiguous(gu_w) || !ggml_is_contiguous(down_w)) {
+        return false;
+    }
     const int64_t s01_gu = gu_w->nb[1] / ggml_type_size(gu_w->type);
     const int64_t s02_gu = gu_w->nb[2] / ggml_type_size(gu_w->type);
     const int64_t s01_dn = down_w->nb[1] / ggml_type_size(down_w->type);
@@ -1106,18 +1113,20 @@ bool ggml_cuda_mul_mat_q_nvfp4_swiglu_moe_prefill(
             x_in->ne[1] != 1 || n_expert_used < 2) {
         return false;
     }
-    if (ggml_cuda_mmq_get_prec_src1(gate_w, sw.gate_node, cc) != GGML_PREC_Q4 ||
-            ggml_cuda_mmq_get_prec_src1(up_w, sw.up_node, cc) != GGML_PREC_Q4 ||
-            ggml_cuda_mmq_get_prec_src1(down_w, down_node, cc) != GGML_PREC_Q4) {
-        return false;
-    }
-
     const int64_t K_gu = gate_w->ne[0];
     const int64_t N_ff = gate_w->ne[1];
     const int64_t E    = gate_w->ne[2];
     const int64_t K_dn = down_w->ne[0];
     const int64_t N_dn = down_w->ne[1];
     const int64_t T    = x_in->ne[2];
+    if (!ggml_cuda_should_use_mmq(gate_w->type, cc, T, E) ||
+            !ggml_cuda_should_use_mmq(up_w->type, cc, T, E) ||
+            !ggml_cuda_should_use_mmq(down_w->type, cc, T, E) ||
+            ggml_cuda_mmq_get_prec_src1(gate_w, sw.gate_node, cc) != GGML_PREC_Q4 ||
+            ggml_cuda_mmq_get_prec_src1(up_w, sw.up_node, cc) != GGML_PREC_Q4 ||
+            ggml_cuda_mmq_get_prec_src1(down_w, down_node, cc) != GGML_PREC_Q4) {
+        return false;
+    }
     if (T < 16 ||
             K_gu < 256 || (K_gu % 256) != 0 ||
             N_ff < 128 || (N_ff % 128) != 0 || N_ff > 4096 ||
@@ -1125,7 +1134,9 @@ bool ggml_cuda_mul_mat_q_nvfp4_swiglu_moe_prefill(
             K_dn != N_ff || (K_dn % 128) != 0 ||
             N_dn < 128 || (N_dn % 128) != 0 || down_w->ne[2] != E ||
             x_in->ne[0] != K_gu || ids->ne[0] != n_expert_used || ids->ne[1] != T ||
-            ids->nb[0] != sizeof(int32_t) || x_in->nb[0] != sizeof(float) || x_in->nb[2] % x_in->nb[1] != 0 ||
+            ids->nb[0] != sizeof(int32_t) || (ids->nb[1] % sizeof(int32_t)) != 0 ||
+            x_in->nb[0] != sizeof(float) || (x_in->nb[2] % sizeof(float)) != 0 ||
+            !ggml_is_contiguous(gate_w) || !ggml_is_contiguous(up_w) || !ggml_is_contiguous(down_w) ||
             (uintptr_t(gate_w->data) & 15) != 0 || (uintptr_t(up_w->data) & 15) != 0 ||
             (uintptr_t(down_w->data) & 15) != 0) {
         return false;
@@ -1187,11 +1198,10 @@ bool ggml_cuda_mul_mat_q_nvfp4_swiglu_moe_prefill(
 
         // 1. Single routing sort shared across gate, up, and down.
         {
-            const int si1  = int(ids->nb[1] / sizeof(int32_t));
-            const int sis1 = int(x_in->nb[2] / x_in->nb[1]);
+            const int si1 = int(ids->nb[1] / sizeof(int32_t));
             ggml_cuda_launch_mm_ids_helper(ctx.pool(), (const int32_t *) ids->data,
                 ids_src1_inv.get(), ids_dst.get(), expert_bounds.get(),
-                E, T, n_expert_used, 1, si1, sis1, /*write_inverse=*/true, stream);
+                E, T, n_expert_used, 1, si1, /*sis1=*/1, /*write_inverse=*/true, stream);
             CUDA_CHECK(cudaGetLastError());
         }
 
@@ -1250,7 +1260,7 @@ bool ggml_cuda_mul_mat_q_nvfp4_swiglu_moe_prefill(
         // 5. Fused L2-resident BF16 SwiGLU -> NVFP4 activation quantization + zero reduced_dst.
         swiglu_quantize_mmq_nvfp4_bf16_cuda(compact_gate.get(), compact_up.get(), dn_fp4.get(), dn_scale.ptr,
             K_dn, K_dn_padded, ne_get_rows, stream,
-            nullptr, reduced_dst, N_dn * T, /*emit_pdl_lc=*/false);
+            nullptr, reduced_dst, N_dn * T, /*emit_pdl_lc=*/false, expert_bounds.get() + E);
         CUDA_CHECK(cudaGetLastError());
 
         // 6. down + fused atomicAdd weighted reduction directly into reduced_dst.

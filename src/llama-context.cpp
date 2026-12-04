@@ -2561,7 +2561,7 @@ bool llama_context::ensure_mtp_h_feed_buf(ggml_backend_dev_t dev) {
         return false;
     }
     const uint32_t n_embd_out = model.hparams.n_embd_out();
-    const uint32_t max_rows   = cparams.n_ubatch;
+    const uint32_t max_rows   = GGML_PAD(cparams.n_ubatch, std::max<uint32_t>(1, cparams.n_seq_max));
     if (n_embd_out == 0 || max_rows == 0) {
         return false;
     }
@@ -2662,10 +2662,6 @@ bool llama_context::mtp_h_stage_init(llama_context * ctx_dft) {
         return false;
     }
 
-    if (!ctx_dft->ensure_mtp_h_feed_buf(stage_dev)) {
-        return false;
-    }
-
     ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(gpu_backend);
     ggml_init_params ctx_params = { 2 * ggml_tensor_overhead(), nullptr, true };
     ggml_context * stage_ctx = ggml_init(ctx_params);
@@ -2676,6 +2672,15 @@ bool llama_context::mtp_h_stage_init(llama_context * ctx_dft) {
     if (!buf) {
         LLAMA_LOG_WARN("%s: failed to allocate MTP hidden staging (%.1f MiB) - keeping host path\n",
                 __func__, (double) n_embd_out * max_rows * sizeof(float) / (1024.0 * 1024.0));
+        ggml_free(stage_ctx);
+        return false;
+    }
+
+    // Allocate the larger target staging buffer first so a failed target allocation
+    // never leaves an unused draft feed buffer resident in VRAM. If the draft feed
+    // allocation fails, unwind the uncommitted target stage cleanly.
+    if (!ctx_dft->ensure_mtp_h_feed_buf(stage_dev)) {
+        ggml_backend_buffer_free(buf);
         ggml_free(stage_ctx);
         return false;
     }
@@ -5229,7 +5234,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 src_ctx->mtp_h_stage->type != GGML_TYPE_F32 || !ggml_is_contiguous(src_ctx->mtp_h_stage) ||
                 src_ctx->mtp_h_stage->ne[0] != n_embd_out ||
                 dst_h->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst_h) ||
-                dst_h->ne[0] != n_embd_out || u_len > dst_h->ne[1] ||
+                dst_h->ne[0] != n_embd_out || u_len > (int64_t) cparams.n_ubatch || u_len > dst_h->ne[1] ||
                 ubatch.data == nullptr || ubatch.data->batch_idxs.size() != (size_t) u_len) {
             LLAMA_LOG_ERROR("%s: invalid MTP device-staged hidden feed state\n", __func__);
             ret = GGML_STATUS_FAILED;
@@ -6948,6 +6953,16 @@ ggml_cgraph * llama_context::graph_reserve(
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
 
     auto * res = gf_res_reserve.get();
+
+    // Reserve with a synthetic host-input graph (superset of the device-feed graph)
+    // so rounding n_tokens up to a multiple of n_seqs never trips device-feed row checks.
+    ggml_tensor * saved_mtp_h_dev_input = cparams.mtp_h_dev_input;
+    cparams.mtp_h_dev_input = nullptr;
+    struct mtp_h_dev_input_restore {
+        ggml_tensor *& slot;
+        ggml_tensor *  saved;
+        ~mtp_h_dev_input_restore() { slot = saved; }
+    } restore_mtp_h_dev_input { cparams.mtp_h_dev_input, saved_mtp_h_dev_input };
 
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
 
