@@ -15,7 +15,7 @@ struct ggml_moe_tier;
 // points every entry outside VRAM at a resident RAM copy, waiting for its read.
 // gate may be null; untiered routes are skipped. input is the launch's activation: at
 // decode it also hints the next layer's experts by that layer's router.
-// id_lo: the routes hold the experts of a device window that starts there; ids outside it are skipped.
+// id_lo: ids name experts from there on (0 when the caller made them window-local); ids outside the routes are skipped.
 void ggml_moe_tier_resolve(const ggml_moe_cache_route_table & x, const ggml_moe_cache_route_table * gate,
         const ggml_tensor * ids, const ggml_tensor * input, cudaStream_t stream, int id_lo = 0);
 
@@ -47,8 +47,9 @@ ggml_moe_tier_stats ggml_moe_tier_get_stats(const ggml_moe_tier * tier);
 // table is the route's device table (entries outside VRAM null); null when RAM cannot
 // hold the minimum arena of these experts, when no slot class can hold them, or when they
 // lie outside a registered mapping. layer is the group route_link will join, -1 for none.
+// lo is the bank's expert at the route's index 0, which next-layer hints are shifted by.
 ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier * tier, const void * host_base,
-        int64_t n_expert, size_t expert_size, const void ** table, int layer);
+        int64_t n_expert, size_t expert_size, const void ** table, int layer, int lo);
 // Once the route's table is live: routes of one group (a layer) share ids, so a
 // resolve of one also prefetches the others.
 void ggml_moe_tier_route_link(ggml_moe_tier_route * route, int group);

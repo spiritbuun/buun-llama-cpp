@@ -255,8 +255,9 @@ Linux + CUDA only.
   - It disables single-device routing.
 - **Tensor split** (`-sm tensor`, `GGML_CUDA_MOE_ROUTE_META`, default on).
   - Offloaded experts stay file-mapped behind the RAM tier, and fit turns expert parallel off for
-    the session, since it would claim the pools the route needs. With the route off, misses run on
-    the CPU.
+    the session, since it would claim the pools the route needs. An explicit
+    `--moe-cache-expert-parallel N` keeps the fanout instead, and with the route off (either
+    `GGML_CUDA_MOE_ROUTE` or `GGML_CUDA_MOE_ROUTE_META` set to 0) misses run on the CPU.
   - Each device owns a contiguous range of the expert axis and runs a windowed `MUL_MAT_ID` over
     it, with its own cache pools and RAM tier.
   - Ranges are even by default, with the remainder going to the first devices.

@@ -30,7 +30,7 @@ ggml_moe_tier_stats ggml_moe_tier_get_stats(const ggml_moe_tier *) {
     return {};
 }
 
-ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier *, const void *, int64_t, size_t, const void **, int) {
+ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier *, const void *, int64_t, size_t, const void **, int, int) {
     return nullptr;
 }
 
@@ -133,6 +133,7 @@ struct ggml_moe_tier_route {
     int id = 0;
     const void ** table = nullptr;
     int64_t n_expert = 0;
+    int lo = 0;
     size_t expert_size = 0;
     int file = -1;
     uint64_t offset = 0;
@@ -263,6 +264,7 @@ struct moe_tier_resolve_route {
     const void * const * ram;
     int64_t n_expert;
     uint32_t id;
+    int lo;
 };
 
 static constexpr int moe_tier_resolve_routes = 8;
@@ -275,7 +277,7 @@ struct moe_tier_resolve_args {
     const int32_t * hint;
     int n_hint;
     const int32_t * ids;
-    int id_lo; // ids and hints name experts of the whole bank; the routes hold those from id_lo on
+    int id_lo; // ids name experts from id_lo on; hints are shifted by their route's lo
     int n_used;
     int n_rows;
     int64_t stride;
@@ -307,8 +309,9 @@ static __global__ void moe_tier_resolve_kernel(const moe_tier_resolve_args a) {
             __syncthreads();
         }
         const int n_ids = hinted ? a.n_hint : a.n_used * a.n_rows;
+        const int lo = hinted ? a.routes[r].lo : a.id_lo;
         for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
-            const int32_t expert = (hinted ? a.hint[i] : a.ids[(i / a.n_used) * a.stride + i % a.n_used]) - a.id_lo;
+            const int32_t expert = (hinted ? a.hint[i] : a.ids[(i / a.n_used) * a.stride + i % a.n_used]) - lo;
             if (expert < 0 || expert >= a.routes[r].n_expert) {
                 continue;
             }
@@ -609,7 +612,7 @@ void ggml_moe_tier_resolve(const ggml_moe_cache_route_table & x, const ggml_moe_
             }
         }
         if (a.n_routes < moe_tier_resolve_routes) {
-            a.routes[a.n_routes++] = {route.table, route.d_ram, route.n_expert, (uint32_t) route.id};
+            a.routes[a.n_routes++] = {route.table, route.d_ram, route.n_expert, (uint32_t) route.id, route.lo};
         }
     };
     for (const ggml_moe_cache_route_table * table : {&x, gate}) {
@@ -1709,7 +1712,7 @@ ggml_moe_tier_stats ggml_moe_tier_get_stats(const ggml_moe_tier * tier) {
 }
 
 ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier * tier, const void * host_base,
-        int64_t n_expert, size_t expert_size, const void ** table, int layer) {
+        int64_t n_expert, size_t expert_size, const void ** table, int layer, int lo) {
     char path[64];
     uint64_t file_id = 0;
     uint64_t offset = 0;
@@ -1724,6 +1727,7 @@ ggml_moe_tier_route * ggml_moe_tier_route_add(ggml_moe_tier * tier, const void *
     route->tier = tier;
     route->table = table;
     route->n_expert = n_expert;
+    route->lo = lo;
     route->expert_size = expert_size;
     route->offset = offset;
     route->slot.assign(n_expert, -1);

@@ -2018,15 +2018,22 @@ static moe_cache_route * moe_cache_route_get(moe_cache_device & device, const vo
     return found == device.routes.end() ? nullptr : found->second.get();
 }
 
+// The route serving a key's expert. Device 0's shard of a tensor-split bank starts at the bank's
+// address, so a whole-bank key (from the CPU path) can name an expert past the shard.
+static moe_cache_route * moe_cache_route_of(moe_cache_device & device, const moe_cache_key & key) {
+    moe_cache_route * route = moe_cache_route_get(device, key.tensor);
+    return route && key.expert >= 0 && key.expert < route->n_expert ? route : nullptr;
+}
+
 static ggml_moe_tier_route * moe_cache_tier_route(moe_cache_device & device, const moe_cache_key & key) {
-    const moe_cache_route * route = moe_cache_route_get(device, key.tensor);
+    const moe_cache_route * route = moe_cache_route_of(device, key);
     return route ? route->tier : nullptr;
 }
 
 // Publish an expert's demand count to the landing gate (0 once it is resident or queued).
 static void moe_cache_value_set(moe_cache_device & device, const moe_cache_key & key, uint16_t count) {
-    moe_cache_route * route = moe_cache_route_get(device, key.tensor);
-    if (route && route->value && key.expert >= 0 && key.expert < route->n_expert) {
+    moe_cache_route * route = moe_cache_route_of(device, key);
+    if (route && route->value) {
         route->value[key.expert] = (uint8_t) std::min<int>(count, moe_cache_value_max);
     }
 }
@@ -2071,8 +2078,7 @@ static void moe_cache_route_link_peers_locked(moe_cache_device & device, int lay
 
 static void moe_cache_route_push_locked(
         moe_cache_device & device, const moe_cache_key & key, const void * value) {
-    moe_cache_route * route = moe_cache_route_get(device, key.tensor);
-    if (route && key.expert >= 0 && key.expert < route->n_expert) {
+    if (moe_cache_route * route = moe_cache_route_of(device, key)) {
         device.route_pending.push_back({route->table + key.expert, value});
         if (route->tier) {
             ggml_moe_tier_set_vram(route->tier, key.expert, value != nullptr);
@@ -4460,7 +4466,7 @@ static int moe_cache_lru_victim_locked(
             moe_cache_lru_remove(pool, candidate);
             moe_cache_lru_push_back(pool, candidate);
         } else if (!later && pool.slots[candidate].readers == 0 &&
-                !(route_blocked && moe_cache_route_get(device, pool.slots[candidate].key.tensor))) {
+                !(route_blocked && moe_cache_route_of(device, pool.slots[candidate].key))) {
             if (best < 0 || pool.slots[candidate].freq < pool.slots[best].freq) {
                 best = candidate;
                 if (pool.slots[best].freq == 0) {
@@ -4490,7 +4496,7 @@ static int moe_cache_evict_lru_locked(
     }
     const moe_cache_key victim = pool.slots[candidate].key;
     wait_event = nullptr;
-    if (const moe_cache_route * route = moe_cache_route_get(device, victim.tensor)) {
+    if (const moe_cache_route * route = moe_cache_route_of(device, victim)) {
         try {
             moe_cache_route_push_locked(device, victim, moe_cache_route_host_entry(*route, victim.expert));
         } catch (...) {
@@ -4574,12 +4580,12 @@ static bool moe_cache_enqueue_locked(
                 key, source, expert_size, wait_event, seed});
         device.queued_bytes += expert_size;
         // a resident RAM tier copy fills without faulting the mapping in
-        const moe_cache_route * route = device.tier ? moe_cache_route_get(device, host_base) : nullptr;
-        if (route && route->tier) {
-            if (const void * copy = ggml_moe_tier_pin(route->tier, expert)) {
+        ggml_moe_tier_route * tier = device.tier ? moe_cache_tier_route(device, key) : nullptr;
+        if (tier) {
+            if (const void * copy = ggml_moe_tier_pin(tier, expert)) {
                 moe_cache_job & job = device.queue.back();
                 job.source = copy;
-                job.tier = route->tier;
+                job.tier = tier;
             }
         }
     } catch (...) {
@@ -5295,7 +5301,7 @@ static bool moe_cache_route_register(
     cudaError_t error = cudaMalloc((void **)&route->table, route->n_expert * sizeof(void *));
     if (error == cudaSuccess && tiered) {
         route->tier = ggml_moe_tier_route_add(device.tier, route->host_base, route->n_expert,
-                route->expert_size, route->table, layered ? route->layer : -1);
+                route->expert_size, route->table, layered ? route->layer : -1, ggml_mmid_window_lo(op));
         error = route->tier ? cudaSuccess : cudaErrorInvalidValue;
         moe_cache_tier_vram_locked(device);
     }
@@ -5394,7 +5400,7 @@ static int moe_cache_route_mapped_default(int enable) {
 
 // The decision depends only on the op's shape and the session, never on which
 // experts are resident, so the scheduler's assignment stays valid across graphs.
-static int moe_cache_route_supported_device(void * opaque, void * backend_opaque, const ggml_tensor * op, bool meta);
+static int moe_cache_route_supported_device(void * opaque, void * backend_opaque, const ggml_tensor * op);
 
 // Tensor split: every device routes its own range of the host expert bank, as an ordinary windowed
 // op over a shard of the bank. All devices must route, since a device that cannot has no fallback.
@@ -5423,7 +5429,7 @@ static int moe_cache_route_supported_meta(moe_cache_session * session, ggml_back
     for (size_t j = 0; j < n_devs; j++) {
         ggml_tensor shard_op = *op;
         ggml_backend_meta_host_expert_op(op, n_devs, j, &shard_op);
-        if (!moe_cache_route_supported_device(session, ggml_backend_meta_simple_backend(backend, j), &shard_op, true)) {
+        if (!moe_cache_route_supported_device(session, ggml_backend_meta_simple_backend(backend, j), &shard_op)) {
             if (j > 0) {
                 GGML_LOG_WARN("%s: device %zu refused %s after %zu devices routed it\n", __func__, j, weights->name, j);
             }
@@ -5438,10 +5444,10 @@ static int moe_cache_route_supported(void * opaque, void * backend_opaque, const
     if (opaque && backend && ggml_backend_is_meta(backend)) {
         return moe_cache_route_supported_meta((moe_cache_session *) opaque, backend, op);
     }
-    return moe_cache_route_supported_device(opaque, backend_opaque, op, false);
+    return moe_cache_route_supported_device(opaque, backend_opaque, op);
 }
 
-static int moe_cache_route_supported_device(void * opaque, void * backend_opaque, const ggml_tensor * op, bool meta) {
+static int moe_cache_route_supported_device(void * opaque, void * backend_opaque, const ggml_tensor * op) {
     static const bool enabled = [] {
         const char * value = getenv("GGML_CUDA_MOE_ROUTE");
         return !value || atoi(value) != 0;
@@ -5450,7 +5456,7 @@ static int moe_cache_route_supported_device(void * opaque, void * backend_opaque
     auto backend = (ggml_backend_t) backend_opaque;
     // expert-parallel sessions place experts across devices through the fused CPU-side path
     if (!enabled || !session || session->dormant.load() || session->stopping ||
-        (!meta && session->config.expert_parallel && session->devices.size() >= 2) ||
+        (session->config.expert_parallel && session->devices.size() >= 2) ||
         !backend || !ggml_backend_is_cuda(backend) ||
         !op || op->op != GGML_OP_MUL_MAT_ID) {
         return 0;
@@ -5494,8 +5500,9 @@ static int moe_cache_route_supported_device(void * opaque, void * backend_opaque
     if (session->stopping || device.dead.load()) {
         return 0;
     }
-    if (moe_cache_route_get(device, weights->data)) {
-        return routable ? 1 : 0;
+    if (const moe_cache_route * route = moe_cache_route_get(device, weights->data)) {
+        // device 0's shard and the whole bank share an address
+        return routable && route->n_expert == weights->ne[2] ? 1 : 0;
     }
     try {
         // Census before the batch-shape gate: warmup and prompt graphs route only their last
@@ -6399,7 +6406,7 @@ static bool moe_cache_stream_stage_reserve(moe_cache_device & device, moe_cache_
         if (slot < 0) {
             slot = pool.lru_head;
             while (slot >= 0 && (pool.slots[slot].readers != 0 || slot >= pool.first_shared ||
-                    moe_cache_route_get(device, pool.slots[slot].key.tensor))) slot = pool.slots[slot].next;
+                    moe_cache_route_of(device, pool.slots[slot].key))) slot = pool.slots[slot].next;
             if (slot < 0) return false;
             moe_cache_slot_reset(pool, slot, false);
             device.evictions++;
@@ -7751,7 +7758,7 @@ static void moe_cache_slots_take_locked(
         moe_cache_slot & slot = pool.slots[index];
         GGML_ASSERT(slot.readers == 0);
         if (slot.state == moe_cache_slot_state::valid) {
-            if (const moe_cache_route * route = moe_cache_route_get(device, slot.key.tensor)) {
+            if (const moe_cache_route * route = moe_cache_route_of(device, slot.key)) {
                 moe_cache_route_push_locked(device, slot.key, moe_cache_route_host_entry(*route, slot.key.expert));
             }
         }
