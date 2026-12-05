@@ -6263,7 +6263,7 @@ static int moe_cache_dispatch_internal(
                 ok = moe_cache_cuda_ok(device, cudaStreamEndCapture(device.compute_stream, &graph),
                         "dispatch graph capture end", true) && enqueued;
             }
-            ok = ok && moe_cache_cuda_ok(device, cudaGraphInstantiate(&exec, graph, 0),
+            ok = ok && moe_cache_cuda_ok(device, cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
                     "dispatch graph instantiate", true);
             if (graph) {
                 cudaGraphDestroy(graph);

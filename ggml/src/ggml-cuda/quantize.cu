@@ -499,7 +499,7 @@ static __global__ void quantize_mmq_nvfp4(
 }
 
 static __device__ __forceinline__ float ggml_cuda_fast_tanhf(float x) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     float y;
     asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;

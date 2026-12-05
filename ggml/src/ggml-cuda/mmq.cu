@@ -767,6 +767,7 @@ bool ggml_cuda_mul_mat_q_nvfp4_situ(
     return true;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
 // 1-CTA fused routing sort + active_experts compaction for small speculative batches (T*k <= 64, E <= 256):
 // O(1) parallel smem histogram + warp prefix sum + parallel scatter (zero serial loops) + PDL overlap with quantize.
 static __global__ void build_moe_ids_and_active_t8_kernel(
@@ -865,6 +866,7 @@ static __global__ void build_moe_ids_and_active_t8_kernel(
         ids_src1_inv[tid] = dst_col;
     }
 }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
 
 bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
         ggml_backend_cuda_context & ctx,
@@ -877,6 +879,7 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
         const float * routing_weights,
         const int n_expert_used,
         float * reduced_dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_tensor * gu_w = gu.gate_up_w;
     const ggml_tensor * x_in = gu.x_in;
@@ -1085,6 +1088,10 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
         return ggml_cuda_mmq_nvfp4_tma_sparse(
             ctx, args_dn, J, tile_prefix_dn, work_counter.get(), nty_dn_fd, stream);
     }
+#else
+    GGML_UNUSED_VARS(ctx, gu, down_node, down_w, down_dst, down_scale_table, down_expert_scale, routing_weights, n_expert_used, reduced_dst);
+    return false;
+#endif
 }
 
 bool ggml_cuda_mul_mat_q_nvfp4_swiglu_moe_prefill(

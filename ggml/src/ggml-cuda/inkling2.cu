@@ -1977,7 +1977,7 @@ static __global__ void mul_sigmoid_f32_vec4(
     }
 }
 
-#if defined(GGML_CUDA_BF16_AVAILABLE) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE) || !defined(GGML_USE_HIP)
+#if !defined(GGML_USE_HIP)
 static __global__ void mul_sigmoid_bf16_vec4(
         const float4 * a, const float4 * b,
         uint2 * dst, const int64_t n4) {
@@ -6240,6 +6240,11 @@ struct bf16_t8_out_desc {
     int          n_outs;
     int          multi_x;
     int          w_immutable;
+    const float * hc_res;
+    const float * hc_inj;
+    int64_t       hc_inj_sp0;
+    int64_t       hc_inj_sp1;
+    float         hc_inj_scale;
 };
 
 // V4: Zero-SMEM direct-register uint4 m16n8k16 (A = W[M_TILE,16], B = X[T<=8*N_TILES,16]^T).
@@ -6400,6 +6405,14 @@ static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_bf16_t8_
     }
 
     __shared__ float s_C[NWARPS][M_TILE][T_MAX];
+    __shared__ float s_pv[T_MAX][4];
+    if (out.hc_res != nullptr && tid < (int) T * 4) {
+        const int ht = tid >> 2;
+        const int hh = tid & 3;
+        const float pv_raw = out.hc_inj[(int64_t) hh * out.hc_inj_sp0 + (int64_t) ht * out.hc_inj_sp1];
+        const float scaled = __fmaf_rn(out.hc_inj_scale, pv_raw, 0.0f);
+        s_pv[ht][hh] = __fmaf_rn(2.0f, 1.0f / (1.0f + expf(-scaled)), 0.0f);
+    }
 #pragma unroll
     for (int nt = 0; nt < N_TILES; ++nt) {
         s_C[warp][gid][nt * 8 + 2 * gth + 0] = c[nt][0];
@@ -6422,7 +6435,15 @@ static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_bf16_t8_
                 val += s_C[w][r][t];
             }
             if (out.n_outs == 1) {
-                out.dsts[0][(int64_t) t * M + row] = val;
+                if (out.hc_res != nullptr) {
+#pragma unroll
+                    for (int hh = 0; hh < 4; ++hh) {
+                        const int64_t hc_idx = ((int64_t) t * 4 + hh) * M + row;
+                        out.dsts[0][hc_idx] = __fadd_rn(out.hc_res[hc_idx], __fmul_rn(val, s_pv[t][hh]));
+                    }
+                } else {
+                    out.dsts[0][(int64_t) t * M + row] = val;
+                }
             } else {
                 int beg = 0;
                 for (int oi = 0; oi < out.n_outs; ++oi) {
@@ -6441,6 +6462,170 @@ static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_bf16_t8_
     NO_DEVICE_CODE;
 #endif
 }
+template <int NWARPS, int M_TILE, int MIN_BLKS = 1>
+static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_bf16_t8_mma_swiglu_kernel(
+        const nv_bfloat16 * W_up,
+        const nv_bfloat16 * W_gate,
+        const float       * X_ptr,
+        float             * dst,
+        const int64_t M,
+        const int64_t K,
+        const int64_t T,
+        const int64_t stride_x,
+        const int     w_immutable) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    static_assert(M_TILE == 8 || M_TILE == 16, "M_TILE must be 8 or 16");
+    constexpr int K_STEP = 32;
+
+    const int lane = threadIdx.x; // 0..31
+    const int warp = threadIdx.y; // 0..NWARPS-1
+    const int tid  = warp * 32 + lane;
+    const int64_t m0 = (int64_t) blockIdx.x * M_TILE;
+    const int gid = lane >> 2; // 0..7
+    const int gth = lane & 3;  // 0..3
+
+    uint64_t w_l2_policy = 0;
+    const bool evict_w = (M > 2048);
+    if (evict_w) {
+        asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(w_l2_policy));
+    }
+
+    const int64_t row0 = m0 + gid;
+    const bool valid0  = (row0 < M);
+    const nv_bfloat16 * wu0_row = valid0 ? (W_up   + row0 * K + gth * 8) : nullptr;
+    const nv_bfloat16 * wg0_row = valid0 ? (W_gate + row0 * K + gth * 8) : nullptr;
+    const int64_t row1 = m0 + gid + 8;
+    const bool valid1  = (M_TILE == 16) && (row1 < M);
+    const nv_bfloat16 * wu1_row = valid1 ? (W_up   + row1 * K + gth * 8) : nullptr;
+    const nv_bfloat16 * wg1_row = valid1 ? (W_gate + row1 * K + gth * 8) : nullptr;
+
+    float cu0 = 0.0f, cu1 = 0.0f, cu2 = 0.0f, cu3 = 0.0f;
+    float cg0 = 0.0f, cg1 = 0.0f, cg2 = 0.0f, cg3 = 0.0f;
+
+    const int64_t k_stride = (int64_t) NWARPS * K_STEP;
+    const int64_t k_init   = (int64_t) warp * K_STEP;
+
+    auto mma_pair = [&](const uint4 wu0, const uint4 wu1, const uint4 wg0, const uint4 wg1, int64_t k) {
+        uint32_t bx0 = 0u, bx1 = 0u, bx2 = 0u, bx3 = 0u;
+        if (gid < T) {
+            const float * xp = X_ptr + (int64_t) gid * stride_x + k + gth * 8;
+            const float4 xf0 = *reinterpret_cast<const float4 *>(xp);
+            const float4 xf1 = *reinterpret_cast<const float4 *>(xp + 4);
+            const nv_bfloat162 h0 = __floats2bfloat162_rn(xf0.x, xf0.y);
+            const nv_bfloat162 h1 = __floats2bfloat162_rn(xf0.z, xf0.w);
+            const nv_bfloat162 h2 = __floats2bfloat162_rn(xf1.x, xf1.y);
+            const nv_bfloat162 h3 = __floats2bfloat162_rn(xf1.z, xf1.w);
+            bx0 = *reinterpret_cast<const uint32_t *>(&h0);
+            bx1 = *reinterpret_cast<const uint32_t *>(&h1);
+            bx2 = *reinterpret_cast<const uint32_t *>(&h2);
+            bx3 = *reinterpret_cast<const uint32_t *>(&h3);
+        }
+        const uint32_t ua1_0 = (M_TILE == 16) ? wu1.x : 0u;
+        const uint32_t ua3_0 = (M_TILE == 16) ? wu1.y : 0u;
+        const uint32_t ua1_1 = (M_TILE == 16) ? wu1.z : 0u;
+        const uint32_t ua3_1 = (M_TILE == 16) ? wu1.w : 0u;
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+            : "+f"(cu0), "+f"(cu1), "+f"(cu2), "+f"(cu3)
+            : "r"(wu0.x), "r"(ua1_0), "r"(wu0.y), "r"(ua3_0), "r"(bx0), "r"(bx1));
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+            : "+f"(cu0), "+f"(cu1), "+f"(cu2), "+f"(cu3)
+            : "r"(wu0.z), "r"(ua1_1), "r"(wu0.w), "r"(ua3_1), "r"(bx2), "r"(bx3));
+
+        const uint32_t ga1_0 = (M_TILE == 16) ? wg1.x : 0u;
+        const uint32_t ga3_0 = (M_TILE == 16) ? wg1.y : 0u;
+        const uint32_t ga1_1 = (M_TILE == 16) ? wg1.z : 0u;
+        const uint32_t ga3_1 = (M_TILE == 16) ? wg1.w : 0u;
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+            : "+f"(cg0), "+f"(cg1), "+f"(cg2), "+f"(cg3)
+            : "r"(wg0.x), "r"(ga1_0), "r"(wg0.y), "r"(ga3_0), "r"(bx0), "r"(bx1));
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+            : "+f"(cg0), "+f"(cg1), "+f"(cg2), "+f"(cg3)
+            : "r"(wg0.z), "r"(ga1_1), "r"(wg0.w), "r"(ga3_1), "r"(bx2), "r"(bx3));
+    };
+
+    if (!w_immutable) {
+        ggml_cuda_pdl_sync();
+    }
+    uint4 wu0_init = make_uint4(0u, 0u, 0u, 0u), wu1_init = make_uint4(0u, 0u, 0u, 0u);
+    uint4 wg0_init = make_uint4(0u, 0u, 0u, 0u), wg1_init = make_uint4(0u, 0u, 0u, 0u);
+    if (k_init < K) {
+        if (valid0) {
+            wu0_init = bf16_t8_ld_w_u4(wu0_row + k_init, evict_w, w_l2_policy);
+            wg0_init = bf16_t8_ld_w_u4(wg0_row + k_init, evict_w, w_l2_policy);
+        }
+        if constexpr (M_TILE == 16) {
+            if (valid1) {
+                wu1_init = bf16_t8_ld_w_u4(wu1_row + k_init, evict_w, w_l2_policy);
+                wg1_init = bf16_t8_ld_w_u4(wg1_row + k_init, evict_w, w_l2_policy);
+            }
+        }
+    }
+    if (w_immutable) {
+        ggml_cuda_pdl_sync();
+    }
+    ggml_cuda_pdl_lc();
+
+    if (k_init < K) {
+        mma_pair(wu0_init, wu1_init, wg0_init, wg1_init, k_init);
+        for (int64_t k = k_init + k_stride; k < K; k += k_stride) {
+            uint4 wu0 = make_uint4(0u, 0u, 0u, 0u), wu1 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 wg0 = make_uint4(0u, 0u, 0u, 0u), wg1 = make_uint4(0u, 0u, 0u, 0u);
+            if (valid0) {
+                wu0 = bf16_t8_ld_w_u4(wu0_row + k, evict_w, w_l2_policy);
+                wg0 = bf16_t8_ld_w_u4(wg0_row + k, evict_w, w_l2_policy);
+            }
+            if constexpr (M_TILE == 16) {
+                if (valid1) {
+                    wu1 = bf16_t8_ld_w_u4(wu1_row + k, evict_w, w_l2_policy);
+                    wg1 = bf16_t8_ld_w_u4(wg1_row + k, evict_w, w_l2_policy);
+                }
+            }
+            mma_pair(wu0, wu1, wg0, wg1, k);
+        }
+    }
+
+    __shared__ float s_U[NWARPS][M_TILE][8];
+    __shared__ float s_G[NWARPS][M_TILE][8];
+    s_U[warp][gid][2 * gth + 0] = cu0;
+    s_U[warp][gid][2 * gth + 1] = cu1;
+    s_G[warp][gid][2 * gth + 0] = cg0;
+    s_G[warp][gid][2 * gth + 1] = cg1;
+    if constexpr (M_TILE == 16) {
+        s_U[warp][gid + 8][2 * gth + 0] = cu2;
+        s_U[warp][gid + 8][2 * gth + 1] = cu3;
+        s_G[warp][gid + 8][2 * gth + 0] = cg2;
+        s_G[warp][gid + 8][2 * gth + 1] = cg3;
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < M_TILE * 8; idx += NWARPS * 32) {
+        const int r = idx >> 3;
+        const int t = idx & 7;
+        const int64_t row = m0 + r;
+        if (t < T && row < M) {
+            float uv = 0.0f;
+            float gv = 0.0f;
+#pragma unroll
+            for (int w = 0; w < NWARPS; ++w) {
+                uv += s_U[w][r][t];
+                gv += s_G[w][r][t];
+            }
+            dst[(int64_t) t * M + row] = (gv / (1.0f + expf(-gv))) * uv;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W_up, W_gate, X_ptr, dst, M, K, T, stride_x, w_immutable);
+    NO_DEVICE_CODE;
+#endif
+}
 #endif
 
 bool ggml_cuda_op_mul_mat_bf16_t8_mma(
@@ -6449,10 +6634,13 @@ bool ggml_cuda_op_mul_mat_bf16_t8_mma(
         int64_t M, int64_t K, int64_t T, int64_t stride_x,
         int n_outs, float * const * dsts, const int * row_ends,
         const void * const * xs,
-        bool w_immutable) {
+        bool w_immutable,
+        const float * hc_res, const float * hc_inj,
+        int64_t hc_inj_sp0, int64_t hc_inj_sp1, float hc_inj_scale) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!ampere_mma_available(cc) || !W || (!X && !xs) || n_outs < 1 || n_outs > 8 ||
+            (hc_res != nullptr && (n_outs != 1 || hc_inj == nullptr)) ||
             T < 2 || T > 16 || M < 128 || (M < 256 && (M % 16) != 0) || M >= 32768 || (K % 64) != 0 || K < 256 ||
             ((uintptr_t) W & 15) != 0 || (X && ((uintptr_t) X & 15) != 0) ||
             (stride_x & 7) != 0) {
@@ -6460,9 +6648,14 @@ bool ggml_cuda_op_mul_mat_bf16_t8_mma(
     }
 
     bf16_t8_out_desc out = {};
-    out.n_outs      = n_outs;
-    out.multi_x     = 0;
-    out.w_immutable = w_immutable ? 1 : 0;
+    out.n_outs       = n_outs;
+    out.multi_x      = 0;
+    out.w_immutable  = w_immutable ? 1 : 0;
+    out.hc_res       = hc_res;
+    out.hc_inj       = hc_inj;
+    out.hc_inj_sp0   = hc_inj_sp0;
+    out.hc_inj_sp1   = hc_inj_sp1;
+    out.hc_inj_scale = hc_inj_scale;
     for (int i = 0; i < n_outs; ++i) {
         out.dsts[i]     = dsts[i];
         out.row_ends[i] = row_ends[i];
@@ -6501,8 +6694,13 @@ bool ggml_cuda_op_mul_mat_bf16_t8_mma(
             launch_zsmem(std::integral_constant<int, 32>{}, std::integral_constant<int, 8>{},
                          std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
         } else if (K >= 3072) {
-            launch_zsmem(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{},
-                         std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{});
+            if (cc >= GGML_CUDA_CC_BLACKWELL && M <= 2560) {
+                launch_zsmem(std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{},
+                             std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
+            } else {
+                launch_zsmem(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{},
+                             std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{});
+            }
         } else if (K >= 512) {
             launch_zsmem(std::integral_constant<int, 16>{}, std::integral_constant<int, 16>{},
                          std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
@@ -6521,7 +6719,44 @@ bool ggml_cuda_op_mul_mat_bf16_t8_mma(
     }
     return true;
 #else
-    GGML_UNUSED_VARS(ctx, W, X, x_is_bf16, M, K, T, stride_x, n_outs, dsts, row_ends, xs, w_immutable);
+    GGML_UNUSED_VARS(ctx, W, X, x_is_bf16, M, K, T, stride_x, n_outs, dsts, row_ends, xs, w_immutable,
+        hc_res, hc_inj, hc_inj_sp0, hc_inj_sp1, hc_inj_scale);
+    return false;
+#endif
+}
+
+bool ggml_cuda_op_mul_mat_bf16_t8_mma_swiglu(
+        ggml_backend_cuda_context & ctx,
+        const nv_bfloat16 * W_up, const nv_bfloat16 * W_gate,
+        const float * X, float * dst,
+        int64_t M, int64_t K, int64_t T, int64_t stride_x,
+        bool w_immutable) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!ampere_mma_available(cc) || !W_up || !W_gate || !X || !dst ||
+            T < 2 || T > 8 || M < 128 || (M < 256 && (M % 16) != 0) || M >= 32768 ||
+            (K % 64) != 0 || K < 256 ||
+            ((uintptr_t) W_up & 15) != 0 || ((uintptr_t) W_gate & 15) != 0 ||
+            ((uintptr_t) X & 15) != 0 || (stride_x & 7) != 0) {
+        return false;
+    }
+    const int w_imm = w_immutable ? 1 : 0;
+    if (M <= 1536 && K >= 1024) {
+        constexpr int NW = 16;
+        constexpr int MT = 8;
+        const ggml_cuda_kernel_launch_params lp(dim3((unsigned) ((M + MT - 1) / MT), 1, 1), dim3(32, NW, 1), 0, ctx.stream());
+        ggml_cuda_kernel_launch((mul_mat_bf16_t8_mma_swiglu_kernel<NW, MT, 1>), lp,
+            W_up, W_gate, X, dst, M, K, T, stride_x, w_imm);
+    } else {
+        constexpr int NW = 8;
+        constexpr int MT = 16;
+        const ggml_cuda_kernel_launch_params lp(dim3((unsigned) ((M + MT - 1) / MT), 1, 1), dim3(32, NW, 1), 0, ctx.stream());
+        ggml_cuda_kernel_launch((mul_mat_bf16_t8_mma_swiglu_kernel<NW, MT, 2>), lp,
+            W_up, W_gate, X, dst, M, K, T, stride_x, w_imm);
+    }
+    return true;
+#else
+    GGML_UNUSED_VARS(ctx, W_up, W_gate, X, dst, M, K, T, stride_x, w_immutable);
     return false;
 #endif
 }

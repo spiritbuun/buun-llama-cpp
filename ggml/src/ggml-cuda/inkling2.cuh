@@ -227,10 +227,22 @@ bool ggml_cuda_op_dspark_rnn_step(
 // 1-kernel BF16 m16n8k16 MMA GEMM for small multi-token batches (2 <= T <= 16):
 // reads F32 or retained BF16 activations directly, eliminates convert_unary + splitKreduce + split_bf16_to_f32.
 // Optional xs[n_outs] enables multi-input fusion when each src[1] transition occurs at a 16-row boundary.
+// Optional hc_res/hc_inj enables fused DSV4_HC_POST inject epilogue (n_outs == 1).
 bool ggml_cuda_op_mul_mat_bf16_t8_mma(
         ggml_backend_cuda_context & ctx,
         const nv_bfloat16 * W, const void * X, bool x_is_bf16,
         int64_t M, int64_t K, int64_t T, int64_t stride_x,
         int n_outs, float * const * dsts, const int * row_ends,
         const void * const * xs = nullptr,
+        bool w_immutable = true,
+        const float * hc_res = nullptr, const float * hc_inj = nullptr,
+        int64_t hc_inj_sp0 = 0, int64_t hc_inj_sp1 = 0, float hc_inj_scale = 0.0f);
+
+// 1-kernel BF16 m16n8k16 MMA fused gate + up -> SwiGLU for small multi-token batches (2 <= T <= 8):
+// reads F32 activations ONCE and runs both W_gate and W_up in the same K-loop without intermediate DRAM.
+bool ggml_cuda_op_mul_mat_bf16_t8_mma_swiglu(
+        ggml_backend_cuda_context & ctx,
+        const nv_bfloat16 * W_up, const nv_bfloat16 * W_gate,
+        const float * X, float * dst,
+        int64_t M, int64_t K, int64_t T, int64_t stride_x,
         bool w_immutable = true);

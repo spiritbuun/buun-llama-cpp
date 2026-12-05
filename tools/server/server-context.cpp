@@ -10381,13 +10381,20 @@ private:
             params_dft.n_ctx        = params_spec.n_ctx == 0 ? llama_n_ctx_seq(ctx_tgt) : params_spec.n_ctx;
             params_dft.n_batch      = params_dft.n_ctx;
 
-            // SPLIT_MODE_TENSOR is target-only: drafter archs have no meta split rules, and the
-            // hidden-state feed runs through host buffers anyway — run the drafter as a normal
-            // (layer-split or pinned) model; pin with --spec-draft-device to keep it on one GPU
+            // SPLIT_MODE_TENSOR is target-only: drafter archs have no meta split rules.
+            // Pin DFlash/DSpark drafters (which require single-GPU staging) to main_gpu
+            // when the user did not explicitly specify draft devices; keep layer split
+            // for arbitrary external drafters that may span multiple GPUs.
             if (params_dft.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
-                params_dft.split_mode = LLAMA_SPLIT_MODE_LAYER;
-                SRV_INF("%s", "tensor-split target: draft model falls back to layer split "
-                        "(use --spec-draft-device to pin it to one GPU)\n");
+                const bool needs_single_gpu_stage =
+                    params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
+                    params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+                const bool pin_main = needs_single_gpu_stage && params_spec.devices.empty();
+                params_dft.split_mode = pin_main ? LLAMA_SPLIT_MODE_NONE : LLAMA_SPLIT_MODE_LAYER;
+                SRV_INF("%s", pin_main
+                        ? "tensor-split target: DFlash/DSpark draft model pinned to main GPU (SPLIT_MODE_NONE)\n"
+                        : "tensor-split target: draft model falls back to layer split "
+                          "(use --spec-draft-device to pin it to one GPU)\n");
             }
 
             auto mparams_dft = common_model_params_to_llama(params_dft);

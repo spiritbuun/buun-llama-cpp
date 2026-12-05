@@ -19,14 +19,21 @@ bool ggml_cuda_op_shared_expert_gate_add(ggml_backend_cuda_context & ctx,
                                          ggml_tensor *               dst,
                                          bool                        round_x_bf16 = false);
 
-// Fused T=1 Q4_K/Q6_K down_exps MUL_MAT_ID + deterministic weighted expert reduction.
+// Fused Q4_K/Q6_K/Q8_0 down_exps MUL_MAT_ID + deterministic weighted expert reduction,
+// with optional trailing shared-expert gate add and HC post-inject epilogue (T=1..8).
 bool ggml_cuda_mmvq_moe_down_reduce(ggml_backend_cuda_context & ctx,
                                     const ggml_tensor *         down_w,
                                     const ggml_tensor *         down_x,
                                     const ggml_tensor *         down_ids,
                                     const ggml_tensor *         expert_scale,
                                     const ggml_tensor *         weights,
-                                    ggml_tensor *               dst);
+                                    ggml_tensor *               dst,
+                                    const ggml_tensor *         shexp_gate_w = nullptr,
+                                    const ggml_tensor *         shexp_gate_x = nullptr,
+                                    const ggml_tensor *         shexp_out = nullptr,
+                                    const ggml_tensor *         hc_residual = nullptr,
+                                    const ggml_tensor *         hc_inject = nullptr,
+                                    float                       hc_inject_scale = 0.0f);
 
 // Fused Blackwell direct F32 x NVFP4 down_exps + per-expert scale + deterministic weighted
 // reduction, with optional trailing shared-expert gate add and HC post-inject epilogue (T=1..8).

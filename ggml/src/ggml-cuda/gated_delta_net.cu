@@ -341,7 +341,7 @@ static void launch_gated_delta_net(
 #if !defined(GGML_USE_HIP)
                 // Four columns per warp: SM86 prefill, and SM90+/Blackwell decode/verify (cuts 1024 -> 256 CTAs and 4x q/k traffic).
                 const int gdn_cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-                if (!input_rows && ((n_tokens >= 256 && gdn_cc == 860) || (!KDA && n_tokens <= 8 && gdn_cc >= 900))) {
+                if (!input_rows && ((n_tokens >= 256 && gdn_cc == 860) || (!KDA && n_tokens <= 8 && gdn_cc >= 800))) {
                     const dim3 paired_grid(H, n_seqs, S_v / (num_warps * 4));
                     const auto paired_launch = ggml_cuda_kernel_launch_params(paired_grid, block_dims, 0, stream);
                     ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, sum_eps_t, false, 4>, paired_launch,

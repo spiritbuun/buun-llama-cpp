@@ -65,7 +65,10 @@ struct ggml_moe_cache_land {
     int32_t scratch;
 };
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#if defined(__HIPCC__)
+#include <hip/hip_runtime.h>
+#endif
 // The demand count a miss must exceed to land through this record; INT_MAX (nothing beats it)
 // while the record offers no slots.
 static __device__ __forceinline__ int ggml_moe_cache_land_floor(const ggml_moe_cache_land * land, const uint8_t * value) {

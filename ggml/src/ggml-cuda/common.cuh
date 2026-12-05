@@ -1788,6 +1788,22 @@ struct ggml_backend_cuda_context {
     // the generic pool (whose growth is fatal and cannot be projected by the KV controller).
     ggml_cuda_vbr_transcode_workspace vbr_transcode_workspace;
 
+    // Key gathers whose only reader is a lightning indexer, which reads the rows in place instead.
+    std::unordered_set<const void *> lightning_deferred_k;
+    // gated_delta_net nodes of the graph being evaluated whose GET_ROWS state gather is skipped:
+    // the launch reads sequence s's input state from base + rows[s] * D instead of src[5].
+    // Filled by ggml_cuda_gdn_state_read_plan at the start of each evaluation, cleared at its end.
+    struct gdn_state_read_entry {
+        const ggml_tensor * gdn        = nullptr;
+        const float *       base       = nullptr;
+        const int32_t *     rows       = nullptr;
+        int64_t             row_stride = 0;       // floats (always D for the shapes matched)
+        bool                used       = false;
+    };
+    std::vector<gdn_state_read_entry> gdn_state_reads;
+    // cumulative launches that read the state through the cache rows (test visibility)
+    int64_t gdn_state_read_count = 0;
+
 #if !defined(GGML_USE_HIP)
     // Context-owned workspaces and derived channel-FP8 scales. Marlin weights
     // use buffer-owned in-place repacks instead.
@@ -1823,21 +1839,6 @@ struct ggml_backend_cuda_context {
     std::unordered_map<const ggml_tensor *, ggml_cuda_gdn_deferred_conv> gdn_deferred_convs;
     std::unordered_set<const ggml_tensor *> gdn_deferred_norm_nodes;
     bool has_concurrent_events = false;
-    // Key gathers whose only reader is a lightning indexer, which reads the rows in place instead.
-    std::unordered_set<const void *> lightning_deferred_k;
-    // gated_delta_net nodes of the graph being evaluated whose GET_ROWS state gather is skipped:
-    // the launch reads sequence s's input state from base + rows[s] * D instead of src[5].
-    // Filled by ggml_cuda_gdn_state_read_plan at the start of each evaluation, cleared at its end.
-    struct gdn_state_read_entry {
-        const ggml_tensor * gdn        = nullptr;
-        const float *       base       = nullptr;
-        const int32_t *     rows       = nullptr;
-        int64_t             row_stride = 0;       // floats (always D for the shapes matched)
-        bool                used       = false;
-    };
-    std::vector<gdn_state_read_entry> gdn_state_reads;
-    // cumulative launches that read the state through the cache rows (test visibility)
-    int64_t gdn_state_read_count = 0;
     std::unordered_map<const ggml_tensor *, ggml_cuda_humming_prepared_activation> humming_prepared_activations;
     std::unordered_set<const ggml_tensor *> humming_prepared_active;
 

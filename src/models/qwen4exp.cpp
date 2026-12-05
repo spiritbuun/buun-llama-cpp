@@ -716,7 +716,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     // it also reads all its projections as one type, which mixed quants break
     const ggml_type down_type = w_down_inject ? w_down_inject->type : w_down->type;
     const bool same_type = w_up->type == down_type && (!inject || w_down_inject != nullptr || w_inject->type == down_type);
-    if (cparams.fused_dsv4_hc_mix && nt <= 8 && loras->empty() && same_type) {
+    const bool mix_type_ok = same_type && (down_type == GGML_TYPE_BF16 || down_type == GGML_TYPE_Q8_0);
+    if (cparams.fused_dsv4_hc_mix && nt <= 8 && loras->empty() && mix_type_ok) {
         ggml_tensor * w_d = w_down;
         ggml_tensor * w_i = w_inject;
         if (w_down_inject) {

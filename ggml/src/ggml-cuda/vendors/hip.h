@@ -39,6 +39,7 @@
 #define CU_CHECK(fn) {hipError_t err = fn; if(err != hipSuccess) { GGML_ABORT("HipVMM Failure: %s\n", hipGetErrorString(err)); }}
 #define __all_sync(mask, var) __all(var)
 #define __any_sync(mask, var) __any(var)
+#define __ballot_sync(mask, pred) __ballot(pred)
 #define cudaMemcpyToSymbol     hipMemcpyToSymbol
 #define cudaMemcpyFromSymbol   hipMemcpyFromSymbol
 #define cublasStrsmBatched hipblasStrsmBatched
@@ -68,6 +69,7 @@
 #define cudaErrorInvalidValue hipErrorInvalidValue
 #define cudaErrorMemoryAllocation hipErrorOutOfMemory
 #define cudaErrorUnknown hipErrorUnknown
+#define cudaErrorNotSupported hipErrorNotSupported
 #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled
 #define cudaErrorPeerAccessNotEnabled hipErrorPeerAccessNotEnabled
 #define cudaEventCreateWithFlags hipEventCreateWithFlags
@@ -105,6 +107,7 @@
 #define cudaMemcpyAsync ggml_hip_memcpy_async
 #define cudaMemcpyPeerAsync hipMemcpyPeerAsync
 #define cudaMemoryTypeDevice hipMemoryTypeDevice
+#define cudaMemoryTypeHost hipMemoryTypeHost
 #define cudaPointerAttributes hipPointerAttribute_t
 #define cudaPointerGetAttributes hipPointerGetAttributes
 // CUDA-style masked warp shuffles -> plain HIP shuffles (#70). AMD has no independent thread
@@ -151,6 +154,7 @@
 #define cudaStreamNonBlocking hipStreamNonBlocking
 #define cudaStreamPerThread hipStreamPerThread
 #define cudaStreamSynchronize hipStreamSynchronize
+#define cudaStreamQuery hipStreamQuery
 #define cudaStreamWaitEvent hipStreamWaitEvent
 #define cudaGraphExec_t hipGraphExec_t
 #define cudaGraphNode_t hipGraphNode_t
@@ -173,6 +177,7 @@
 #define cudaGraphGetNodes hipGraphGetNodes
 #define cudaGraphExecUpdate hipGraphExecUpdate
 #define cudaStreamCaptureModeRelaxed hipStreamCaptureModeRelaxed
+#define cudaStreamCaptureModeThreadLocal hipStreamCaptureModeThreadLocal
 #define cudaStreamCaptureStatus hipStreamCaptureStatus
 #define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
 #define cudaStreamIsCapturing hipStreamIsCapturing
@@ -282,6 +287,10 @@
 typedef __hip_bfloat16 nv_bfloat16;
 typedef __hip_bfloat162 nv_bfloat162;
 
+static __host__ __device__ __forceinline__ nv_bfloat162 __floats2bfloat162_rn(const float a, const float b) {
+    return __hip_bfloat162(__float2bfloat16(a), __float2bfloat16(b));
+}
+
 #if HIP_VERSION >= 60300000
 #include <hip/hip_fp8.h>
 typedef __hip_fp8_e4m3 __nv_fp8_e4m3;
@@ -344,4 +353,30 @@ static __device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigne
     const unsigned int ne_any_bit = ne_low_7bits | ne_high_1bit;
 
     return (ne_any_bit >> 7) * 0xff;
+}
+
+// Device-coherent (L1-bypassing / GL2-coherent) global loads matching CUDA __ldcg.
+// ROCm's amd_hip_fp16.h only provides __ldcg(__half*) and __ldcg(__half2*).
+static __device__ __forceinline__ float __ldcg(const float * ptr) {
+    return __hip_atomic_load(ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+static __device__ __forceinline__ int32_t __ldcg(const int32_t * ptr) {
+    return __hip_atomic_load(ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+static __device__ __forceinline__ unsigned int __ldcg(const unsigned int * ptr) {
+    return __hip_atomic_load(ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+static __device__ __forceinline__ float2 __ldcg(const float2 * ptr) {
+    const float * p = reinterpret_cast<const float *>(ptr);
+    return make_float2(
+        __hip_atomic_load(p + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT),
+        __hip_atomic_load(p + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
+}
+static __device__ __forceinline__ float4 __ldcg(const float4 * ptr) {
+    const float * p = reinterpret_cast<const float *>(ptr);
+    return make_float4(
+        __hip_atomic_load(p + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT),
+        __hip_atomic_load(p + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT),
+        __hip_atomic_load(p + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT),
+        __hip_atomic_load(p + 3, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT));
 }

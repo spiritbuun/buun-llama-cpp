@@ -1090,6 +1090,7 @@ struct ggml_backend_sched_split {
     int device_output_input;
     // graph view of this split
     struct ggml_cgraph graph;
+    uint64_t copy_uids[GGML_SCHED_MAX_COPIES];
 };
 
 struct ggml_backend_sched {
@@ -2169,9 +2170,12 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         graph_copy->leafs[graph_copy->n_leafs++] = leaf;
     }
 
-    // set ids for all splits
+    // set ids for all splits (one uid per input copy so copy rotation never aliases a captured backend graph)
     for (int i = 0; i < sched->n_splits; ++i) {
-        sched->splits[i].graph.uid = ggml_graph_next_uid();
+        for (int c = 0; c < sched->n_copies; ++c) {
+            sched->splits[i].copy_uids[c] = ggml_graph_next_uid();
+        }
+        sched->splits[i].graph.uid = sched->splits[i].copy_uids[sched->cur_copy];
     }
 }
 
@@ -3095,6 +3099,9 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
 // point a reused graph's split inputs at another set of input copies, so it can be queued again
 // while earlier runs of it are still in flight
 static void ggml_backend_sched_rebind_copy(ggml_backend_sched_t sched, int copy) {
+    if (copy == sched->cur_copy) {
+        return;
+    }
     // a copy is listed only by the first split of its backend that needs it, later splits there use it too
     std::unordered_map<ggml_tensor *, ggml_tensor *> remap;
     for (int s = 0; s < sched->n_splits; s++) {
@@ -3105,7 +3112,8 @@ static void ggml_backend_sched_rebind_copy(ggml_backend_sched_t sched, int copy)
         }
     }
     for (int s = 0; s < sched->n_splits; s++) {
-        const struct ggml_backend_sched_split * split = &sched->splits[s];
+        struct ggml_backend_sched_split * split = &sched->splits[s];
+        bool changed = false;
         for (int i = 0; i < split->graph.n_nodes; i++) {
             struct ggml_tensor * node = split->graph.nodes[i];
             for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -3115,8 +3123,19 @@ static void ggml_backend_sched_rebind_copy(ggml_backend_sched_t sched, int copy)
                 auto it = remap.find(node->src[j]);
                 if (it != remap.end()) {
                     node->src[j] = it->second;
+                    changed = true;
                 }
             }
+            if (node->view_src != NULL && (node->view_src->flags & GGML_TENSOR_FLAG_INPUT)) {
+                auto it = remap.find(node->view_src);
+                if (it != remap.end()) {
+                    node->view_src = it->second;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            split->graph.uid = split->copy_uids[copy];
         }
     }
     sched->cur_copy = copy;
@@ -3157,8 +3176,25 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
                 ggml_backend_synchronize(sched->backends[b]);
             }
         } else {
-            ggml_backend_sched_rebind_copy(sched, sched->next_copy);
-            sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
+            bool has_meta_split = false;
+            for (int s = 0; s < sched->n_splits; s++) {
+                if (sched->splits[s].n_inputs > 0 &&
+                        ggml_backend_is_meta(sched->backends[sched->splits[s].backend_id])) {
+                    has_meta_split = true;
+                    break;
+                }
+            }
+            if (has_meta_split) {
+                // META binds rank-local operand descriptors once at graph allocation time, so
+                // rotating input copies would leave META reading the previous copy's descriptor.
+                for (int b = 0; b < sched->n_backends; b++) {
+                    ggml_backend_synchronize(sched->backends[b]);
+                }
+                sched->next_copy = sched->cur_copy;
+            } else {
+                ggml_backend_sched_rebind_copy(sched, sched->next_copy);
+                sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
+            }
         }
         sched->fresh_alloc = false;
         sched->last_graph_slot = sched->cur_graph_slot;
@@ -3180,6 +3216,9 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
         // this ensures that during generation the same copy is used every time,
         // which avoids changes in the graph that could cause CUDA or other graphs to be disabled
         sched->next_copy = 0;
+    } else {
+        // all backends are idle: stay on the active copy so synchronous reused graphs do not rotate copies
+        sched->next_copy = sched->cur_copy;
     }
 }
 
