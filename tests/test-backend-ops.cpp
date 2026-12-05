@@ -12364,6 +12364,75 @@ struct test_fill : public test_case {
     }
 };
 
+// GGML_OP_HOST_FEED
+struct test_host_feed : public test_case {
+    const int64_t ne0;
+    const int64_t ne1;
+    const int     n_slot;
+    const int32_t seq;
+    const int32_t ahead; // seqs published past seq, so the read is not the latest
+
+    ggml_backend_buffer_ptr ring;
+    ggml_host_feed_ring *   feed = nullptr;
+
+    std::string vars() override { return VARS_TO_STR5(ne0, ne1, n_slot, seq, ahead); }
+
+    test_host_feed(int64_t ne0 = 256, int64_t ne1 = 1, int n_slot = 2, int32_t seq = 1, int32_t ahead = 0)
+        : ne0(ne0), ne1(ne1), n_slot(n_slot), seq(seq), ahead(ahead) {
+        GGML_ASSERT(ahead < n_slot);
+    }
+
+    // a device reads the ring through its host address, so it lives in pinned memory when a device offers it
+    // (CUDA, the backend whose op requires it, registers first)
+    static ggml_backend_buffer_type_t ring_buft() {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(ggml_backend_dev_get(i));
+            if (buft) {
+                return buft;
+            }
+        }
+        return ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const size_t slot_size = ne0*ne1*sizeof(float);
+        if (!ring) {
+            ring.reset(ggml_backend_buft_alloc_buffer(ring_buft(), ggml_host_feed_size(slot_size, n_slot)));
+            GGML_ASSERT(ring && ggml_backend_buffer_is_host(ring.get()));
+        }
+        feed = ggml_host_feed_init(ggml_backend_buffer_get_base(ring.get()), slot_size, n_slot);
+
+        ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_set_name(s, "seq");
+
+        ggml_tensor * out = ggml_host_feed(ctx, feed, s, ne0, ne1);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    // publishes the n_slot seqs up to seq + ahead, each with its own data, so only seq's slot holds seq
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(seq);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (int32_t k = std::max(1, seq + ahead - n_slot + 1); k <= seq + ahead; ++k) {
+            float * slot = (float *) ggml_host_feed_acquire(feed, k);
+            for (int64_t i = 0; i < ne0*ne1; ++i) {
+                slot[i] = dist(rng);
+            }
+            ggml_host_feed_publish(feed, k);
+        }
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                ggml_backend_tensor_set(t, &seq, 0, sizeof(seq));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_SOLVE_TRI
 struct test_solve_tri : public test_case {
     const ggml_type              type;
@@ -15517,6 +15586,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_fill(2.0f, GGML_TYPE_F16, { 303, 207, 11, 3 }));
     test_cases.emplace_back(new test_fill(-152.0f, GGML_TYPE_F16, { 800, 600, 4, 4 }));
     test_cases.emplace_back(new test_fill(3.5f, GGML_TYPE_F16, { 2048, 512, 2, 2 }));
+
+    test_cases.emplace_back(new test_host_feed());
+    test_cases.emplace_back(new test_host_feed(2052, 9, 3, 5));
+    test_cases.emplace_back(new test_host_feed(1024, 64, 8, 17));
+    test_cases.emplace_back(new test_host_feed(1024, 64, 8, 17, 3));
 
     test_cases.emplace_back(new test_diag());
     test_cases.emplace_back(new test_diag(GGML_TYPE_F32, { 79, 1, 19, 13 }));
