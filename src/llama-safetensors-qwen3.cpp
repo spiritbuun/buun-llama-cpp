@@ -163,8 +163,12 @@ llama_safetensors_qwen3_importer::llama_safetensors_qwen3_importer(const std::fi
         // Published sidecars omit the tokenizer and shared embedding/head. They
         // consume target token IDs; ordinary DFlash setup attaches shared tensors.
         source_prefix_ = registry_.find("model.hidden_norm.weight") ? "model." : "";
+        const auto has_non_null = [](const llama_safetensors_json & obj, const char * key) {
+            return obj.contains(key) && !obj.at(key).is_null();
+        };
         if (model_type != "qwen3" || !config_.value("rope_is_neox_style", true) ||
-            config_.contains("final_logit_softcapping") || config_.at("dflash_config").contains("final_logit_softcapping")) {
+            has_non_null(config_, "final_logit_softcapping") ||
+            has_non_null(config_.at("dflash_config"), "final_logit_softcapping")) {
             throw std::runtime_error("native DFlash2 currently requires the Qwen NeoX-RoPE backbone");
         }
         return;
@@ -272,8 +276,10 @@ gguf_context * llama_safetensors_qwen3_importer::build_metadata() const {
         if (vocab == 0 || mask >= vocab || block < 3 || block > 64 || layers.empty() || layers.size() > 8) {
             throw std::runtime_error("invalid DFlash2 vocabulary, block size, or target layers");
         }
+        const auto n_target_layers_val = config_.value("num_target_layers",
+                cfg.value("num_target_layers", llama_safetensors_json()));
         for (auto & layer : layers) {
-            if (layer >= config_.at("num_target_layers").get<uint32_t>()) {
+            if (!n_target_layers_val.is_null() && layer >= n_target_layers_val.get<uint32_t>()) {
                 throw std::runtime_error("DFlash2 target layer is out of range");
             }
             ++layer; // Runtime feature extraction numbers the embedding output as zero.
