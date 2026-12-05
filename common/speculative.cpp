@@ -1574,11 +1574,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     LOG_WRN("%s: drafter inject warmup decode failed (non-fatal)\n", __func__);
                 }
 
-                // draft graph: one noise block (mask tokens are valid vocab ids).
-                // --draft-max 0 never drafts, so there is no draft shape to warm
-                const int32_t n_wtok = is_dflash2
-                    ? block_size
-                    : this->params.n_max + (is_dspark && sample_from_anchor ? 0 : 1);
+                // draft graph: one noise block (mask tokens are valid vocab ids)
+                const int32_t n_wtok = block_size;
                 if (mask_token_id >= 0 && n_wtok > 0) {
                     common_batch_clear(batch);
                     for (int32_t i = 0; i < n_wtok; ++i) {
@@ -2391,9 +2388,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
             }
 
-            const int32_t n_block_tokens = is_dflash2
-                ? (adaptive && n_seq == 1 ? std::min(block_size, std::max(3, n_draft + 1)) : block_size)
-                : n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
+            // the drafter attends non-causally across its block, so decode the trained block
+            // and emit the first n_draft rows: a shorter block shifts every row's state
+            const int32_t n_block_tokens = is_dflash2 && adaptive && n_seq == 1
+                ? std::min(block_size, std::max(3, n_draft + 1))
+                : block_size;
             n_pos  [seq_id] = n;
             n_block[seq_id] = n_block_tokens;
             n_emit [seq_id] = n_draft;
@@ -2577,8 +2576,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // at the first position below the confidence threshold.
                 const float * conf = params.p_min > 0.0f || p_cum > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
                 const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
+                const int32_t i_draft_end = std::min(n_block_tokens, i_draft_beg + n_emit_tokens);
                 float cum = 1.0f;
-                for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+                for (int32_t i = i_draft_beg; i < i_draft_end; ++i) {
                     const int32_t idx = beg + i;
                     const int32_t row = idx - out_off; // conf/argmax rows are output rows
 
@@ -5402,9 +5402,9 @@ struct common_speculative_impl_dflash : public common_speculative_impl {
             const int64_t t1 = ggml_time_us();
 
             // build drafter batch: [id_last, mask, mask, ..., mask]
-            // positions are relative to the context window fed to the drafter
-            // batch size adapts to n_draft+1 (saves compute when n_max < block_size-1)
-            const int batch_len = n_draft + 1;
+            // positions are relative to the context window fed to the drafter. The block attends
+            // non-causally, so always decode the trained block and read the first n_draft rows
+            const int batch_len = block_size;
             common_batch_clear(batch_dft);
             common_batch_add(batch_dft, id_last, cross_len, { seq_id }, true);
             for (int i = 1; i < batch_len; ++i) {
@@ -7209,7 +7209,7 @@ void common_speculative_draft_batch(
     const llama_model * model_dft  = llama_get_model(ctx_dft);
     const int block_size           = llama_model_dflash_block_size(model_dft);
     const int n_draft              = std::min(block_size - 1, params.n_max);
-    const int batch_len            = n_draft + 1;
+    const int batch_len            = block_size; // the trained block; read the first n_draft rows
     const llama_token mask_tok     = (llama_token) llama_model_dflash_mask_token_id(model_dft);
 
     const int64_t t0 = ggml_time_us();

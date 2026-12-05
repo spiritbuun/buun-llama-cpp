@@ -329,7 +329,6 @@ void llm_graph_input_gemma4_dflash::set_input(const llama_ubatch * ubatch) {
             const int64_t n_kv = ctx_len + n_block;
             for (int64_t q = 0; q < n_block; q++) {
                 const int qs = (int)(q / n_seq_tokens);
-                const int ql = (int)(q % n_seq_tokens);
                 const int64_t nc = slot_n_copy[qs];
                 for (int64_t k = 0; k < n_kv; k++) {
                     float v = -INFINITY;
@@ -337,11 +336,8 @@ void llm_graph_input_gemma4_dflash::set_input(const llama_ubatch * ubatch) {
                         const int ks = (int)(k / per_slot_ctx);
                         const int kl = (int)(k % per_slot_ctx);
                         if (ks == qs && kl < nc) { v = 0.0f; }
-                    } else {
-                        const int bi = (int)(k - ctx_len);
-                        const int ks = bi / n_seq_tokens;
-                        const int kl = bi % n_seq_tokens;
-                        if (ks == qs && kl <= ql) { v = 0.0f; }
+                    } else if ((int)(k - ctx_len) / n_seq_tokens == qs) {
+                        v = 0.0f; // all of this slot's block keys, as the single-slot mask
                     }
                     data[q * n_kv + k] = v;
                 }
