@@ -1128,3 +1128,228 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
         GGML_ABORT("fatal error");
     }
 }
+
+// Single-CTA fused QSA kpool update (dim=128, kpool=4, 1<=n_tokens<=8, 1<=n_new<=8, F16 cache).
+static __global__ void __launch_bounds__(128) qsa_kpool_update_f16(
+        const float * __restrict__ k_raw,
+        const int64_t * __restrict__ k_idxs,
+        char * __restrict__ k_cache_bytes,
+        const int32_t * __restrict__ new_pool_idxs,
+        const float * __restrict__ norm_w,
+        const int32_t * __restrict__ pos,
+        const int64_t * __restrict__ new_pool_rep,
+        const int n_tokens,
+        const int n_new,
+        const int64_t k_raw_stride,
+        const size_t k_row_stride_bytes,
+        const float eps,
+        const int n_dims,
+        const float freq_scale,
+        const float ext_factor,
+        const float attn_factor,
+        const rope_corr_dims corr_dims,
+        const float theta_scale,
+        const bool is_neox,
+        const mrope_sections sections,
+        const bool is_mrope,
+        const bool is_imrope) {
+    const int tid = threadIdx.x;
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+
+    // Phase 1: scatter raw key | 0 into k_cache[k_idxs[t]] (F16)
+    const half hzero = __float2half(0.0f);
+    for (int t = 0; t < n_tokens; ++t) {
+        const int64_t row_dst = k_idxs[t];
+        half * dst_row = reinterpret_cast<half *>(k_cache_bytes + row_dst * k_row_stride_bytes);
+        dst_row[tid]       = __float2half(k_raw[(int64_t) t * k_raw_stride + tid]);
+        dst_row[tid + 128] = hzero;
+    }
+    __syncthreads();
+
+    // Phase 2: gather 4 raw rows -> exact left-associated mean -> RMSNorm * norm_w -> M-RoPE -> scatter pooled slot
+    __shared__ float s_sum[32];
+    __shared__ float s_x[128];
+
+    for (int p = 0; p < n_new; ++p) {
+        const int32_t * pidxs = new_pool_idxs + 4 * p;
+        float val = __half2float(reinterpret_cast<const half *>(k_cache_bytes + (int64_t) pidxs[0] * k_row_stride_bytes)[tid]);
+#pragma unroll
+        for (int m = 1; m < 4; ++m) {
+            val = __fadd_rn(val, __half2float(reinterpret_cast<const half *>(k_cache_bytes + (int64_t) pidxs[m] * k_row_stride_bytes)[tid]));
+        }
+        val = __fmul_rn(val, 0.25f);
+
+        const float sum_sq = block_reduce<block_reduce_method::SUM, 128>(val * val, s_sum);
+        const float scale  = rsqrtf(sum_sq / 128.0f + eps);
+        s_x[tid] = scale * val * norm_w[tid];
+        __syncthreads();
+
+        if (tid < 64) {
+            const int i0 = 2 * tid;
+            int ix0, ix1;
+            if ((is_neox || is_mrope) && i0 < n_dims) {
+                ix0 = i0 / 2;
+                ix1 = i0 / 2 + n_dims / 2;
+            } else {
+                ix0 = i0 + 0;
+                ix1 = i0 + 1;
+            }
+            const float x0 = s_x[ix0];
+            const float x1 = s_x[ix1];
+            const int64_t rep_row = new_pool_rep[p];
+            half * pooled_dst = reinterpret_cast<half *>(k_cache_bytes + rep_row * k_row_stride_bytes) + 128;
+
+            if (i0 >= n_dims) {
+                pooled_dst[ix0] = __float2half(x0);
+                pooled_dst[ix1] = __float2half(x1);
+            } else {
+                float theta_base;
+                if (is_mrope) {
+                    const int sect_dims = sections.v[0] + sections.v[1] + sections.v[2] + sections.v[3];
+                    const int sec_w     = sections.v[1] + sections.v[0];
+                    const int sector    = (i0 / 2) % sect_dims;
+                    const float pw      = powf(theta_scale, i0 / 2.0f);
+                    if (is_imrope) {
+                        if (sector % 3 == 1 && sector < 3 * sections.v[1]) {
+                            theta_base = pos[p + n_new * 1] * pw;
+                        } else if (sector % 3 == 2 && sector < 3 * sections.v[2]) {
+                            theta_base = pos[p + n_new * 2] * pw;
+                        } else if (sector % 3 == 0 && sector < 3 * sections.v[0]) {
+                            theta_base = pos[p] * pw;
+                        } else {
+                            theta_base = pos[p + n_new * 3] * pw;
+                        }
+                    } else {
+                        if (sector < sections.v[0]) {
+                            theta_base = pos[p] * pw;
+                        } else if (sector < sec_w) {
+                            theta_base = pos[p + n_new * 1] * pw;
+                        } else if (sector < sec_w + sections.v[2]) {
+                            theta_base = pos[p + n_new * 2] * pw;
+                        } else {
+                            theta_base = pos[p + n_new * 3] * pw;
+                        }
+                    }
+                } else {
+                    theta_base = pos[p] * powf(theta_scale, i0 / 2.0f);
+                }
+
+                float cos_theta;
+                float sin_theta;
+                rope_yarn<true>(theta_base, freq_scale, corr_dims, i0, ext_factor, attn_factor, cos_theta, sin_theta);
+
+                pooled_dst[ix0] = __float2half(x0 * cos_theta - x1 * sin_theta);
+                pooled_dst[ix1] = __float2half(x0 * sin_theta + x1 * cos_theta);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+bool ggml_cuda_op_qsa_kpool_update(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * k_raw,
+        const ggml_tensor * k_idxs,
+        ggml_tensor       * k_cache_set1,
+        const ggml_tensor * new_pool_idxs,
+        const ggml_tensor * rms_norm,
+        const ggml_tensor * norm_w,
+        const ggml_tensor * rope,
+        const ggml_tensor * new_pool_rep,
+        ggml_tensor       * k_cache_set2) {
+    if (!k_raw || !k_idxs || !k_cache_set1 || !new_pool_idxs || !rms_norm || !norm_w || !rope || !new_pool_rep || !k_cache_set2) {
+        return false;
+    }
+    const int64_t n_tokens = k_raw->ne[1];
+    const int64_t n_new    = new_pool_rep->ne[0];
+    if (k_raw->type != GGML_TYPE_F32 || k_raw->ne[0] != 128 || n_tokens < 1 || n_tokens > 8 ||
+            k_raw->ne[2] != 1 || k_raw->ne[3] != 1 || k_raw->nb[0] != sizeof(float) ||
+            (k_raw->nb[1] % sizeof(float)) != 0 ||
+            k_idxs->type != GGML_TYPE_I64 || !ggml_is_contiguous(k_idxs) || ggml_nelements(k_idxs) != n_tokens ||
+            k_cache_set1->type != GGML_TYPE_F16 || k_cache_set1->ne[0] != 256 || k_cache_set1->ne[2] != 1 || k_cache_set1->ne[3] != 1 ||
+            k_cache_set1->nb[0] != sizeof(half) ||
+            k_cache_set2->type != GGML_TYPE_F16 || k_cache_set2->ne[0] != 128 || k_cache_set2->ne[2] != 1 || k_cache_set2->ne[3] != 1 ||
+            k_cache_set2->nb[0] != sizeof(half) || k_cache_set2->nb[1] != k_cache_set1->nb[1] ||
+            (const char *) k_cache_set2->data != (const char *) k_cache_set1->data + 128 * sizeof(half) ||
+            new_pool_idxs->type != GGML_TYPE_I32 || !ggml_is_contiguous(new_pool_idxs) ||
+            n_new < 1 || n_new > 8 || ggml_nelements(new_pool_idxs) != 4 * n_new ||
+            new_pool_rep->type != GGML_TYPE_I64 || !ggml_is_contiguous(new_pool_rep) ||
+            ggml_nelements(new_pool_rep) != n_new ||
+            norm_w->type != GGML_TYPE_F32 || !ggml_is_contiguous(norm_w) ||
+            norm_w->ne[0] != 128 || norm_w->ne[1] != 1 || norm_w->ne[2] != 1 || norm_w->ne[3] != 1 ||
+            rope->src[1] == nullptr || rope->src[1]->type != GGML_TYPE_I32 || !ggml_is_contiguous(rope->src[1]) ||
+            rope->src[2] != nullptr) {
+        return false;
+    }
+
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    if (eps < 0.0f) {
+        return false;
+    }
+
+    const int n_dims     = ((const int32_t *) rope->op_params)[1];
+    const int mode       = ((const int32_t *) rope->op_params)[2];
+    const int n_ctx_orig = ((const int32_t *) rope->op_params)[4];
+    if (n_dims <= 0 || n_dims > 128 || (n_dims & 1) != 0) {
+        return false;
+    }
+    // Reject vision/other unsupported RoPE modes cleanly
+    const bool is_neox   = (mode & GGML_ROPE_TYPE_NEOX) != 0;
+    const bool is_mrope  = (mode & GGML_ROPE_TYPE_MROPE) != 0;
+    const bool is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
+    const bool is_vision = mode == GGML_ROPE_TYPE_VISION;
+    if (is_vision) {
+        return false;
+    }
+
+    float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
+    memcpy(&freq_base,   (const int32_t *) rope->op_params +  5, sizeof(float));
+    memcpy(&freq_scale,  (const int32_t *) rope->op_params +  6, sizeof(float));
+    memcpy(&ext_factor,  (const int32_t *) rope->op_params +  7, sizeof(float));
+    memcpy(&attn_factor, (const int32_t *) rope->op_params +  8, sizeof(float));
+    memcpy(&beta_fast,   (const int32_t *) rope->op_params +  9, sizeof(float));
+    memcpy(&beta_slow,   (const int32_t *) rope->op_params + 10, sizeof(float));
+
+    mrope_sections sections;
+    memcpy(&sections.v, (const int32_t *) rope->op_params + 11, sizeof(int) * 4);
+    if (is_mrope) {
+        const int sect_dims = sections.v[0] + sections.v[1] + sections.v[2] + sections.v[3];
+        if (sect_dims <= 0 || ggml_nelements(rope->src[1]) < 4 * n_new) {
+            return false;
+        }
+    } else if (ggml_nelements(rope->src[1]) < n_new) {
+        return false;
+    }
+
+    rope_corr_dims corr_dims;
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims.v);
+    const float theta_scale = powf(freq_base, -2.0f / n_dims);
+
+    const ggml_cuda_kernel_launch_params params(dim3(1, 1, 1), dim3(128, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(qsa_kpool_update_f16, params,
+        (const float *) k_raw->data,
+        (const int64_t *) k_idxs->data,
+        (char *) k_cache_set1->data,
+        (const int32_t *) new_pool_idxs->data,
+        (const float *) norm_w->data,
+        (const int32_t *) rope->src[1]->data,
+        (const int64_t *) new_pool_rep->data,
+        (int) n_tokens,
+        (int) n_new,
+        (int64_t) (k_raw->nb[1] / sizeof(float)),
+        k_cache_set1->nb[1],
+        eps,
+        n_dims,
+        freq_scale,
+        ext_factor,
+        attn_factor,
+        corr_dims,
+        theta_scale,
+        is_neox,
+        sections,
+        is_mrope,
+        is_imrope);
+    return true;
+}

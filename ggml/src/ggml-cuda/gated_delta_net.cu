@@ -78,6 +78,7 @@ gated_delta_net_cuda(const float * q,
     // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
 
     ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
 #pragma unroll
     for (int c = 0; c < cols_per_warp; ++c) {
 #pragma unroll
@@ -336,11 +337,11 @@ static void launch_gated_delta_net(
             case 64:
                 GDN_LAUNCH(64);
                 break;
-            case 128:
+            case 128: {
 #if !defined(GGML_USE_HIP)
-                // SM86 prefill: four columns per warp (KDA; !KDA takes the ILP kernel first)
-                if (!input_rows && n_tokens >= 256 &&
-                    ggml_cuda_info().devices[ggml_cuda_get_device()].cc == 860) {
+                // Four columns per warp: SM86 prefill, and SM90+/Blackwell decode/verify (cuts 1024 -> 256 CTAs and 4x q/k traffic).
+                const int gdn_cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+                if (!input_rows && ((n_tokens >= 256 && gdn_cc == 860) || (!KDA && n_tokens <= 8 && gdn_cc >= 900))) {
                     const dim3 paired_grid(H, n_seqs, S_v / (num_warps * 4));
                     const auto paired_launch = ggml_cuda_kernel_launch_params(paired_grid, block_dims, 0, stream);
                     ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, sum_eps_t, false, 4>, paired_launch,
@@ -352,6 +353,7 @@ static void launch_gated_delta_net(
 #endif
                 GDN_LAUNCH(128);
                 break;
+            }
             default:
                 GGML_ABORT("fatal error");
                 break;
@@ -426,6 +428,7 @@ gated_delta_net_cuda_ilp(const float * q,
     float s_shard[NC][rows_per_lane];
 
     ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
 #pragma unroll
     for (int c = 0; c < NC; c++) {
 #pragma unroll

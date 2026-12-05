@@ -716,7 +716,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     // it also reads all its projections as one type, which mixed quants break
     const ggml_type down_type = w_down_inject ? w_down_inject->type : w_down->type;
     const bool same_type = w_up->type == down_type && (!inject || w_down_inject != nullptr || w_inject->type == down_type);
-    if (cparams.fused_dsv4_hc_mix && il >= 0 && nt <= 8 && loras->empty() && same_type) {
+    if (cparams.fused_dsv4_hc_mix && nt <= 8 && loras->empty() && same_type) {
         ggml_tensor * w_d = w_down;
         ggml_tensor * w_i = w_inject;
         if (w_down_inject) {
@@ -729,7 +729,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
         // decode and short verify batches: norm, down, up, gate, mean and inject in one op
         ggml_tensor * out = ggml_dsv4_hc_mix(ctx0, x, w_norm, w_d, w_up, inject ? w_i : nullptr,
                 hparams.f_norm_rms_eps, 1.0f / (float) hc);
-        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_MIX, out, il});
+        if (il >= 0) {
+            res->add_fused_node({LLM_FUSED_OP_DSV4_HC_MIX, out, il});
+        }
 
         ggml_tensor * mixed = ggml_view_2d(ctx0, out, n_embd, nt, ggml_row_size(out->type, n_embd), 0);
         cb(mixed, "hc_mixed", il);
@@ -737,6 +739,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
             *inject = ggml_view_2d(ctx0, out, hc, nt, ggml_row_size(out->type, hc),
                     ggml_row_size(out->type, n_embd*nt));
             cb(*inject, "hc_inject", il);
+            ggml_build_forward_expand(gf, *inject);
         }
         return mixed;
     }
@@ -1434,6 +1437,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s, model.layers[il].wq_in_s); // [ (n_embd_head * 2) * n_head, n_tokens ]
     cb(Qcur_full, "Qcur_full", il);
 
+    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s, model.layers[il].wk_in_s);
+    cb(Kcur, "Kcur", il);
+
+    ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s, model.layers[il].wv_in_s);
+    cb(Vcur, "Vcur", il);
+
+    if (n_tokens <= 8) {
+        // Schedule Q/K/V projections contiguously for decode/verify multi-GEMV fusion.
+        ggml_build_forward_expand(gf, Qcur_full);
+        ggml_build_forward_expand(gf, Kcur);
+        ggml_build_forward_expand(gf, Vcur);
+    }
+
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
         ggml_element_size(Qcur_full) * n_embd_head * 2,
         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head, 0);
@@ -1441,12 +1457,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
     cb(Qcur, "Qcur_normed", il);
-
-    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s, model.layers[il].wk_in_s);
-    cb(Kcur, "Kcur", il);
-
-    ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s, model.layers[il].wv_in_s);
-    cb(Vcur, "Vcur", il);
 
     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
     Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
@@ -1529,8 +1539,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     ggml_tensor * qkv_mixed = qkvz.first;
     ggml_tensor * z         = qkvz.second;
     if (!model.layers[il].wqkv_z && z != nullptr) {
-        // Schedule z before GDN so CUDA FLA unpack can fuse sigmoid(z) and BF16 output.
+        // Schedule z before GDN so CUDA FLA unpack can fuse sigmoid(z) and BF16 output;
+        // for decode/verify, also schedule wqkv immediately after z for multi-GEMV fusion.
         ggml_build_forward_expand(gf, z);
+        if (n_seq_tokens * n_seqs <= 8 && qkv_mixed != nullptr &&
+                qkv_mixed->op == GGML_OP_RESHAPE && qkv_mixed->src[0] != nullptr) {
+            ggml_build_forward_expand(gf, qkv_mixed->src[0]);
+        }
     }
 
     ggml_tensor * beta  = nullptr;

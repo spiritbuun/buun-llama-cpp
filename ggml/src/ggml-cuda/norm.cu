@@ -12,6 +12,8 @@ static __global__ void rms_norm_silu_f32(
         int ncols, int64_t gate_stride, int64_t gate_channel, int64_t gate_sample, float eps, bool sigmoid_gate) {
     const int col = threadIdx.x;
     const int row = (blockIdx.z*gridDim.y + blockIdx.y)*gridDim.x + blockIdx.x;
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
     x += row*ncols;
     gate += blockIdx.x*gate_stride + blockIdx.y*gate_channel + blockIdx.z*gate_sample;
     const float value = x[col];
@@ -30,15 +32,17 @@ template <typename dst_t>
 static void rms_norm_silu_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * x,
         const ggml_tensor * gamma, const ggml_tensor * gate, ggml_tensor * dst, float eps, bool sigmoid_gate) {
     if (x->ne[0] == 128) {
-        rms_norm_silu_f32<128, dst_t><<<dim3(x->ne[1], x->ne[2], x->ne[3]), 128, 0, ctx.stream()>>>(
+        const ggml_cuda_kernel_launch_params params(dim3(x->ne[1], x->ne[2], x->ne[3]), dim3(128), 0, ctx.stream());
+        ggml_cuda_kernel_launch(rms_norm_silu_f32<128, dst_t>, params,
             static_cast<const float *>(x->data), static_cast<const float *>(gamma->data),
             static_cast<const float *>(gate->data), static_cast<dst_t *>(dst->data),
-            x->ne[0], gate->nb[1]/sizeof(float), gate->nb[2]/sizeof(float), gate->nb[3]/sizeof(float), eps, sigmoid_gate);
+            (int) x->ne[0], gate->nb[1]/sizeof(float), gate->nb[2]/sizeof(float), gate->nb[3]/sizeof(float), eps, sigmoid_gate);
     } else {
-        rms_norm_silu_f32<256, dst_t><<<dim3(x->ne[1], x->ne[2], x->ne[3]), 256, 0, ctx.stream()>>>(
+        const ggml_cuda_kernel_launch_params params(dim3(x->ne[1], x->ne[2], x->ne[3]), dim3(256), 0, ctx.stream());
+        ggml_cuda_kernel_launch(rms_norm_silu_f32<256, dst_t>, params,
             static_cast<const float *>(x->data), static_cast<const float *>(gamma->data),
             static_cast<const float *>(gate->data), static_cast<dst_t *>(dst->data),
-            x->ne[0], gate->nb[1]/sizeof(float), gate->nb[2]/sizeof(float), gate->nb[3]/sizeof(float), eps, sigmoid_gate);
+            (int) x->ne[0], gate->nb[1]/sizeof(float), gate->nb[2]/sizeof(float), gate->nb[3]/sizeof(float), eps, sigmoid_gate);
     }
 }
 

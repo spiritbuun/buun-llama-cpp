@@ -207,6 +207,337 @@ static __global__ void __launch_bounds__(128) mul_mat_vec_f_vec4_r2_bf16(
     }
 }
 
+// Fused T=1 BF16 1-row/warp GEMV + DSV4_HC_POST inject epilogue (4 warps/block = 4 rows/block).
+// Better wave balance on Blackwell for nrows <= 2048, ncols >= 4096 (e.g. ssm_out/wo 2048x4096 -> 512 CTAs).
+template <bool prefetch_w>
+static __global__ void __launch_bounds__(128) mul_mat_vec_f_vec4_r1_hc_post_bf16(
+        const nv_bfloat16 * w_base, const float * x,
+        const float * hc_res, const float * hc_inj, float * dst,
+        const int ncols, const int nrows, const int64_t stride_row,
+        const int64_t hc_inj_sp0, const float hc_inj_scale) {
+    const int row   = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane  = threadIdx.x & 31;
+    const bool valid = row < nrows;
+    const nv_bfloat16 * w0 = valid ? (w_base + int64_t(row) * stride_row) : nullptr;
+
+    constexpr int STEP = WARP_SIZE * 8;
+    int c = lane * 8;
+    float sum0 = 0.0f;
+
+    __shared__ float s_pv[4];
+    int4 cur0 = {};
+    if constexpr (prefetch_w) {
+        if (valid && c < ncols) {
+            cur0 = mmvf_load_bf16_cg(w0 + c);
+        }
+        ggml_cuda_pdl_sync();
+        ggml_cuda_pdl_lc();
+    } else {
+        ggml_cuda_pdl_sync();
+        ggml_cuda_pdl_lc();
+        if (valid && c < ncols) {
+            cur0 = mmvf_load_bf16_cg(w0 + c);
+        }
+    }
+
+    if (threadIdx.x < 4) {
+        const float pv_raw = hc_inj[(int64_t) threadIdx.x * hc_inj_sp0];
+        const float scaled = __fmaf_rn(hc_inj_scale, pv_raw, 0.0f);
+        s_pv[threadIdx.x] = __fmaf_rn(2.0f, 1.0f / (1.0f + expf(-scaled)), 0.0f);
+    }
+    __syncthreads();
+    if (!valid) {
+        return;
+    }
+
+#pragma unroll 4
+    while (c < ncols) {
+        const float4 x0 = *reinterpret_cast<const float4 *>(x + c);
+        const float4 x1 = *reinterpret_cast<const float4 *>(x + c + 4);
+        const int cn = c + STEP;
+        int4 nxt0 = {};
+        if (cn < ncols) {
+            nxt0 = mmvf_load_bf16_cg(w0 + cn);
+        }
+        sum0 = mmvf_fma8_bf16(sum0, cur0, x0, x1);
+        cur0 = nxt0;
+        c = cn;
+    }
+
+    sum0 = warp_reduce_sum(sum0);
+    if (lane == 0) {
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const int64_t idx = (int64_t) h * nrows + row;
+            dst[idx] = __fadd_rn(__fmul_rn(sum0, s_pv[h]), hc_res[idx]);
+        }
+    }
+}
+
+// Fused T=1 BF16 2-row/warp GEMV + DSV4_HC_POST inject epilogue (4 warps/block = 8 rows/block).
+template <bool prefetch_w>
+static __global__ void __launch_bounds__(128) mul_mat_vec_f_vec4_r2_hc_post_bf16(
+        const nv_bfloat16 * w_base, const float * x,
+        const float * hc_res, const float * hc_inj, float * dst,
+        const int ncols, const int nrows, const int64_t stride_row,
+        const int64_t hc_inj_sp0, const float hc_inj_scale) {
+    const int warp_id = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane    = threadIdx.x & 31;
+    const int row0    = warp_id * 2;
+    const bool has_r0 = row0 < nrows;
+    const bool has_r1 = (row0 + 1) < nrows;
+    const nv_bfloat16 * w0 = has_r0 ? (w_base + int64_t(row0 + 0) * stride_row) : nullptr;
+    const nv_bfloat16 * w1 = has_r1 ? (w_base + int64_t(row0 + 1) * stride_row) : nullptr;
+
+    constexpr int STEP = WARP_SIZE * 8;
+    int c = lane * 8;
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+
+    __shared__ float s_pv[4];
+    int4 cur0 = {}, cur1 = {};
+    if constexpr (prefetch_w) {
+        if (has_r0 && c < ncols) {
+            cur0 = mmvf_load_bf16_cg(w0 + c);
+        }
+        if (has_r1 && c < ncols) {
+            cur1 = mmvf_load_bf16_cg(w1 + c);
+        }
+        ggml_cuda_pdl_sync();
+        ggml_cuda_pdl_lc();
+    } else {
+        ggml_cuda_pdl_sync();
+        ggml_cuda_pdl_lc();
+        if (has_r0 && c < ncols) {
+            cur0 = mmvf_load_bf16_cg(w0 + c);
+            if (has_r1) {
+                cur1 = mmvf_load_bf16_cg(w1 + c);
+            }
+        }
+    }
+
+    if (threadIdx.x < 4) {
+        const float pv_raw = hc_inj[(int64_t) threadIdx.x * hc_inj_sp0];
+        const float scaled = __fmaf_rn(hc_inj_scale, pv_raw, 0.0f);
+        s_pv[threadIdx.x] = __fmaf_rn(2.0f, 1.0f / (1.0f + expf(-scaled)), 0.0f);
+    }
+    __syncthreads();
+    if (!has_r0) {
+        return;
+    }
+
+#pragma unroll 4
+    while (c < ncols) {
+        const float4 x0 = *reinterpret_cast<const float4 *>(x + c);
+        const float4 x1 = *reinterpret_cast<const float4 *>(x + c + 4);
+        const int cn = c + STEP;
+        int4 nxt0 = {}, nxt1 = {};
+        if (cn < ncols) {
+            nxt0 = mmvf_load_bf16_cg(w0 + cn);
+            if (has_r1) {
+                nxt1 = mmvf_load_bf16_cg(w1 + cn);
+            }
+        }
+        sum0 = mmvf_fma8_bf16(sum0, cur0, x0, x1);
+        if (has_r1) {
+            sum1 = mmvf_fma8_bf16(sum1, cur1, x0, x1);
+        }
+        cur0 = nxt0;
+        cur1 = nxt1;
+        c = cn;
+    }
+
+    sum0 = warp_reduce_sum(sum0);
+    if (has_r1) {
+        sum1 = warp_reduce_sum(sum1);
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float pv = s_pv[h];
+            const int64_t idx0 = (int64_t) h * nrows + row0;
+            dst[idx0] = __fadd_rn(__fmul_rn(sum0, pv), hc_res[idx0]);
+            if (has_r1) {
+                dst[idx0 + 1] = __fadd_rn(__fmul_rn(sum1, pv), hc_res[idx0 + 1]);
+            }
+        }
+    }
+}
+
+// Fused T=2..8 BF16 GEMV + DSV4_HC_POST inject epilogue (4 warps/block = 4 rows/block).
+template <int ncols_dst, bool prefetch_w>
+static __global__ void __launch_bounds__(128) mul_mat_vec_f_vec4_hc_post_bf16(
+        const nv_bfloat16 * w_base, const float * x,
+        const float * hc_res, const float * hc_inj, float * dst,
+        const int ncols, const int nrows, const int64_t stride_row, const int64_t stride_col_y,
+        const int64_t hc_inj_sp0, const int64_t hc_inj_sp1, const float hc_inj_scale) {
+    const int row  = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const bool valid = row < nrows;
+    const nv_bfloat16 * wr = valid ? (w_base + int64_t(row) * stride_row) : nullptr;
+
+    constexpr int STEP = WARP_SIZE * 8;
+    int c = lane * 8;
+    float sum[ncols_dst] = {};
+
+    __shared__ float s_pv[ncols_dst][4];
+    int4 cur = {};
+    if constexpr (prefetch_w) {
+        if (valid && c < ncols) {
+            cur = mmvf_load_bf16_cg(wr + c);
+        }
+        ggml_cuda_pdl_sync();
+        ggml_cuda_pdl_lc();
+    } else {
+        ggml_cuda_pdl_sync();
+        ggml_cuda_pdl_lc();
+        if (valid && c < ncols) {
+            cur = mmvf_load_bf16_cg(wr + c);
+        }
+    }
+
+    if (threadIdx.x < ncols_dst * 4) {
+        const int tok = threadIdx.x >> 2;
+        const int h   = threadIdx.x & 3;
+        const float pv_raw = hc_inj[(int64_t) h * hc_inj_sp0 + (int64_t) tok * hc_inj_sp1];
+        const float scaled = __fmaf_rn(hc_inj_scale, pv_raw, 0.0f);
+        s_pv[tok][h] = __fmaf_rn(2.0f, 1.0f / (1.0f + expf(-scaled)), 0.0f);
+    }
+    __syncthreads();
+    if (!valid) {
+        return;
+    }
+
+#pragma unroll 2
+    while (c < ncols) {
+        const int cn = c + STEP;
+        int4 nxt = {};
+        if (cn < ncols) {
+            nxt = mmvf_load_bf16_cg(wr + cn);
+        }
+#pragma unroll
+        for (int t = 0; t < ncols_dst; ++t) {
+            const float * xt = x + (int64_t) t * stride_col_y + c;
+            const float4 x0 = *reinterpret_cast<const float4 *>(xt);
+            const float4 x1 = *reinterpret_cast<const float4 *>(xt + 4);
+            sum[t] = mmvf_fma8_bf16(sum[t], cur, x0, x1);
+        }
+        cur = nxt;
+        c = cn;
+    }
+
+#pragma unroll
+    for (int t = 0; t < ncols_dst; ++t) {
+        sum[t] = warp_reduce_sum(sum[t]);
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < ncols_dst; ++t) {
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const int64_t idx = ((int64_t) t * 4 + h) * nrows + row;
+                dst[idx] = __fadd_rn(__fmul_rn(sum[t], s_pv[t][h]), hc_res[idx]);
+            }
+        }
+    }
+}
+
+bool ggml_cuda_mul_mat_vec_bf16_hc_post(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * hc_residual, const ggml_tensor * hc_inject, float hc_inject_scale,
+        ggml_tensor * dst) {
+    if (!src0 || !src1 || !hc_residual || !hc_inject || !dst) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_BF16 || src1->type != GGML_TYPE_F32 ||
+            hc_residual->type != GGML_TYPE_F32 || hc_inject->type != GGML_TYPE_F32 ||
+            dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t ncols    = src0->ne[0];
+    const int64_t nrows    = src0->ne[1];
+    const int64_t n_tokens = src1->ne[1];
+    if (n_tokens < 1 || n_tokens > 8 || nrows < 64 || ncols < 64 ||
+            src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[0] != ncols ||
+            src1->ne[2] != 1 || src1->ne[3] != 1 ||
+            (ncols % 8) != 0 || src0->nb[0] != sizeof(nv_bfloat16) ||
+            ((uintptr_t) src0->data % 16) != 0 || (src0->nb[1] % 16) != 0 ||
+            src1->nb[0] != sizeof(float) || ((uintptr_t) src1->data % 16) != 0 ||
+            (n_tokens > 1 && (src1->nb[1] % 16) != 0) ||
+            !ggml_is_contiguous(hc_residual) || !ggml_is_contiguous(dst) ||
+            hc_residual->ne[0] != nrows || hc_residual->ne[1] != 4 ||
+            hc_residual->ne[2] != n_tokens || hc_residual->ne[3] != 1 ||
+            dst->ne[0] != nrows || dst->ne[1] != 4 || dst->ne[2] != n_tokens || dst->ne[3] != 1 ||
+            hc_inject->ne[0] != 4 || hc_inject->ne[1] != n_tokens ||
+            hc_inject->nb[0] != sizeof(float) || (hc_inject->nb[1] % sizeof(float)) != 0) {
+        return false;
+    }
+    const int64_t stride_row   = src0->nb[1] / sizeof(nv_bfloat16);
+    const int64_t stride_col_y = n_tokens > 1 ? (src1->nb[1] / sizeof(float)) : 0;
+    const int64_t hc_inj_sp0   = hc_inject->nb[0] / sizeof(float);
+    const int64_t hc_inj_sp1   = hc_inject->nb[1] / sizeof(float);
+    const bool immutable_w     = ggml_cuda_tensor_is_immutable_weights(src0);
+    cudaStream_t stream        = ctx.stream();
+
+    if (n_tokens == 1) {
+        if (nrows <= 2048 && ncols >= 4096) {
+            const dim3 grid((unsigned) ((nrows + 3) / 4));
+            const dim3 block(128);
+            const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
+            if (immutable_w) {
+                ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_r1_hc_post_bf16<true>, params,
+                    (const nv_bfloat16 *) src0->data, (const float *) src1->data,
+                    (const float *) hc_residual->data, (const float *) hc_inject->data, (float *) dst->data,
+                    (int) ncols, (int) nrows, stride_row, hc_inj_sp0, hc_inject_scale);
+            } else {
+                ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_r1_hc_post_bf16<false>, params,
+                    (const nv_bfloat16 *) src0->data, (const float *) src1->data,
+                    (const float *) hc_residual->data, (const float *) hc_inject->data, (float *) dst->data,
+                    (int) ncols, (int) nrows, stride_row, hc_inj_sp0, hc_inject_scale);
+            }
+            return true;
+        }
+        const dim3 grid((unsigned) ((nrows + 7) / 8));
+        const dim3 block(128);
+        const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
+        if (immutable_w) {
+            ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_r2_hc_post_bf16<true>, params,
+                (const nv_bfloat16 *) src0->data, (const float *) src1->data,
+                (const float *) hc_residual->data, (const float *) hc_inject->data, (float *) dst->data,
+                (int) ncols, (int) nrows, stride_row, hc_inj_sp0, hc_inject_scale);
+        } else {
+            ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_r2_hc_post_bf16<false>, params,
+                (const nv_bfloat16 *) src0->data, (const float *) src1->data,
+                (const float *) hc_residual->data, (const float *) hc_inject->data, (float *) dst->data,
+                (int) ncols, (int) nrows, stride_row, hc_inj_sp0, hc_inject_scale);
+        }
+        return true;
+    }
+
+    const dim3 grid((unsigned) ((nrows + 3) / 4));
+    const dim3 block(128);
+    const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
+    auto launch_t = [&](auto pw_tag) {
+        constexpr bool PW = decltype(pw_tag)::value;
+        switch (n_tokens) {
+            case 2: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_hc_post_bf16<2, PW>, params, (const nv_bfloat16 *) src0->data, (const float *) src1->data, (const float *) hc_residual->data, (const float *) hc_inject->data, (float *) dst->data, (int) ncols, (int) nrows, stride_row, stride_col_y, hc_inj_sp0, hc_inj_sp1, hc_inject_scale); break;
+            case 3: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_hc_post_bf16<3, PW>, params, (const nv_bfloat16 *) src0->data, (const float *) src1->data, (const float *) hc_residual->data, (const float *) hc_inject->data, (float *) dst->data, (int) ncols, (int) nrows, stride_row, stride_col_y, hc_inj_sp0, hc_inj_sp1, hc_inject_scale); break;
+            case 4: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_hc_post_bf16<4, PW>, params, (const nv_bfloat16 *) src0->data, (const float *) src1->data, (const float *) hc_residual->data, (const float *) hc_inject->data, (float *) dst->data, (int) ncols, (int) nrows, stride_row, stride_col_y, hc_inj_sp0, hc_inj_sp1, hc_inject_scale); break;
+            case 5: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_hc_post_bf16<5, PW>, params, (const nv_bfloat16 *) src0->data, (const float *) src1->data, (const float *) hc_residual->data, (const float *) hc_inject->data, (float *) dst->data, (int) ncols, (int) nrows, stride_row, stride_col_y, hc_inj_sp0, hc_inj_sp1, hc_inject_scale); break;
+            case 6: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_hc_post_bf16<6, PW>, params, (const nv_bfloat16 *) src0->data, (const float *) src1->data, (const float *) hc_residual->data, (const float *) hc_inject->data, (float *) dst->data, (int) ncols, (int) nrows, stride_row, stride_col_y, hc_inj_sp0, hc_inj_sp1, hc_inject_scale); break;
+            case 7: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_hc_post_bf16<7, PW>, params, (const nv_bfloat16 *) src0->data, (const float *) src1->data, (const float *) hc_residual->data, (const float *) hc_inject->data, (float *) dst->data, (int) ncols, (int) nrows, stride_row, stride_col_y, hc_inj_sp0, hc_inj_sp1, hc_inject_scale); break;
+            case 8: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4_hc_post_bf16<8, PW>, params, (const nv_bfloat16 *) src0->data, (const float *) src1->data, (const float *) hc_residual->data, (const float *) hc_inject->data, (float *) dst->data, (int) ncols, (int) nrows, stride_row, stride_col_y, hc_inj_sp0, hc_inj_sp1, hc_inject_scale); break;
+            default: GGML_ABORT("fatal error");
+        }
+    };
+    if (immutable_w) {
+        launch_t(std::true_type{});
+    } else {
+        launch_t(std::false_type{});
+    }
+    return true;
+}
+
 // K-split BF16 GEMV for narrow-N matrices at T=1 (1 row/block, KS warps/block): boosts SM occupancy
 // on wk/wv (N=512), index_k_proj (N=128), and hc_head_down (N=256) with deterministic reduction.
 template <int KS, bool prefetch_w>
@@ -965,20 +1296,121 @@ bool ggml_cuda_mul_mat_vec_f16_multi_supported(const ggml_tensor * mm, const ggm
     }
     const bool type_ok = (src0->type == GGML_TYPE_F16 && src0->nb[0] == sizeof(half)) ||
                          (src0->type == GGML_TYPE_BF16 && src0->nb[0] == sizeof(nv_bfloat16));
+    const int max_tokens = (src0->type == GGML_TYPE_BF16) ? 8 : MMVF_F16_MULTI_MAX_TOKENS;
     return type_ok && src1->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
         src0->ne[0] == src1->ne[0] && src1->ne[0] == ref_src1->ne[0] &&
         src1->ne[1] == ref_src1->ne[1] && src0->ne[0] % 8 == 0 &&
         src0->nb[1] % 16 == 0 && (uintptr_t) src0->data % 16 == 0 &&
         src0->ne[2] == 1 && src0->ne[3] == 1 &&
-        src1->ne[1] >= 1 && src1->ne[1] <= MMVF_F16_MULTI_MAX_TOKENS && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        src1->ne[1] >= 1 && src1->ne[1] <= max_tokens && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && (uintptr_t) src1->data % 16 == 0 &&
         mm->nb[0] == sizeof(float);
+}
+
+// 2-row-per-warp BF16 multi-matrix GEMV at T=1 (4 warps/block = 8 rows/block).
+// Requires every matrix in args to have an even row count so row0 and row0+1 always belong to the same matrix.
+template <int n_mats, bool prefetch_w>
+static __global__ void __launch_bounds__(128) mul_mat_vec_multi_r2_bf16(
+        const mmvf_multi_args<nv_bfloat16> args, const int ncols) {
+    const int warp_id = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane    = threadIdx.x & 31;
+    const int row0    = warp_id * 2;
+    const int total_rows = args.row_end[n_mats - 1];
+    const bool valid  = row0 < total_rows;
+
+    int m = 0;
+    int base = 0;
+    if (valid) {
+#pragma unroll
+        for (int k = 0; k < n_mats - 1; ++k) {
+            if (row0 >= args.row_end[k]) {
+                m = k + 1;
+                base = args.row_end[k];
+            }
+        }
+    }
+    const int local_r0 = row0 - base;
+    const nv_bfloat16 * w0 = valid ? (args.w[m] + int64_t(local_r0 + 0) * args.stride_w[m]) : nullptr;
+    const nv_bfloat16 * w1 = valid ? (args.w[m] + int64_t(local_r0 + 1) * args.stride_w[m]) : nullptr;
+    const float * x        = valid ? args.x[m] : nullptr;
+
+    constexpr int STEP = WARP_SIZE * 8;
+    int c = lane * 8;
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    int4 cur0 = {}, cur1 = {};
+
+    if constexpr (prefetch_w) {
+        if (valid && c < ncols) {
+            cur0 = mmvf_load_bf16_cg(w0 + c);
+            cur1 = mmvf_load_bf16_cg(w1 + c);
+        }
+        ggml_cuda_pdl_sync();
+        ggml_cuda_pdl_lc();
+        if (!valid) {
+            return;
+        }
+    } else {
+        ggml_cuda_pdl_sync();
+        ggml_cuda_pdl_lc();
+        if (!valid) {
+            return;
+        }
+        if (c < ncols) {
+            cur0 = mmvf_load_bf16_cg(w0 + c);
+            cur1 = mmvf_load_bf16_cg(w1 + c);
+        }
+    }
+
+#pragma unroll 4
+    while (c < ncols) {
+        const float4 x0 = *reinterpret_cast<const float4 *>(x + c);
+        const float4 x1 = *reinterpret_cast<const float4 *>(x + c + 4);
+        const int cn = c + STEP;
+        int4 nxt0 = {}, nxt1 = {};
+        if (cn < ncols) {
+            nxt0 = mmvf_load_bf16_cg(w0 + cn);
+            nxt1 = mmvf_load_bf16_cg(w1 + cn);
+        }
+        sum0 = mmvf_fma8_bf16(sum0, cur0, x0, x1);
+        sum1 = mmvf_fma8_bf16(sum1, cur1, x0, x1);
+        cur0 = nxt0;
+        cur1 = nxt1;
+        c = cn;
+    }
+
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
+    if (lane == 0) {
+        args.dst[m][local_r0 + 0] = sum0;
+        args.dst[m][local_r0 + 1] = sum1;
+    }
 }
 
 template <typename T, int n_mats>
 static void mul_mat_vec_multi_launch(const mmvf_multi_args<T> & args,
         int ncols, int n_tokens, bool prefetch_w, cudaStream_t stream) {
     const int total_rows = args.row_end[n_mats - 1];
+    if constexpr (std::is_same_v<T, nv_bfloat16>) {
+        bool all_even = (args.sigmoid_dst == nullptr) && (n_tokens == 1) && (total_rows >= 1024);
+        for (int k = 0; all_even && k < n_mats; ++k) {
+            const int r = args.row_end[k] - (k > 0 ? args.row_end[k - 1] : 0);
+            if ((r & 1) != 0) {
+                all_even = false;
+            }
+        }
+        if (all_even) {
+            const dim3 grid((unsigned) ((total_rows + 7) / 8));
+            const dim3 block(128);
+            const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
+            if (prefetch_w) {
+                ggml_cuda_kernel_launch(mul_mat_vec_multi_r2_bf16<n_mats, true>, params, args, ncols);
+            } else {
+                ggml_cuda_kernel_launch(mul_mat_vec_multi_r2_bf16<n_mats, false>, params, args, ncols);
+            }
+            return;
+        }
+    }
     const int warps = (n_tokens > 4) ? 2 : (total_rows <= 4096 ? 1 : 2);
     const dim3 grid((total_rows + warps - 1) / warps);
     const dim3 block(warps * WARP_SIZE);
@@ -1183,12 +1615,32 @@ static __global__ void qwen35_recurrent_gates_bf16(
     const float2 * input2 = reinterpret_cast<const float2 *>(input);
 
     float sum = 0.0f;
+    if constexpr (fixed_ncols == 2048) {
+        // Preload all 4 BF16 pairs (16B/thread = entire 256 KB matrix) before PDL sync.
+        nv_bfloat162 w0 = weight2[tid + 0 * block_size];
+        nv_bfloat162 w1 = weight2[tid + 1 * block_size];
+        nv_bfloat162 w2 = weight2[tid + 2 * block_size];
+        nv_bfloat162 w3 = weight2[tid + 3 * block_size];
+        ggml_cuda_pdl_sync();
+        ggml_cuda_pdl_lc();
+        const float2 x0 = input2[tid + 0 * block_size];
+        ggml_cuda_mad(sum, w0.x, x0.x); ggml_cuda_mad(sum, w0.y, x0.y);
+        const float2 x1 = input2[tid + 1 * block_size];
+        ggml_cuda_mad(sum, w1.x, x1.x); ggml_cuda_mad(sum, w1.y, x1.y);
+        const float2 x2 = input2[tid + 2 * block_size];
+        ggml_cuda_mad(sum, w2.x, x2.x); ggml_cuda_mad(sum, w2.y, x2.y);
+        const float2 x3 = input2[tid + 3 * block_size];
+        ggml_cuda_mad(sum, w3.x, x3.x); ggml_cuda_mad(sum, w3.y, x3.y);
+    } else {
+        ggml_cuda_pdl_sync();
+        ggml_cuda_pdl_lc();
 #pragma unroll
-    for (int col2 = tid; col2 < ncols/2; col2 += block_size) {
-        const float2 x = input2[col2];
-        const nv_bfloat162 w = weight2[col2];
-        ggml_cuda_mad(sum, w.x, x.x);
-        ggml_cuda_mad(sum, w.y, x.y);
+        for (int col2 = tid; col2 < ncols/2; col2 += block_size) {
+            const float2 x = input2[col2];
+            const nv_bfloat162 w = weight2[col2];
+            ggml_cuda_mad(sum, w.x, x.x);
+            ggml_cuda_mad(sum, w.y, x.y);
+        }
     }
 
     sum = warp_reduce_sum<warp_size>(sum);
@@ -1243,18 +1695,40 @@ void ggml_cuda_op_qwen35_recurrent_gates(
     GGML_ASSERT(((uintptr_t) alpha_weight->data % 4) == 0 && ((uintptr_t) beta_weight->data % 4) == 0);
 
     constexpr int block_size = 256;
-    auto kernel = alpha_weight->ne[0] == 5120
-        ? qwen35_recurrent_gates_bf16<block_size, 5120>
-        : qwen35_recurrent_gates_bf16<block_size>;
-    kernel<<<dim3(alpha_weight->ne[1], 2), block_size, 0, ctx.stream()>>>(
-        static_cast<const nv_bfloat16 *>(alpha_weight->data),
-        static_cast<const nv_bfloat16 *>(beta_weight->data),
-        static_cast<const float *>(input->data),
-        static_cast<const float *>(dt->data),
-        static_cast<const float *>(a->data),
-        static_cast<float *>(gate->data),
-        static_cast<float *>(beta->data),
-        alpha_weight->ne[0]);
+    const bool static_w = ggml_cuda_tensor_is_immutable_weights(alpha_weight) &&
+                          ggml_cuda_tensor_is_immutable_weights(beta_weight);
+    const ggml_cuda_kernel_launch_params params(dim3((unsigned) alpha_weight->ne[1], 2), dim3(block_size), 0, ctx.stream());
+    if (alpha_weight->ne[0] == 2048 && static_w) {
+        ggml_cuda_kernel_launch(qwen35_recurrent_gates_bf16<block_size, 2048>, params,
+            static_cast<const nv_bfloat16 *>(alpha_weight->data),
+            static_cast<const nv_bfloat16 *>(beta_weight->data),
+            static_cast<const float *>(input->data),
+            static_cast<const float *>(dt->data),
+            static_cast<const float *>(a->data),
+            static_cast<float *>(gate->data),
+            static_cast<float *>(beta->data),
+            (int) alpha_weight->ne[0]);
+    } else if (alpha_weight->ne[0] == 5120) {
+        ggml_cuda_kernel_launch(qwen35_recurrent_gates_bf16<block_size, 5120>, params,
+            static_cast<const nv_bfloat16 *>(alpha_weight->data),
+            static_cast<const nv_bfloat16 *>(beta_weight->data),
+            static_cast<const float *>(input->data),
+            static_cast<const float *>(dt->data),
+            static_cast<const float *>(a->data),
+            static_cast<float *>(gate->data),
+            static_cast<float *>(beta->data),
+            (int) alpha_weight->ne[0]);
+    } else {
+        ggml_cuda_kernel_launch(qwen35_recurrent_gates_bf16<block_size, 0>, params,
+            static_cast<const nv_bfloat16 *>(alpha_weight->data),
+            static_cast<const nv_bfloat16 *>(beta_weight->data),
+            static_cast<const float *>(input->data),
+            static_cast<const float *>(dt->data),
+            static_cast<const float *>(a->data),
+            static_cast<float *>(gate->data),
+            static_cast<float *>(beta->data),
+            (int) alpha_weight->ne[0]);
+    }
 }
 
 static __global__ void qwen35_recurrent_gate_epilogue(
@@ -2074,7 +2548,7 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
                 return;
             }
             if constexpr (std::is_same_v<T, nv_bfloat16>) {
-                if (ncols_dst == 1 && (nrows >= 4096 || (nrows >= 1024 && ncols <= 2048))) {
+                if (ncols_dst == 1 && nrows >= 1024) {
                     constexpr int warps = 4;
                     const dim3 grid((unsigned) ((nrows + warps * 2 - 1) / (warps * 2)));
                     const dim3 block(warps * WARP_SIZE);

@@ -29,6 +29,8 @@ static __global__ void k_elem_chain(const float * src,
                                     const tq_chain_desc desc,
                                     const int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * TQ_CHAIN_BLOCK + threadIdx.x;
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
     if (i >= n) {
         return;
     }
@@ -51,6 +53,8 @@ static __global__ void k_elem_chain_vec4(const float * src,
                                          const tq_chain_desc desc,
                                          const int64_t n4) {
     const int64_t i4 = (int64_t) blockIdx.x * TQ_CHAIN_BLOCK + threadIdx.x;
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
     if (i4 >= n4) {
         return;
     }
@@ -106,14 +110,16 @@ void ggml_cuda_op_elem_chain(ggml_backend_cuda_context & ctx,
     if (can_vec4) {
         const int64_t n4 = n >> 2;
         const int64_t nblocks = (n4 + TQ_CHAIN_BLOCK - 1) / TQ_CHAIN_BLOCK;
+        const ggml_cuda_kernel_launch_params params(dim3((unsigned) nblocks), dim3(TQ_CHAIN_BLOCK), 0, ctx.stream());
         if (cont_src) {
-            k_elem_chain_vec4<true><<<(unsigned) nblocks, TQ_CHAIN_BLOCK, 0, ctx.stream()>>>(src, dst, desc, n4);
+            ggml_cuda_kernel_launch(k_elem_chain_vec4<true>, params, src, dst, desc, n4);
         } else {
-            k_elem_chain_vec4<false><<<(unsigned) nblocks, TQ_CHAIN_BLOCK, 0, ctx.stream()>>>(src, dst, desc, n4);
+            ggml_cuda_kernel_launch(k_elem_chain_vec4<false>, params, src, dst, desc, n4);
         }
     } else {
         const int64_t nblocks = (n + TQ_CHAIN_BLOCK - 1) / TQ_CHAIN_BLOCK;
-        k_elem_chain<<<(unsigned) nblocks, TQ_CHAIN_BLOCK, 0, ctx.stream()>>>(src, dst, desc, n);
+        const ggml_cuda_kernel_launch_params params(dim3((unsigned) nblocks), dim3(TQ_CHAIN_BLOCK), 0, ctx.stream());
+        ggml_cuda_kernel_launch(k_elem_chain, params, src, dst, desc, n);
     }
     CUDA_CHECK(cudaGetLastError());
 }

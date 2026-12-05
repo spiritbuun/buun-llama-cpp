@@ -363,6 +363,8 @@ static __global__ void conv_state_concat(
         int64_t silu_seq_stride) {
     const int64_t channel = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const int64_t seq     = blockIdx.y;
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
     if (channel >= channels) {
         return;
     }
@@ -391,13 +393,26 @@ static __global__ void conv_state_concat(
         // Same accumulation order as ssm_conv_f32 (bias-free, then SiLU).
         const float * w   = weight + channel * weight_stride;
         float *       out = silu + seq * silu_seq_stride + channel;
-        for (int t = 0; t < n_t; ++t) {
-            float sum = 0.0f;
-            for (int j = 0; j <= n_prefix; ++j) {
-                sum += window[t + j] * w[j];
+        if (n_prefix == 3 && weight_stride == 4 && (((uintptr_t) weight & 15) == 0)) {
+            const float4 wv = *reinterpret_cast<const float4 *>(w);
+            for (int t = 0; t < n_t; ++t) {
+                float sum = 0.0f;
+                sum += window[t + 0] * wv.x;
+                sum += window[t + 1] * wv.y;
+                sum += window[t + 2] * wv.z;
+                sum += window[t + 3] * wv.w;
+                sum += 0.0f;
+                out[t * channels] = ggml_cuda_op_silu_single(sum);
             }
-            sum += 0.0f;
-            out[t * channels] = ggml_cuda_op_silu_single(sum);
+        } else {
+            for (int t = 0; t < n_t; ++t) {
+                float sum = 0.0f;
+                for (int j = 0; j <= n_prefix; ++j) {
+                    sum += window[t + j] * w[j];
+                }
+                sum += 0.0f;
+                out[t * channels] = ggml_cuda_op_silu_single(sum);
+            }
         }
     }
 }
@@ -596,7 +611,8 @@ void ggml_cuda_op_conv_state_concat(
     }
     if (n_t <= 8) {
         const dim3 blocks((channels + 255) / 256, n_s);
-        conv_state_concat<<<blocks, 256, 0, ctx.stream()>>>(
+        const ggml_cuda_kernel_launch_params params(blocks, dim3(256), 0, ctx.stream());
+        ggml_cuda_kernel_launch(conv_state_concat, params,
             static_cast<const float *>(prefix->data), static_cast<const float *>(body->data),
             static_cast<float *>(dst->data), static_cast<float *>(state->data),
             channels, int(n_prefix), int(n_t),

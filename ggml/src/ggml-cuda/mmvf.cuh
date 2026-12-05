@@ -349,6 +349,12 @@ bool ggml_cuda_mul_mat_vec_f16_multi_supported(const ggml_tensor * mm, const ggm
 void ggml_cuda_mul_mat_vec_f16_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
         const ggml_tensor * sigmoid = nullptr);
 
+// Fused BF16 MUL_MAT (T=1..8) + DSV4_HC_POST inject epilogue (dst = hc_res + mm(w, x) * 2*sigmoid(scale*hc_inj)).
+bool ggml_cuda_mul_mat_vec_bf16_hc_post(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * hc_residual, const ggml_tensor * hc_inject, float hc_inject_scale,
+        ggml_tensor * dst);
+
 // mm is a small-batch f16 MUL_MAT the KDA gate launch can compute.
 bool ggml_cuda_mul_mat_vec_f16_kda_gate_supported(const ggml_tensor * mm);
 

@@ -42,4 +42,5 @@ bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
                                      const ggml_tensor *         hc_residual,
                                      const ggml_tensor *         hc_inject,
                                      float                       hc_inject_scale,
-                                     ggml_tensor *               dst);
+                                     ggml_tensor *               dst,
+                                     bool                        preload_before_sync = false);

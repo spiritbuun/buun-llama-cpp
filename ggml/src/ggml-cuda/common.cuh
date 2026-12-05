@@ -2042,6 +2042,10 @@ struct ggml_backend_cuda_context {
     }
 #endif // USE_CUDA_GRAPH
 
+    const ggml_tensor * last_nvfp4_moe_gemv_dst = nullptr;
+    const ggml_tensor * prev_nvfp4_moe_gemv_dst = nullptr;
+    int                 last_nvfp4_moe_gemv_stream = -1;
+
     explicit ggml_backend_cuda_context(int device) :
         device(device),
         name(GGML_CUDA_NAME + std::to_string(device)) {
