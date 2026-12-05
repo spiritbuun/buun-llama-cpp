@@ -217,10 +217,20 @@ namespace {
 
 template <int J>
 struct nvfp4_tma_sparse_storage {
+    static constexpr int EP_COLS      = J < 64 ? J : 64;
+    static constexpr int EP_COLS_HALF = J < 32 ? J : 32;
+    struct ovl_ep_t {
+        alignas(128) int   x0_reserved[128 * 36];
+        alignas(128) float ep1[EP_COLS_HALF][132];
+    };
     alignas(128) int   ids[J];
     alignas(128) float w_comb[J];
     alignas(16)  int   task[4];
-    alignas(128) int   x[2][128 * 36];
+    union {
+        alignas(128) int      x[2][128 * 36];
+        alignas(128) float    ep_f32[EP_COLS][132];
+        alignas(128) ovl_ep_t ovl;
+    };
     alignas(128) int   y[2][J * 36];
     alignas(16)  uint64_t full[2];
 };
@@ -527,9 +537,130 @@ static __device__ __forceinline__ void nvfp4_async_copy_stage(
     }
     asm volatile("cp.async.commit_group;");
 }
+
+static __device__ __forceinline__ void nvfp4_tma_copy_x_only(
+        int * x, const CUtensorMap * map, int row, int stage, uint64_t * barrier) {
+    constexpr int bytes_x = 128 * 36 * sizeof(int);
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+        :: "r"(nvfp4_smem(barrier)), "r"(bytes_x) : "memory");
+    asm volatile(
+        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
+        "[%0], [%1, {%2, %3}], [%4];"
+        :: "r"(nvfp4_smem(x)), "l"(map), "r"(stage * 36), "r"(row),
+           "r"(nvfp4_smem(barrier)) : "memory");
+}
+
+template <int J, int EP_COLS, bool fused_reduce, bool compact_bf16>
+static __device__ __forceinline__ void nvfp4_sparse_epilogue(
+        const nvfp4_tma_sparse_storage<J> & s,
+        float (*ep_buf)[132],
+        const float (&sum)[J == 8 ? 4 : J / 2],
+        const float * __restrict__ scale,
+        float * __restrict__ dst,
+        const int n,
+        const int col_base,
+        const int it,
+        const int active_cols) {
+    static_assert(J >= 32 && (J % 16) == 0, "nvfp4_sparse_epilogue requires J >= 32 and J % 16 == 0");
+    static_assert(EP_COLS >= 16 && (EP_COLS % 16) == 0, "EP_COLS must be a positive multiple of 16");
+    using TC = tile<16, 8, float>;
+
+    const int i0     = (threadIdx.y / 2) * 32;
+    const int j_warp = (threadIdx.y % 2) * 8;
+    const int warp   = threadIdx.y;
+    const int lane   = threadIdx.x;
+
+    // Stage 128 x chunk_cols floats through dead s.x smem (stride 132 -> 0-way bank conflicts
+    // on both MMA scatter-store and float4 LDS.128 load) so global writes / reductions are 100% coalesced.
+#pragma unroll
+    for (int j_chunk = 0; j_chunk < J; j_chunk += EP_COLS) {
+        if (j_chunk >= active_cols) {
+            break;
+        }
+        const int chunk_cols = min(EP_COLS, active_cols - j_chunk);
+#pragma unroll
+        for (int j0 = 0; j0 < EP_COLS; j0 += 16) {
+            if (j0 >= chunk_cols) {
+                break;
+            }
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                for (int l = 0; l < TC::ne; ++l) {
+                    const int j_local = j0 + j_warp + TC::get_j(l);
+                    if (j_local < chunk_cols) {
+                        const int i = i0 + nt * 16 + TC::get_i(l);
+                        const int j_sum = (j_chunk + j0) / 8 + nt;
+                        ep_buf[j_local][i] = sum[j_sum * TC::ne + l];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int j_local = warp; j_local < chunk_cols; j_local += 8) {
+            const int j = j_chunk + j_local;
+            const float4 v = reinterpret_cast<const float4 *>(ep_buf[j_local])[lane];
+            if constexpr (fused_reduce) {
+                const float w = s.w_comb[j];
+                float * dst_row = dst + int64_t(s.ids[j]) * n + int64_t(it) * 128;
+                const float v0 = w * v.x;
+                const float v1 = w * v.y;
+                const float v2 = w * v.z;
+                const float v3 = w * v.w;
+#if __CUDA_ARCH__ >= 900
+                if ((uintptr_t(dst_row) & 15) == 0) {
+                    asm volatile(
+                        "red.relaxed.gpu.global.add.v4.f32 [%0], {%1, %2, %3, %4};"
+                        :: "l"(dst_row + lane * 4), "f"(v0), "f"(v1), "f"(v2), "f"(v3) : "memory");
+                } else
+#endif
+                {
+                    atomicAdd(dst_row + lane * 4 + 0, v0);
+                    atomicAdd(dst_row + lane * 4 + 1, v1);
+                    atomicAdd(dst_row + lane * 4 + 2, v2);
+                    atomicAdd(dst_row + lane * 4 + 3, v3);
+                }
+            } else if constexpr (compact_bf16) {
+                const float w = s.w_comb[j];
+                nv_bfloat16 * dst_row = reinterpret_cast<nv_bfloat16 *>(dst) + int64_t(col_base + j) * n + int64_t(it) * 128;
+                const nv_bfloat162 b0 = __floats2bfloat162_rn(w * v.x, w * v.y);
+                const nv_bfloat162 b1 = __floats2bfloat162_rn(w * v.z, w * v.w);
+                if ((uintptr_t(dst_row) & 7) == 0) {
+                    struct alignas(8) bf16x4_t {
+                        nv_bfloat162 lo;
+                        nv_bfloat162 hi;
+                    };
+                    reinterpret_cast<bf16x4_t *>(dst_row)[lane] = {b0, b1};
+                } else {
+                    dst_row[lane * 4 + 0] = __low2bfloat16(b0);
+                    dst_row[lane * 4 + 1] = __high2bfloat16(b0);
+                    dst_row[lane * 4 + 2] = __low2bfloat16(b1);
+                    dst_row[lane * 4 + 3] = __high2bfloat16(b1);
+                }
+            } else {
+                const float w = scale[col_base + j];
+                float * dst_row = dst + int64_t(s.ids[j]) * n + int64_t(it) * 128;
+                const float4 out = make_float4(w * v.x, w * v.y, w * v.z, w * v.w);
+                if ((uintptr_t(dst_row) & 15) == 0) {
+                    reinterpret_cast<float4 *>(dst_row)[lane] = out;
+                } else {
+                    dst_row[lane * 4 + 0] = out.x;
+                    dst_row[lane * 4 + 1] = out.y;
+                    dst_row[lane * 4 + 2] = out.z;
+                    dst_row[lane * 4 + 3] = out.w;
+                }
+            }
+        }
+
+        if (j_chunk + EP_COLS < active_cols) {
+            __syncthreads();
+        }
+    }
+}
 #endif
 
-template <int J, bool fused_reduce = false, bool compact_bf16 = false>
+template <int J, bool fused_reduce = false, bool compact_bf16 = false, int IT_GROUP = 1>
 static __global__ __launch_bounds__(256, J <= 32 ? 2 : 1) void mul_mat_nvfp4_tma_sparse(
 #if defined(_MSC_VER)
         const CUtensorMap * map,
@@ -641,125 +772,110 @@ static __global__ __launch_bounds__(256, J <= 32 ? 2 : 1) void mul_mat_nvfp4_tma
 
         const int active_cols = min(J, col_diff - jt * J);
         const int y_cols = (J == 8) ? 8 : min(J, (active_cols + 15) & ~15);
-        const int row_base = zt * n + it * 128;
         const int * y_base = activation + int64_t(col_low + jt * J) * 36;
-        if (tid == 0) {
-            nvfp4_tma_copy_sparse<J>(s.x[0], s.y[0], map_ptr, y_base, row_base, 0, y_cols, s.full);
-        }
 
-        float sum[J == 8 ? 4 : J / 2] = {};
-        for (int h = 0; h < n_stages; ++h) {
-            const int slot = h & 1;
-            nvfp4_tma_wait(s.full + slot, phase[slot]);
-            phase[slot] ^= 1U;
-            if (tid == 0 && h + 1 < n_stages) {
-                nvfp4_tma_copy_sparse<J>(s.x[slot ^ 1], s.y[slot ^ 1], map_ptr,
-                    y_base + int64_t(ncols_y) * (h + 1) * 36, row_base, h + 1, y_cols, s.full + (slot ^ 1));
+        if constexpr (IT_GROUP > 1) {
+            static_assert(J >= 32, "IT_GROUP > 1 requires J >= 32");
+            static_assert(sizeof(s.ovl) <= sizeof(s.x), "ovl epilogue must fit inside s.x");
+            static_assert(offsetof(typename nvfp4_tma_sparse_storage<J>::ovl_ep_t, ep1) == sizeof(s.x[0]),
+                          "ovl.ep1 must start at s.x[1] so s.x[0] TMA never aliases epilogue staging");
+            // K == 512 (n_stages == 2): keep both activation halves resident in s.y[0..1]
+            // across IT_GROUP consecutive 128-row output tiles and overlap next tile's x[0] TMA
+            // fetch with the current tile's x[1]-staged epilogue.
+            const int it_base = it * IT_GROUP;
+            if (tid == 0) {
+                nvfp4_tma_copy_sparse<J>(s.x[0], s.y[0], map_ptr, y_base, zt * n + it_base * 128, 0, y_cols, s.full + 0);
             }
-            nvfp4_tma_dot_sparse<J, 4>(s.x[slot], s.y[slot], active_cols, sum);
-            __syncthreads();
-        }
+            for (int it_sub = 0; it_sub < IT_GROUP; ++it_sub) {
+                const int it_cur = it_base + it_sub;
+                const int row_base = zt * n + it_cur * 128;
+                float sum[J == 8 ? 4 : J / 2] = {};
 
-        if constexpr (J == 8) {
-            using TC = tile<16, 8, float>;
-            const int i0 = threadIdx.y * 16;
-            const int j_max = col_diff - jt * 8 - 1;
-            if constexpr (fused_reduce) {
-#pragma unroll
-                for (int l = 0; l < TC::ne; ++l) {
-                    const int j = TC::get_j(l);
-                    if (j > j_max) { continue; }
-                    const int i = i0 + TC::get_i(l);
-                    atomicAdd(dst + int64_t(s.ids[j]) * n + it * 128 + i, s.w_comb[j] * sum[l]);
-                }
-            } else if constexpr (compact_bf16) {
-                nv_bfloat16 * dst_b16 = reinterpret_cast<nv_bfloat16 *>(dst);
-                const int col_base = col_low + jt * 8;
-#pragma unroll
-                for (int l = 0; l < TC::ne; ++l) {
-                    const int j = TC::get_j(l);
-                    if (j > j_max) { continue; }
-                    const int i = i0 + TC::get_i(l);
-                    dst_b16[int64_t(col_base + j) * n + it * 128 + i] = __float2bfloat16(s.w_comb[j] * sum[l]);
-                }
-            } else {
-                const float * sc_base = scale + col_low + jt * 8;
-#pragma unroll
-                for (int l = 0; l < TC::ne; ++l) {
-                    const int j = TC::get_j(l);
-                    if (j > j_max) { continue; }
-                    const int i = i0 + TC::get_i(l);
-                    dst[int64_t(s.ids[j]) * n + it * 128 + i] = sc_base[j] * sum[l];
-                }
-            }
-        } else if constexpr (fused_reduce) {
-            using TC = tile<16, 8, float>;
-            const int i0 = (threadIdx.y / 2) * 32;
-            const int j_warp = (threadIdx.y % 2) * 8;
-            const int j_max = col_diff - jt * J - 1;
-#pragma unroll
-            for (int j0 = 0; j0 < J; j0 += 16) {
-#pragma unroll
-                for (int nt = 0; nt < 2; ++nt) {
-#pragma unroll
-                    for (int l = 0; l < TC::ne; ++l) {
-                        const int j = j0 + j_warp + TC::get_j(l);
-                        if (j > j_max) {
-                            continue;
-                        }
-                        const int i = i0 + nt * 16 + TC::get_i(l);
-                        atomicAdd(dst + int64_t(s.ids[j]) * n + it * 128 + i,
-                                  s.w_comb[j] * sum[(j0 / 8 + nt) * TC::ne + l]);
+                // Stage h = 0: consume s.x[0] + s.y[0], prefetch s.x[1] (+ s.y[1] on it_sub == 0).
+                nvfp4_tma_wait(s.full + 0, phase[0]);
+                phase[0] ^= 1U;
+                if (tid == 0) {
+                    if (it_sub == 0) {
+                        nvfp4_tma_copy_sparse<J>(s.x[1], s.y[1], map_ptr,
+                            y_base + int64_t(ncols_y) * 36, row_base, 1, y_cols, s.full + 1);
+                    } else {
+                        nvfp4_tma_copy_x_only(s.x[1], map_ptr, row_base, 1, s.full + 1);
                     }
                 }
-            }
-        } else if constexpr (compact_bf16) {
-            using TC = tile<16, 8, float>;
-            nv_bfloat16 * dst_b16 = reinterpret_cast<nv_bfloat16 *>(dst);
-            const int i0 = (threadIdx.y / 2) * 32;
-            const int j_warp = (threadIdx.y % 2) * 8;
-            const int j_max = col_diff - jt * J - 1;
-            const int col_base = col_low + jt * J;
-#pragma unroll
-            for (int j0 = 0; j0 < J; j0 += 16) {
-#pragma unroll
-                for (int nt = 0; nt < 2; ++nt) {
-#pragma unroll
-                    for (int l = 0; l < TC::ne; ++l) {
-                        const int j = j0 + j_warp + TC::get_j(l);
-                        if (j > j_max) {
-                            continue;
-                        }
-                        const int i = i0 + nt * 16 + TC::get_i(l);
-                        dst_b16[int64_t(col_base + j) * n + it * 128 + i] =
-                            __float2bfloat16(s.w_comb[j] * sum[(j0 / 8 + nt) * TC::ne + l]);
-                    }
+                nvfp4_tma_dot_sparse<J, 4>(s.x[0], s.y[0], active_cols, sum);
+                __syncthreads();
+
+                // Stage h = 1: consume s.x[1] + s.y[1], prefetch next it_sub's s.x[0] (overlapped with epilogue!).
+                nvfp4_tma_wait(s.full + 1, phase[1]);
+                phase[1] ^= 1U;
+                if (tid == 0 && it_sub + 1 < IT_GROUP) {
+                    nvfp4_tma_copy_x_only(s.x[0], map_ptr, row_base + 128, 0, s.full + 0);
                 }
+                nvfp4_tma_dot_sparse<J, 4>(s.x[1], s.y[1], active_cols, sum);
+                __syncthreads();
+
+                nvfp4_sparse_epilogue<J, nvfp4_tma_sparse_storage<J>::EP_COLS_HALF, fused_reduce, compact_bf16>(
+                    s, s.ovl.ep1, sum, scale, dst, n, col_low + jt * J, it_cur, active_cols);
+                __syncthreads();
             }
         } else {
-            using TC = tile<16, 8, float>;
-            const int i0 = (threadIdx.y / 2) * 32;
-            const int j_warp = (threadIdx.y % 2) * 8;
-            const int j_max = col_diff - jt * J - 1;
-            const float * sc_base = scale + col_low + jt * J;
-#pragma unroll
-            for (int j0 = 0; j0 < J; j0 += 16) {
-#pragma unroll
-                for (int nt = 0; nt < 2; ++nt) {
+            const int row_base = zt * n + it * 128;
+            if (tid == 0) {
+                nvfp4_tma_copy_sparse<J>(s.x[0], s.y[0], map_ptr, y_base, row_base, 0, y_cols, s.full);
+            }
+
+            float sum[J == 8 ? 4 : J / 2] = {};
+            for (int h = 0; h < n_stages; ++h) {
+                const int slot = h & 1;
+                nvfp4_tma_wait(s.full + slot, phase[slot]);
+                phase[slot] ^= 1U;
+                if (tid == 0 && h + 1 < n_stages) {
+                    nvfp4_tma_copy_sparse<J>(s.x[slot ^ 1], s.y[slot ^ 1], map_ptr,
+                        y_base + int64_t(ncols_y) * (h + 1) * 36, row_base, h + 1, y_cols, s.full + (slot ^ 1));
+                }
+                nvfp4_tma_dot_sparse<J, 4>(s.x[slot], s.y[slot], active_cols, sum);
+                __syncthreads();
+            }
+
+            if constexpr (J == 8) {
+                using TC = tile<16, 8, float>;
+                const int i0 = threadIdx.y * 16;
+                const int j_max = col_diff - jt * 8 - 1;
+                if constexpr (fused_reduce) {
 #pragma unroll
                     for (int l = 0; l < TC::ne; ++l) {
-                        const int j = j0 + j_warp + TC::get_j(l);
-                        if (j > j_max) {
-                            continue;
-                        }
-                        const int i = i0 + nt * 16 + TC::get_i(l);
-                        dst[int64_t(s.ids[j]) * n + it * 128 + i] =
-                            sc_base[j] * sum[(j0 / 8 + nt) * TC::ne + l];
+                        const int j = TC::get_j(l);
+                        if (j > j_max) { continue; }
+                        const int i = i0 + TC::get_i(l);
+                        atomicAdd(dst + int64_t(s.ids[j]) * n + it * 128 + i, s.w_comb[j] * sum[l]);
+                    }
+                } else if constexpr (compact_bf16) {
+                    nv_bfloat16 * dst_b16 = reinterpret_cast<nv_bfloat16 *>(dst);
+                    const int col_base = col_low + jt * 8;
+#pragma unroll
+                    for (int l = 0; l < TC::ne; ++l) {
+                        const int j = TC::get_j(l);
+                        if (j > j_max) { continue; }
+                        const int i = i0 + TC::get_i(l);
+                        dst_b16[int64_t(col_base + j) * n + it * 128 + i] = __float2bfloat16(s.w_comb[j] * sum[l]);
+                    }
+                } else {
+                    const float * sc_base = scale + col_low + jt * 8;
+#pragma unroll
+                    for (int l = 0; l < TC::ne; ++l) {
+                        const int j = TC::get_j(l);
+                        if (j > j_max) { continue; }
+                        const int i = i0 + TC::get_i(l);
+                        dst[int64_t(s.ids[j]) * n + it * 128 + i] = sc_base[j] * sum[l];
                     }
                 }
+            } else {
+                static_assert(sizeof(s.ep_f32) <= sizeof(s.x), "epilogue staging must fit inside dead s.x");
+                nvfp4_sparse_epilogue<J, nvfp4_tma_sparse_storage<J>::EP_COLS, fused_reduce, compact_bf16>(
+                    s, s.ep_f32, sum, scale, dst, n, col_low + jt * J, it, active_cols);
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
 #else
     GGML_UNUSED_VARS(map, activation, ids_dst, expert_bounds, scale, dst, tile_prefix, work_counter, nty_fd,
@@ -933,72 +1049,10 @@ static __global__ __launch_bounds__(256, J <= 32 ? 2 : 1) void mul_mat_nvfp4_asy
                     dst[int64_t(s.ids[j]) * n + it * 128 + i] = sc_base[j] * sum[l];
                 }
             }
-        } else if constexpr (fused_reduce) {
-            using TC = tile<16, 8, float>;
-            const int i0 = (threadIdx.y / 2) * 32;
-            const int j_warp = (threadIdx.y % 2) * 8;
-            const int j_max = col_diff - jt * J - 1;
-#pragma unroll
-            for (int j0 = 0; j0 < J; j0 += 16) {
-#pragma unroll
-                for (int nt = 0; nt < 2; ++nt) {
-#pragma unroll
-                    for (int l = 0; l < TC::ne; ++l) {
-                        const int j = j0 + j_warp + TC::get_j(l);
-                        if (j > j_max) {
-                            continue;
-                        }
-                        const int i = i0 + nt * 16 + TC::get_i(l);
-                        atomicAdd(dst + int64_t(s.ids[j]) * n + it * 128 + i,
-                                  s.w_comb[j] * sum[(j0 / 8 + nt) * TC::ne + l]);
-                    }
-                }
-            }
-        } else if constexpr (compact_bf16) {
-            using TC = tile<16, 8, float>;
-            nv_bfloat16 * dst_b16 = reinterpret_cast<nv_bfloat16 *>(dst);
-            const int i0 = (threadIdx.y / 2) * 32;
-            const int j_warp = (threadIdx.y % 2) * 8;
-            const int j_max = col_diff - jt * J - 1;
-            const int col_base = col_low + jt * J;
-#pragma unroll
-            for (int j0 = 0; j0 < J; j0 += 16) {
-#pragma unroll
-                for (int nt = 0; nt < 2; ++nt) {
-#pragma unroll
-                    for (int l = 0; l < TC::ne; ++l) {
-                        const int j = j0 + j_warp + TC::get_j(l);
-                        if (j > j_max) {
-                            continue;
-                        }
-                        const int i = i0 + nt * 16 + TC::get_i(l);
-                        dst_b16[int64_t(col_base + j) * n + it * 128 + i] =
-                            __float2bfloat16(s.w_comb[j] * sum[(j0 / 8 + nt) * TC::ne + l]);
-                    }
-                }
-            }
         } else {
-            using TC = tile<16, 8, float>;
-            const int i0 = (threadIdx.y / 2) * 32;
-            const int j_warp = (threadIdx.y % 2) * 8;
-            const int j_max = col_diff - jt * J - 1;
-            const float * sc_base = scale + col_low + jt * J;
-#pragma unroll
-            for (int j0 = 0; j0 < J; j0 += 16) {
-#pragma unroll
-                for (int nt = 0; nt < 2; ++nt) {
-#pragma unroll
-                    for (int l = 0; l < TC::ne; ++l) {
-                        const int j = j0 + j_warp + TC::get_j(l);
-                        if (j > j_max) {
-                            continue;
-                        }
-                        const int i = i0 + nt * 16 + TC::get_i(l);
-                        dst[int64_t(s.ids[j]) * n + it * 128 + i] =
-                            sc_base[j] * sum[(j0 / 8 + nt) * TC::ne + l];
-                    }
-                }
-            }
+            static_assert(sizeof(s.ep_f32) <= sizeof(s.x), "epilogue staging must fit inside dead s.x");
+            nvfp4_sparse_epilogue<J, nvfp4_tma_sparse_storage<J>::EP_COLS, fused_reduce, compact_bf16>(
+                s, s.ep_f32, sum, scale, dst, n, col_low + jt * J, it, active_cols);
         }
         __syncthreads();
     }
@@ -1361,7 +1415,7 @@ static __global__ void build_active_experts_kernel(
 } // namespace
 #endif
 
-template <int J, bool fused_reduce = false, bool compact_bf16 = false>
+template <int J, bool fused_reduce = false, bool compact_bf16 = false, int IT_GROUP = 1>
 static bool ggml_cuda_mmq_nvfp4_tma_sparse_impl(
         ggml_backend_cuda_context & ctx,
         const mmq_args & a,
@@ -1442,6 +1496,11 @@ static bool ggml_cuda_mmq_nvfp4_tma_sparse_impl(
     const int blocks = device.nsm * (J <= 32 ? 2 : 1);
     const dim3 grid(blocks);
     const dim3 block(32, 8);
+    if constexpr (IT_GROUP > 1) {
+        if (a.ncols_x != 512 || (a.nrows_x % (128 * IT_GROUP)) != 0 || J < 32 || uintptr_t(a.x) % 16 != 0) {
+            return false;
+        }
+    }
     if ((a.ncols_x % 256) == 0 && uintptr_t(a.x) % 16 == 0) {
         CUtensorMap map{};
         const uint64_t dims[]    = {uint64_t(a.ncols_x / QK_NVFP4 * 9), uint64_t(a.nrows_x) * uint64_t(a.nchannels_x)};
@@ -1451,7 +1510,7 @@ static bool ggml_cuda_mmq_nvfp4_tma_sparse_impl(
             const_cast<char *>(a.x), dims, strides, box, element,
             CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
             CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
-        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_nvfp4_tma_sparse<J, fused_reduce, compact_bf16>), bytes);
+        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_nvfp4_tma_sparse<J, fused_reduce, compact_bf16, IT_GROUP>), bytes);
 #if defined(_MSC_VER)
         ggml_cuda_pool_alloc<CUtensorMap> device_map(ctx.pool(ggml_cuda_get_device()), 1);
         CUDA_CHECK(ggml_cuda_upload_kernel_params(map, device_map.get(), stream));
@@ -1460,7 +1519,7 @@ static bool ggml_cuda_mmq_nvfp4_tma_sparse_impl(
         GGML_UNUSED(ctx);
         const auto & launch_map = map;
 #endif
-        mul_mat_nvfp4_tma_sparse<J, fused_reduce, compact_bf16><<<grid, block, bytes, stream>>>(
+        mul_mat_nvfp4_tma_sparse<J, fused_reduce, compact_bf16, IT_GROUP><<<grid, block, bytes, stream>>>(
             launch_map, a.y, a.ids_dst, a.expert_bounds, a.y_scale, a.dst,
             tile_prefix, work_counter, nty_fd, int(a.nchannels_y),
             int(a.nrows_x), int(a.ncols_y), int(a.ncols_x),
@@ -1469,7 +1528,7 @@ static bool ggml_cuda_mmq_nvfp4_tma_sparse_impl(
         return true;
     }
 
-    if constexpr (!compact_bf16) {
+    if constexpr (!compact_bf16 && IT_GROUP == 1) {
         if (uintptr_t(a.x) % 8 == 0) {
             CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_nvfp4_async_sparse<J, fused_reduce>), bytes);
             mul_mat_nvfp4_async_sparse<J, fused_reduce><<<grid, block, bytes, stream>>>(
@@ -1533,7 +1592,26 @@ static bool ggml_cuda_mmq_nvfp4_tma_sparse_compact_bf16(
 static bool ggml_cuda_mmq_nvfp4_tma_sparse_reduce(
         ggml_backend_cuda_context & ctx, const mmq_args & args, const int J,
         const unsigned int * tile_prefix, unsigned int * work_counter, const uint3 nty_fd, cudaStream_t stream,
-        const float * scale_table, const float * expert_scale, const float * routing_weights, const int n_expert_used) {
+        const float * scale_table, const float * expert_scale, const float * routing_weights, const int n_expert_used,
+        const int it_group = 1) {
+    if (it_group == 4) {
+        if (J == 128) {
+            return ggml_cuda_mmq_nvfp4_tma_sparse_impl<128, true, false, 4>(ctx, args, tile_prefix, work_counter, nty_fd, stream,
+                scale_table, expert_scale, routing_weights, n_expert_used);
+        }
+        if (J == 64) {
+            return ggml_cuda_mmq_nvfp4_tma_sparse_impl<64, true, false, 4>(ctx, args, tile_prefix, work_counter, nty_fd, stream,
+                scale_table, expert_scale, routing_weights, n_expert_used);
+        }
+        if (J == 32) {
+            return ggml_cuda_mmq_nvfp4_tma_sparse_impl<32, true, false, 4>(ctx, args, tile_prefix, work_counter, nty_fd, stream,
+                scale_table, expert_scale, routing_weights, n_expert_used);
+        }
+        return false;
+    }
+    if (it_group != 1) {
+        return false;
+    }
     if (J == 128) {
         return ggml_cuda_mmq_nvfp4_tma_sparse_impl<128, true, false>(ctx, args, tile_prefix, work_counter, nty_fd, stream,
             scale_table, expert_scale, routing_weights, n_expert_used);

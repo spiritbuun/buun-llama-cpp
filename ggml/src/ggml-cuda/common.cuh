@@ -1712,6 +1712,18 @@ struct ggml_cuda_q8_activation_storage {
 
 #endif
 
+struct ggml_cuda_gdn_deferred_conv {
+    const float * prefix          = nullptr;
+    const float * body            = nullptr;
+    const float * conv_weight     = nullptr;
+    float       * conv_state_out  = nullptr;
+    int64_t       body_row_stride = 0;
+    float         norm_eps        = -1.0f;
+    float         norm_post_scale = 1.0f;
+    bool          norm_rms        = false;
+    bool          norm_sum_eps    = false;
+};
+
 struct ggml_backend_cuda_context {
     // Conv-state fusion is shared by CUDA and HIP; reset for each graph evaluation.
     std::unordered_set<const ggml_tensor *> precomputed_ssm_convs;
@@ -1805,6 +1817,11 @@ struct ggml_backend_cuda_context {
     // packer, which applies the same reduction while writing BF16 directly.
     // Entries are produced and consumed within one graph evaluation.
     std::unordered_set<const void *> gdn_deferred_l2;
+    // Prefill DConv4 + SiLU + paired Q/K L2 norm can be deferred directly into
+    // the FLA input packer, eliding the entire F32 conv/silu buffer materialization
+    // and reading the projection output once into BF16 q_p/k_p/v_p.
+    std::unordered_map<const ggml_tensor *, ggml_cuda_gdn_deferred_conv> gdn_deferred_convs;
+    std::unordered_set<const ggml_tensor *> gdn_deferred_norm_nodes;
     // Key gathers whose only reader is a lightning indexer, which reads the rows in place instead.
     std::unordered_set<const void *> lightning_deferred_k;
     // gated_delta_net nodes of the graph being evaluated whose GET_ROWS state gather is skipped:

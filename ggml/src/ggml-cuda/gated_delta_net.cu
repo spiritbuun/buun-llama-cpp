@@ -714,20 +714,38 @@ static void ggml_cuda_op_gated_delta_net_impl(
     const int64_t rq3 = nev3 / neq3;
 
 #if !defined(GGML_USE_HIP)
-    const bool defer_q_l2 = ctx.gdn_deferred_l2.erase(src_q->data) != 0;
-    const bool defer_k_l2 = ctx.gdn_deferred_l2.erase(src_k->data) != 0;
+    bool has_deferred_conv = false;
+    ggml_cuda_gdn_deferred_conv deferred_conv{};
+    if (auto it = ctx.gdn_deferred_convs.find(dst); it != ctx.gdn_deferred_convs.end()) {
+        deferred_conv = it->second;
+        ctx.gdn_deferred_convs.erase(it);
+        has_deferred_conv = true;
+    }
+    const bool defer_q_l2 = !has_deferred_conv && ctx.gdn_deferred_l2.erase(src_q->data) != 0;
+    const bool defer_k_l2 = !has_deferred_conv && ctx.gdn_deferred_l2.erase(src_k->data) != 0;
 #else
+    const bool has_deferred_conv = false;
+    const ggml_cuda_gdn_deferred_conv deferred_conv{};
     const bool defer_q_l2 = false;
     const bool defer_k_l2 = false;
 #endif
     GGML_ASSERT(defer_q_l2 == defer_k_l2);
 
     ggml_cuda_gdn_norm l2_norm, k_norm;
-    const ggml_tensor * packed_q = defer_q_l2 ? ggml_cuda_gdn_norm_input(src_q, l2_norm) : src_q;
-    const ggml_tensor * packed_k = defer_k_l2 ? ggml_cuda_gdn_norm_input(src_k, k_norm) : src_k;
-    GGML_ASSERT(packed_q && packed_k);
-    GGML_ASSERT(l2_norm.eps == k_norm.eps && l2_norm.rms == k_norm.rms && l2_norm.sum_eps == k_norm.sum_eps &&
-                l2_norm.post_scale == k_norm.post_scale);
+    const ggml_tensor * packed_q = src_q;
+    const ggml_tensor * packed_k = src_k;
+    if (has_deferred_conv) {
+        l2_norm.eps        = deferred_conv.norm_eps;
+        l2_norm.post_scale = deferred_conv.norm_post_scale;
+        l2_norm.rms        = deferred_conv.norm_rms;
+        l2_norm.sum_eps    = deferred_conv.norm_sum_eps;
+    } else if (defer_q_l2) {
+        packed_q = ggml_cuda_gdn_norm_input(src_q, l2_norm);
+        packed_k = ggml_cuda_gdn_norm_input(src_k, k_norm);
+        GGML_ASSERT(packed_q && packed_k);
+        GGML_ASSERT(l2_norm.eps == k_norm.eps && l2_norm.rms == k_norm.rms && l2_norm.sum_eps == k_norm.sum_eps &&
+                    l2_norm.post_scale == k_norm.post_scale);
+    }
 
     const float * q_d = (const float *) packed_q->data;
     const float * k_d = (const float *) packed_k->data;
@@ -804,9 +822,11 @@ static void ggml_cuda_op_gated_delta_net_impl(
                               cache != nullptr ? cache->rms_output_int8 : false,
                               cache != nullptr ? cache->rms_output_scale : nullptr,
                               cache != nullptr ? cache->rms_eps : 0.0f,
-                              cache != nullptr ? cache->rms_gate_sigmoid : false);
+                              cache != nullptr ? cache->rms_gate_sigmoid : false,
+                              has_deferred_conv ? &deferred_conv : nullptr);
         return;
     }
+    GGML_ASSERT(!has_deferred_conv);
 
     // Long prefill with rollback snapshots (e.g. MTP/speculative prefill where K = 1 + n_rs_seq > 1):
     // run chunked FLA PTX on the prefix [0 .. n_prefix - 1], then step the short tail [n_prefix .. n_tokens - 1]

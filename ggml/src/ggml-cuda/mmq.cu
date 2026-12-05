@@ -667,13 +667,13 @@ bool ggml_cuda_mul_mat_q_nvfp4_reduce(
     ggml_cuda_pool_alloc<unsigned int> tile_prefix(ctx.pool(), ne02 + 1);
     ggml_cuda_pool_alloc<unsigned int> work_counter(ctx.pool(), 1);
     if (J == 32) {
-        build_sparse_tile_prefix<32><<<1, 128, 0, stream>>>(
+        build_sparse_tile_prefix<32><<<1, 256, 0, stream>>>(
             expert_bounds.get(), tile_prefix.get(), work_counter.get(), int(ne02), nty);
     } else if (J == 64) {
-        build_sparse_tile_prefix<64><<<1, 128, 0, stream>>>(
+        build_sparse_tile_prefix<64><<<1, 256, 0, stream>>>(
             expert_bounds.get(), tile_prefix.get(), work_counter.get(), int(ne02), nty);
     } else {
-        build_sparse_tile_prefix<128><<<1, 128, 0, stream>>>(
+        build_sparse_tile_prefix<128><<<1, 256, 0, stream>>>(
             expert_bounds.get(), tile_prefix.get(), work_counter.get(), int(ne02), nty);
     }
 
@@ -992,16 +992,16 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
             build_active_experts_kernel<<<1, 128, 0, stream>>>(
                 expert_bounds.get(), reinterpret_cast<int32_t *>(tile_prefix_gu.get()), int(E), max_active);
         } else if (J == 8) {
-            build_sparse_tile_prefix<8><<<1, 128, 0, stream>>>(
+            build_sparse_tile_prefix<8><<<1, 256, 0, stream>>>(
                 expert_bounds.get(), tile_prefix_gu.get(), work_counter.get(), int(E), nty_gu);
         } else if (J == 32) {
-            build_sparse_tile_prefix<32><<<1, 128, 0, stream>>>(
+            build_sparse_tile_prefix<32><<<1, 256, 0, stream>>>(
                 expert_bounds.get(), tile_prefix_gu.get(), work_counter.get(), int(E), nty_gu);
         } else if (J == 64) {
-            build_sparse_tile_prefix<64><<<1, 128, 0, stream>>>(
+            build_sparse_tile_prefix<64><<<1, 256, 0, stream>>>(
                 expert_bounds.get(), tile_prefix_gu.get(), work_counter.get(), int(E), nty_gu);
         } else {
-            build_sparse_tile_prefix<128><<<1, 128, 0, stream>>>(
+            build_sparse_tile_prefix<128><<<1, 256, 0, stream>>>(
                 expert_bounds.get(), tile_prefix_gu.get(), work_counter.get(), int(E), nty_gu);
         }
     }
@@ -1045,16 +1045,16 @@ bool ggml_cuda_mul_mat_q_nvfp4_moe_prefill(
         tile_prefix_dn_buf.alloc(E + 1);
         tile_prefix_dn = tile_prefix_dn_buf.get();
         if (J == 8) {
-            build_sparse_tile_prefix<8><<<1, 128, 0, stream>>>(
+            build_sparse_tile_prefix<8><<<1, 256, 0, stream>>>(
                 expert_bounds.get(), tile_prefix_dn_buf.get(), work_counter.get(), int(E), nty_dn);
         } else if (J == 32) {
-            build_sparse_tile_prefix<32><<<1, 128, 0, stream>>>(
+            build_sparse_tile_prefix<32><<<1, 256, 0, stream>>>(
                 expert_bounds.get(), tile_prefix_dn_buf.get(), work_counter.get(), int(E), nty_dn);
         } else if (J == 64) {
-            build_sparse_tile_prefix<64><<<1, 128, 0, stream>>>(
+            build_sparse_tile_prefix<64><<<1, 256, 0, stream>>>(
                 expert_bounds.get(), tile_prefix_dn_buf.get(), work_counter.get(), int(E), nty_dn);
         } else {
-            build_sparse_tile_prefix<128><<<1, 128, 0, stream>>>(
+            build_sparse_tile_prefix<128><<<1, 256, 0, stream>>>(
                 expert_bounds.get(), tile_prefix_dn_buf.get(), work_counter.get(), int(E), nty_dn);
         }
     }
@@ -1166,8 +1166,9 @@ bool ggml_cuda_mul_mat_q_nvfp4_swiglu_moe_prefill(
 
     const int64_t K_gu_padded = GGML_PAD(K_gu, QK_FP4_MMQ);
     const int64_t K_dn_padded = GGML_PAD(K_dn, QK_FP4_MMQ);
+    const int it_group_dn = (K_dn == 512 && (N_dn % 512) == 0 && J >= 32) ? 4 : 1;
     const int nty_gu = int(N_ff / 128);
-    const int nty_dn = int(N_dn / 128);
+    const int nty_dn = int(N_dn / (128 * it_group_dn));
     const uint3 nty_gu_fd = init_fastdiv_values(nty_gu);
     const uint3 nty_dn_fd = init_fastdiv_values(nty_dn);
     const size_t nbytes_gu_fp4 = size_t(ne_get_rows) * size_t(K_gu_padded) * sizeof(block_fp4_mmq) / QK_FP4_MMQ +
@@ -1217,13 +1218,13 @@ bool ggml_cuda_mul_mat_q_nvfp4_swiglu_moe_prefill(
         // 3. Build shared gate/up tile prefix and zero all 3 work counters in one 12-byte memset.
         CUDA_CHECK(cudaMemsetAsync(work_counters.get(), 0, 3 * sizeof(unsigned int), stream));
         if (J == 32) {
-            build_sparse_tile_prefix<32><<<1, 128, 0, stream>>>(
+            build_sparse_tile_prefix<32><<<1, 256, 0, stream>>>(
                 expert_bounds.get(), tile_prefix_gu.get(), work_counters.get() + 0, int(E), nty_gu);
         } else if (J == 64) {
-            build_sparse_tile_prefix<64><<<1, 128, 0, stream>>>(
+            build_sparse_tile_prefix<64><<<1, 256, 0, stream>>>(
                 expert_bounds.get(), tile_prefix_gu.get(), work_counters.get() + 0, int(E), nty_gu);
         } else {
-            build_sparse_tile_prefix<128><<<1, 128, 0, stream>>>(
+            build_sparse_tile_prefix<128><<<1, 256, 0, stream>>>(
                 expert_bounds.get(), tile_prefix_gu.get(), work_counters.get() + 0, int(E), nty_gu);
         }
         CUDA_CHECK(cudaGetLastError());
@@ -1268,13 +1269,13 @@ bool ggml_cuda_mul_mat_q_nvfp4_swiglu_moe_prefill(
         if (nty_dn != nty_gu) {
             tile_prefix_dn = tile_prefix_dn_buf.get();
             if (J == 32) {
-                build_sparse_tile_prefix<32><<<1, 128, 0, stream>>>(
+                build_sparse_tile_prefix<32><<<1, 256, 0, stream>>>(
                     expert_bounds.get(), tile_prefix_dn_buf.get(), work_counters.get() + 2, int(E), nty_dn);
             } else if (J == 64) {
-                build_sparse_tile_prefix<64><<<1, 128, 0, stream>>>(
+                build_sparse_tile_prefix<64><<<1, 256, 0, stream>>>(
                     expert_bounds.get(), tile_prefix_dn_buf.get(), work_counters.get() + 2, int(E), nty_dn);
             } else {
-                build_sparse_tile_prefix<128><<<1, 128, 0, stream>>>(
+                build_sparse_tile_prefix<128><<<1, 256, 0, stream>>>(
                     expert_bounds.get(), tile_prefix_dn_buf.get(), work_counters.get() + 2, int(E), nty_dn);
             }
             CUDA_CHECK(cudaGetLastError());
@@ -1290,7 +1291,7 @@ bool ggml_cuda_mul_mat_q_nvfp4_swiglu_moe_prefill(
             T, T};
         const bool ok_dn = ggml_cuda_mmq_nvfp4_tma_sparse_reduce(
             ctx, args_dn, J, tile_prefix_dn, work_counters.get() + 2, nty_dn_fd, stream,
-            down_scale_table, down_expert_scale, routing_weights, n_expert_used);
+            down_scale_table, down_expert_scale, routing_weights, n_expert_used, it_group_dn);
         GGML_ASSERT(ok_dn);
         return true;
     } catch (const ggml_cuda_pool_alloc_failure &) {
