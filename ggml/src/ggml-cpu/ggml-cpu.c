@@ -3710,11 +3710,15 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 n_tasks = n_threads;
             } break;
         case GGML_OP_GET_ROWS:
+            {
+                // Keep small/decode gathers single-threaded to avoid threadpool wakeup overhead;
+                // parallelize large prefill gathers (e.g. offloaded PLE/Engram tables) for DRAM MLP and dequant.
+                const int64_t nr = ggml_nelements(node->src[1]);
+                const int64_t chunks = nr / 256;
+                n_tasks = nr >= 512 ? (chunks < n_threads ? (int) chunks : n_threads) : 1;
+            } break;
         case GGML_OP_SET_ROWS:
             {
-                // FIXME: get_rows can use additional threads, but the cost of launching additional threads
-                // decreases performance with GPU offloading
-                //n_tasks = n_threads;
                 n_tasks = 1;
             } break;
         case GGML_OP_SCALE:

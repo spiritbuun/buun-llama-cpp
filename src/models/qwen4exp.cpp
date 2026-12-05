@@ -1836,7 +1836,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         // an EOS in the window resets everything at or before it
         // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
         // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
+        int64_t ctx[LLAMA_MAX_PLE_NGRAM];
         ctx[0] = tok_of(i);
         bool cut = false;
         for (int64_t s = 1; s < n_gram; ++s) {
@@ -1865,11 +1865,11 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         return;
     }
 
-    // the table is ~27 GB and usually a lazily read mapping: issue every row's read at
-    // once rather than faulting the cold pages one at a time inside the gather
+    // the table is ~27 GB and usually a lazily read mapping: issue every row's read
+    // asynchronously so warm mmap hits do not stall on thousands of synchronous madvise calls
     const ggml_tensor * table = pmodel.per_layer_tok_embd;
     if (model.can_prefetch.count(const_cast<ggml_tensor *>(table))) {
-        llama_prefetch_rows(table, idx.data(), idx.size());
+        llama_prefetch_rows(table, idx.data(), idx.size(), /*async =*/ true);
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
