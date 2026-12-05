@@ -5275,10 +5275,9 @@ bool ggml_cuda_mul_mat_vec_q_multi_supported(const ggml_tensor * mm, const ggml_
     if (src0->buffer && ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
         return false;
     }
-    const size_t ts0 = ggml_type_size(src0->type);
     const int device = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[device].cc;
-    return src0->nb[0] == ts0 && src0->nb[1] % ts0 == 0 &&
+    return ggml_cuda_quantized_layout_aligned(src0) &&
         src1->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
         src0->ne[0] == src1->ne[0] && src1->ne[0] == ref_src1->ne[0] &&
         src1->ne[1] == ref_src1->ne[1] &&

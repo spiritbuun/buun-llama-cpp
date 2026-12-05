@@ -657,6 +657,11 @@ static __device__ __forceinline__ void nvfp4_sparse_epilogue(
             __syncthreads();
         }
     }
+#if __CUDA_ARCH__ >= 900
+    // Order generic-proxy epilogue shared-memory writes/reads before the caller's
+    // CTA barrier hands s.x / s.ovl.ep1 back to TMA async-proxy bulk copies.
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
 }
 #endif
 

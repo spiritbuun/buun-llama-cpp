@@ -1822,6 +1822,7 @@ struct ggml_backend_cuda_context {
     // and reading the projection output once into BF16 q_p/k_p/v_p.
     std::unordered_map<const ggml_tensor *, ggml_cuda_gdn_deferred_conv> gdn_deferred_convs;
     std::unordered_set<const ggml_tensor *> gdn_deferred_norm_nodes;
+    bool has_concurrent_events = false;
     // Key gathers whose only reader is a lightning indexer, which reads the rows in place instead.
     std::unordered_set<const void *> lightning_deferred_k;
     // gated_delta_net nodes of the graph being evaluated whose GET_ROWS state gather is skipped:
@@ -2355,4 +2356,44 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
 
     kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
     CUDA_CHECK(cudaGetLastError());
+}
+
+// Effective pointer alignment check usable both at placement/planning time
+// (when t->data may still be null and only view_src/view_offs are populated)
+// and at execution time (when t->data already includes view offsets).
+static inline bool ggml_cuda_ptr_aligned_plan(const ggml_tensor * t, size_t align) {
+    if (t == nullptr) {
+        return false;
+    }
+    if (t->data != nullptr) {
+        return (((uintptr_t) t->data) & (align - 1)) == 0;
+    }
+    size_t off = 0;
+    for (const ggml_tensor * cur = t; cur != nullptr; cur = cur->view_src) {
+        off += cur->view_offs;
+        if (cur->view_src == nullptr && cur->data != nullptr) {
+            return ((((uintptr_t) cur->data) + off) & (align - 1)) == 0;
+        }
+    }
+    return (off & (align - 1)) == 0;
+}
+
+// Shared alignment and block-pitch predicate for quantized weight tensors across
+// placement (supports_op), MMID planning, ordinary dispatch, and multi-projection.
+static inline bool ggml_cuda_quantized_layout_aligned(const ggml_tensor * t) {
+    if (t == nullptr) {
+        return false;
+    }
+    if (!ggml_is_quantized(t->type)) {
+        return true;
+    }
+    const size_t ts = ggml_type_size(t->type);
+    if (ts == 0 || t->nb[0] != ts) {
+        return false;
+    }
+    const size_t req_align = std::min<size_t>(ts & (~ts + 1), 4);
+    return ggml_cuda_ptr_aligned_plan(t, req_align) &&
+        (t->ne[1] <= 1 || t->nb[1] % ts == 0) &&
+        (t->ne[2] <= 1 || t->nb[2] % ts == 0) &&
+        (t->ne[3] <= 1 || t->nb[3] % ts == 0);
 }

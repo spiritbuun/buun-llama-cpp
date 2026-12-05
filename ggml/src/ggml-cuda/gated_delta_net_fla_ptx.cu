@@ -253,10 +253,10 @@ __global__ void pack_gdn_inputs_l2_bf16(
 // output once and writing BF16 q_p/k_p/v_p + updated conv state directly.
 template <bool body_aligned_16>
 __global__ void conv_state_silu_pack_gdn_l2_bf16(
-        const float * __restrict__ prefix,
+        const float * prefix,
         const float * __restrict__ body,
         const float * __restrict__ conv_weight,
-        float * __restrict__ conv_state_out,
+        float * conv_state_out,
         const float * __restrict__ g,
         const float * __restrict__ beta,
         const float * __restrict__ state,

@@ -13,7 +13,7 @@ static __device__ __forceinline__ float elem_chain_apply(
         case TQ_CHAIN_CLAMP:    return fminf(fmaxf(v, p0), p1);
         case TQ_CHAIN_SILU:     return v / (1.0f + expf(-v));
         case TQ_CHAIN_SIGMOID:  return 1.0f / (1.0f + expf(-v));
-        case TQ_CHAIN_SOFTPLUS: return (v > 20.0f) ? v : logf(1.0f + expf(v));
+        case TQ_CHAIN_SOFTPLUS: return (v > 20.0f) ? v : log1pf(expf(v));
         case TQ_CHAIN_GELU:     return ggml_cuda_op_gelu_single(v);
         case TQ_CHAIN_RELU:     return fmaxf(v, 0.0f);
         case TQ_CHAIN_NEG:      return -v;
@@ -24,8 +24,8 @@ static __device__ __forceinline__ float elem_chain_apply(
 
 // The op loop is uniform across threads (k is the same for every lane), so the switch costs a
 // few scalar instructions per op and never diverges. Everything between ops stays in a register.
-static __global__ void k_elem_chain(const float * __restrict__ src,
-                                    float * __restrict__ dst,
+static __global__ void k_elem_chain(const float * src,
+                                    float * dst,
                                     const tq_chain_desc desc,
                                     const int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * TQ_CHAIN_BLOCK + threadIdx.x;
@@ -46,8 +46,8 @@ static __global__ void k_elem_chain(const float * __restrict__ src,
 }
 
 template <bool contiguous_src>
-static __global__ void k_elem_chain_vec4(const float * __restrict__ src,
-                                         float * __restrict__ dst,
+static __global__ void k_elem_chain_vec4(const float * src,
+                                         float * dst,
                                          const tq_chain_desc desc,
                                          const int64_t n4) {
     const int64_t i4 = (int64_t) blockIdx.x * TQ_CHAIN_BLOCK + threadIdx.x;
