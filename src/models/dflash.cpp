@@ -319,6 +319,11 @@ static bool llm_build_dflash2_selector(
 
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
+    // DFlash/DSpark drafters default to non-causal block attention unless the
+    // checkpoint explicitly declares attention.causal = true (e.g. causal DFlash2).
+    hparams.causal_attn = false;
+    ml.get_key(LLM_KV_ATTENTION_CAUSAL, hparams.causal_attn, false);
+
     ml.get_key(LLM_KV_EMBEDDING_SCALE, hparams.f_embedding_scale, false);
     ml.get_key(LLM_KV_ATTENTION_SCALE, hparams.f_attention_scale, false);
     // Missing tensors alone must not change old drafts' target-sharing contract.

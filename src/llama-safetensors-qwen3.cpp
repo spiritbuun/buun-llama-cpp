@@ -188,6 +188,13 @@ llama_safetensors_qwen3_importer::llama_safetensors_qwen3_importer(const std::fi
 std::optional<llama_safetensors_source_name> llama_safetensors_qwen3_importer::map_source(
         const std::string & name) const {
     if (architecture_ == "dflash") {
+        // Qwen3-backbone DFlash2 uses HF post_attention_layernorm strictly as
+        // pre-FFN norm (blk.i.ffn_norm.weight), not Gemma-style pre-residual
+        // attn_post_norm. Prevent the shared decoder alias from binding it twice.
+        if (name.find(".post_attention_norm.") != std::string::npos ||
+            name.find(".post_ffw_norm.") != std::string::npos) {
+            return std::nullopt;
+        }
         if (name == "enc.output_norm.weight") return plain_source(source_prefix_ + "hidden_norm.weight");
         for (const auto & item : std::array<std::pair<std::string, std::string>, 4>{{
                 {"fc", "fc"}, {"selector.hidden_proj", "candidate_selector.hidden_projection"},

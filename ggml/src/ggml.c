@@ -7453,7 +7453,7 @@ struct ggml_tensor * ggml_dflash2_conv(
         int32_t               block_size) {
     GGML_ASSERT(hidden->type == GGML_TYPE_F32);
     GGML_ASSERT(projected->type == GGML_TYPE_F32);
-    GGML_ASSERT(base->type == GGML_TYPE_F16 || base->type == GGML_TYPE_F32);
+    GGML_ASSERT(base->type == GGML_TYPE_F16 || base->type == GGML_TYPE_BF16 || base->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_matrix(hidden));
     GGML_ASSERT(ggml_is_matrix(projected));
     GGML_ASSERT(side == 0 || side == 1);

@@ -12362,10 +12362,14 @@ void ggml_compute_forward_dflash2_conv(
         const int64_t bbase = side*2*n_embd + ch;
         const float b0 = base->type == GGML_TYPE_F16
             ? GGML_FP16_TO_FP32(((const ggml_fp16_t *) base->data)[bbase])
-            : ((const float *) base->data)[bbase];
+            : (base->type == GGML_TYPE_BF16
+                ? GGML_BF16_TO_FP32(((const ggml_bf16_t *) base->data)[bbase])
+                : ((const float *) base->data)[bbase]);
         const float b1 = base->type == GGML_TYPE_F16
             ? GGML_FP16_TO_FP32(((const ggml_fp16_t *) base->data)[bbase + n_embd])
-            : ((const float *) base->data)[bbase + n_embd];
+            : (base->type == GGML_TYPE_BF16
+                ? GGML_BF16_TO_FP32(((const ggml_bf16_t *) base->data)[bbase + n_embd])
+                : ((const float *) base->data)[bbase + n_embd]);
         const float prev = token % block_size ? x[i - n_embd] : 0.0f;
         y[i] = (b0 + delta[dbase])*x[i] + (b1 + delta[dbase + n_groups])*prev;
     }

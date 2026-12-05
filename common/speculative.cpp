@@ -1548,7 +1548,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
-        llama_set_causal_attn(ctx_dft, false); // DFlash needs non-causal attention
+        if (!is_dflash2) {
+            llama_set_causal_attn(ctx_dft, false); // DFlash1/DSpark need non-causal attention
+        }
 
         // warm up both drafter graph modes (embd inject + token draft) so the first
         // request doesn't pay backend module load / pool growth (fork 2a491077d).
@@ -2593,7 +2595,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         const llama_token id = (llama_token) g_ids[(size_t) row * g_K];
                         LOG_DBG(" - seq_id %d, draft pos %3d: %6d (lp %8.3f) '%s'\n",
                                 seq_id, i, id, g_lps ? g_lps[(size_t) row * g_K] : 0.0f,
-                                common_token_to_piece(ctx_dft, id).c_str());
+                                common_token_to_piece(params.ctx_tgt, id).c_str());
                         result.push_back(id);
                         continue;
                     }
@@ -2626,11 +2628,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         if (g_lps) {
                             LOG_DBG(" - seq_id %d, draft pos %3d: %6d (lp %8.3f) '%s'\n",
                                     seq_id, i - 1, id, g_lps[(size_t) row * g_K],
-                                    common_token_to_piece(ctx_dft, id).c_str());
+                                    common_token_to_piece(params.ctx_tgt, id).c_str());
                         } else {
                             LOG_DBG(" - seq_id %d, draft pos %3d: %6d '%s'\n",
                                     seq_id, i - 1, id,
-                                    common_token_to_piece(ctx_dft, id).c_str());
+                                    common_token_to_piece(params.ctx_tgt, id).c_str());
                         }
                         result.push_back(id);
                         continue;
