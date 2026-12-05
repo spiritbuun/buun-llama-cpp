@@ -1295,7 +1295,8 @@ bool ggml_cuda_op_qsa_kpool_update(
     const int n_dims     = ((const int32_t *) rope->op_params)[1];
     const int mode       = ((const int32_t *) rope->op_params)[2];
     const int n_ctx_orig = ((const int32_t *) rope->op_params)[4];
-    if (n_dims <= 0 || n_dims > 128 || (n_dims & 1) != 0) {
+    const int n_offs     = ((const int32_t *) rope->op_params)[15];
+    if (n_dims <= 0 || n_dims > 128 || (n_dims & 1) != 0 || n_offs != 0) {
         return false;
     }
     // Reject vision/other unsupported RoPE modes cleanly

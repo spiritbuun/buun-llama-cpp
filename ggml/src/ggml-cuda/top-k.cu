@@ -16,6 +16,175 @@ using namespace cub;
 
 #if defined(GGML_CUDA_USE_CUB) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 namespace {
+// 2-stage parallel block top-K for small k (<= 64) and wide rows (e.g., 248K vocab logits
+// in speculative decoding). Packs (ordered_float_desc, ~index) into uint64_t so every
+// element has a strictly unique key matching exact stable (value desc, index asc) order,
+// avoiding full-vocab segmented radix sort while reading src only once.
+__device__ __forceinline__ uint64_t block_top_k_pack(float v, int idx) {
+    uint32_t b = __float_as_uint(v);
+    if (!(b & 0x7fffffffU)) {
+        b = 0; // normalize -0.0f to +0.0f
+    }
+    const uint32_t ord = b ^ ((b >> 31) ? 0xffffffffU : 0x80000000U);
+    return (uint64_t(ord) << 32) | uint32_t(~idx);
+}
+
+static __global__ void block_top_k_stage1(
+        const float * __restrict__ src,
+        uint64_t * __restrict__ tmp_pairs,
+        int ncols,
+        int k,
+        int bpr) {
+    constexpr int BLOCK_SIZE  = 256;
+    constexpr int CHUNK_ELEMS = 512;
+    constexpr int K_MAX       = 64;
+    constexpr int SORT_ITEMS  = 3; // 256 * 3 = 768 >= CHUNK_ELEMS + K_MAX (576)
+    using BlockSort = cub::BlockRadixSort<uint64_t, BLOCK_SIZE, SORT_ITEMS>;
+
+    __shared__ uint64_t s_top[K_MAX];
+    __shared__ uint64_t s_cand[CHUNK_ELEMS];
+    __shared__ int      s_cnt;
+    __shared__ uint64_t s_thresh;
+    __shared__ typename BlockSort::TempStorage sort_tmp;
+
+    const int tid       = threadIdx.x;
+    const int lane      = tid & 31;
+    const int row_block = blockIdx.x;
+    const int row       = blockIdx.y;
+
+    if (tid < K_MAX) {
+        s_top[tid] = 0ULL;
+    }
+    if (tid == 0) {
+        s_cnt    = 0;
+        s_thresh = 0ULL;
+    }
+    __syncthreads();
+
+    const float * row_src       = src + size_t(row) * ncols;
+    const int64_t chunk_per_blk = (int64_t(ncols) + bpr - 1) / bpr;
+    const int64_t slice_begin   = int64_t(row_block) * chunk_per_blk;
+    const int64_t slice_end     = min(int64_t(ncols), slice_begin + chunk_per_blk);
+
+    uint64_t thresh = 0ULL;
+
+    for (int64_t base = slice_begin; base < slice_end; base += CHUNK_ELEMS) {
+        for (int s = 0; s < 2; ++s) {
+            const int64_t c = base + s * BLOCK_SIZE + tid;
+            const uint64_t p = (c < slice_end) ? block_top_k_pack(row_src[c], int(c)) : 0ULL;
+            const bool keep = (p > thresh);
+            const unsigned mask = __ballot_sync(0xffffffffU, keep);
+            if (mask != 0U) {
+                int w_base = 0;
+                if (lane == 0) {
+                    w_base = atomicAdd(&s_cnt, __popc(mask));
+                }
+                w_base = __shfl_sync(0xffffffffU, w_base, 0);
+                if (keep) {
+                    const int rank = __popc(mask & ((1U << lane) - 1U));
+                    s_cand[w_base + rank] = p;
+                }
+            }
+        }
+        __syncthreads();
+
+        const int cnt = s_cnt;
+        if (cnt > 0) {
+            const int total = cnt + k;
+            uint64_t keys[SORT_ITEMS];
+#pragma unroll
+            for (int j = 0; j < SORT_ITEMS; ++j) {
+                const int pos = tid * SORT_ITEMS + j;
+                if (pos < cnt) {
+                    keys[j] = s_cand[pos];
+                } else if (pos < total) {
+                    keys[j] = s_top[pos - cnt];
+                } else {
+                    keys[j] = 0ULL;
+                }
+            }
+            __syncthreads();
+            BlockSort(sort_tmp).SortDescending(keys);
+#pragma unroll
+            for (int j = 0; j < SORT_ITEMS; ++j) {
+                const int pos = tid * SORT_ITEMS + j;
+                if (pos < k) {
+                    s_top[pos] = keys[j];
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                s_thresh = s_top[k - 1];
+                s_cnt    = 0;
+            }
+            __syncthreads();
+            thresh = s_thresh;
+        }
+    }
+
+    if (tid < k) {
+        tmp_pairs[(size_t(row) * bpr + row_block) * k + tid] = s_top[tid];
+    }
+}
+
+static __global__ void block_top_k_stage2(
+        const uint64_t * __restrict__ tmp_pairs,
+        int * __restrict__ dst,
+        int k,
+        int bpr) {
+    constexpr int BLOCK_SIZE = 256;
+    constexpr int SORT_ITEMS = 4; // 256 * 4 = 1024 >= bpr * k
+    using BlockSort = cub::BlockRadixSort<uint64_t, BLOCK_SIZE, SORT_ITEMS>;
+
+    __shared__ typename BlockSort::TempStorage sort_tmp;
+
+    const int tid   = threadIdx.x;
+    const int row   = blockIdx.x;
+    const int total = bpr * k;
+    const uint64_t * row_tmp = tmp_pairs + size_t(row) * total;
+    int * row_dst = dst + size_t(row) * k;
+
+    uint64_t keys[SORT_ITEMS];
+#pragma unroll
+    for (int j = 0; j < SORT_ITEMS; ++j) {
+        const int pos = tid * SORT_ITEMS + j;
+        keys[j] = (pos < total) ? row_tmp[pos] : 0ULL;
+    }
+    BlockSort(sort_tmp).SortDescending(keys);
+#pragma unroll
+    for (int j = 0; j < SORT_ITEMS; ++j) {
+        const int pos = tid * SORT_ITEMS + j;
+        if (pos < k) {
+            row_dst[pos] = int(~uint32_t(keys[j] & 0xffffffffULL));
+        }
+    }
+}
+
+static bool block_top_k_wins(int64_t ncols, int64_t nrows, int64_t k) {
+    return ncols > 4096 && ncols <= INT_MAX && nrows >= 1 && nrows <= 64 && k >= 1 && k <= 64 && k <= ncols;
+}
+
+static void block_top_k_launch(
+        ggml_cuda_pool & pool,
+        const float * src,
+        int * dst,
+        int ncols,
+        int nrows,
+        int k,
+        cudaStream_t stream) {
+    int bpr = 1024 / k;
+    if (bpr > 64) {
+        bpr = 64;
+    }
+    const int max_bpr = std::max(1, (ncols + 511) / 512);
+    if (bpr > max_bpr) {
+        bpr = max_bpr;
+    }
+    ggml_cuda_pool_alloc<uint64_t> tmp_alloc(pool, size_t(nrows) * bpr * k);
+    block_top_k_stage1<<<dim3(bpr, nrows), 256, 0, stream>>>(src, tmp_alloc.get(), ncols, k, bpr);
+    block_top_k_stage2<<<dim3(nrows), 256, 0, stream>>>(tmp_alloc.get(), dst, k, bpr);
+}
+
 // Keep score keys in registers across radix passes, then write the k survivors unordered.
 constexpr int register_top_k_threads=1024;
 __device__ uint32_t register_top_k_ordered(uint32_t b) {
@@ -437,6 +606,10 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #if defined(GGML_CUDA_USE_CUB) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (!stable && register_top_k_wins(ncols, nrows, k)) {
         register_top_k_launch(src0_d, dst_d, ncols, nrows, k, stream);
+        return;
+    }
+    if (block_top_k_wins(ncols, nrows, k)) {
+        block_top_k_launch(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);
         return;
     }
 #endif

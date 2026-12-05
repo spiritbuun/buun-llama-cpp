@@ -3239,13 +3239,25 @@ static __device__ __forceinline__ uint4 nvfp4_load_cg_u4(const uint4 * p) {
 #endif
 }
 
+static __device__ __forceinline__ void nvfp4_load_sub16(
+        const block_nvfp4 & blk, int sub, bool cache_l2,
+        uint8_t & d_raw, uint32_t & q0, uint32_t & q1) {
+    const uint32_t * qp = reinterpret_cast<const uint32_t *>(blk.qs + sub * 8);
+    if (cache_l2) {
+        d_raw = __ldg(&blk.d[sub]);
+        q0    = __ldg(qp + 0);
+        q1    = __ldg(qp + 1);
+    } else {
+        d_raw = __ldcs(&blk.d[sub]);
+        q0    = __ldcs(qp + 0);
+        q1    = __ldcs(qp + 1);
+    }
+}
+
 static __device__ __forceinline__ void nvfp4_load_sub16_cs(
         const block_nvfp4 & blk, int sub,
         uint8_t & d_raw, uint32_t & q0, uint32_t & q1) {
-    d_raw = __ldcs(&blk.d[sub]);
-    const uint32_t * qp = reinterpret_cast<const uint32_t *>(blk.qs + sub * 8);
-    q0 = __ldcs(qp + 0);
-    q1 = __ldcs(qp + 1);
+    nvfp4_load_sub16(blk, sub, false, d_raw, q0, q1);
 }
 
 static __device__ __forceinline__ float nvfp4_dot_sub16_loaded(
@@ -3282,15 +3294,22 @@ static __device__ __forceinline__ float nvfp4_dot_sub16_loaded(
 template <bool FROM_SMEM>
 static __device__ __forceinline__ float nvfp4_dot_sub16(
         const block_nvfp4 & blk, int sub,
-        const float4 & x0, const float4 & x1, const float4 & x2, const float4 & x3) {
+        const float4 & x0, const float4 & x1, const float4 & x2, const float4 & x3,
+        bool cache_l2 = false) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
-    const uint8_t d_raw = FROM_SMEM ? blk.d[sub] : __ldcs(&blk.d[sub]);
-    const uint32_t * qp = reinterpret_cast<const uint32_t *>(blk.qs + sub * 8);
-    const uint32_t q0 = FROM_SMEM ? qp[0] : __ldcs(qp + 0);
-    const uint32_t q1 = FROM_SMEM ? qp[1] : __ldcs(qp + 1);
+    uint8_t d_raw;
+    uint32_t q0, q1;
+    if constexpr (FROM_SMEM) {
+        d_raw = blk.d[sub];
+        const uint32_t * qp = reinterpret_cast<const uint32_t *>(blk.qs + sub * 8);
+        q0 = qp[0];
+        q1 = qp[1];
+    } else {
+        nvfp4_load_sub16(blk, sub, cache_l2, d_raw, q0, q1);
+    }
     return nvfp4_dot_sub16_loaded(d_raw, q0, q1, x0, x1, x2, x3);
 #else
-    GGML_UNUSED_VARS(blk, sub, x0, x1, x2, x3);
+    GGML_UNUSED_VARS(blk, sub, x0, x1, x2, x3, cache_l2);
     return 0.0f;
 #endif
 }
@@ -3346,6 +3365,7 @@ static __global__ void nvfp4_moe_gemv_f32(
     const block_nvfp4 * w_gate = has_gate ? ((const block_nvfp4 *) vgate_ptr + row_blk_off) : nullptr;
 
     const int n_sub = ncols_x / QK_NVFP4_SUB;
+    const bool cache_w = (gridDim.z > 1);
     float acc_up   = 0.0f;
     float acc_gate = 0.0f;
 
@@ -3359,9 +3379,9 @@ static __global__ void nvfp4_moe_gemv_f32(
         const float4 x2 = xp[2];
         const float4 x3 = xp[3];
 
-        acc_up += nvfp4_dot_sub16<false>(w_up[kb], sub, x0, x1, x2, x3);
+        acc_up += nvfp4_dot_sub16<false>(w_up[kb], sub, x0, x1, x2, x3, cache_w);
         if constexpr (has_gate) {
-            acc_gate += nvfp4_dot_sub16<false>(w_gate[kb], sub, x0, x1, x2, x3);
+            acc_gate += nvfp4_dot_sub16<false>(w_gate[kb], sub, x0, x1, x2, x3, cache_w);
         }
     }
 
@@ -5193,6 +5213,7 @@ static __global__ void nvfp4_moe_down_reduce_f32(
     const int     n_sub  = ncols_x / QK_NVFP4_SUB;
     const bool    valid_exp = (expert >= 0 && expert < n_experts);
 
+    const bool cache_w = (gridDim.y > 1);
     uint8_t  pre_d[RPB]  = {};
     uint32_t pre_q0[RPB] = {};
     uint32_t pre_q1[RPB] = {};
@@ -5205,7 +5226,7 @@ static __global__ void nvfp4_moe_down_reduce_f32(
             for (int r = 0; r < RPB; ++r) {
                 const int row = row0 + r;
                 if (row < nrows_x) {
-                    nvfp4_load_sub16_cs(w_exp[(int64_t) row * stride_row_x + kb], sub, pre_d[r], pre_q0[r], pre_q1[r]);
+                    nvfp4_load_sub16(w_exp[(int64_t) row * stride_row_x + kb], sub, cache_w, pre_d[r], pre_q0[r], pre_q1[r]);
                 }
             }
         }
@@ -5235,7 +5256,7 @@ static __global__ void nvfp4_moe_down_reduce_f32(
                 for (int r = 0; r < RPB; ++r) {
                     const int row = row0 + r;
                     if (row < nrows_x) {
-                        nvfp4_load_sub16_cs(w_exp[(int64_t) row * stride_row_x + kb], sub, pre_d[r], pre_q0[r], pre_q1[r]);
+                        nvfp4_load_sub16(w_exp[(int64_t) row * stride_row_x + kb], sub, cache_w, pre_d[r], pre_q0[r], pre_q1[r]);
                     }
                 }
             }
@@ -5262,7 +5283,7 @@ static __global__ void nvfp4_moe_down_reduce_f32(
                 for (int r = 0; r < RPB; ++r) {
                     const int row = row0 + r;
                     if (row < nrows_x) {
-                        nvfp4_load_sub16_cs(w_exp[(int64_t) row * stride_row_x + kb], sub, ld_d[r], ld_q0[r], ld_q1[r]);
+                        nvfp4_load_sub16(w_exp[(int64_t) row * stride_row_x + kb], sub, cache_w, ld_d[r], ld_q0[r], ld_q1[r]);
                     }
                 }
                 const float4 * xp = reinterpret_cast<const float4 *>(x + isb * 16);

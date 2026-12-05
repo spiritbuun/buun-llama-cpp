@@ -345,10 +345,10 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
 // and the token-major projection, writes their concatenation for SSM_CONV and
 // the new saved prefix (the last columns) into the state slot.
 static __global__ void conv_state_concat(
-        const float * __restrict__ prefix,
-        const float * __restrict__ body,
-        float * __restrict__ dst,
-        float * __restrict__ state,
+        const float * prefix,
+        const float * body_ptr,
+        float * dst_ptr,
+        const ggml_cuda_conv_state_slots slots,
         int64_t channels,
         int n_prefix,
         int n_t,
@@ -356,11 +356,14 @@ static __global__ void conv_state_concat(
         int64_t body_seq_stride,
         int64_t body_row_stride,
         int64_t dst_seq_stride,
-        int64_t state_seq_stride,
-        const float * __restrict__ weight,
+        const float * weight_ptr,
         int64_t weight_stride,
-        float * __restrict__ silu,
+        float * silu_ptr,
         int64_t silu_seq_stride) {
+    const float * GGML_CUDA_RESTRICT body   = body_ptr;
+    float *       GGML_CUDA_RESTRICT dst    = dst_ptr;
+    const float * GGML_CUDA_RESTRICT weight = weight_ptr;
+    float *       GGML_CUDA_RESTRICT silu   = silu_ptr;
     const int64_t channel = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const int64_t seq     = blockIdx.y;
     ggml_cuda_pdl_sync();
@@ -370,8 +373,6 @@ static __global__ void conv_state_concat(
     }
     const float * prefix_row = prefix + seq * prefix_seq_stride + channel * n_prefix;
     const float * body_col   = body   + seq * body_seq_stride   + channel;
-    float *       dst_row    = dst    + seq * dst_seq_stride    + channel * (n_prefix + n_t);
-    float *       state_row  = state  + seq * state_seq_stride  + channel * n_prefix;
 
     // The saved prefix may be read from the very slot it is written back to,
     // so the whole window stays in registers until everything is written.
@@ -382,12 +383,19 @@ static __global__ void conv_state_concat(
     for (int t = 0; t < n_t; ++t) {
         window[n_prefix + t] = body_col[t * body_row_stride];
     }
-    for (int j = 0; j < n_prefix + n_t; ++j) {
-        dst_row[j] = window[j];
+    if (dst != nullptr) {
+        float * dst_row = dst + seq * dst_seq_stride + channel * (n_prefix + n_t);
+        for (int j = 0; j < n_prefix + n_t; ++j) {
+            dst_row[j] = window[j];
+        }
     }
-    // New prefix = the last n_prefix columns of the concatenation.
-    for (int j = 0; j < n_prefix; ++j) {
-        state_row[j] = window[n_t + j];
+    // Write all state slots (primary + speculative rollback checkpoints).
+    for (int s = 0; s < slots.n_slots; ++s) {
+        float * state_row = slots.slots[s].data + seq * slots.slots[s].seq_stride + channel * n_prefix;
+        const int off = slots.slots[s].tail_offset;
+        for (int j = 0; j < n_prefix; ++j) {
+            state_row[j] = window[off + j];
+        }
     }
     if (silu != nullptr) {
         // Same accumulation order as ssm_conv_f32 (bias-free, then SiLU).
@@ -572,7 +580,9 @@ void ggml_cuda_op_conv_state_concat(
         ggml_tensor * dst,
         ggml_tensor * state,
         const ggml_tensor * conv_weight,
-        ggml_tensor * silu) {
+        ggml_tensor * silu,
+        const ggml_cuda_conv_state_slots * extra_slots,
+        bool elide_dst) {
     const int64_t n_prefix = prefix->ne[0];
     const int64_t channels = prefix->ne[1];
     const int64_t n_s      = prefix->ne[2];
@@ -580,6 +590,7 @@ void ggml_cuda_op_conv_state_concat(
     GGML_ASSERT(n_prefix <= 16);
     GGML_ASSERT(silu == nullptr || (conv_weight != nullptr && conv_weight->ne[0] == n_prefix + 1));
     if (silu != nullptr && n_t > 8) {
+        GGML_ASSERT(extra_slots == nullptr || extra_slots->n_slots <= 1);
         GGML_ASSERT(n_prefix == 3 && n_t > 32 && ggml_is_contiguous(conv_weight));
         const int n_tiles = int((n_t + 31) / 32);
         const dim3 blocks((channels + 31) / 32, n_tiles, n_s);
@@ -610,14 +621,21 @@ void ggml_cuda_op_conv_state_concat(
         return;
     }
     if (n_t <= 8) {
+        ggml_cuda_conv_state_slots slots{};
+        if (extra_slots != nullptr && extra_slots->n_slots > 0) {
+            slots = *extra_slots;
+        } else {
+            slots.n_slots = 1;
+            slots.slots[0] = { static_cast<float *>(state->data), int64_t(state->nb[1] / sizeof(float)), int(n_t) };
+        }
         const dim3 blocks((channels + 255) / 256, n_s);
         const ggml_cuda_kernel_launch_params params(blocks, dim3(256), 0, ctx.stream());
         ggml_cuda_kernel_launch(conv_state_concat, params,
             static_cast<const float *>(prefix->data), static_cast<const float *>(body->data),
-            static_cast<float *>(dst->data), static_cast<float *>(state->data),
+            elide_dst ? nullptr : static_cast<float *>(dst->data), slots,
             channels, int(n_prefix), int(n_t),
             prefix->nb[2] / sizeof(float), body->nb[2] / sizeof(float), body->nb[0] / sizeof(float),
-            dst->nb[2] / sizeof(float), state->nb[1] / sizeof(float),
+            dst->nb[2] / sizeof(float),
             silu != nullptr ? static_cast<const float *>(conv_weight->data) : nullptr,
             silu != nullptr ? conv_weight->nb[1] / sizeof(float) : 0,
             silu != nullptr ? static_cast<float *>(silu->data) : nullptr,
