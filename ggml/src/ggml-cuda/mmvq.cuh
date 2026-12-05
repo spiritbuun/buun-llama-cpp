@@ -22,7 +22,8 @@ bool ggml_cuda_mul_mat_vec_q_hc_post(ggml_backend_cuda_context & ctx,
 // Fused merged gate_up MUL_MAT_ID (+ optional NVFP4 expert scale) + Inkling-2 SITU activation.
 void ggml_cuda_mul_mat_vec_q_situ(ggml_backend_cuda_context & ctx,
         const ggml_tensor * gate_up, const ggml_tensor * src1, const ggml_tensor * ids,
-        const ggml_tensor * expert_scale, const float * situ_s, const float * situ_b, ggml_tensor * dst);
+        const ggml_tensor * expert_scale, const float * situ_s, const float * situ_b, ggml_tensor * dst,
+        bool force_f32_act = false);
 
 struct ggml_cuda_mmvf_short_conv_epilogue;
 struct ggml_cuda_moe_reduce_short_conv_args;

@@ -2219,7 +2219,16 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
+    bool force_f32_act = false;
 };
+
+static inline bool ggml_cuda_mm_requires_f32_act(const ggml_tensor * mm) {
+    if (!mm || (mm->op != GGML_OP_MUL_MAT && mm->op != GGML_OP_MUL_MAT_ID)) {
+        return false;
+    }
+    return ggml_prec(mm->op_params[0]) == GGML_PREC_F32 ||
+           ggml_prec(mm->op_params[3]) == GGML_PREC_F32;
+}
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
     const void * gate = nullptr;

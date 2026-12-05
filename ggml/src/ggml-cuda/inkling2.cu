@@ -6641,7 +6641,9 @@ bool ggml_cuda_op_mul_mat_bf16_t8_mma(
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!ampere_mma_available(cc) || !W || (!X && !xs) || n_outs < 1 || n_outs > 8 ||
             (hc_res != nullptr && (n_outs != 1 || hc_inj == nullptr)) ||
-            T < 2 || T > 16 || M < 128 || (M < 256 && (M % 16) != 0) || M >= 32768 || (K % 64) != 0 || K < 256 ||
+            T < 2 || T > 16 || M < 128 || (M < 256 && (M % 16) != 0) ||
+            (M >= 32768 && (cc < GGML_CUDA_CC_BLACKWELL || T > 8 || n_outs != 1 || hc_res != nullptr || M > 65535 * 16)) ||
+            (K % 64) != 0 || K < 256 ||
             ((uintptr_t) W & 15) != 0 || (X && ((uintptr_t) X & 15) != 0) ||
             (stride_x & 7) != 0) {
         return false;
@@ -6687,7 +6689,10 @@ bool ggml_cuda_op_mul_mat_bf16_t8_mma(
     };
 
     if (T <= 8) {
-        if (M > 4096) {
+        if (M >= 32768) {
+            launch_zsmem(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{},
+                         std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{});
+        } else if (M > 4096) {
             launch_zsmem(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{},
                          std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{});
         } else if (M <= 1536 && K >= 1024) {
@@ -6712,6 +6717,12 @@ bool ggml_cuda_op_mul_mat_bf16_t8_mma(
         if (M > 4096) {
             launch_zsmem(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{},
                          std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{});
+        } else if (cc >= GGML_CUDA_CC_BLACKWELL && M <= 1536 && K >= 1024) {
+            launch_zsmem(std::integral_constant<int, 32>{}, std::integral_constant<int, 8>{},
+                         std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
+        } else if (cc >= GGML_CUDA_CC_BLACKWELL && K >= 3072 && M <= 2560) {
+            launch_zsmem(std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{},
+                         std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
         } else {
             launch_zsmem(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{},
                          std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{});

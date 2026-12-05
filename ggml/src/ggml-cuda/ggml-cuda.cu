@@ -3792,6 +3792,80 @@ static ggml_type ggml_cuda_f32_standalone_act_type(int cc, int warp_size, const 
     return ggml_cuda_select_cublas_compute_type(cc, w, x, mm);
 }
 
+static ggml_type ggml_cuda_cublas_bf16_compute_type(const int cc, const int64_t ne11, const enum ggml_prec prec) {
+    ggml_type ct = GGML_TYPE_BF16;
+    if (!fast_bf16_hardware_available(cc)) {
+        if ((GGML_CUDA_CC_IS_AMD(cc) && ne11 > 32) ||
+            (GGML_CUDA_CC_IS_NVIDIA(cc) && ne11 > (cc >= GGML_CUDA_CC_VOLTA ? 8 : 128))) {
+            ct = GGML_TYPE_F32;
+        }
+    }
+    if (prec == GGML_PREC_F32) {
+        ct = GGML_TYPE_F32;
+    }
+    const char * env_c = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
+    if (env_c != nullptr) {
+        auto eq_icase = [](const char * a, const char * b) -> bool {
+            while (*a && *b) {
+                if (std::tolower((unsigned char) *a++) != *b++) {
+                    return false;
+                }
+            }
+            return *a == '\0' && *b == '\0';
+        };
+        if (eq_icase(env_c, "f32") || eq_icase(env_c, "fp32")) {
+            ct = GGML_TYPE_F32;
+        } else if (eq_icase(env_c, "f16") || eq_icase(env_c, "fp16")) {
+            ct = GGML_TYPE_F16;
+        } else if (eq_icase(env_c, "bf16")) {
+            ct = GGML_TYPE_BF16;
+        }
+    }
+    return ct;
+}
+
+static bool ggml_cuda_nvfp4_pair_mma_consistent(
+        const ggml_tensor * up, const ggml_tensor * gate, ggml_glu_op glu_op, bool has_bias) {
+    if (!up || !gate || !up->src[0] || !gate->src[0] || up->src[0]->type != GGML_TYPE_NVFP4) {
+        return true;
+    }
+    const bool up_f32   = ggml_cuda_mm_requires_f32_act(up);
+    const bool gate_f32 = ggml_cuda_mm_requires_f32_act(gate);
+    if (up_f32 != gate_f32) {
+        return false;
+    }
+    if ((glu_op != GGML_GLU_OP_SWIGLU || has_bias) && (up_f32 || gate_f32)) {
+        return false;
+    }
+    auto mma_ok = [](const ggml_tensor * mm, bool req_f32) -> bool {
+        const ggml_tensor * w = mm->src[0];
+        const size_t ts = ggml_type_size(GGML_TYPE_NVFP4);
+        const int64_t s01_blk = w->nb[1] / ts;
+        const int64_t s02_blk = w->nb[2] / ts;
+        return !req_f32 &&
+               ggml_cuda_tensor_is_immutable_weights(w) &&
+               ((uintptr_t) w->data & 7) == 0 &&
+               (s01_blk & 1) == 0 && (s02_blk & 1) == 0;
+    };
+    return mma_ok(up, up_f32) == mma_ok(gate, gate_f32);
+}
+
+static bool ggml_cuda_bf16_t8_mma_wide_head_ok(
+        const int cc, const int64_t ne01, const int64_t ne00, const int64_t ne11,
+        const enum ggml_prec prec, const ggml_tensor * mm) {
+    if (ne01 < 32768) {
+        return true;
+    }
+    const bool cc_ok = (ne11 <= 4) ? (cc >= GGML_CUDA_CC_BLACKWELL) : (cc == GGML_CUDA_CC_BLACKWELL);
+    if (!cc_ok || ne11 > 8 || ne01 > 65535 * 16 || ne00 < 1024) {
+        return false;
+    }
+    if (ggml_cuda_mm_requires_f32_act(mm)) {
+        return false;
+    }
+    return ggml_cuda_cublas_bf16_compute_type(cc, ne11, prec) == GGML_TYPE_BF16;
+}
+
 static ggml_type ggml_cuda_bf16_standalone_act_type(int cc, int warp_size, const ggml_tensor * mm) {
     if (!mm || !mm->src[0] || !mm->src[1] || mm->src[0]->type != GGML_TYPE_BF16 ||
             mm->src[1]->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32) {
@@ -3804,35 +3878,7 @@ static ggml_type ggml_cuda_bf16_standalone_act_type(int cc, int warp_size, const
     const enum ggml_prec prec = ggml_prec(mm->op_params[0]);
 
     auto cublas_bf16_compute_type = [&]() -> ggml_type {
-        ggml_type ct = GGML_TYPE_BF16;
-        if (!fast_bf16_hardware_available(cc)) {
-            if ((GGML_CUDA_CC_IS_AMD(cc) && ne11 > 32) ||
-                (GGML_CUDA_CC_IS_NVIDIA(cc) && ne11 > (cc >= GGML_CUDA_CC_VOLTA ? 8 : 128))) {
-                ct = GGML_TYPE_F32;
-            }
-        }
-        if (prec == GGML_PREC_F32) {
-            ct = GGML_TYPE_F32;
-        }
-        const char * env_c = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
-        if (env_c != nullptr) {
-            auto eq_icase = [](const char * a, const char * b) -> bool {
-                while (*a && *b) {
-                    if (std::tolower((unsigned char) *a++) != *b++) {
-                        return false;
-                    }
-                }
-                return *a == '\0' && *b == '\0';
-            };
-            if (eq_icase(env_c, "f32") || eq_icase(env_c, "fp32")) {
-                ct = GGML_TYPE_F32;
-            } else if (eq_icase(env_c, "f16") || eq_icase(env_c, "fp16")) {
-                ct = GGML_TYPE_F16;
-            } else if (eq_icase(env_c, "bf16")) {
-                ct = GGML_TYPE_BF16;
-            }
-        }
-        return ct;
+        return ggml_cuda_cublas_bf16_compute_type(cc, ne11, prec);
     };
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -3840,7 +3886,7 @@ static ggml_type ggml_cuda_bf16_standalone_act_type(int cc, int warp_size, const
             ne11 >= 2 && ne11 <= 16 &&
             (cc >= GGML_CUDA_CC_BLACKWELL ? (ne01 >= 256 || (ne01 >= 128 && (ne01 % 16) == 0))
                                           : (ne01 >= 128 && (ne01 % 16) == 0)) &&
-            ne01 < 32768 && (ne00 % 64) == 0 && ne00 >= 256 &&
+            ggml_cuda_bf16_t8_mma_wide_head_ok(cc, ne01, ne00, ne11, prec, mm) && (ne00 % 64) == 0 && ne00 >= 256 &&
             ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
             ((uintptr_t) src0->data & 15) == 0 && ((uintptr_t) src1->data & 15) == 0 &&
             ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(mm)) {
@@ -4460,7 +4506,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             ne11 >= 2 && ne11 <= 16 &&
             (cc >= GGML_CUDA_CC_BLACKWELL ? (ne01 >= 256 || (ne01 >= 128 && (ne01 % 16) == 0))
                                           : (ne01 >= 128 && (ne01 % 16) == 0)) &&
-            ne01 < 32768 && (ne00 % 64) == 0 && ne00 >= 256 &&
+            ggml_cuda_bf16_t8_mma_wide_head_ok(cc, ne01, ne00, ne11, ggml_prec(dst->op_params[0]), dst) && (ne00 % 64) == 0 && ne00 >= 256 &&
             ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
             ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
         const void * x_data = ctx.retained_bf16_activation_data(src1);
@@ -11663,7 +11709,8 @@ static int ggml_cuda_try_fuse_gate_up_situ(ggml_backend_cuda_context * cuda_ctx,
         return n_total - 1;
     }
 
-    ggml_cuda_mul_mat_vec_q_situ(*cuda_ctx, src0, src1, ids, scale_table, situ_s, situ_b, dst);
+    ggml_cuda_mul_mat_vec_q_situ(*cuda_ctx, src0, src1, ids, scale_table, situ_s, situ_b, dst,
+        ggml_cuda_mm_requires_f32_act(mm));
     return n_total - 1;
 }
 
@@ -16555,6 +16602,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fusion_data.gate_scale = gate_scale;
                 fusion_data.glu_op     = ggml_get_glu_op(glu);
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
+                fusion_data.force_f32_act = ggml_cuda_mm_requires_f32_act(up_n) || ggml_cuda_mm_requires_f32_act(gate_n);
                 fusion_data.retain_bf16_output = ggml_cuda_can_retain_glu_bf16(
                     cgraph, glu, ggml_cuda_info().devices[cuda_ctx->device].cc);
 
@@ -16568,7 +16616,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
 #endif
 
-                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, gate_n->src[0])) {
+                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, gate_n->src[0]) &&
+                        ggml_cuda_nvfp4_pair_mma_consistent(up_n, gate_n, fusion_data.glu_op, with_bias)) {
                     ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, cgraph->nodes[glu_idx], &fusion_data);
                     fused_mul_mat_vec = true;
                     fused_node_count  = n_ops;
@@ -16697,8 +16746,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fusion_data.gate_scale = gate_scale;
                 fusion_data.glu_op     = ggml_get_glu_op(glu);
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
+                fusion_data.force_f32_act = ggml_cuda_mm_requires_f32_act(up_n) || ggml_cuda_mm_requires_f32_act(gate_n);
 
-                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, gate_n->src[0])) {
+                if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, gate_n->src[0]) &&
+                        ggml_cuda_nvfp4_pair_mma_consistent(up_n, gate_n, fusion_data.glu_op, with_bias)) {
                     ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, cgraph->nodes[glu_idx], &fusion_data);
                     fused_mul_mat_vec = true;
                     fused_node_count  = n_ops;
@@ -16761,13 +16812,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, gate_n->src[0])) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, gate_n->src[0]) &&
+                    ggml_cuda_nvfp4_pair_mma_consistent(up_n, gate_n, ggml_get_glu_op(glu), true)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate_n->src[0];
                 fusion_data.x_bias    = up_bias_tensor;
                 fusion_data.gate_bias = gate_bias_tensor;
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
                 fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
+                fusion_data.force_f32_act = ggml_cuda_mm_requires_f32_act(up_n) || ggml_cuda_mm_requires_f32_act(gate_n);
 
                 ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
@@ -16903,11 +16956,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, gate->src[0])) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, gate->src[0]) &&
+                    ggml_cuda_nvfp4_pair_mma_consistent(up, gate, ggml_get_glu_op(glu), false)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
                 fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
+                fusion_data.force_f32_act = ggml_cuda_mm_requires_f32_act(up) || ggml_cuda_mm_requires_f32_act(gate);
 
                 ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
@@ -17541,7 +17596,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                         if (mem_ok && ggml_cuda_nvfp4_moe_down_reduce(
                                 *cuda_ctx, src0, src1, ids, scale, red_match.weights,
                                 shgate_w, shgate_x, shexp_out, hc_res, hc_inj, hc_inj_scale, cur_out,
-                                preload_before_sync)) {
+                                preload_before_sync, !ggml_cuda_mm_requires_f32_act(mm_node))) {
                             fused_mul_mat_vec = true;
                             fused_node_count  = end_idx - i;
                             break;
@@ -17550,7 +17605,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node) &&
+                    !(src0->type == GGML_TYPE_NVFP4 && with_bias && ggml_cuda_mm_requires_f32_act(mm_node))) {
+                fusion_data.force_f32_act = ggml_cuda_mm_requires_f32_act(mm_node);
                 ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, out_node, &fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = n_ops;
@@ -17618,7 +17675,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             break;
         }
 
-        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
+        if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node) &&
+                !(src0->type == GGML_TYPE_NVFP4 && ggml_cuda_mm_requires_f32_act(mm_node))) {
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
             fused_mul_mat_vec = true;
             fused_node_count  = 2;
