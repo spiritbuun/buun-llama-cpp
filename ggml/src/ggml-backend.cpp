@@ -14,11 +14,83 @@
 #include "ggml-impl.h"
 #include "ggml-backend-moe-cache.h"
 
+#include <algorithm>
+#include <atomic>
+#include <thread>
+#if defined(__linux__)
+#include <sched.h>
+#endif
+
 // Optional MoE expert cache function table, populated by a supporting backend.
 struct ggml_moe_cache_api ggml_moe_cache = {};
+struct ggml_moe_cache_exl3_int8_api ggml_moe_cache_exl3_int8 = {};
 const struct ggml_type_traits_cpu * (*ggml_moe_cache_cpu_traits)(enum ggml_type type) = nullptr;
 void (*ggml_moe_cache_cpu_rows)(enum ggml_type type, int n, float * const * dst,
         const void * w, size_t stride, int64_t rows, const void * const * act, int nr) = nullptr;
+
+static std::atomic<uint64_t> g_cpu_reserved[16]; // 1024 cpus
+static std::atomic<int> g_cpu_reserve_gen{0};
+
+void ggml_cpu_reserve_core(int cpu) {
+    if (cpu < 0 || cpu >= 1024) {
+        return;
+    }
+    const uint64_t bit = 1ull << (cpu % 64);
+    if ((g_cpu_reserved[cpu / 64].fetch_or(bit) & bit) == 0) {
+        g_cpu_reserve_gen.fetch_add(1);
+    }
+}
+
+bool ggml_cpu_core_reserved(int cpu) {
+    return cpu >= 0 && cpu < 1024 && (g_cpu_reserved[cpu / 64].load(std::memory_order_relaxed) >> (cpu % 64)) & 1;
+}
+
+int ggml_cpu_reserve_generation(void) {
+    return g_cpu_reserve_gen.load(std::memory_order_acquire);
+}
+
+int ggml_cpu_reserved_count(void) {
+    int n = 0;
+    for (auto & word : g_cpu_reserved) {
+        for (uint64_t w = word.load(std::memory_order_relaxed); w; w &= w - 1) {
+            n++;
+        }
+    }
+    return n;
+}
+
+int ggml_cpu_budget(void) {
+    static const int budget = [] {
+        int n = (int) std::max(std::thread::hardware_concurrency(), 1u);
+#if defined(__linux__)
+        cpu_set_t set;
+        if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+            n = std::max(CPU_COUNT(&set), 1);
+        }
+        // cgroup v2 "quota period", then v1
+        long long quota = -1, period = 0;
+        if (FILE * f = fopen("/sys/fs/cgroup/cpu.max", "r")) {
+            if (fscanf(f, "%lld %lld", &quota, &period) != 2) {
+                quota = -1;
+            }
+            fclose(f);
+        } else if (FILE * fq = fopen("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r")) {
+            if (FILE * fp = fopen("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r")) {
+                if (fscanf(fq, "%lld", &quota) != 1 || fscanf(fp, "%lld", &period) != 1) {
+                    quota = -1;
+                }
+                fclose(fp);
+            }
+            fclose(fq);
+        }
+        if (quota > 0 && period > 0) {
+            n = std::min(n, (int) std::max(1ll, quota / period));
+        }
+#endif
+        return n;
+    }();
+    return budget;
+}
 
 void ggml_moe_cache_unregister(const void * owner) {
     if (ggml_moe_cache.owner == owner) {
