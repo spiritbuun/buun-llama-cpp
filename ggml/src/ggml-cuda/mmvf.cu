@@ -71,10 +71,10 @@ static __global__ void mul_mat_vec_f_vec4(
         const T * w_base, const float * x, float * dst,
         const int ncols, const int nrows, const int64_t stride_row, const int64_t stride_x, const int64_t stride_dst,
         const float sc_scale = 0.0f, const float sc_cap = 0.0f) {
+    ggml_cuda_pdl_lc();
     const int row  = blockIdx.x * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
     ggml_cuda_pdl_sync();
-    ggml_cuda_pdl_lc();
     if (row >= nrows) {
         return;
     }
@@ -105,11 +105,11 @@ static __global__ void mul_mat_vec_f_vec4_r4(
         const T * w_base, const float * x, float * dst,
         const int ncols, const int nrows, const int64_t stride_row,
         const float sc_scale = 0.0f, const float sc_cap = 0.0f) {
+    ggml_cuda_pdl_lc();
     const int warp_id = blockIdx.x * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE;
     const int lane    = threadIdx.x % WARP_SIZE;
     const int row0    = warp_id * 4;
     ggml_cuda_pdl_sync();
-    ggml_cuda_pdl_lc();
     if (row0 >= nrows) {
         return;
     }

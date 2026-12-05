@@ -2150,6 +2150,7 @@ static __global__ void dsv4_hc_mix_up_bf16(
     const int ih = i + n_embd*h;
 
     ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
     float xv[nt];
     const float gv = gamma[ih];
 #pragma unroll

@@ -3222,9 +3222,15 @@ void ggml_cuda_q8_cache_invalidate_range(ggml_backend_cuda_context & ctx, const 
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+enum nvfp4_moe_act {
+    NVFP4_MOE_ACT_NONE   = 0,
+    NVFP4_MOE_ACT_SITU   = 1,
+    NVFP4_MOE_ACT_SWIGLU = 2,
+};
+
 // Direct F32 x NVFP4 Blackwell-native MoE GEMV (hardware cvt.rn.f16x2.e2m1x2 + fp8 e4m3 scale):
-// eliminates quantize_q8_1, shared-memory reduction, and idle warps on K=1152/2304 Inkling-2 experts.
-template <int SUBWARP, bool has_situ>
+// eliminates quantize_q8_1, shared-memory reduction, and idle warps on NVFP4 MoE experts.
+template <int SUBWARP, nvfp4_moe_act ACT>
 static __global__ void nvfp4_moe_gemv_f32(
         const void * vx_ptr, const void * vgate_ptr, const float * x_ptr,
         const int32_t * ids_ptr, const float * x_scale_ptr, const float * gate_scale_ptr,
@@ -3238,6 +3244,7 @@ static __global__ void nvfp4_moe_gemv_f32(
 #if defined(BLACKWELL_MMA_AVAILABLE)
     ggml_cuda_pdl_lc();
 
+    constexpr bool has_gate = (ACT != NVFP4_MOE_ACT_NONE);
     constexpr int ROWS_PER_BLOCK = 128 / SUBWARP;
     const int tid  = threadIdx.x;
     const int row  = blockIdx.x * ROWS_PER_BLOCK + tid / SUBWARP;
@@ -3254,7 +3261,7 @@ static __global__ void nvfp4_moe_gemv_f32(
     if (expert < 0) {
         if (lane == 0) {
             float res = 0.0f;
-            if constexpr (has_situ) {
+            if constexpr (ACT == NVFP4_MOE_ACT_SITU) {
                 const float act = s1 * tanhf(b0) + b1;
                 const float sig = 0.5f;
                 const float lin = s3 * tanhf(b2) + b3;
@@ -3270,7 +3277,7 @@ static __global__ void nvfp4_moe_gemv_f32(
 
     const int64_t row_blk_off = (int64_t) expert * stride_channel_x + (int64_t) row * stride_row_x;
     const block_nvfp4 * w_up   = (const block_nvfp4 *) vx_ptr + row_blk_off;
-    const block_nvfp4 * w_gate = has_situ ? ((const block_nvfp4 *) vgate_ptr + row_blk_off) : nullptr;
+    const block_nvfp4 * w_gate = has_gate ? ((const block_nvfp4 *) vgate_ptr + row_blk_off) : nullptr;
 
     const int n_sub = ncols_x / QK_NVFP4_SUB;
     float acc_up   = 0.0f;
@@ -3278,13 +3285,13 @@ static __global__ void nvfp4_moe_gemv_f32(
 
     auto dot_sub16 = [](const block_nvfp4 & blk, int sub,
                         const float4 & x0, const float4 & x1, const float4 & x2, const float4 & x3) -> float {
-        const uint8_t d_raw = blk.d[sub];
+        const uint8_t d_raw = __ldcs(&blk.d[sub]);
         const uint32_t dbits = (uint32_t) d_raw * (d_raw != 0x7F && d_raw != 0xFF);
         const float d = static_cast<float>(*reinterpret_cast<const __nv_fp8_e4m3 *>(&dbits));
 
         const uint32_t * qp = reinterpret_cast<const uint32_t *>(blk.qs + sub * 8);
-        const uint32_t q0 = qp[0];
-        const uint32_t q1 = qp[1];
+        const uint32_t q0 = __ldcs(qp + 0);
+        const uint32_t q1 = __ldcs(qp + 1);
 
         const float2 f0 = __half22float2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)(q0      ), __NV_E2M1)));
         const float2 f1 = __half22float2(static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)(q0 >>  8), __NV_E2M1)));
@@ -3306,7 +3313,7 @@ static __global__ void nvfp4_moe_gemv_f32(
         return d * (s0_a + s1_a);
     };
 
-#pragma unroll 3
+#pragma unroll 4
     for (int isb = lane; isb < n_sub; isb += SUBWARP) {
         const int kb  = isb >> 2;
         const int sub = isb & 3;
@@ -3317,7 +3324,7 @@ static __global__ void nvfp4_moe_gemv_f32(
         const float4 x3 = xp[3];
 
         acc_up += dot_sub16(w_up[kb], sub, x0, x1, x2, x3);
-        if constexpr (has_situ) {
+        if constexpr (has_gate) {
             acc_gate += dot_sub16(w_gate[kb], sub, x0, x1, x2, x3);
         }
     }
@@ -3325,7 +3332,7 @@ static __global__ void nvfp4_moe_gemv_f32(
 #pragma unroll
     for (int off = SUBWARP / 2; off >= 1; off >>= 1) {
         acc_up += __shfl_xor_sync(0xffffffffu, acc_up, off, SUBWARP);
-        if constexpr (has_situ) {
+        if constexpr (has_gate) {
             acc_gate += __shfl_xor_sync(0xffffffffu, acc_gate, off, SUBWARP);
         }
     }
@@ -3335,7 +3342,7 @@ static __global__ void nvfp4_moe_gemv_f32(
         if (x_scale_ptr) {
             res *= x_scale_ptr[expert];
         }
-        if constexpr (has_situ) {
+        if constexpr (ACT == NVFP4_MOE_ACT_SITU) {
             float g = acc_gate;
             if (gate_scale_ptr) {
                 g *= gate_scale_ptr[expert];
@@ -3344,6 +3351,12 @@ static __global__ void nvfp4_moe_gemv_f32(
             const float sig = 1.0f / (1.0f + expf(-g));
             const float lin = s3 * tanhf(s2 * res + b2) + b3;
             res = __fmul_rn(__fmul_rn(act, sig), lin);
+        } else if constexpr (ACT == NVFP4_MOE_ACT_SWIGLU) {
+            float g = acc_gate;
+            if (gate_scale_ptr) {
+                g *= gate_scale_ptr[expert];
+            }
+            res *= ggml_cuda_op_silu_single(g);
         }
         dst_ptr[(int64_t) col * stride_col_dst + (int64_t) ch * stride_channel_dst + row] = res;
     }
@@ -4605,11 +4618,15 @@ static void ggml_cuda_mul_mat_vec_q_impl(
     const uintptr_t src1_lo = (uintptr_t) src1->data;
     const uintptr_t src1_hi = src1_lo + ggml_nbytes(src1);
     const bool src1_overlaps_dst = dst_lo < src1_hi && src1_lo < dst_hi;
+    const bool nvfp4_swiglu = fusion && fusion->gate && !situ_s &&
+            fusion->glu_op == GGML_GLU_OP_SWIGLU &&
+            !fusion->x_bias && !fusion->gate_bias && !fusion->residual && !fusion->shared_up;
     if (src0->type == GGML_TYPE_NVFP4 && ids != nullptr && ne2 >= 1 && ne2 <= 8 && ne03 == 1 && ne13 == 1 &&
             !fusion_local.x_table && !fusion_local.share.skip &&
             !src1_mul && !conv_prefix && !fp8_marker && !fwht_input &&
+            !fusion_local.post_silu && fusion_local.post_scale == 1.0f &&
             (!fusion || (!fusion->x_bias && !fusion->gate_bias && !fusion->residual && !fusion->shared_up &&
-                         (!fusion->gate || situ_s != nullptr))) &&
+                         (!fusion->gate || situ_s != nullptr || nvfp4_swiglu))) &&
             (!src1_overlaps_dst || ggml_is_contiguous(src1)) &&
             ne00 % QK_NVFP4 == 0 && ((uintptr_t) src1_d & 15) == 0 && (src1->nb[1] & 15) == 0 &&
             (ne12 == 1 || (src1->nb[2] & 15) == 0) &&
@@ -4632,13 +4649,13 @@ static void ggml_cuda_mul_mat_vec_q_impl(
         const int n_sub = (int) (ne00 / QK_NVFP4_SUB);
         const float * xs = (const float *) fusion_local.x_scale;
         const float * gs = (const float *) fusion_local.gate_scale;
-        auto launch_nvfp4 = [&](auto subwarp_tag, auto situ_tag) {
+        auto launch_nvfp4 = [&](auto subwarp_tag, auto act_tag) {
             constexpr int SW = decltype(subwarp_tag)::value;
-            constexpr bool HS = decltype(situ_tag)::value;
+            constexpr nvfp4_moe_act ACT = decltype(act_tag)::value;
             constexpr int RPB = 128 / SW;
             const dim3 grid((unsigned) ((nrows_x + RPB - 1) / RPB), (unsigned) ne1, (unsigned) ne2);
             const ggml_cuda_kernel_launch_params params(grid, dim3(128, 1, 1), 0, stream);
-            ggml_cuda_kernel_launch(nvfp4_moe_gemv_f32<SW, HS>, params,
+            ggml_cuda_kernel_launch(nvfp4_moe_gemv_f32<SW, ACT>, params,
                 vx_data, fusion_local.gate, src1_f32, ids_d, xs, gs, dst_d,
                 (int) ne00, (int) nrows_x, (int) ne11,
                 (int) s01_blk, (int) s02_blk, (int) s11_f32, (int) s1_dst,
@@ -4648,19 +4665,29 @@ static void ggml_cuda_mul_mat_vec_q_impl(
         };
         if (fusion_local.use_situ) {
             if (n_sub % 16 == 0 && ne00 >= 2048) {
-                launch_nvfp4(std::integral_constant<int, 16>{}, std::true_type{});
+                launch_nvfp4(std::integral_constant<int, 16>{}, std::integral_constant<nvfp4_moe_act, NVFP4_MOE_ACT_SITU>{});
             } else if (n_sub % 8 == 0) {
-                launch_nvfp4(std::integral_constant<int, 8>{}, std::true_type{});
+                launch_nvfp4(std::integral_constant<int, 8>{}, std::integral_constant<nvfp4_moe_act, NVFP4_MOE_ACT_SITU>{});
             } else {
-                launch_nvfp4(std::integral_constant<int, 4>{}, std::true_type{});
+                launch_nvfp4(std::integral_constant<int, 4>{}, std::integral_constant<nvfp4_moe_act, NVFP4_MOE_ACT_SITU>{});
+            }
+        } else if (nvfp4_swiglu) {
+            if (n_sub % 32 == 0 && ne00 >= 2048) {
+                launch_nvfp4(std::integral_constant<int, 32>{}, std::integral_constant<nvfp4_moe_act, NVFP4_MOE_ACT_SWIGLU>{});
+            } else if (n_sub % 16 == 0 && ne00 >= 2048) {
+                launch_nvfp4(std::integral_constant<int, 16>{}, std::integral_constant<nvfp4_moe_act, NVFP4_MOE_ACT_SWIGLU>{});
+            } else if (n_sub % 8 == 0) {
+                launch_nvfp4(std::integral_constant<int, 8>{}, std::integral_constant<nvfp4_moe_act, NVFP4_MOE_ACT_SWIGLU>{});
+            } else {
+                launch_nvfp4(std::integral_constant<int, 4>{}, std::integral_constant<nvfp4_moe_act, NVFP4_MOE_ACT_SWIGLU>{});
             }
         } else {
             if (n_sub % 16 == 0 && ne00 >= 2048) {
-                launch_nvfp4(std::integral_constant<int, 16>{}, std::false_type{});
+                launch_nvfp4(std::integral_constant<int, 16>{}, std::integral_constant<nvfp4_moe_act, NVFP4_MOE_ACT_NONE>{});
             } else if (n_sub % 8 == 0) {
-                launch_nvfp4(std::integral_constant<int, 8>{}, std::false_type{});
+                launch_nvfp4(std::integral_constant<int, 8>{}, std::integral_constant<nvfp4_moe_act, NVFP4_MOE_ACT_NONE>{});
             } else {
-                launch_nvfp4(std::integral_constant<int, 4>{}, std::false_type{});
+                launch_nvfp4(std::integral_constant<int, 4>{}, std::integral_constant<nvfp4_moe_act, NVFP4_MOE_ACT_NONE>{});
             }
         }
         ggml_cuda_q8_cache_invalidate_range(ctx, dst->data, ggml_cuda_tensor_span_bytes(dst));
