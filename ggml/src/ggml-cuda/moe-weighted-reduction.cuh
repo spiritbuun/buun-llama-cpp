@@ -27,3 +27,19 @@ bool ggml_cuda_mmvq_moe_down_reduce(ggml_backend_cuda_context & ctx,
                                     const ggml_tensor *         expert_scale,
                                     const ggml_tensor *         weights,
                                     ggml_tensor *               dst);
+
+// Fused Blackwell direct F32 x NVFP4 down_exps + per-expert scale + deterministic weighted
+// reduction, with optional trailing shared-expert gate add and HC post-inject epilogue (T=1..8).
+bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
+                                     const ggml_tensor *         down_w,
+                                     const ggml_tensor *         down_x,
+                                     const ggml_tensor *         down_ids,
+                                     const ggml_tensor *         expert_scale_table,
+                                     const ggml_tensor *         weights,
+                                     const ggml_tensor *         shexp_gate_w,
+                                     const ggml_tensor *         shexp_gate_x,
+                                     const ggml_tensor *         shexp_out,
+                                     const ggml_tensor *         hc_residual,
+                                     const ggml_tensor *         hc_inject,
+                                     float                       hc_inject_scale,
+                                     ggml_tensor *               dst);

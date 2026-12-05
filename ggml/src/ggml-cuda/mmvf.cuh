@@ -118,6 +118,19 @@ static __device__ __forceinline__ float4 mmvf_round_f4_bf16(const float4 v) {
 #endif
 }
 
+static __device__ __forceinline__ int4 mmvf_load_bf16_cg(const nv_bfloat16 * p) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    int4 v;
+    asm volatile("ld.global.cg.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+#elif !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return __ldcs(reinterpret_cast<const int4 *>(p));
+#else
+    return *reinterpret_cast<const int4 *>(p);
+#endif
+}
+
 template <int n_tokens, bool do_pdl_sync = false, bool round_x_bf16 = false>
 static __device__ __forceinline__ void mmvf_bf16_row_dot(const nv_bfloat16 * w, const float * x, const int64_t stride_x,
         const int ncols, const int lane, float (&sum)[n_tokens]) {
@@ -151,6 +164,7 @@ static __device__ __forceinline__ void mmvf_bf16_row_dot(const nv_bfloat16 * w, 
                 raw0 = load_w(w + c);
             }
             ggml_cuda_pdl_sync();
+            ggml_cuda_pdl_lc();
             if (c < ncols) {
                 const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&raw0);
                 float2 wf[4];
@@ -200,12 +214,13 @@ static __device__ __forceinline__ void mmvf_bf16_row_dot(const nv_bfloat16 * w, 
         int4 raw1 = {};
         const bool has_pair = (c + STEP < ncols);
         if (has_pair) {
-            raw0 = *reinterpret_cast<const int4 *>(w + c);
-            raw1 = *reinterpret_cast<const int4 *>(w + c + STEP);
+            raw0 = mmvf_load_bf16_cg(w + c);
+            raw1 = mmvf_load_bf16_cg(w + c + STEP);
         } else if (c < ncols) {
-            raw0 = *reinterpret_cast<const int4 *>(w + c);
+            raw0 = mmvf_load_bf16_cg(w + c);
         }
         ggml_cuda_pdl_sync();
+        ggml_cuda_pdl_lc();
         if (has_pair) {
             const nv_bfloat162 * h0 = reinterpret_cast<const nv_bfloat162 *>(&raw0);
             const nv_bfloat162 * h1 = reinterpret_cast<const nv_bfloat162 *>(&raw1);
@@ -255,8 +270,8 @@ static __device__ __forceinline__ void mmvf_bf16_row_dot(const nv_bfloat16 * w, 
         }
     }
     for (; c + STEP < ncols; c += 2 * STEP) {
-        const int4 raw0 = *reinterpret_cast<const int4 *>(w + c);
-        const int4 raw1 = *reinterpret_cast<const int4 *>(w + c + STEP);
+        const int4 raw0 = mmvf_load_bf16_cg(w + c);
+        const int4 raw1 = mmvf_load_bf16_cg(w + c + STEP);
         const nv_bfloat162 * h0 = reinterpret_cast<const nv_bfloat162 *>(&raw0);
         const nv_bfloat162 * h1 = reinterpret_cast<const nv_bfloat162 *>(&raw1);
         float2 wf0[4], wf1[4];
@@ -284,7 +299,7 @@ static __device__ __forceinline__ void mmvf_bf16_row_dot(const nv_bfloat16 * w, 
         }
     }
     if (c < ncols) {
-        const int4 raw = *reinterpret_cast<const int4 *>(w + c);
+        const int4 raw = mmvf_load_bf16_cg(w + c);
         const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&raw);
         float2 wf[4];
 #pragma unroll
