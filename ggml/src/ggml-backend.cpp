@@ -1016,6 +1016,8 @@ struct ggml_backend_sched_split {
     int device_output_input;
     // graph view of this split
     struct ggml_cgraph graph;
+    // graph.uid while bound to each input copy: backends key replay on the uid, so a rotation must change it
+    uint64_t copy_uid[GGML_SCHED_MAX_COPIES];
 };
 
 struct ggml_backend_sched {
@@ -2060,7 +2062,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     // set ids for all splits
     for (int i = 0; i < sched->n_splits; ++i) {
-        sched->splits[i].graph.uid = ggml_graph_next_uid();
+        struct ggml_backend_sched_split * split = &sched->splits[i];
+        for (int c = 0; c < sched->n_copies; ++c) {
+            split->copy_uid[c] = ggml_graph_next_uid();
+        }
+        split->graph.uid = split->copy_uid[sched->cur_copy];
     }
 }
 
@@ -2743,6 +2749,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
     const char * GGML_SCHED_DEBUG_REALLOC = getenv("GGML_SCHED_DEBUG_REALLOC");
     sched->debug_realloc = GGML_SCHED_DEBUG_REALLOC ? atoi(GGML_SCHED_DEBUG_REALLOC) : sched->debug_realloc;
 
+    // meta shards keep the source pointers they were built with, so they cannot follow rotating input copies
+    for (int b = 0; b < n_backends; b++) {
+        parallel = parallel && !ggml_backend_is_meta(backends[b]);
+    }
+
     sched->n_backends = n_backends;
     sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
     sched->last_graph_slot = -1;
@@ -2988,7 +2999,8 @@ static void ggml_backend_sched_rebind_copy(ggml_backend_sched_t sched, int copy)
         }
     }
     for (int s = 0; s < sched->n_splits; s++) {
-        const struct ggml_backend_sched_split * split = &sched->splits[s];
+        struct ggml_backend_sched_split * split = &sched->splits[s];
+        split->graph.uid = split->copy_uid[copy];
         for (int i = 0; i < split->graph.n_nodes; i++) {
             struct ggml_tensor * node = split->graph.nodes[i];
             for (int j = 0; j < GGML_MAX_SRC; j++) {
