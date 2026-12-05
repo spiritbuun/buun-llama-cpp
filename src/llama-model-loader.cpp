@@ -1,4 +1,5 @@
 #include "llama-model-loader.h"
+#include "llama-ext.h"
 
 #include "ggml-alloc.h"
 #include "ggml.h"
@@ -255,6 +256,14 @@ static llama_available_memory llama_system_memory_available() {
 #else
     return {};
 #endif
+}
+
+bool llama_host_memory_available(uint64_t * bytes) {
+    const llama_available_memory available = llama_system_memory_available();
+    if (available.known) {
+        *bytes = available.bytes;
+    }
+    return available.known;
 }
 
 static std::string deepseek4_dspark_tensor_name(const char * name) {
