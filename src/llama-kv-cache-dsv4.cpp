@@ -614,24 +614,25 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
                 append_dummy_block(ubatch.seq_id[i][0], i);
             }
         } else {
-            const uint32_t n_blocks = (std::max<uint32_t>(1, ubatch.n_seq_tokens) + ratio - 1)/ratio;
-
             for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
                 const llama_seq_id seq_id = ubatch.seq_id_unq[s];
-                const uint32_t n_writes = state_write_counts[seq_id];
-                if (n_writes >= n_blocks) {
-                    continue;
-                }
-                if (n_writes + 1 != n_blocks) {
-                    throw std::runtime_error("DSV4 CSA sequence positions are not contiguous");
-                }
 
-                uint32_t i = 0;
-                while (i < ubatch.n_tokens && (ubatch.pos[i] < 0 || !dsv4_token_has_seq(ubatch, i, seq_id))) {
-                    ++i;
+                // count the seq's tokens directly: a simple split reports n_seq_tokens == 1, and
+                // padding to that would let the block count (and graph shape) follow the position
+                uint32_t n_seq = 0;
+                uint32_t i_first = ubatch.n_tokens;
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    if (ubatch.pos[i] >= 0 && dsv4_token_has_seq(ubatch, i, seq_id)) {
+                        i_first = std::min(i_first, i);
+                        ++n_seq;
+                    }
                 }
-                assert(i < ubatch.n_tokens);
-                append_dummy_block(seq_id, i);
+                const uint32_t n_blocks = (std::max<uint32_t>(1, n_seq) + ratio - 1)/ratio;
+
+                for (uint32_t n_writes = state_write_counts[seq_id]; n_writes < n_blocks; ++n_writes) {
+                    assert(i_first < ubatch.n_tokens);
+                    append_dummy_block(seq_id, i_first);
+                }
             }
         }
     }

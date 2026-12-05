@@ -76,8 +76,8 @@ static inline ggml_tensor * llama_mul_mat_hadamard(
     return res;
 }
 
-// Prefetch the host pages needed to gather these rows.
-void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows);
+// Prefetch the host pages needed to gather these rows; async queues the reads on a background thread.
+void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_t n_rows, bool async = false);
 
 struct time_meas {
     time_meas(int64_t & t_acc, bool disable = false);

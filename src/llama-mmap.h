@@ -101,5 +101,8 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
 
 // Prefetch the host pages covering these memory ranges.
 void llama_prefetch(llama_memory_ranges mr);
+// The same on a background thread, in call order; llama_prefetch_wait() returns once every queued prefetch is issued.
+void llama_prefetch_async(llama_memory_ranges mr);
+void llama_prefetch_wait();
 
 size_t llama_path_max();

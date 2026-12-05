@@ -38,6 +38,16 @@ LLAMA_API void llama_set_dflash_proposal_uniforms(
         const float * values,
         int32_t n);
 
+// Hint: these tokens will be decoded next in seq_id from pos on. Starts reading, in the background, the
+// host lookup-table rows they will gather, so a speculative caller can overlap the reads with its drafter.
+// LLAMA_PREFETCH_HINT=0 disables it.
+LLAMA_API void llama_prefetch_tokens(
+        struct llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_pos pos,
+        const llama_token * tokens,
+        int32_t n_tokens);
+
 // Internal speculative memory operations: real mutations with ordinary accounting, but no global
 // checkpoint-lineage publication for a caller-proven disposable backup or rejected suffix.
 LLAMA_API bool llama_memory_seq_rm_transient(

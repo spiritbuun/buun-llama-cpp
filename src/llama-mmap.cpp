@@ -11,6 +11,11 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -748,7 +753,10 @@ struct llama_mmap::impl {
 
 llama_mmap::llama_mmap(struct llama_file * file, size_t prefetch, bool numa,
         const ranges & lazy_ranges) : pimpl(std::make_unique<impl>(file, prefetch, numa, lazy_ranges)) {}
-llama_mmap::~llama_mmap() = default;
+llama_mmap::~llama_mmap() {
+    // a queued background prefetch may still name this mapping
+    llama_prefetch_wait();
+}
 
 size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
@@ -1021,6 +1029,63 @@ void llama_prefetch(llama_memory_ranges mr) {
 #else
     GGML_UNUSED(mr);
 #endif
+}
+
+namespace {
+// one worker started on first use; the queue is never freed and the worker never joined, so neither depends on exit order
+struct llama_prefetch_queue {
+    std::mutex mtx;
+    std::condition_variable cv_job;
+    std::condition_variable cv_idle;
+    std::deque<llama_memory_ranges> jobs;
+    bool busy = false;
+
+    llama_prefetch_queue() {
+        std::thread([this] {
+            std::unique_lock<std::mutex> lock(mtx);
+            for (;;) {
+                cv_job.wait(lock, [this] { return !jobs.empty(); });
+                llama_memory_ranges mr = std::move(jobs.front());
+                jobs.pop_front();
+                busy = true;
+                lock.unlock();
+                llama_prefetch(std::move(mr));
+                lock.lock();
+                busy = false;
+                cv_idle.notify_all();
+            }
+        }).detach();
+    }
+};
+
+std::atomic<bool> g_prefetch_queue_used{false};
+
+llama_prefetch_queue & llama_prefetch_queue_get() {
+    static llama_prefetch_queue * q = new llama_prefetch_queue();
+    g_prefetch_queue_used = true;
+    return *q;
+}
+}
+
+void llama_prefetch_async(llama_memory_ranges mr) {
+    if (mr.empty()) {
+        return;
+    }
+    auto & q = llama_prefetch_queue_get();
+    {
+        std::lock_guard<std::mutex> lock(q.mtx);
+        q.jobs.push_back(std::move(mr));
+    }
+    q.cv_job.notify_one();
+}
+
+void llama_prefetch_wait() {
+    if (!g_prefetch_queue_used) {
+        return;
+    }
+    auto & q = llama_prefetch_queue_get();
+    std::unique_lock<std::mutex> lock(q.mtx);
+    q.cv_idle.wait(lock, [&q] { return q.jobs.empty() && !q.busy; });
 }
 
 size_t llama_path_max() {

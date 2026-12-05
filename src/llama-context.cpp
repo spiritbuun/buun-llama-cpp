@@ -4634,10 +4634,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     // set the input data for the input tensors
-    {
-        // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
-        res->set_inputs(&ubatch);
-    }
+    // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+    res->set_inputs(&ubatch);
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
@@ -8183,6 +8181,38 @@ void llama_set_dflash_proposal_uniforms(
         return;
     }
     ctx->set_dflash_proposal_uniforms(seq_id, values, n);
+}
+
+void llama_prefetch_tokens(
+        llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_pos pos,
+        const llama_token * tokens,
+        int32_t n_tokens) {
+    static const bool enabled = !getenv("LLAMA_PREFETCH_HINT") || atoi(getenv("LLAMA_PREFETCH_HINT")) != 0;
+    if (!enabled || !ctx || seq_id < 0 || seq_id >= LLAMA_MAX_SEQ || pos < 0 || !tokens || n_tokens <= 0) {
+        return;
+    }
+    std::vector<llama_token>    token(tokens, tokens + n_tokens);
+    std::vector<llama_pos>      positions(n_tokens);
+    std::vector<int32_t>        n_seq_id(n_tokens, 1);
+    std::vector<llama_seq_id *> seq_ids(n_tokens, &seq_id);
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        positions[i] = pos + i;
+    }
+    llama_ubatch ub = {};
+    ub.b_equal_seqs = 1;
+    ub.n_tokens     = n_tokens;
+    ub.n_seq_tokens = n_tokens;
+    ub.n_seqs       = 1;
+    ub.n_seqs_unq   = 1;
+    ub.n_pos        = 1;
+    ub.token        = token.data();
+    ub.pos          = positions.data();
+    ub.n_seq_id     = n_seq_id.data();
+    ub.seq_id       = seq_ids.data();
+    ub.seq_id_unq   = &seq_id;
+    ctx->get_model().prefetch_tokens(ub, ctx->get_memory());
 }
 
 float * llama_get_embeddings(llama_context * ctx) {
