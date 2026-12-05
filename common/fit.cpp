@@ -1630,13 +1630,16 @@ static void common_params_fit_impl(
                     LOG_WRN("%s: tensor-sharded dense weights fit with CPU experts, but a complete MoE cache layout is unavailable (%s); uncached experts stay on CPU\n",
                             __func__, cache_fit.reason.c_str());
                 }
-                // EXL3 banks stay mapped behind the provider's RAM tier: every device of the meta device
-                // routes its own range of each bank. Other formats serve cache misses on the CPU here.
+                // Expert banks stay mapped behind the provider's RAM tier: every device of the meta device
+                // routes its own range of each bank. Without the route, cache misses run on the CPU.
+                // Expert fanout would claim the cache pools the route needs, so the route replaces it.
                 const char * route_env = getenv("GGML_CUDA_MOE_ROUTE_META");
-                if (exl3_experts && (!route_env || atoi(route_env) != 0) && !mparams->no_host &&
-                        mparams->load_mode == LLAMA_LOAD_MODE_AUTO &&
+                if ((!route_env || atoi(route_env) != 0) && !mparams->no_host &&
+                        mparams->load_mode == LLAMA_LOAD_MODE_AUTO && cparams->moe_cache_expert_parallel <= 0 &&
                         ggml_moe_cache.route_mapped_default && ggml_moe_cache.route_mapped_default(1)) {
-                    LOG_INF("%s: the EXL3 experts stay mapped; each device routes its range of every bank through the RAM tier\n", __func__);
+                    cparams->moe_cache_expert_parallel = 0;
+                    moe_cache->expert_parallel = 0;
+                    LOG_INF("%s: the experts stay mapped; each device routes its range of every bank through the RAM tier\n", __func__);
                 } else {
                     LOG_WRN("%s: -sm tensor with offloaded experts serves cache misses on the CPU%s; omit -sm (or use -sm layer) for the MoE cache route\n",
                             __func__, exl3_experts ? ", which is very slow for EXL3" : "");

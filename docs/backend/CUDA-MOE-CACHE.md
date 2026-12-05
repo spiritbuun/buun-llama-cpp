@@ -213,7 +213,7 @@ Linux + CUDA only.
 
 - **When it is on.** For file-mapped banks, the RAM tier is a per-device pinned arena between the
   file and VRAM. It is on when `GGML_CUDA_MOE_TIER` is set, or when fit enables it. Fit enables
-  it for EXL3 experts that do not fit in host RAM, and for EXL3 under `-sm tensor`.
+  it for EXL3 experts that do not fit in host RAM, and for offloaded experts under `-sm tensor`.
 - **Filling.** A GPU resolve kernel posts the routed ids it cannot find to a mapped mailbox and
   spin-waits. A host thread assigns arena slots and queues direct-I/O reads in 1 MiB pieces
   (`TIER_READERS`, default 16), with priority demand < prefill < hint.
@@ -253,7 +253,10 @@ Linux + CUDA only.
     bytes.
   - A row runs on the GPU only if up, gate and down all hit.
   - It disables single-device routing.
-- **Tensor split** (`-sm tensor`, EXL3, `GGML_CUDA_MOE_ROUTE_META`, default on).
+- **Tensor split** (`-sm tensor`, `GGML_CUDA_MOE_ROUTE_META`, default on).
+  - Offloaded experts stay file-mapped behind the RAM tier, and fit turns expert parallel off for
+    the session, since it would claim the pools the route needs. With the route off, misses run on
+    the CPU.
   - Each device owns a contiguous range of the expert axis and runs a windowed `MUL_MAT_ID` over
     it, with its own cache pools and RAM tier.
   - Ranges are even by default, with the remainder going to the first devices.
@@ -464,7 +467,7 @@ creates its session.
 | Variable | Default | Meaning |
 | --- | ---: | --- |
 | `GGML_CUDA_MOE_ROUTE` | `1` | Device-routed `MUL_MAT_ID` for pinned or tiered experts at decode sizes |
-| `GGML_CUDA_MOE_ROUTE_META` | `1` | Routed EXL3 under tensor split |
+| `GGML_CUDA_MOE_ROUTE_META` | `1` | Route offloaded experts under tensor split; 0 serves misses on the CPU |
 | `GGML_CUDA_MOE_STAGE` | `16` | Routed misses staged into VRAM per launch and matrix (0..256; 0 reads them in place) |
 | `GGML_CUDA_MOE_LAND` | auto | Tiered reserve adjusts from 8 to 64; set a fixed size or 0 to disable |
 | `GGML_CUDA_MOE_LAND_FLOOR` | `-1` | Use the next victim's count; non-negative values set a fixed admission floor |

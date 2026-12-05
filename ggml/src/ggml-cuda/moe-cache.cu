@@ -5406,8 +5406,8 @@ static int moe_cache_route_supported_meta(moe_cache_session * session, ggml_back
     const size_t n_devs = ggml_backend_meta_n_backends(backend);
     const ggml_tensor * weights = op ? op->src[0] : nullptr;
     if (!enabled || !op || op->op != GGML_OP_MUL_MAT_ID || !weights || !weights->buffer || weights->view_src ||
-        ggml_backend_buffer_is_meta(weights->buffer) || !ggml_type_is_exl3(weights->type) ||
-        ggml_mmid_window_n_local(op) != 0 || n_devs < 2 || weights->ne[2] < (int64_t) n_devs) {
+        ggml_backend_buffer_is_meta(weights->buffer) || ggml_mmid_window_n_local(op) != 0 ||
+        n_devs < 2 || weights->ne[2] < (int64_t) n_devs) {
         return 0;
     }
     for (int i = 3; i <= 4; i++) {
