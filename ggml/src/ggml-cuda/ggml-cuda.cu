@@ -3760,6 +3760,8 @@ static bool ggml_cuda_mmvf_layout_supported(
 // that ordinary standalone ggml_cuda_mul_mat would use for a BF16-weight, F32-activation projection,
 // mirroring the exact dispatch order (Blackwell MMA -> early cuBLAS -> MMVF -> MMF -> fallback cuBLAS)
 // and GGML_CUDA_CUBLAS_COMPUTE_TYPE overrides.
+static bool ggml_cuda_mul_mat_bad_padding_clear(const ggml_tensor * src0);
+
 static ggml_type ggml_cuda_f32_standalone_act_type(int cc, int warp_size, const ggml_tensor * mm) {
     if (!mm || !mm->src[0] || !mm->src[1] || mm->src[0]->type != GGML_TYPE_F32 ||
             mm->src[1]->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32) {
@@ -14585,11 +14587,19 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 dt->ne[0] == alpha_mm->src[0]->ne[1] && ggml_nelements(dt) == alpha_mm->src[0]->ne[1] &&
                 a->ne[0]  == alpha_mm->src[0]->ne[1] && ggml_nelements(a)  == alpha_mm->src[0]->ne[1];
             if (layout_ok) {
-                if ((input->ne[1] == 1 || alpha_mm->src[0]->type == GGML_TYPE_F16) &&
+                const auto & dev_info = ggml_cuda_info().devices[cuda_ctx->device];
+                const bool bf16_small_t_ok = alpha_mm->src[0]->type == GGML_TYPE_BF16 &&
+                    input->ne[1] >= 1 && input->ne[1] <= 8 && input->ne[2] == 1 && input->ne[3] == 1 &&
+                    alpha_mm->src[2] == nullptr && alpha_mm->src[3] == nullptr &&
+                    beta_mm->src[2] == nullptr && beta_mm->src[3] == nullptr &&
+                    ggml_get_op_params_i32(alpha_mm, 1) != GGML_HINT_SRC0_IS_HADAMARD &&
+                    ggml_get_op_params_i32(beta_mm, 1) != GGML_HINT_SRC0_IS_HADAMARD &&
+                    !ggml_cuda_mul_mat_bad_padding_clear(alpha_mm->src[0]) &&
+                    !ggml_cuda_mul_mat_bad_padding_clear(beta_mm->src[0]) &&
+                    ggml_cuda_bf16_standalone_act_type(dev_info.cc, dev_info.warp_size, alpha_mm) == GGML_TYPE_F32 &&
+                    ggml_cuda_bf16_standalone_act_type(dev_info.cc, dev_info.warp_size, beta_mm) == GGML_TYPE_F32;
+                if ((bf16_small_t_ok || alpha_mm->src[0]->type == GGML_TYPE_F16) &&
                         !cuda_ctx->is_retained_bf16_activation(input) &&
-                        (alpha_mm->src[0]->type == GGML_TYPE_F16 ||
-                            (ggml_cuda_bf16_t1_standalone_uses_mmvf(*cuda_ctx, alpha_mm->src[0], input, alpha_mm) &&
-                             ggml_cuda_bf16_t1_standalone_uses_mmvf(*cuda_ctx, beta_mm->src[0], input, beta_mm))) &&
                         ((uintptr_t) input->data % 8) == 0 &&
                         ((uintptr_t) alpha_mm->src[0]->data % 4) == 0 &&
                         ((uintptr_t) beta_mm->src[0]->data % 4) == 0) {
@@ -14899,11 +14909,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                         continue;
                     }
                     ggml_tensor * next = j + 1 < fuse_end ? cgraph->nodes[j + 1] : nullptr;
-                    // One-token in-place SiLU owns the same channel element it
-                    // loaded into its register window. No intervening operation
-                    // may still observe the original projected value.
-                    const bool inplace_body = next && n_t == 1 && body->ne[2] == 1 &&
+                    // Decode-width in-place SiLU owns the same channel column it
+                    // loaded into its register window across all n_t <= 8 tokens.
+                    // No intervening operation may still observe the original projected value.
+                    const bool inplace_body = next && n_t <= 8 && body->ne[2] == 1 &&
                         j == last_cpy_index + 1 && next->data == body->data &&
+                        !(body->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                        body->nb[0] == size_t(node->ne[1]) * sizeof(float) &&
                         !ggml_cuda_tensors_overlap(next, cand->src[1]);
                     // When the allocator reuses body's dead buffer for the SiLU output at prefill width,
                     // prefill DConv4 can save only the 3-token tile halos into the otherwise unused

@@ -90,35 +90,55 @@ static __global__ void block_top_k_stage1(
 
         const int cnt = s_cnt;
         if (cnt > 0) {
-            const int total = cnt + k;
-            uint64_t keys[SORT_ITEMS];
-#pragma unroll
-            for (int j = 0; j < SORT_ITEMS; ++j) {
-                const int pos = tid * SORT_ITEMS + j;
-                if (pos < cnt) {
-                    keys[j] = s_cand[pos];
-                } else if (pos < total) {
-                    keys[j] = s_top[pos - cnt];
-                } else {
-                    keys[j] = 0ULL;
+            if (cnt <= 32) {
+                if (tid == 0) {
+                    for (int idx = 0; idx < cnt; ++idx) {
+                        const uint64_t p = s_cand[idx];
+                        if (p > s_top[k - 1]) {
+                            int pos = k - 1;
+                            while (pos > 0 && p > s_top[pos - 1]) {
+                                s_top[pos] = s_top[pos - 1];
+                                --pos;
+                            }
+                            s_top[pos] = p;
+                        }
+                    }
+                    s_thresh = s_top[k - 1];
+                    s_cnt    = 0;
                 }
-            }
-            __syncthreads();
-            BlockSort(sort_tmp).SortDescending(keys);
+                __syncthreads();
+                thresh = s_thresh;
+            } else {
+                const int total = cnt + k;
+                uint64_t keys[SORT_ITEMS];
 #pragma unroll
-            for (int j = 0; j < SORT_ITEMS; ++j) {
-                const int pos = tid * SORT_ITEMS + j;
-                if (pos < k) {
-                    s_top[pos] = keys[j];
+                for (int j = 0; j < SORT_ITEMS; ++j) {
+                    const int pos = tid * SORT_ITEMS + j;
+                    if (pos < cnt) {
+                        keys[j] = s_cand[pos];
+                    } else if (pos < total) {
+                        keys[j] = s_top[pos - cnt];
+                    } else {
+                        keys[j] = 0ULL;
+                    }
                 }
+                __syncthreads();
+                BlockSort(sort_tmp).SortDescending(keys);
+#pragma unroll
+                for (int j = 0; j < SORT_ITEMS; ++j) {
+                    const int pos = tid * SORT_ITEMS + j;
+                    if (pos < k) {
+                        s_top[pos] = keys[j];
+                    }
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    s_thresh = s_top[k - 1];
+                    s_cnt    = 0;
+                }
+                __syncthreads();
+                thresh = s_thresh;
             }
-            __syncthreads();
-            if (tid == 0) {
-                s_thresh = s_top[k - 1];
-                s_cnt    = 0;
-            }
-            __syncthreads();
-            thresh = s_thresh;
         }
     }
 
