@@ -3409,7 +3409,7 @@ struct server_slot {
                     verify_rollback_hist.c_str());
         }
 
-        common_speculative_print_stats(spec.get());
+        common_speculative_print_stats(get_spec());
     }
 
     json to_json(bool only_metrics = false) const {
@@ -10477,17 +10477,13 @@ private:
                 }
             }
 
-            // Shared DFlash2 hosts CopySpec in the same multi-sequence owner.
-            // Suffix/recycle (and every model-free helper with DSpark) remain
-            // per-slot and cannot yet be composed with the shared owner.
+            // Shared DFlash2/DSpark host CopySpec in the same multi-sequence owner.
+            // Suffix/recycle remain per-slot and cannot yet be composed with it.
             if (params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
                 params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) {
-                const bool is_dspark =
-                    params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
-                const auto is_unsupported_type = [is_dspark](common_speculative_type type) {
+                const auto is_unsupported_type = [](common_speculative_type type) {
                     return type == COMMON_SPECULATIVE_TYPE_SUFFIX ||
-                           type == COMMON_SPECULATIVE_TYPE_RECYCLE ||
-                           (is_dspark && type == COMMON_SPECULATIVE_TYPE_COPYSPEC);
+                           type == COMMON_SPECULATIVE_TYPE_RECYCLE;
                 };
                 const size_t old_size = params_base.speculative.types.size();
                 params_base.speculative.types.erase(
@@ -10532,7 +10528,7 @@ private:
                 // only when it sees the spare seq, so ONEGRAPH=0 also skips this.
                 // DSV4-backbone drafters carry their own kill switch on top
                 // (GGML_DFLASH_ONEGRAPH_DSV4=0 restores their two-decode path — do not
-                // reshape their cache then); stage-init failures (CPU/TP targets) are
+                // reshape their cache then); stage-init failures (CPU targets) are
                 // not knowable here and leave a harmless unused seq.
                 {
                     const char * env_og   = getenv("GGML_DFLASH_ONEGRAPH");

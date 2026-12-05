@@ -359,6 +359,7 @@ struct common_speculative_impl {
 
     int64_t t_begin_us  = 0; // total time spent in refresh of this implementation in microseconds.
     int64_t t_draft_us  = 0; // total time spent in generating drafts in this implementation in microseconds.
+    int64_t t_process_us = 0; // total time spent ingesting target batches (capture + inject).
     int64_t t_accept_us = 0; // total time spent in accumulation of this implementation in microseconds.
 
     common_speculative_impl(common_speculative_type type, uint32_t n_seq, int32_t n_max) : type(type), n_seq(n_seq), n_max(n_max) {}
@@ -1180,6 +1181,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // draft-dspark: the draft carries a Markov head and uses an anchor-first block layout
     const bool is_dspark;
     const bool is_dflash2;
+    // measured-cost depth controller (DFlash2 and DSpark); other drafters keep the cap rule
+    const bool cost_adaptive;
     const float sample_temp;
 
     // GPU draft sampling: top-K ids + log-probs computed in-graph (t_logits_argmax tail),
@@ -1205,8 +1208,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // padding rows repeat the last committed row into a scratch seq the KV mask hides
     // from real attention. Kill switch: GGML_DFLASH_ONEGRAPH=0 (requires staged).
     void *       carry_handle       = nullptr;
-    int32_t      oneg_n_inject      = 0;  // fixed inject rows per fused decode (carry_rows_per_seq + 1)
-    int32_t      carry_rows_per_seq = 0;  // carry capacity per seq (n_max + 1)
+    int32_t      oneg_n_inject      = 0;  // fixed inject rows per fused decode (n_max + 2)
+    int32_t      carry_rows_per_seq = 0;  // carry capacity per seq (>= n_max + 1, spooled target-only rows)
+    bool         spool_on           = false;
     llama_seq_id oneg_scratch_seq   = -1;
 
     bool oneg() const { return carry_handle != nullptr; }
@@ -1216,6 +1220,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         int32_t   n_rows  = 0;
     };
     std::vector<oneg_stash> stash;      // [n_seq] deferred injection per seq
+    std::vector<bool>       spool;      // [n_seq] last draft call proposed nothing: append to the stash
     std::vector<bool>       seq_in_gen; // [n_seq] generation phase (first draft seen)
 
     // The target may use multimodal M-RoPE positions, while the text-only drafter owns
@@ -1243,6 +1248,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         int32_t cycle_tokens = 0;
         int32_t cycle_drafted = -1;
         int32_t cycle_accepted = 0;
+        int32_t cycle_depth = 0; // depth requested this cycle, before confidence truncation
     };
     std::vector<adaptive_seq_state> adpt;
     // Timing only: request acceptance and decisions remain in adpt and reset.
@@ -1280,6 +1286,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         , params(params.draft)
         , is_dspark(type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
         , is_dflash2(llama_model_dflash2_has_selector(llama_get_model(params.draft.ctx_dft)))
+        , cost_adaptive(is_dflash2 || is_dspark)
         , sample_temp(params.sample_temp)
     {
         auto * ctx_tgt = this->params.ctx_tgt;
@@ -1405,7 +1412,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         (!llama_model_dflash_dsv4_backbone(model_dft) ||
                           env_on("GGML_DFLASH_ONEGRAPH_DSV4"));
                 if (want_oneg) {
+                    // target-only cycles spool their rows and inject them in one decode
+                    // (kill switch GGML_DFLASH_SPOOL=0: inject each cycle's row)
                     carry_rows_per_seq = this->params.n_max + 1;
+                    spool_on = env_on("GGML_DFLASH_SPOOL");
+                    if (spool_on) {
+                        carry_rows_per_seq = std::max(carry_rows_per_seq,
+                                std::min(32, (int32_t) llama_n_ubatch(ctx_dft)));
+                    }
                 }
                 stage_handle = llama_dflash_draft_stage_init(ctx_tgt, ctx_dft,
                         target_layer_ids, (int32_t) target_layer_ids_n, n_embd_enc,
@@ -1419,7 +1433,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         if (carry_handle) {
                             // always >= 1 padding row, so the scratch seq is present in
                             // every fused batch (build_dspark_markov_head counts on it)
-                            oneg_n_inject    = carry_rows_per_seq + 1;
+                            oneg_n_inject    = this->params.n_max + 2;
                             oneg_scratch_seq = (llama_seq_id) n_seq;
                             llama_set_dflash_oneg_inject(ctx_dft, carry_handle, 0);
                             LOG_INF("%s: - single-graph fused cycle enabled (inject rows=%d, scratch seq=%d)\n",
@@ -1430,6 +1444,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
         stash     .resize(n_seq);
+        spool     .assign(n_seq, false);
         seq_in_gen.assign(n_seq, false);
         positions .resize(n_seq);
 
@@ -1529,11 +1544,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
 
                 // draft graph: one noise block (mask tokens are valid vocab ids)
-                if (mask_token_id >= 0) {
+                const int32_t n_wtok = block_size;
+                if (mask_token_id >= 0 && n_wtok > 0) {
                     common_batch_clear(batch);
-                    const int32_t n_wtok = is_dflash2
-                        ? block_size
-                        : this->params.n_max + (is_dspark && sample_from_anchor ? 0 : 1);
                     for (int32_t i = 0; i < n_wtok; ++i) {
                         common_batch_add(batch, mask_token_id, i + 1, { 0 }, true);
                     }
@@ -1649,6 +1662,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 break;
             }
         }
+    }
+
+    // the next target rows of a target-only seq extend its stash instead of
+    // flushing it: contiguous, within the carry, same position base
+    bool spools(llama_seq_id seq_id, const llama_batch & batch_in, int32_t beg, int32_t end) const {
+        const auto & st = stash[seq_id];
+        const auto & ps = positions[seq_id];
+        return spool[seq_id] && seq_in_gen[seq_id] && beg >= 0 && !ps.rebase_pending &&
+                batch_in.pos[beg] - ps.target_base == st.pos0 + st.n_rows &&
+                st.n_rows + (end - beg + 1) <= carry_rows_per_seq;
     }
 
     // standalone injection of a deferred stash out of the carry tensor — the old
@@ -1801,7 +1824,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             st = {};
         }
         auto * timing = n_seq == 1 ? &dflash2_timings[seq_id] : nullptr;
-        const int maximum = std::min(params.n_max, block_size - 1);
+        // params.n_max is already clamped to the drafter's ceiling (a full block for anchor-first DSpark)
+        const int maximum = is_dflash2 ? std::min(params.n_max, block_size - 1) : params.n_max;
         const int before = st.dflash2.depth(maximum, params.n_min, timing);
         const bool was_searching = st.dflash2.searching();
         if (st.cycle_start_us > 0 && st.cycle_tokens > 0) {
@@ -1815,6 +1839,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         const int depth = std::min(selected, n_max);
         st.cycle_start_us = ggml_time_us();
+        st.cycle_depth = depth;
         st.cycle_drafted = -1;
         st.cycle_accepted = 0;
         st.cycle_tokens = 0;
@@ -1932,7 +1957,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // this is the old immediate injection one cycle late
         if (oneg()) {
             for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
-                if (stash[s].pending && !flush_stash(s)) {
+                if (stash[s].pending && !(use_stage && spools(s, batch_in, i_batch_beg[s], i_batch_end[s])) &&
+                        !flush_stash(s)) {
                     return false;
                 }
             }
@@ -1954,8 +1980,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
             const llama_pos target_pos0 = batch_in.pos[i_batch_beg[seq_id]];
             auto & pstate = positions[seq_id];
-            const llama_pos dft_pos_max = llama_memory_seq_pos_max(
+            llama_pos dft_pos_max = llama_memory_seq_pos_max(
                     llama_get_memory(ctx_dft), seq_id);
+            if (stash[seq_id].pending) {
+                dft_pos_max = std::max(dft_pos_max, stash[seq_id].pos0 + stash[seq_id].n_rows - 1);
+            }
             if (target_pos0 == 0) {
                 pstate = {};
             } else if (pstate.rebase_pending || dft_pos_max < 0) {
@@ -1995,12 +2024,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             // Only rows committed by then get injected, dropping the historical
             // inject-rejected-then-trim round trip on this path. The carry copy keeps
             // the rows alive past the next target decode.
-            if (oneg() && use_stage && seq_in_gen[seq_id] &&
-                n_rows <= carry_rows_per_seq &&
-                llama_dflash_draft_stage_carry(ctx_tgt, i_batch_beg[seq_id], n_rows,
-                        (int32_t) seq_id * carry_rows_per_seq)) {
-                stash[seq_id] = { true, dft_pos0, n_rows };
-                continue;
+            if (oneg() && use_stage && seq_in_gen[seq_id]) {
+                // a pending stash here is spooling (others were flushed above)
+                auto & st = stash[seq_id];
+                const int32_t row0 = st.pending ? st.n_rows : 0;
+                if (row0 + n_rows <= carry_rows_per_seq &&
+                    llama_dflash_draft_stage_carry(ctx_tgt, i_batch_beg[seq_id], n_rows,
+                            (int32_t) seq_id * carry_rows_per_seq + row0)) {
+                    st = { true, st.pending ? st.pos0 : dft_pos0, row0 + n_rows };
+                    continue;
+                }
+                if (st.pending && !flush_stash(seq_id)) {
+                    return false;
+                }
             }
 
             // trim stale drafter cells at/after this injection's start (leftover noise
@@ -2188,12 +2224,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
             int32_t n_draft = n_max_eff;
             if (adaptive) {
-                if (is_dflash2) {
+                if (cost_adaptive) {
                     n_draft = dflash2_adaptive_depth(seq_id, n_max_eff, dp.pos0);
                 } else if (adpt[seq_id].cap > 0) {
                     n_draft = std::min(adpt[seq_id].cap, n_max_eff);
                 }
             }
+            spool[seq_id] = spool_on && n_draft <= 0;
             if (n_draft <= 0) {
                 continue;
             }
@@ -2203,7 +2240,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (seq_id == seq_fused) {
                 auto & st = stash[seq_id];
                 const int32_t n_acc = n - st.pos0;
-                if (n_acc < 1 || n_acc > st.n_rows ||
+                if (n_acc < 1 || n_acc > st.n_rows || n_acc >= oneg_n_inject ||
                     llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id) < st.pos0 - 1) {
                     // rollback or frontier drift — not the steady-state shape
                     if (n_acc <= 0) {
@@ -2241,9 +2278,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             // cycle (~1/3 of cycles on Muse). Same pre-decode seq_rm draft_simple does.
             llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, trim_pos, -1);
 
-            const int32_t n_block_tokens = is_dflash2
-                ? (adaptive && n_seq == 1 ? std::min(block_size, std::max(3, n_draft + 1)) : block_size)
-                : n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
+            // the drafter attends non-causally across its block, so decode the trained block
+            // and emit the first n_draft rows: a shorter block shifts every row's state
+            const int32_t n_block_tokens = is_dflash2 && adaptive && n_seq == 1
+                ? std::min(block_size, std::max(3, n_draft + 1))
+                : block_size;
             i_block_beg[seq_id] = batch.n_tokens;
             n_block    [seq_id] = n_block_tokens;
             n_emit     [seq_id] = n_draft;
@@ -2352,7 +2391,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // at the first position below the confidence threshold.
                 const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
                 const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
-                for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+                const int32_t i_draft_end = std::min(n_block_tokens, i_draft_beg + n_emit_tokens);
+                for (int32_t i = i_draft_beg; i < i_draft_end; ++i) {
                     const int32_t idx = beg + i;
                     const int32_t row = idx - out_off; // conf/argmax rows are output rows
 
@@ -2439,6 +2479,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
 
             adpt[seq_id].n_draft_last = (int32_t) result.size();
+            if (adaptive && is_dspark && result.empty()) {
+                // fully truncated: no accept callback, but the cycle still cost a draft
+                // at this depth and emits the target token
+                auto & st = adpt[seq_id];
+                st.cycle_drafted = st.cycle_depth;
+                st.cycle_accepted = 0;
+                st.cycle_tokens = 1;
+            }
 
             // pre-gate accounting (attempted drafts only — skipped/declined seqs never
             // reach this loop): first empty is free, then backoff 1,2,4,8
@@ -2462,7 +2510,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         auto & st = adpt[seq_id];
-        if (is_dflash2 && is_other) {
+        if (cost_adaptive && is_other) {
             st.cycle_tokens = 0;
         }
         const int32_t n_last = st.n_draft_last;
@@ -2472,12 +2520,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         const int32_t n_accepted_own = std::min<int32_t>(n_accepted, n_last);
 
-        if (is_dflash2) {
+        if (cost_adaptive) {
             // Credit CopySpec's extension as target progress, but don't treat it
             // as DFlash2 acceptance. Other implementations don't measure our cap.
+            // A DSpark confidence-truncated draft still ran at the requested depth.
             if (!is_other) {
                 st.cycle_tokens = (int32_t) n_accepted + 1;
-                st.cycle_drafted = n_last;
+                st.cycle_drafted = is_dspark ? st.cycle_depth : n_last;
                 st.cycle_accepted = n_accepted_own;
             }
             return;
@@ -4991,9 +5040,9 @@ struct common_speculative_impl_dflash : public common_speculative_impl {
             const int64_t t1 = ggml_time_us();
 
             // build drafter batch: [id_last, mask, mask, ..., mask]
-            // positions are relative to the context window fed to the drafter
-            // batch size adapts to n_draft+1 (saves compute when n_max < block_size-1)
-            const int batch_len = n_draft + 1;
+            // positions are relative to the context window fed to the drafter. The block attends
+            // non-causally, so always decode the trained block and read the first n_draft rows
+            const int batch_len = block_size;
             common_batch_clear(batch_dft);
             common_batch_add(batch_dft, id_last, cross_len, { seq_id }, true);
             for (int i = 1; i < batch_len; ++i) {
@@ -5980,6 +6029,7 @@ common_speculative_output_limits common_speculative_get_output_limits(
 static bool common_speculative_copyspec_is_shared(const common_params_speculative & params) {
     return params.has_type(COMMON_SPECULATIVE_TYPE_COPYSPEC) &&
         (params.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
+         params.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) ||
          params.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP) ||
          params.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE));
 }
@@ -6212,6 +6262,7 @@ bool common_speculative_process(common_speculative * spec, const llama_batch & b
     }
 
     for (auto & impl : spec->impls) {
+        common_time_meas tm(impl->t_process_us, !impl->gen_perf);
         result = result && impl->process(batch);
     }
 
@@ -6438,9 +6489,10 @@ void common_speculative_print_stats(const common_speculative * spec) {
         if (impl->gen_perf) {
             std::ostringstream oss;
             oss << std::fixed << std::setprecision(3) << impl->t_begin_us / 1000.0 << ", ";
+            oss << std::fixed << std::setprecision(3) << impl->t_process_us / 1000.0 << ", ";
             oss << std::fixed << std::setprecision(3) << impl->t_draft_us / 1000.0 << ", ";
             oss << std::fixed << std::setprecision(3) << impl->t_accept_us / 1000.0;
-            str_perf = ", dur(b,g,a) = " + oss.str() + " ms";
+            str_perf = ", dur(b,p,g,a) = " + oss.str() + " ms";
         } else {
             str_perf = "";
         }
@@ -6794,7 +6846,7 @@ void common_speculative_draft_batch(
     const llama_model * model_dft  = llama_get_model(ctx_dft);
     const int block_size           = llama_model_dflash_block_size(model_dft);
     const int n_draft              = std::min(block_size - 1, params.n_max);
-    const int batch_len            = n_draft + 1;
+    const int batch_len            = block_size; // the trained block; read the first n_draft rows
     const llama_token mask_tok     = (llama_token) llama_model_dflash_mask_token_id(model_dft);
 
     const int64_t t0 = ggml_time_us();
@@ -7206,7 +7258,9 @@ int32_t common_speculative_n_max(const common_speculative * spec, const common_p
     if (params.has_type(COMMON_SPECULATIVE_TYPE_DFLASH)) {
         return params.n_max;
     }
-    return common_speculative_n_max(&params);
+    // per-slot fork types (suffix, copyspec, recycle) are not covered by the params switch
+    const int32_t n_max = common_speculative_n_max(&params);
+    return n_max > 0 ? n_max : common_speculative_n_max(spec);
 }
 
 int32_t common_speculative_n_min(const common_speculative * spec, const common_params_speculative & params) {

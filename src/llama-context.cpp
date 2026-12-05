@@ -2183,13 +2183,10 @@ void llama_context::set_dflash_fused_inject(bool enable) {
 
 ggml_tensor * llama_context::dflash_draft_stage_init(llama_context * ctx_dft, const int32_t * layer_ids, int32_t n_layers, int64_t n_embd_enc, int32_t n_carry_rows) {
     if (cparams.dflash_draft_stage) {
-        return cparams.dflash_draft_stage; // idempotent
+        return dflash_stage_dft; // idempotent
     }
     if (!layer_ids || n_layers <= 0 || n_embd_enc <= 0) {
         return nullptr;
-    }
-    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-        return nullptr; // shards hold partial rows; host capture handles TP
     }
 
     // both scheds touch the stage: this context's graph writes it (D2D capture copies)
@@ -2197,25 +2194,42 @@ ggml_tensor * llama_context::dflash_draft_stage_init(llama_context * ctx_dft, co
     // absent from either sched aborts at graph split. Pick the first GPU present in
     // both backend sets; the target's primary GPU stays preferred when the drafter is
     // unpinned (its devices then cover the target's).
-    ggml_backend_t gpu_backend = nullptr;
-    for (auto & backend : backends) {
-        auto * dev = ggml_backend_get_device(backend.get());
-        if (!dev || (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU &&
-                     ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
-            continue;
+    auto dft_has_dev = [ctx_dft](ggml_backend_dev_t dev) {
+        if (!ctx_dft) {
+            return true;
         }
-        bool dft_has_dev = ctx_dft == nullptr;
-        if (ctx_dft) {
-            for (auto & b : ctx_dft->backends) {
-                if (ggml_backend_get_device(b.get()) == dev) {
-                    dft_has_dev = true;
-                    break;
-                }
+        for (auto & b : ctx_dft->backends) {
+            if (ggml_backend_get_device(b.get()) == dev) {
+                return true;
             }
         }
-        if (dft_has_dev) {
-            gpu_backend = backend.get();
-            break;
+        return false;
+    };
+    ggml_backend_t gpu_backend = nullptr;
+    ggml_backend_dev_t stage_dev = nullptr;
+    int meta_idx = -1;
+    if (ggml_backend_t meta_backend = find_meta_backend()) {
+        // tensor split: the captured layer inputs are post-all-reduce, so MIRRORED. The
+        // stage lives in the meta buffer (unknown names split MIRRORED), each device
+        // copies into its own replica, and the drafter reads the one on its device.
+        for (size_t j = 0; j < ggml_backend_meta_n_backends(meta_backend); ++j) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(ggml_backend_meta_simple_backend(meta_backend, j));
+            if (dft_has_dev(dev)) {
+                gpu_backend = meta_backend;
+                stage_dev   = dev;
+                meta_idx    = (int) j;
+                break;
+            }
+        }
+    } else {
+        for (auto & backend : backends) {
+            auto * dev = ggml_backend_get_device(backend.get());
+            if (dev && (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                        ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU) && dft_has_dev(dev)) {
+                gpu_backend = backend.get();
+                stage_dev   = dev;
+                break;
+            }
         }
     }
     if (!gpu_backend) {
@@ -2251,17 +2265,18 @@ ggml_tensor * llama_context::dflash_draft_stage_init(llama_context * ctx_dft, co
 
     dflash_stage_ctx.reset(stage_ctx);
     dflash_stage_buf.reset(buf);
-    dflash_stage_carry = carry;
+    dflash_stage_dft   = meta_idx >= 0 ? ggml_backend_meta_buffer_simple_tensor(stage, meta_idx) : stage;
+    dflash_stage_carry = meta_idx >= 0 && carry ? ggml_backend_meta_buffer_simple_tensor(carry, meta_idx) : carry;
 
     cparams.dflash_draft_stage = stage;
     cparams.dflash_draft_stage_layers.assign(layer_ids, layer_ids + n_layers);
 
-    LLAMA_LOG_INFO("%s: draft capture staging: %d layers x %" PRId64 " embd x %" PRId64 " rows (%.1f MB, device-resident on %s)\n",
+    LLAMA_LOG_INFO("%s: draft capture staging: %d layers x %" PRId64 " embd x %" PRId64 " rows (%.1f MB, device-resident on %s%s)\n",
             __func__, n_layers, n_embd_enc / n_layers, max_rows,
             ggml_backend_buffer_get_size(buf) / (1024.0 * 1024.0),
-            ggml_backend_dev_name(ggml_backend_get_device(gpu_backend)));
+            ggml_backend_dev_name(stage_dev), meta_idx >= 0 ? ", mirrored across the tensor split" : "");
 
-    return stage;
+    return dflash_stage_dft;
 }
 
 void llama_context::set_dflash_inject_stage(ggml_tensor * stage) {
@@ -2275,7 +2290,7 @@ void llama_context::set_dflash_inject_rows(const int32_t * rows, int32_t n) {
 // caller must have fenced this context's in-flight compute after the capture decode
 // (common_speculative's process() synchronizes before its per-seq loop)
 bool llama_context::dflash_draft_stage_carry(int32_t src_row0, int32_t n_rows, int32_t dst_row0) {
-    ggml_tensor * stage = cparams.dflash_draft_stage;
+    ggml_tensor * stage = dflash_stage_dft;
     ggml_tensor * carry = dflash_stage_carry;
     if (!stage || !carry || n_rows <= 0) {
         return false;
