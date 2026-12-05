@@ -1278,6 +1278,9 @@ bool ggml_cuda_op_qsa_kpool_update(
             ggml_nelements(new_pool_rep) != n_new ||
             norm_w->type != GGML_TYPE_F32 || !ggml_is_contiguous(norm_w) ||
             norm_w->ne[0] != 128 || norm_w->ne[1] != 1 || norm_w->ne[2] != 1 || norm_w->ne[3] != 1 ||
+            rope->src[0] == nullptr || rope->src[0]->ne[0] != 128 || rope->src[0]->ne[1] != 1 ||
+            rope->src[0]->ne[2] != n_new || rope->src[0]->ne[3] != 1 || !ggml_is_contiguous(rope->src[0]) ||
+            rope->ne[0] != 128 || rope->ne[1] != 1 || rope->ne[2] != n_new || rope->ne[3] != 1 ||
             rope->src[1] == nullptr || rope->src[1]->type != GGML_TYPE_I32 || !ggml_is_contiguous(rope->src[1]) ||
             rope->src[2] != nullptr) {
         return false;

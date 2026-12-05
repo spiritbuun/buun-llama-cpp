@@ -1190,7 +1190,7 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
     if (x->ne[1] == 1) {
         unsigned int * ticket_counter = ggml_cuda_ticket_counter(ctx, GGML_CUDA_TICKET_ROUTER_TOPK_MOE);
         if constexpr (std::is_same_v<T, nv_bfloat16>) {
-            if ((n_experts % 2) == 0 && n_experts >= 128 &&
+            if (w_override == nullptr && (n_experts % 2) == 0 && n_experts >= 128 &&
                     (w->ne[0] % 8) == 0 && ((uintptr_t) w_data % 16) == 0 &&
                     (s_w % 8) == 0 && ((uintptr_t) x->data % 16) == 0) {
                 const dim3 grid(n_experts / 2, 1, 1);

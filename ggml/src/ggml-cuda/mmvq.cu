@@ -5114,17 +5114,17 @@ bool ggml_cuda_mmvq_moe_down_reduce(ggml_backend_cuda_context & ctx,
 // for 1 token, loading down_x[e] once into registers (for K=512) and reusing it across RPB rows.
 template <int RPB, bool HAS_SHEXP, bool SHEXP_BF16, bool HAS_HC_POST, bool PRELOAD_W>
 static __global__ void nvfp4_moe_down_reduce_f32(
-        const void * __restrict__ vx_ptr,
-        const float * __restrict__ x_ptr,
-        const int32_t * __restrict__ ids_ptr,
-        const float * __restrict__ x_scale_ptr,
-        const float * __restrict__ weights_ptr,
-        const void * __restrict__ shgate_w_ptr,
-        const float * __restrict__ shgate_x_ptr,
-        const float * __restrict__ shexp_out_ptr,
-        const float * __restrict__ hc_res_ptr,
-        const float * __restrict__ hc_inj_ptr,
-        float * __restrict__ dst_ptr,
+        const void * vx_ptr,
+        const float * x_ptr,
+        const int32_t * ids_ptr,
+        const float * x_scale_ptr,
+        const float * weights_ptr,
+        const void * shgate_w_ptr,
+        const float * shgate_x_ptr,
+        const float * shexp_out_ptr,
+        const float * hc_res_ptr,
+        const float * hc_inj_ptr,
+        float * dst_ptr,
         const int ncols_x, const int nrows_x, const int n_experts, const int n_expert_used,
         const int nchannels_y,
         const int stride_row_x, const int stride_channel_x,
@@ -5132,6 +5132,14 @@ static __global__ void nvfp4_moe_down_reduce_f32(
         const int64_t stride_shgate_x, const int64_t stride_shexp_out,
         const int64_t hc_inj_sp0, const int64_t hc_inj_sp1, const float hc_inj_scale) {
 #if defined(BLACKWELL_MMA_AVAILABLE)
+    const void * GGML_CUDA_RESTRICT vx_p       = vx_ptr;
+    const float * GGML_CUDA_RESTRICT x_p       = x_ptr;
+    const int32_t * GGML_CUDA_RESTRICT ids_p   = ids_ptr;
+    const float * GGML_CUDA_RESTRICT x_scale_p = x_scale_ptr;
+    const float * GGML_CUDA_RESTRICT weights_p = weights_ptr;
+    const void * GGML_CUDA_RESTRICT shgate_w_p = shgate_w_ptr;
+    const float * GGML_CUDA_RESTRICT shgate_x_p = shgate_x_ptr;
+    const float * GGML_CUDA_RESTRICT hc_inj_p  = hc_inj_ptr;
     const int lane = threadIdx.x;
     const int e    = threadIdx.y;
     const int tid  = e * WARP_SIZE + lane;
@@ -5150,14 +5158,14 @@ static __global__ void nvfp4_moe_down_reduce_f32(
     if constexpr (HAS_SHEXP) {
         const int n_threads = n_expert_used * WARP_SIZE;
         const int ncols2 = nrows_x / 2;
-        const float2 * x2 = reinterpret_cast<const float2 *>(shgate_x_ptr + (int64_t) tok * stride_shgate_x);
+        const float2 * x2 = reinterpret_cast<const float2 *>(shgate_x_p + (int64_t) tok * stride_shgate_x);
         float sum_g = 0.0f;
         for (int col2 = tid; col2 < ncols2; col2 += n_threads) {
             float2 tw;
             if constexpr (SHEXP_BF16) {
-                tw = __bfloat1622float2(reinterpret_cast<const nv_bfloat162 *>(shgate_w_ptr)[col2]);
+                tw = __bfloat1622float2(reinterpret_cast<const nv_bfloat162 *>(shgate_w_p)[col2]);
             } else {
-                tw = reinterpret_cast<const float2 *>(shgate_w_ptr)[col2];
+                tw = reinterpret_cast<const float2 *>(shgate_w_p)[col2];
             }
             const float2 tx = PRELOAD_W ? __ldcg(x2 + col2) : x2[col2];
             ggml_cuda_mad(sum_g, tw.x, tx.x);
@@ -5171,15 +5179,15 @@ static __global__ void nvfp4_moe_down_reduce_f32(
 
     if constexpr (HAS_HC_POST) {
         if (tid < 4) {
-            const float * pj = hc_inj_ptr + (int64_t) tid * hc_inj_sp0 + (int64_t) tok * hc_inj_sp1;
+            const float * pj = hc_inj_p + (int64_t) tid * hc_inj_sp0 + (int64_t) tok * hc_inj_sp1;
             const float pv_raw = PRELOAD_W ? __ldcg(pj) : *pj;
             const float scaled = __fmaf_rn(hc_inj_scale, pv_raw, 0.0f);
             s_pv[tid] = __fmaf_rn(2.0f, 1.0f / (1.0f + expf(-scaled)), 0.0f);
         }
     }
 
-    const int32_t * p_id = ids_ptr + (int64_t) tok * stride_col_ids + e;
-    const float   * p_ew = weights_ptr + (int64_t) tok * n_expert_used + e;
+    const int32_t * p_id = ids_p + (int64_t) tok * stride_col_ids + e;
+    const float   * p_ew = weights_p + (int64_t) tok * n_expert_used + e;
     const int32_t expert = PRELOAD_W ? __ldcg(p_id) : *p_id;
     const float   ew     = PRELOAD_W ? __ldcg(p_ew) : *p_ew;
     const int     n_sub  = ncols_x / QK_NVFP4_SUB;
@@ -5190,7 +5198,7 @@ static __global__ void nvfp4_moe_down_reduce_f32(
     uint32_t pre_q1[RPB] = {};
     if constexpr (PRELOAD_W) {
         if (valid_exp && n_sub == 32) {
-            const block_nvfp4 * w_exp = (const block_nvfp4 *) vx_ptr + (int64_t) expert * stride_channel_x;
+            const block_nvfp4 * w_exp = (const block_nvfp4 *) vx_p + (int64_t) expert * stride_channel_x;
             const int kb  = lane >> 2;
             const int sub = lane & 3;
 #pragma unroll
@@ -5213,10 +5221,10 @@ static __global__ void nvfp4_moe_down_reduce_f32(
             }
         }
     } else {
-        const float es = x_scale_ptr ? x_scale_ptr[expert] : 1.0f;
+        const float es = x_scale_p ? x_scale_p[expert] : 1.0f;
         const int ch_y = (nchannels_y == 1) ? 0 : (e % nchannels_y);
-        const float * x = x_ptr + (int64_t) tok * stride_col_y + (int64_t) ch_y * stride_channel_y;
-        const block_nvfp4 * w_exp = (const block_nvfp4 *) vx_ptr + (int64_t) expert * stride_channel_x;
+        const float * x = x_p + (int64_t) tok * stride_col_y + (int64_t) ch_y * stride_channel_y;
+        const block_nvfp4 * w_exp = (const block_nvfp4 *) vx_p + (int64_t) expert * stride_channel_x;
 
         float acc[RPB] = {};
         if (n_sub == 32) {
@@ -5366,6 +5374,7 @@ bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
             (down_x->ne[1] != 1 && down_x->ne[1] != n_expert_used) ||
             down_ids->ne[2] != 1 || down_ids->ne[3] != 1 ||
             ggml_nelements(weights) != n_expert_used * n_tokens ||
+            down_x->nb[0] != sizeof(float) ||
             ((uintptr_t) down_x->data & 15) != 0 || (down_x->nb[1] & 15) != 0 ||
             (n_tokens > 1 && (down_x->nb[2] & 15) != 0) ||
             down_ids->nb[0] != sizeof(int32_t) || (n_tokens > 1 && (down_ids->nb[1] % sizeof(int32_t)) != 0)) {
