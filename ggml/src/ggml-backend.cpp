@@ -1385,11 +1385,13 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
                 if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
                     // Prefer the device already running the layer, so each device streams
                     // its own layers' weights over its own link and reads its own cache
-                    static const bool offload_local = [] {
+                    static const int offload_local = [] {
                         const char * v = getenv("GGML_SCHED_OFFLOAD_LOCAL");
-                        return v && atoi(v) != 0;
+                        return v ? atoi(v) : -1;
                     }();
-                    if (offload_local && tensor->op == GGML_OP_MUL_MAT_ID) {
+                    // default: EXL3 expert banks, whose per-device cache pools are sized from the tensors each device streams
+                    const bool local = offload_local >= 0 ? offload_local != 0 : ggml_type_is_exl3(src->type);
+                    if (local && tensor->op == GGML_OP_MUL_MAT_ID) {
                         const int b = ggml_backend_sched_input_backend_id(sched, tensor->src[1]);
                         if (b >= 0 && b < src_backend_id &&
                                 ggml_backend_supports_op(sched->backends[b], tensor) &&
@@ -2879,7 +2881,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
 void ggml_backend_sched_set_moe_cache(
         ggml_backend_sched_t sched, enum ggml_moe_cache_mode mode,
-        size_t budget_mib, int max_devices, int expert_parallel, int cpu_overlap,
+        size_t budget_mib, int max_devices, ggml_backend_dev_t preferred_device, int expert_parallel, int cpu_overlap,
         const char * profile_path) {
     GGML_ASSERT(sched);
     GGML_ASSERT(cpu_overlap >= -2 && cpu_overlap <= 8);
@@ -2908,6 +2910,7 @@ void ggml_backend_sched_set_moe_cache(
     }
     if (cpu_overlap != -2) config.overlap_cpu_rows = cpu_overlap;
     config.max_devices = max_devices;
+    config.preferred_device = preferred_device;
 
     void * cache_backends[GGML_SCHED_MAX_BACKENDS];
     for (int index = 0; index < sched->n_backends; index++) {

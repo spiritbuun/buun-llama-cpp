@@ -6,106 +6,323 @@
 > commit series and authorship preserved; the Metal/Vulkan v1 backends from that PR were
 > not ported (CUDA/ROCm fork).
 
-The CUDA MoE expert cache accelerates decode when routed expert weights remain in host memory. A cache hit runs the selected expert matvec on CUDA while the CPU computes the miss rows through the normal `MUL_MAT_ID` kernel. Exact gate/up/SwiGLU subgraphs can fuse rows resident in both weight tensors while half-resident and missing rows stay on the stock CPU path. The cache belongs to one backend scheduler and persists until that scheduler is destroyed.
+The CUDA MoE expert cache speeds up decode when routed expert weights live in host memory. It
+keeps a dynamic, demand-driven working set of experts in VRAM. No per-model hot list is shipped:
+residency is learned at run time (optionally warm-started from a per-model heat profile), so any
+new MoE model works without preparation.
 
-This is an opportunistic path. Unsupported nodes, unavailable cache capacity, contention, and cache failures fall back to CPU execution.
+The cache started as a CPU-side split, where hits run on CUDA and misses run on the CPU. It has
+since grown a device-routed path, which is now the default for pinned or RAM-tiered experts at
+decode batch sizes. On the routed path the whole `MUL_MAT_ID` runs on the GPU and misses cross
+PCIe in the same launch. Both paths are described below. Unsupported nodes, unavailable capacity,
+contention and cache failures fall back to stock execution.
+
+Source map (all under `ggml/src/ggml-cuda/` unless noted):
+
+| File | Role |
+| --- | --- |
+| `moe-cache.cu` / `.cuh` | sessions, budgets, pools, residency policy, fill worker, route tables, CPU-side dispatch |
+| `moe-tier.cu` / `.cuh` | RAM tier: pinned host arenas in front of file-mapped expert banks (Linux + CUDA) |
+| `ggml/src/ggml-moe-store.cpp` | expert store: direct-I/O readers that fill the RAM tier, cgroup-aware host room |
+| `moe-zc-share.cu` | page-cache registration so fills are direct DMA (`REGISTER_FILL`); split copies at registration edges |
+| `moe-cpu-share.cu`, `moe-weighted-reduction.cu` | host computes a share of a routed layer's misses |
+| `exl3.cu` | EXL3 routed launch: tier resolve, stage plan, stage copy, grouped gemv |
+| `ggml-cuda.cu` | registration, routed `MUL_MAT_ID` call sites, trim on allocation pressure |
+| `ggml/src/ggml-backend.cpp`, `ggml-backend-meta.cpp` | scheduler session binding, route claim, tensor-split expert ranges |
+| `common/fit.cpp` | cache-aware placement, load-mode choice, `-ub auto` |
+
+## Storage hierarchy
+
+One routed expert can live at up to three levels:
+
+1. **Host weights.** These are either pinned (`--load-mode none`, or chosen by fit for EXL3 when
+   the experts fit in RAM) or file-mapped. A pinned bank is device-readable, so a routed kernel
+   can read it directly. A mapped bank is not.
+2. **RAM tier** (mapped banks only). This is a per-device pinned arena of recently routed experts,
+   filled from the file with direct I/O, bypassing the page cache. See [RAM tier](#ram-tier).
+3. **VRAM cache slot.** This is a fixed-size slot in a per-shape pool on one device.
+
+A route table per bank and device holds, for each expert, its VRAM slot address when resident.
+Otherwise it holds the host or RAM-tier address, or null for a tiered expert not in RAM. Kernels
+read the table on the GPU, so residency changes never require re-planning the graph.
+
+## Execution paths
+
+### Device-routed (default for pinned or tiered experts at decode sizes)
+
+The scheduler asks the cache whether a node is routable (`ggml_backend_sched_moe_routed`), and a
+routable node is claimed by the device that already holds the layer's activations. The decision
+depends on op shape and session only, never on current residency. The node routes when all of
+these hold:
+
+- `GGML_CUDA_MOE_ROUTE` is on (the default).
+- The source is pinned, or file-mapped with the RAM tier enabled.
+- The session is not expert-parallel across two or more devices.
+- The op is decode-sized: at most 512 routed pairs, and within the type's MMVQ batch cap. EXL3
+  additionally needs `pairs <= n_expert` or a windowed op.
+
+Larger batches (prompt processing) take the CPU-side path or the prefill paths described below.
+
+Per layer, everything runs on the backend stream with no host sync:
+
+1. The router computes top-k on the GPU.
+2. Tiered routes only: `ggml_moe_tier_resolve` points null table entries at RAM-tier copies,
+   blocking in-kernel on a store read if the expert is only on disk.
+3. **Stage** (`moe-stage.cu`, shared by the EXL3 and MMVQ launches): `moe_stage_plan` finds the
+   distinct selected experts that are still in host memory, and `moe_stage_copy` streams up to
+   `GGML_CUDA_MOE_STAGE` (default 16) of them into VRAM before the gemv. A streaming copy runs
+   near link rate, while zero-copy reads through the IOMMU fall to about 4 GB/s. The copy goes to
+   a **landing slot** if one is offered, in which case the copy itself becomes the cache fill
+   (see below). Otherwise it goes to per-launch scratch and is discarded. Experts the CPU share
+   takes are neither copied nor read by the gemv. One copy stages every matrix of a launch. An
+   MMVQ up/gate launch also stages its layer's untiered down matrix, into a persistent per-device
+   buffer that the down launch takes (same ids, no table repoint in between), so a layer pays one
+   copy ramp rather than two.
+4. A grouped or fused gemv runs, and the output stays on the device.
+
+**A routed miss therefore always pays a PCIe transfer of the whole expert in the current token**,
+or host compute through the CPU share. Admission only decides whether a *later* token hits.
+
+The kernels log routed ids into a mapped 512-entry log. Residency bookkeeping (probe counts,
+admission, LRU touch) runs on the host *after* launch, in the drain at the outermost session leave,
+while the evaluation is still in flight. Table repoints are batched into one kernel on a route
+stream and applied at the next session enter.
+
+### CPU-side split (the original model)
+
+This path is used for expert-parallel sessions, `--no-host`, `GGML_CUDA_MOE_ROUTE=0`, mmapped
+GGUF banks without the tier, and batches above the routed limits up to the CPU-side limit (10
+tokens, 64 rows). `moe_cache_plan` pins hits and leaves misses in the CPU work set. The hits run
+on a per-device compute stream and are collected back, either synchronously or deferred by event
+(async, zero-copy or device scatter outputs). An exact gate/up/SwiGLU subgraph, including
+DeepSeek's per-input clamps, can fuse rows resident in both weights; EXL3 does not fuse on this
+path. On this path a miss is never transferred for the current matvec. It stays on the CPU, and
+the fill happens in the background.
+
+When every routed row is resident, a bounded amount of work can stay on the CPU while CUDA computes
+the rest (`--moe-cache-cpu-overlap`, below). EXL3 keeps resident rows on the GPU.
+
+### Prompt processing
+
+Nodes above the decode limits do not drive admission. Instead:
+
+- `prefill_copy` handles nodes whose ids exceed 16 tokens.
+- Weight prefetch handles batches of 2048 tokens or more. It streams whole expert tensors into a
+  compute buffer, gathering resident experts from the slab and copying the rest from host, with 4
+  lookaheads per device and a 1 GiB per-tensor cap (`GGML_CUDA_MOE_PREFETCH_MAX_MIB`).
+- The RAM-tier prefill ring serves tiered banks.
+
+For EXL3, prompts of at most 48 × n_gpu tokens are split into ubatches of the cache's max batch,
+so short prompts take the routed decode path.
+
+## Lifecycle
+
+1. **Session create** (one per scheduler). No VRAM is touched yet. The session:
+   - reads the configuration;
+   - registers each physical device as a budget participant, coordinated process-wide across
+     target, draft, MTP and server schedulers;
+   - loads the heat profile;
+   - resolves the policy defaults (below).
+2. **Census.** The CPU-side path records tensor shapes on visits. The routed path records them at
+   `supports_op` time, so the warmup and prompt graphs census every layer. Warmup is census only
+   and never builds pools.
+3. **Pool build.** This happens at the first non-warmup evaluation (eager build at session enter).
+   - The visit rule from the CPU-side path still applies.
+   - The device budget is claimed once:
+     (free − largest participant reserve − outstanding claims) / remaining participants.
+   - Each shape gets a 64-slot floor plus a share weighted by expert size × tensor count, and
+     never more slots than the census entry count.
+   - On VMM builds, slabs are mapped in 64 MiB chunks. A partial pool also *borrows* the
+     scheduler's compute buffer as extra slots (`borrowed=` in the pool log), reclaimed when
+     compute needs it.
+4. **Warm start.** For pinned or registered sources, every free slot is queued for a seed fill
+   immediately. Order is profile heat descending when a profile exists, otherwise an even spread.
+   The log line is `warm start: seeding N slots`.
+   - The worker tops up 16 seeds whenever its queue is empty. Seeds use free slots only, never
+     evict, and land at the LRU head so they are the first victims.
+   - Mapped sources get no bulk seed. They get at most 8 profile seeds per tensor plus
+     `MADV_WILLNEED` on the 32 hottest experts, then demand fill and landing slots.
+5. **Steady state.** Demand admission and eviction (below), landing commits each evaluation, and
+   periodic statistics (`GGML_CUDA_MOE_CACHE_STATS=N`).
+6. **Teardown.** Admission stops, queued work is cancelled, workers are joined, and storage is
+   freed. The heat profile is merged (prior halved, current counts added) and replaced atomically.
+
+## Residency policy
+
+The policy is the same for both paths: one host-side lookup per routed probe
+(`moe_cache_lookup_or_queue_locked`).
+
+- **Counts.** Every probe increments a saturating count: `slot.freq` for residents,
+  `demand_count[key]` for non-residents. The count moves with the expert on admit and evict.
+- **Default on Linux CUDA: LRU with immediate admission.** This applies unless the LFU, admit or
+  throttle knob is set explicitly. Admit and readmit are both 1, there is no frequency contest, and
+  `REGISTER_FILL` is on.
+  - The reasoning: a fill sourced from registered memory is a direct DMA, cheap enough that
+    immediate admission measured better than the hot-set policy on DeepSeek V4 GGUF.
+  - The landing gate still uses these counts; worker fills do not run an LFU contest.
+- **LFU hot-set policy.** This applies on HIP or non-Linux, when any of the three knobs is
+  explicit, or as a fallback when mmap-backed routed experts exceed host room (then with margin 4).
+  - Counts age by halving every `LFU_WINDOW` × pool-slot probes and are capped at `LFU_CAP`.
+  - A full pool admits only when `freq > LFU_MARGIN × victim.freq`.
+  - The first admission waits for `ADMIT_AFTER` misses (1 for a pool that covers every entry).
+- **Expert-parallel sessions** use 16 inserts per node and a replace threshold of 40, unless the
+  LRU default overrides the threshold.
+- **Victim choice** samples evictable slots in LRU order and takes the least frequently used
+  of the sample. The walk starts at the least-recently-used end and skips
+  three kinds of slot:
+  - slots with readers;
+  - routed slots while a graph is capturing;
+  - with `GGML_CUDA_MOE_EVICT_RAM=1` (default), tiered experts that have no RAM-tier copy, so a
+    victim never has to come back from disk.
+  A hit moves its slot to the LRU tail.
+- **Gates on enqueue:** inserts per node (8, or 16 with expert parallel), and a queue limit per
+  device of 128 jobs and 512 MiB. Slot sources are tried in order: free list, cooled list
+  (`COOL`, default 0), eviction.
+- **Eviction drops the VRAM copy.** The table entry reverts to the host or RAM-tier address
+  (null for a tiered expert not in RAM). The RAM tier is a separate cache with its own CLOCK
+  eviction. When too many VRAM slots lack a RAM copy, tier save can copy cold candidates to RAM
+  before eviction so they need not be fetched from disk again.
+
+### Fill worker
+
+- There is one worker thread and one lowest-priority non-blocking stream per device.
+- A batch is up to `FILL_BATCH` (16) jobs whose wait events have fired, with one stream sync per
+  batch.
+- A job's source is the RAM-tier copy when one exists, otherwise the host bytes.
+- With `REGISTER_FILL`, the page-aligned source range is registered in place
+  (`cudaHostRegister`, ReadOnly), so the copy is direct DMA from the page cache. The locked-RAM
+  budget is `GGML_MOE_ZC_SHARE_GB`, default max(64 GiB, RAM/2).
+- Fills run in parallel across devices when there are two or more cc ≥ 8.0 devices, otherwise
+  serially.
+- On completion the slot becomes valid at the LRU tail (head for a seed) and a table repoint is
+  queued. A failed fill trims the device.
+
+### Landing slots (routed, tiered)
+
+- A tiered pool starts with 8 landing slots and adjusts up to 64 with demand. The default is
+  zero without a tiered route. `GGML_CUDA_MOE_LAND` sets a fixed reserve (0–256).
+- The routed stage copy writes a missed expert straight into an offered slot, so the
+  current-token transfer *is* the fill.
+- At the next session enter, landed experts become residents at the LRU tail with count 1.
+- A miss lands when its next demand count beats the victim floor, or a peer projection of the
+  same expert passes its floor. Landing bypasses the fill queue, not the admission decision.
+
+## RAM tier
+
+Linux + CUDA only.
+
+- **When it is on.** For file-mapped banks, the RAM tier is a per-device pinned arena between the
+  file and VRAM. It is on when `GGML_CUDA_MOE_TIER` is set, or when fit enables it. Fit enables
+  it for EXL3 experts that do not fit in host RAM, and for EXL3 under `-sm tensor`.
+- **Filling.** A GPU resolve kernel posts the routed ids it cannot find to a mapped mailbox and
+  spin-waits. A host thread assigns arena slots and queues direct-I/O reads in 1 MiB pieces
+  (`TIER_READERS`, default 16), with priority demand < prefill < hint.
+- **Eviction** is CLOCK and prefers experts already resident in VRAM.
+- **Sizing.**
+  - Headroom is host room minus `GGML_CUDA_MOE_TIER_MARGIN_MB` (10240 MiB). Host room is the
+    tightest cgroup v2 limit less used memory, capped by MemAvailable.
+  - The per-device budget is min(headroom, pool / devices).
+  - The first chunk is pinned synchronously; a grower thread then pins 1 GiB chunks while
+    headroom allows.
+- **Hints (default on).**
+  - `TIER_HINT` runs layer N+1's router on layer N's input during single-token decode.
+  - `TIER_SIBLINGS` resolves the layer's other matrices together.
+  - `TIER_PREFILL` serves prompt-sized launches through a pinned ring (`TIER_RING_MB`, default
+    1024).
+
+## Host share of routed misses
+
+- For a fused up·GLU(gate)·down layer (SWIGLU or SWIGLU_CLAMP, at most 8 tokens, at most 64
+  pairs, CPU type traits with nrows == 1), host workers compute some missing experts' whole FFN.
+  A weighted-reduction kernel merges their rows on the GPU.
+- The GPU's fraction of misses starts at 0.4 and is auto-balanced from EMAs of host ns/byte vs
+  bus ns/byte, probing the starved side every 64th launch. The host takes the experts with the
+  most bytes left on the bus.
+- Setting `GGML_CUDA_MOE_CPU_SHARE` pins the fraction; a value of 1 or more disables the share.
+- The misses the GPU keeps are staged by the launch's stage copy, whose measured speed is the
+  bus ns/byte the balance uses.
+- EXL3 layers use the same doorbell, measured bus rate and merge. The share defaults on with one
+  routing device and off with two or more. The host only takes experts with all three matrices in RAM.
+
+## Multi-GPU
+
+- **Expert parallel** (CPU-side, non-EXL3).
+  - Enabled automatically with four or more devices. It is disabled for mixed-precision banks,
+    host EXL3 experts and asymmetric up/gate types.
+  - Each (expert, layer) is hashed to an owner device, weighted by each device's budget plus lent
+    bytes.
+  - A row runs on the GPU only if up, gate and down all hit.
+  - It disables single-device routing.
+- **Tensor split** (`-sm tensor`, EXL3, `GGML_CUDA_MOE_ROUTE_META`, default on).
+  - Each device owns a contiguous range of the expert axis and runs a windowed `MUL_MAT_ID` over
+    it, with its own cache pools and RAM tier.
+  - Ranges are even by default, with the remainder going to the first devices.
+  - With a GPU drafter, the server weights ranges by each device's free memory after the drafter.
+- **Budget coordination.** Each physical device's budget is shared by every session in the
+  process, with per-session reservations. A device that a capped session does not fill can be
+  claimed by its peers.
 
 ## Configuration
 
-`--moe-cache-cpu-overlap auto|N` controls CPU work when all selected rows are
-cached. `auto` uses the type-specific policy: EXL3 keeps resident rows on GPU;
-other supported quant types retain their size-based overlap policy. `0`
-disables deliberate CPU overlap, while `1` through `8` request that many CPU
-rows per operation (clamped to leave at least one GPU row). Cache misses still
-run on CPU. This divides work; it does not race duplicate CPU/GPU computations.
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--moe-cache auto\|soft\|off\|N` | `auto` | `auto` lets cache-aware fit choose placement and capacity. `soft` keeps stock placement and spills experts only as needed. `N` caps cache slabs and scratch at N MiB per device. `on` is a deprecated alias of `auto --no-repack`. |
+| `--moe-cache-profile` / `--no-moe-cache-profile` | on | Load and save the per-model heat profile in the llama.cpp cache directory |
+| `--moe-cache-expert-parallel auto\|N` | auto | Expert-parallel fanout; `auto` = all devices at 4 or more GPUs |
+| `--moe-cache-cpu-overlap auto\|N` | provider | CPU rows kept when every row is resident (CPU-side path); EXL3 keeps them on GPU |
+| `-ub N\|auto` | auto | Ubatch from streamed bytes (see fit) |
+| `--load-mode` | auto | Fit picks `none` (pinned) for EXL3 experts that fit RAM |
+| `--numa` | auto | `experts` when usable CPUs span several nodes |
+| `-sm` | auto | Tensor split when fit places the whole model on several GPUs or coverage is at least 95% |
 
-For example, `--moe-cache-cpu-overlap 2` explicitly enables a two-row CPU share
-for EXL3. The public environment equivalent is `LLAMA_ARG_MOE_CACHE_CPU_OVERLAP`.
-An explicit setting, including `auto`, overrides the low-level
-`GGML_CUDA_MOE_CACHE_OVERLAP_CPU_ROWS` variable; omitting the flag preserves
-that variable's behavior. Overrides are context-local and do not enable a
-cache that has otherwise been disabled.
+`LLAMA_ARG_MOE_CACHE` and friends are the environment equivalents. An explicit `--moe-cache` also
+controls the loader's repacking. `llama-bench` takes `--moe-cache auto|soft|off|0|MiB` per arm, and
+rejects repacking with a fixed budget.
 
-Use `--moe-cache MODE` with programs that use the common argument parser:
+### Cache-aware fit
 
-| Mode | Cache budget | Weight repacking | Device requirements |
-| --- | --- | --- | --- |
-| `auto` | Free VRAM minus the reserve | Preserved unless cache-aware fit selects canonical CPU experts | At least one eligible selected CUDA device, compute capability 7.0 or newer |
-| `on` | Free VRAM minus the reserve | Disabled | At least one eligible selected CUDA device, compute capability 7.0 or newer |
-| `N` | At most `N` MiB per device, after the reserve | Disabled | Same as `on` |
-| `off` or `0` | No cache session | Preserved unless changed separately | None |
+- Fit inventories exact expert shapes, model, context and compute memory with a no-allocation
+  load.
+- It keeps stock placement when the whole model fits, or when no experts spill.
+- Otherwise it keeps canonical expert weights in host memory and picks a dense placement:
+  - *spread* (proportional to free memory) when experts route on more than one device;
+  - *main-device*;
+  - *packed* as a fallback.
+- Per-device cache capacity is (free − margin − used) − reserve. The automatic reserve is 3% of
+  VRAM in 128 MiB steps, clamped to 512–3072 MiB and at most a quarter of VRAM (640 MiB on a
+  24 GiB card). `GGML_CUDA_MOE_CACHE_RESERVE_MB` overrides it.
+- A device counts only if it holds scratch plus the larger of the complete pool set and the 1 GiB
+  slab floor.
+- Draft and MTP sidecars are charged before the cache is priced. An embedded MTP context gets its
+  own one-device session.
+- Explicit `--cpu-moe`, `--n-cpu-moe`, tensor overrides, `-ngl` and `-ts` remain authoritative.
+- `-ub auto`:
+  - With nothing streamed it targets 256 × n_expert / n_expert_used for MoE models.
+  - Otherwise it picks the knee from the streamed bytes / H2D rate.
+  - It then halves until the compute buffer fits 0.6 of the VRAM share (the cache lends its slab
+    to compute) and a quarter of host memory.
+  - Fit is rerun at the chosen ubatch, and the ubatch is halved again while it would lose context,
+    placement or cache coverage.
+- The compute buffer may trim the cache at run time. Whole 64 MiB chunks are unmapped from the top
+  of the pools first, keeping 4 chunks of free floor. The device is disabled only if that is not
+  enough.
 
-`auto` is the default. When the complete model fits, or dense weights do not fit without routed experts, normal placement and repacking are preserved. When routed experts must spill and a cache is feasible, cache-aware fit keeps canonical expert weights in host memory, puts all dense layers on the main GPU when possible, and preserves the remaining VRAM for cache pools. Use `on` or a positive budget to force canonical CPU weights when automatic placement is not wanted.
+### Eligibility
 
-The cache only sees experts assigned to host memory. Cache-aware fit uses a no-allocation model load to inventory exact expert shapes, aliases, model memory, context memory, and compute memory before choosing between stock and cache placement. Explicit `--cpu-moe`, `--n-cpu-moe`, tensor overrides, GPU layers, or tensor splits remain authoritative and can prevent fit from changing placement.
+- The weight is a host buffer, 3-D, with a name containing `_exps` or `_chexps`, in a type the
+  cache matvec supports.
+- One expert meets the size floor: 256 KiB on SM75, 512 KiB on Ampere and newer or HIP, 1 MiB on
+  older devices. EXL3 uses 128 KiB and Q2_0 halves the floor.
+- The device can hold 64 slots of the shape (aggregated across same-shape tensors).
+- In `auto`, at least one device has 1 GiB of slab capacity after scratch.
+- If any routed expert shape is uncacheable, fit reports cache placement as infeasible.
 
-The cache considers only CUDA backends selected for the scheduler. It does not discover or use an unselected device.
+## Measured validation
 
-Tensor-split fit can keep dense weights sharded while moving routed experts to CPU
-memory, including when an MTP sidecar is present. Required draft weights, context,
-and compute buffers are included before accepting the placement or pricing cache
-capacity. A draft pinned to one member GPU is charged against the balanced fit's
-tightest-device budget, not averaged across the GPUs.
+The measurements below predate the device-routed path and the RAM tier unless stated; they
+record the CPU-side model on GGUF banks.
 
-## Eligibility and allocation
-
-With default settings, a node must satisfy all of these conditions:
-
-- The operation is the regular CPU `MUL_MAT_ID` path with F32 activations, optionally in an exact supported gate/up/SwiGLU subgraph.
-- The weight tensor name contains `_exps`.
-- The weight type is supported by the CUDA quantized matvec kernel.
-- One expert meets the selected devices' effective size floor: 256 KiB on SM75 (Turing), 512 KiB on Ampere and newer or HIP, and 1 MiB on older supported CUDA devices. Mixed devices use the largest applicable floor. EXL3 uses 128 KiB; Q2_0 halves the ordinary floor to account for its compact codes. An explicit threshold remains authoritative.
-- The graph node contains no more than the configured maximum token batch and no more than 64 routed rows. The default maximum is ten tokens in every active mode.
-- The selected device can hold a pool of at least 64 experts of that shape. Entries are aggregated across same-shape tensors, so an individual tensor may contain fewer than 64 experts.
-- In `auto`, at least one selected device has 1 GiB available for aggregate cache slabs after dispatch scratch. Forced modes retain the 64-slot floor for explicit capacity experiments.
-
-Each physical device budget is coordinated across every target, draft, MTP, and server scheduler in the process. It is claimed once, at first eligible use. Shape inventory counts the exact number of experts in every observed tensor; mixed expert counts do not reserve nonexistent slots. Device reservations are tracked per participating session, so releasing a high-reserve target immediately restores the correct capacity for the remaining sessions.
-
-The automatic reserve is hardware-derived. By default it is 3% of physical
-VRAM rounded down to 128 MiB, clamped to 512--3072 MiB and at most one quarter
-of the device. This resolves to 640 MiB on a 24 GiB RTX 3090. When an
-allocation still fails, the cache gives up idle 64 MiB chunks before the
-allocator retries. An explicit
-`GGML_CUDA_MOE_CACHE_RESERVE_MB` remains authoritative. The automatic budget is:
-
-```
-min(configured budget, free VRAM - resolved reserve)
-```
-
-The configured-budget term is omitted for `auto` and `on`. A fixed `N` is a cap for cache slabs and device-side dispatch scratch together, not a guaranteed slab allocation. Pool allocation may be smaller after reserving scratch or retrying an allocation, and no pool is created when fewer than 64 slots fit.
-
-Tensor shapes are collected before pools are allocated. Allocation waits for at least as many repeat visits as tensors observed so early graph discovery does not give all capacity to the first tensor shape. Capacity is divided among discovered shapes. A layer is assigned once to a selected device and keeps that assignment while the device remains usable. If that device cannot host a different tensor shape from the layer, the tensor receives its own stable assignment. Initial assignments are deterministic and weighted by usable slab capacity after existing pools and dispatch scratch are accounted for.
-
-When every routed row is resident, the cache keeps a bounded amount of work on the CPU while CUDA computes the other rows. The automatic work budget is 8 MiB of expert weights per token, then capped by token count, routing width, and one quarter of the node. Four-GPU sweeps found the automatic result at or within 0.6% of the best tested fixed row count on Qwen3-30B, DeepSeek V4 target-only and DSpark, and GLM-5.2 MTP. Nodes with an actual miss are unchanged.
-
-Common applications report an explicit or cache-aware-fit-selected mode at normal verbosity. Detailed backend messages use trace verbosity, so pass `-lv 4` when validating cache behavior. The `[moe-cache] enabled` message is printed only after the first pool is allocated. If it is absent from a trace log, the cache did not become active.
-
-## Demand fill and eviction
-
-The cache never transfers a missing expert synchronously for the current matvec. The miss stays on the CPU, and a bounded background request may populate the expert for a later use.
-
-By default:
-
-- A pool that can hold every discovered entry admits an expert after its first miss. A capacity-constrained pool admits after the second miss.
-- At most 8 fills are enqueued by one node.
-- A device queue is limited to 128 jobs and 512 MiB.
-- Each device has one low-priority CUDA fill stream.
-- Independent device workers run concurrently when at least two compute capability 8.0 or newer devices are selected. Fills remain serialized on single-device or older-device configurations.
-- Full pools use LRU eviction. After a successful fill, that expert needs eight fresh misses before it can replace another entry.
-
-Common applications persist a small, versioned per-model expert heatmap in the
-canonical llama.cpp cache directory (`LLAMA_CACHE`, `XDG_CACHE_HOME`, or the
-platform default). A later process uses it to advise the OS about exact hot
-expert ranges and enqueue at most eight bounded seed fills when each tensor is
-first encountered. All other experts retain the normal demand-admission policy. Current observations
-are merged with a decayed prior profile at clean session teardown. Corrupt,
-incompatible, missing, or unwritable profiles are ignored; they never affect
-correctness or disable the CPU fallback. Use `--no-moe-cache-profile` to disable
-both loading and saving.
-
-The default maximum is ten tokens. Larger prompt-processing nodes bypass the cache, while single-token decode and current speculative verification batches remain eligible in `auto`, `on`, and fixed-budget modes.
-
-## DeepSeek V4 Flash and MXFP4
+### DeepSeek V4 Flash and MXFP4
 
 The DeepSeek V4 Flash GGUF uses the conventional `ffn_gate_exps`, `ffn_up_exps`, and `ffn_down_exps` tensors. These names contain `_exps`, and CPU-resident canonical weights reach the regular `MUL_MAT_ID` path, so the MXFP4 experts are compatible with the cache. For this model, the gate and up projections have `(n_in, n_out) = (4096, 2048)` and the down projection has `(n_in, n_out) = (2048, 4096)`. Each projection occupies 4,456,448 bytes per expert.
 
@@ -129,7 +346,7 @@ When `--moe-cache` and `draft-dspark` are both explicit and `-ngld 0` leaves the
 
 On the measured 4x RTX 3090 system, the current target-only fused path reached `28.24 +/- 0.05` t/s. Disabling fusion in the same source reduced it to `27.64 +/- 0.02` t/s, a 2.18% isolated gain; an earlier cache-off control was `23.20 +/- 0.05` t/s. A final DSpark rerun produced six exact settled responses from 69.54 to 70.25 t/s, averaging 70.06 t/s, with 213 of 215 draft tokens accepted in every request. The controlled fusion comparison averaged 69.39 t/s with multi-token fusion and 65.86 t/s on the preceding single-token-fusion branch, a 5.37% isolated gain. The earlier cache-off control was 51.63 t/s. Auto-fit projected 53,636 MiB of target cache capacity after reserving the sidecar, and the loaded target allocated 57,671 MiB of pools. Explicit GPU, CPU-only draft, and sleep/wake reload paths also produced correct output. A low-acceptance prose request remained coherent at about 27.7 t/s, illustrating that speculative gain depends on the workload rather than the cache hit rate alone. Retain the 3072 MiB reserve or remeasure when increasing context, slots, or other CUDA allocations.
 
-### Measured DeepSeek V4 validation
+#### Measured DeepSeek V4 validation
 
 The following canonical-weight scaling sweep used the Q8_K_XL target, CPU-resident experts, all dense weights on the first RTX 3090, 256 untimed generation warmup tokens, and otherwise matched cache-off and cache-on arms:
 
@@ -156,7 +373,7 @@ Other programs that use the common argument parser spell the repacking switches 
 
 Comparing arm 1 with arm 3 measures the end-to-end configuration benefit; comparing arm 2 with arm 3 isolates cache execution from repacking. Run `llama-bench` with `-v`; a cache result is valid only when the trace log contains `[moe-cache] enabled`, the expected MXFP4 pools, and nonzero hits in periodic or teardown statistics. Before reporting a speedup, also compare cache off and on for perplexity or logits, coherent generation, and retrieval or prompt-following at increasing context lengths. Token streams need not be identical because CPU and CUDA rounding can change near ties.
 
-## GLM-5.2 validation and production profile
+### GLM-5.2 validation and production profile
 
 The GLM-5.2 UD-IQ2_M tests used four RTX 3090 GPUs and the same 48-core host. The routed expert set is about 209 GiB, so this model needs a long warmup before its cache reaches steady state. Extending the same fused path from single-token nodes to MTP verification batches improved six exact-output requests from 27.38 to 29.56 t/s, or 7.96%, with statistically similar draft acceptance. A later default-policy validation produced twelve exact `1..200` responses; after the cold request, eleven samples averaged `28.251 +/- 0.527` t/s with 3272 of 3487 draft tokens accepted. An earlier cache-off configuration produced the same exact sequence at 14.46 t/s. That wider comparison is an end-to-end placement result: the off arm preserved stock placement while auto selected canonical CPU experts and retained VRAM for cache pools.
 
@@ -187,7 +404,7 @@ At context 65,536, a 2048-token ubatch required about 3952 MiB for the prompt gr
 
 `--load-mode none` was also tested against mmap with the exact 65k server profile. No-mmap took 4:31 to become ready instead of 3:03, left only about 28 GiB host memory available, increased swap use, and averaged 14.88 t/s over two steady samples versus 14.96 t/s for mmap. Mmap therefore remains the tested default for this profile.
 
-## Broader regression matrix
+### Broader regression matrix
 
 These matched canonical-weight decode checks force routed experts to CPU memory. Small models used one RTX 3090; models that required or benefited from more capacity used all four. They exercise different expert counts, quantizations, and architectures:
 
@@ -218,69 +435,114 @@ Automatic policy also requires at least 1 GiB of aggregate slab capacity per dev
 
 Prompt processing remained on the stock path. In a reverse-order Qwen3.6 2048-token prompt test, auto reached 589.07 t/s and off reached 589.38 t/s, a 0.05% difference. A dense Qwen3.5-4B control reached 182.05 t/s in auto versus 182.68 t/s off. These small differences are within run variation and show that dormant or bypassed operation does not impose a material throughput cost on the tested system.
 
+
 ## Concurrency, fallback, and lifetime
 
-The scheduler binds its cache session only while it computes a graph. Within one session, per-device scratch buffers and dispatch are serialized. If another cached node in that session already owns a device, the contending node takes the regular CPU path. Separate schedulers own separate sessions, pools, streams, and dispatch locks even when they select the same physical device.
+- **Binding and contention.** The scheduler binds its cache session only while it computes a
+  graph. Within one session, per-device scratch and CPU-side dispatch are serialized. A contending
+  CPU-side node takes the regular CPU path, counted as `bypass=`. Separate schedulers own separate
+  sessions, pools, streams and locks, even on the same physical device.
+- **Slot pinning.** Valid slots are pinned for the lifetime of a node. On the CPU-side path, hit
+  rows leave the CPU work set only after the GPU dispatch is accepted. A failed dispatch restores
+  them, and a failed collect recomputes them on the CPU.
+- **Hard failures.** A fatal CUDA cache error trims and disables the affected device. The
+  in-kernel waits time out and trap rather than hang: about 30 s for the RAM-tier resolve and
+  about 10 s for the host share.
+- **Numerics.** CUDA output can differ slightly from CPU output because of activation quantization
+  and matvec arithmetic. Do not expect bit-identical logits or token streams.
+- **Writes to host weights.** Public writes to a cached host weight buffer invalidate the affected
+  range first: overlapping fills are cancelled, active reads are awaited, and slots and demand
+  records are removed. The same happens before a host weight allocation is released.
+- **Teardown.** Teardown stops admission, cancels queued work, waits for active scopes, joins the
+  workers and frees device storage.
 
-A two-slot DeepSeek server test generated unrelated Saturn and photosynthesis answers concurrently. Both responses were complete, coherent, and isolated, with no deadlock, row leakage, or cache failure. This complements the model-free concurrent-node and nested-session tests.
+## Environment controls
 
-Valid slots are pinned for the lifetime of a node. Miss rows remain in the normal CPU work set. Hit rows are removed from that set only after the complete GPU dispatch has been accepted.
-
-If dispatch fails, every planned hit row is restored to the CPU work set before worker threads begin. If collection fails, every skipped row is recomputed with the stock CPU helper. A fatal CUDA cache error disables and trims the affected device, after which nodes continue on CPU.
-
-CUDA output can differ slightly from CPU output because the hit path uses CUDA activation quantization and matvec arithmetic. Do not expect bit-identical logits or token streams. In particular, a small rounding difference can change a near-tie greedy token.
-
-Public writes to a cached host weight buffer invalidate the affected byte range before the write begins. Invalidation cancels overlapping queued fills, waits for overlapping active reads and transfers, and removes overlapping slots and demand records. The same process runs before a host allocation is released or stops being a weight buffer. Callers must still obey the normal backend synchronization rules when mutating a weight used by concurrent graph execution. Scheduler teardown stops admission, cancels queued work, waits for active graph scopes and nodes, joins fill workers, and then frees device storage.
-
-The normal CUDA allocator may trim an active expert cache as a last attempt to satisfy an allocation. Trimming frees all cache storage on that device and leaves it disabled for the rest of the session. Device scratch growth also retries once after releasing the superseded scratch allocation when replacement overlap causes an out-of-memory result. A session becomes permanently dormant when it drops below the configured number of devices with a nonzero budget or, in `auto`, enough capacity to satisfy the automatic slab floor; any remaining cache devices are then trimmed as well.
-
-## Diagnostics and developer controls
-
-At normal verbosity, common applications report modes selected explicitly or by cache-aware fit. Pass `-lv 4` to see the context's requested and resolved mode and all backend diagnostics. If model shape, placement, or a fixed budget cannot satisfy automatic policy, `auto` resolves to `off` before graph execution. Backend messages are per scheduler session. With MTP or another draft context, the active target can print pools and `[moe-cache] enabled` before the secondary scheduler prints `session dormant`; that later message does not disable or trim the target session. An active backend prints its full configuration only on first eligible use, so a transient scheduler session cannot make an `off` arm look enabled. Each pool log reports the physical CUDA device, weight type, expert size, slot count, discovered entry count, complete or partial coverage, and allocated bytes. A node above the configured token limit or fixed 64-row execution bound prints one bypass warning per session and continues on the stock CPU path. Session teardown reports hits, misses, queue activity, fills, evictions, CPU-overlap rows, activation deduplication, and fallback counters for devices that processed cache nodes. `hits` and its denominator count tensor-expert residency probes. On a fused gate/up candidate, a half-resident pair therefore records one hit and one miss even though that row stays on the CPU. `fusion=A/B` separately reports the rows actually dispatched through the fused CUDA path over the candidate rows in successfully dispatched fused nodes. `pairs=both/up-only/gate-only/neither` classifies every valid gate/up candidate at the residency probe, including nodes with no dispatchable pair. Set `GGML_CUDA_MOE_CACHE_STATS=N` to print the same counters every `N` collection calls.
-
-The following environment variables are implementation controls, not a stable command-line interface. They are read when a scheduler creates its cache session.
+These are implementation controls, not a stable interface. They are read when a scheduler
+creates its session.
 
 | Variable | Default | Meaning |
 | --- | ---: | --- |
-| `GGML_CUDA_MOE_CACHE_RESERVE_MB` | hardware dependent | VRAM left outside the cache on each device; automatic policy uses 6% rounded to 128 MiB, clamped to 1024--3072 MiB and at most 25% |
-| `GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB` | type/hardware dependent | Minimum bytes per expert, in KiB; ordinary types use `256` on SM75, `512` on Ampere/newer or HIP, and `1024` on older supported CUDA devices. Mixed devices use the largest floor; EXL3 uses `128`, Q2_0 halves the ordinary floor. An explicit value overrides these defaults. |
-| `GGML_CUDA_MOE_CACHE_MAX_BATCH` | `10` | Maximum tokens in an eligible node |
-| `GGML_CUDA_MOE_CACHE_INSERTS` | `8` (`16` with expert parallelism) | Maximum admissions per node |
-| `GGML_CUDA_MOE_CACHE_ADMIT_AFTER` | adaptive | Override the initial miss count; by default it is `1` for complete pools and `2` for capacity-constrained pools |
-| `GGML_CUDA_MOE_CACHE_THROTTLE` | `8` (`40` with expert parallelism) | Fresh misses required before replacing a full-pool entry |
-| `GGML_CUDA_MOE_CACHE_QUEUE` | `128` | Maximum queued jobs per device |
-| `GGML_CUDA_MOE_CACHE_QUEUE_MB` | `512` | Maximum queued source bytes per device |
-| `GGML_CUDA_MOE_CACHE_STATS` | `0` | Collection-call interval for periodic statistics, or `0` for teardown only |
-| `GGML_CUDA_MOE_CACHE_NDEV` | all | Maximum CUDA devices used by a session; beyond it, those with the most free memory are kept |
-| `GGML_CUDA_MOE_CACHE_SERIAL_FILL` | hardware dependent | Serialize fills across devices; defaults to `0` with at least two compute capability 8.0 or newer devices and `1` otherwise |
-| `GGML_CUDA_MOE_CACHE_DEDICATED_MMV` | `0` | Force the cache-specific activation-map matvec; compatible routing uses the existing modulo-index MMV path by default |
-| `GGML_CUDA_MOE_CACHE_DOWN_DEDICATED_MMV` | `0` | Use the cache-specific MMV for a full-fusion down projection; the generic modulo-index MMV remains the default |
-| `GGML_CUDA_MOE_CACHE_OVERLAP_CPU_ROWS` | automatic | Rows retained on CPU only when every row is resident; EXL3 defaults to zero, other types use the size-aware policy. An explicit value from `0` through `8` overrides it unless the public CPU-overlap setting is supplied |
-| `GGML_CUDA_MOE_CACHE_MIN_CC` | `700` | Override the minimum compute capability encoded as `major * 100 + minor * 10` |
-| `GGML_CUDA_MOE_ROUTE` | `1` | Small-batch `MUL_MAT_ID` with host-resident experts runs on the GPU through per-expert pointer tables (cached slots or pinned host memory); `0` disables this routing |
-| `GGML_CUDA_MOE_CACHE_LFU` | `1` | A full pool admits a miss only when its aged probe count beats the LRU victim's; `0` restores plain miss-count admission |
-| `GGML_CUDA_MOE_CACHE_LFU_WINDOW` | `10` | LFU aging period: counts halve every `N` x pool slots probes |
-| `GGML_CUDA_MOE_CACHE_LFU_CAP` | `15` | Saturation limit of an expert's probe count |
-| `GGML_CUDA_MOE_CPU_SHARE` | `0.4` | Fraction of a routed layer's missing experts the GPU streams over the bus; host workers compute the rest from the host weights. `1` or above disables the host share |
-| `GGML_CUDA_MOE_CPU_SHARE_THREADS` | a sixth of the hardware threads, clamped to `6`..`32` and at most half | Host worker threads for the share |
+| `GGML_CUDA_MOE_ROUTE` | `1` | Device-routed `MUL_MAT_ID` for pinned or tiered experts at decode sizes |
+| `GGML_CUDA_MOE_ROUTE_META` | `1` | Routed EXL3 under tensor split |
+| `GGML_CUDA_MOE_STAGE` | `16` | Routed misses staged into VRAM per launch and matrix (0..256; 0 reads them in place) |
+| `GGML_CUDA_MOE_LAND` | auto | Tiered reserve adjusts from 8 to 64; set a fixed size or 0 to disable |
+| `GGML_CUDA_MOE_LAND_FLOOR` | `-1` | Use the next victim's count; non-negative values set a fixed admission floor |
+| `GGML_CUDA_MOE_VICTIM_SAMPLE` | `16` | Evictable LRU candidates to compare; 0 scans all candidates |
+| `GGML_CUDA_MOE_EVICT_RAM` | `1` | Skip tiered victims that have no RAM-tier copy |
+| `GGML_CUDA_MOE_CACHE_SEED` | `1` | Warm-start seed of every free slot (pinned or registered sources) |
+| `GGML_CUDA_MOE_CACHE_FILL_BATCH` | `16` | Fills per stream sync |
+| `GGML_CUDA_MOE_CACHE_REGISTER_FILL` | on under LRU | Register fill sources for direct DMA |
+| `GGML_MOE_ZC_SHARE_GB` | max(64, RAM/2) | Locked-RAM budget for registered fill sources |
+| `GGML_CUDA_MOE_CACHE_LFU` | off on Linux CUDA | Use the LFU hot-set policy; setting LFU, ADMIT_AFTER or THROTTLE also switches from the LRU default |
+| `GGML_CUDA_MOE_CACHE_ADMIT_AFTER` | 1 (LRU) / 2 (LFU) | Misses before first admission; 1 for a pool that covers every entry |
+| `GGML_CUDA_MOE_CACHE_THROTTLE` | 1 (LRU) / 8, 40 with EP | Misses before replacing a full-pool entry (unused under LFU) |
+| `GGML_CUDA_MOE_CACHE_LFU_WINDOW` | `10` | LFU aging: counts halve every N × pool-slot probes |
+| `GGML_CUDA_MOE_CACHE_LFU_CAP` | `15` | LFU count saturation |
+| `GGML_CUDA_MOE_CACHE_LFU_MARGIN` | `1` (4 on host-fit fallback) | Admit when freq > margin × victim freq |
+| `GGML_CUDA_MOE_CACHE_INSERTS` | `8` (`16` EP) | Admissions per node or drain |
+| `GGML_CUDA_MOE_CACHE_QUEUE` / `_QUEUE_MB` | `128` / `512` | Per-device fill queue limits |
+| `GGML_CUDA_MOE_CACHE_COOL` | `0` | Slots per drain evicted ahead of demand |
+| `GGML_CUDA_MOE_CACHE_LEND_BUDGET` | `1` | Partial pools borrow the scheduler compute buffer (VMM) |
+| `GGML_CUDA_MOE_CACHE_RESERVE_MB` | 3% of VRAM, 512–3072 | VRAM left outside the cache per device |
+| `GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB` | type/hardware | Per-expert size floor |
+| `GGML_CUDA_MOE_CACHE_MAX_BATCH` | `10` | Max tokens in a CPU-side node |
+| `GGML_CUDA_MOE_CACHE_NDEV` | all | Max devices per session (most free memory kept) |
+| `GGML_CUDA_MOE_CACHE_SERIAL_FILL` | hardware | Serialize fills across devices |
+| `GGML_CUDA_MOE_CACHE_EXPERT_PARALLEL` | auto | Expert-parallel fanout |
+| `GGML_CUDA_MOE_EP_WEIGHTED` | `1` | Weight expert-parallel owners by device budget |
+| `GGML_CUDA_MOE_CACHE_WORKER_CPUS` | unset | Pin fill workers to a CPU list |
+| `GGML_CUDA_MOE_CACHE_STATS` | `0` | Statistics every N collection calls (0 = teardown only) |
+| `GGML_CUDA_MOE_CACHE_OVERLAP_CPU_ROWS` | automatic | CPU-side rows kept on CPU when all resident |
+| `GGML_CUDA_MOE_CACHE_DEDICATED_MMV` / `_DOWN_DEDICATED_MMV` | `0` | Force the cache-specific matvec |
+| `GGML_CUDA_MOE_CACHE_MIN_CC` | `700` | Minimum compute capability |
+| `GGML_CUDA_MOE_PREFETCH_MAX_MIB` | `1024` | Prompt weight-prefetch per-tensor cap |
+| `GGML_CUDA_MOE_TIER` | set by fit | RAM tier: `off`, `auto` or a MiB budget per device |
+| `GGML_CUDA_MOE_TIER_MARGIN_MB` | `10240` | Host memory left outside the RAM tier (MiB) |
+| `GGML_CUDA_MOE_TIER_NUMA` | auto | At arena startup, use mode 1 (local first-touch) with one RAM-tier device and mode 2 (split each slot across nodes) with two or more. Set 0, 1, or 2 to override. No effect on a single-node host. |
+| `GGML_CUDA_MOE_TIER_SAVE` / `_SAVE_FROZEN` | `256` / `60` | LRU slots inspected for VRAM-to-RAM saves; minimum percent of VRAM residents without RAM copies. SAVE=0 disables saves. |
+| `GGML_CUDA_MOE_TIER_BACKFILL` / `_PROMOTE` | on | Read missing experts into RAM while idle; prioritize demanded reads. Set either to 0 to disable its path. |
+| `GGML_CUDA_MOE_TIER_READERS` / `_RING_MB` | `16` / `1024` | Store readers; prefill ring |
+| `GGML_CUDA_MOE_TIER_HINT` / `_SIBLINGS` / `_PREFILL` | `1` | Next-layer router hint; sibling resolve; prefill ring |
+| `GGML_CUDA_MOE_CPU_SHARE` | adaptive from 0.4 | GPU fraction of routed misses; a value of 1 or more disables CPU sharing |
+| `GGML_CUDA_MOE_CPU_SHARE_EXL3` | one routing device | Enable or disable EXL3 CPU sharing explicitly with 1 or 0 |
+| `GGML_CUDA_MOE_SHARE_PIN` | `1` | Pin CPU-share workers when sharing is active; 0 leaves them unpinned |
+| `GGML_CUDA_MOE_CPU_SHARE_THREADS` | hardware | Host share workers, limited by the process CPU budget |
+| `GGML_CUDA_MOE_SHARE_HOIST` | `1` | Host share: hoist past the reduction |
+| `GGML_SCHED_OFFLOAD_LOCAL` | local for EXL3 | `MUL_MAT_ID` prefers the device that produced its input |
+| `GGML_EXL3_PLANES` | `1` | Group eligible EXL3 planes in one launch; 0 selects per-plane launches |
+| `GGML_EXL3_MOE_FUSED` | `1` | Fuse eligible resident EXL3 expert layers. Routed experts always use separate projection launches. |
+| `ASYNC_OUT`, `DEFER_OUT`, `MULTI_ASYNC_OUT`, `ZC_OUT`, `ZC_IN`, `DISPATCH_GRAPH`, `DEVICE_CV` (each `GGML_CUDA_MOE_CACHE_*`) | on (CUDA), opt-in (HIP) | Output and dispatch fast paths; `=0` disables |
 
-Directly setting `GGML_CUDA_MOE_CACHE_MODE`, `GGML_CUDA_MOE_CACHE`, or `GGML_CUDA_MOE_CACHE_BUDGET_MB` controls the provider only when a program leaves the mode unspecified. Common applications do this for their implicit `auto` default, so provider settings affect fit and runtime consistently. An explicit `--moe-cache` or `LLAMA_ARG_MOE_CACHE` value takes precedence and also controls the model loader's repacking choice. `llama-bench` applies its selected cache arm before every model instance and overwrites the three raw backend variables; use `--moe-cache` or `LLAMA_ARG_MOE_CACHE` to select its benchmark mode.
+With speculative decoding, `GGML_DFLASH_DRAFT_OFFRAMP=0` keeps target-only decoding as a
+calibration arm, and `GGML_DFLASH_SPOOL=0` disables spooling. `LLAMA_PREFETCH_HINT=0`
+disables drafter-time lookup-table hints; `LLAMA_ENGRAM_FEED=0` disables the Engram host feed.
 
-Keep `GGML_OP_OFFLOAD_MIN_BATCH` above the decode batch size. Setting it to `1` can make the scheduler offload the complete `MUL_MAT_ID` operation to CUDA before the CPU path can split cache hits from misses.
+**Fallback testing.** `GGML_CUDA_MOE_CACHE_FAIL=dispatch,collect,insert,slab|all` exercises the
+fallback paths (`test-moe-cache`).
 
-`GGML_CUDA_MOE_CACHE_FAIL` is for fallback testing only. It accepts `dispatch`, `collect`, `insert`, or `slab`; comma-separated stages and `all` are also accepted. A CUDA build can exercise the synthetic success and failure paths with:
+## Diagnostics
 
-```sh
-CUDA_VISIBLE_DEVICES=0 ./build/bin/test-moe-cache
-```
+Pass `-lv 4` to see every backend message.
+
+- **Pool log.** Each pool reports its device, type, expert size, slots, entries, coverage, bytes
+  and `borrowed=`. `[moe-cache] enabled` prints after the first pool is allocated; if it is
+  absent, the cache never became active.
+- **Counters.** The per-device line reports VRAM hits and misses, fills and evictions, plus RAM-tier
+  activity when enabled. An expert first landed by the evaluation being counted is a miss, not a hit.
+- **Secondary sessions.** With MTP or a draft, that context may print `session dormant`; this does
+  not disable the target session.
 
 ## Benchmarking
 
-Cache measurements need decode warmup. Pool creation waits for graph-shape discovery, expert admission needs repeated demand, and queued fills finish asynchronously. A one-token warmup usually measures a cold cache rather than steady state.
+Cache measurements need a decode warmup long enough for the pools to build, the seeds to land and
+admission to settle. On large models, use varied requests so the working set matures before you
+measure. A one-token warmup measures a cold cache.
 
-`llama-bench` separates devices within one tensor split with `/`, for example `-ts 1/0/0/0`; commas separate multiple benchmark values. Programs using the common parser, including `llama-server`, use commas within one split, for example `-ts 1,0,0,0`.
-
-For an end-to-end comparison of automatic policy, let fit choose each arm and vary only `off` versus `auto`:
+Compare arms only with matched placement and repacking. `--moe-cache off` vs `auto` in fit mode is
+an end-to-end placement comparison. For an isolated cache comparison, use a fixed budget with
+`--no-repack` (`-ncmoe`, `-sm layer -ts 1/0/0`). `-sm none` creates only the main backend and is
+not a valid multi-GPU cache comparison.
 
 ```sh
 CUDA_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-bench \
@@ -289,31 +551,25 @@ CUDA_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-bench \
     --moe-cache off,auto -v -o json
 ```
 
-Replace the uppercase placeholder with an integer appropriate for the host. This measures the complete automatic choice, which may use different expert placement in the two arms. Check the logs to confirm that the `auto` arm selected cache placement and allocated pools. Record GPU models, PCIe topology, CPU model, memory channels and speed, model quantization, exact placement, build revision, and all environment overrides.
-
-For an isolated comparison with the same canonical CPU weights in both arms, use a fixed cache budget and explicitly disable repacking:
-
-```sh
-CUDA_VISIBLE_DEVICES=0,1,2 ./build/bin/llama-bench \
-    -m /path/to/model.gguf -p 0 -n 300 --n-gen-warmup 256 -r 5 \
-    -ngl 99 -ncmoe MODEL_MOE_LAYER_COUNT -t CPU_THREAD_COUNT -fa on \
-    -sm layer -ts 1/0/0 --moe-cache off,4096 --repack off -v -o json
-```
-
-Adjust `4096` to the intended per-device MiB cap. A layer split with trailing zero shares keeps dense work on the first GPU while still creating every selected CUDA backend for cache use. `-sm none` creates only the main CUDA backend and is not a valid multi-GPU cache-capacity comparison. `llama-bench` records the effective repack setting and rejects repacking with cache `on` or a fixed budget.
-
-Use a long enough timed generation to amortize graph discovery and inspect both throughput variation and the final cache counters. Repeat the process after a cold process start when cold-start behavior matters. Do not infer a gain from hit rate alone: activation transfers, result transfers, fill traffic, GPU speed, PCIe speed, and CPU memory bandwidth all affect the result.
-
-An `off` versus `on` comparison without `--repack off` includes the intended repacking-policy change. Treat results that use different repacking or expert placement as an end-to-end configuration comparison, not an isolated measurement of the cache.
+Do not infer a gain from hit rate alone. Activation and result transfers, fill and staging
+traffic, GPU speed, the PCIe link and host memory bandwidth all affect the result. Record GPUs,
+PCIe topology, CPU, memory, quantization, placement, revision and all environment overrides.
 
 ## Current limitations
 
-- CUDA only. HIP, MUSA, Metal, Vulkan, and other backends do not register an implementation.
-- CPU-resident expert `MUL_MAT_ID` only. Exact gate/up/SwiGLU graphs, including DeepSeek's per-input clamps, can fuse for up to the configured token batch and 64 flattened routed rows. Other GLU graphs use the stock path. There is no GPU-resident output handoff.
-- Heatmap prewarming is deliberately bounded and approximate. It does not reserve slots, synchronously fetch experts, or guarantee that a prior hot set remains profitable.
-- Direct writes through a raw host pointer bypass invalidation. Mutate cached weight buffers through the backend tensor and buffer APIs.
-- No runtime performance bail-out. An eligible but unprofitable cache remains active unless it fails, is trimmed, or is disabled by configuration.
-- Every scheduler owns independent residency state. Process-wide physical-device coordination prevents those sessions from claiming the same free VRAM, but it does not share expert slots between them.
-- Unloading a dynamic CUDA backend while a scheduler or cache session created by it is still alive is unsupported. Destroy those objects before unloading the backend module.
-- Generic operation offload can bypass the cache if `GGML_OP_OFFLOAD_MIN_BATCH` is set low enough to offload decode nodes.
-- Performance depends strongly on model shape, quantization, CPU memory bandwidth, PCIe link, CUDA device, spare VRAM, and routing locality.
+- **Platforms.** CUDA is the primary backend. HIP builds compile most paths, with the fast paths
+  opt-in. The RAM tier is Linux + CUDA only. MUSA, Metal and Vulkan register no implementation.
+- **Admission.** Sampled victim selection is approximate; a working-set change takes time to reach
+  steady state.
+- **Miss cost.** A routed miss always pays a full-expert PCIe transfer (or host compute) in the
+  current token. Admission policy affects only future hits.
+- **Heat profile.** The profile is approximate and decayed. It reserves no slots.
+- **Shared slots.** Every scheduler owns independent residency state. Physical-device coordination
+  prevents double-claiming VRAM but does not share slots.
+- **No bail-out.** There is no runtime performance bail-out. An eligible but unprofitable cache
+  stays active unless it fails, is trimmed or is disabled.
+- **Raw pointer writes.** Direct writes through a raw host pointer bypass invalidation.
+- **Backend unloading.** Unloading a dynamic CUDA backend while a session created by it is alive
+  is unsupported.
+- **Performance** depends strongly on model shape, quantization, host memory bandwidth, PCIe link,
+  spare VRAM and routing locality.

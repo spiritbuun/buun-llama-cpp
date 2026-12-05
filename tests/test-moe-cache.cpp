@@ -335,6 +335,13 @@ static bool is_cache_gpu(ggml_backend_dev_t device) {
     return strcmp(name, "CUDA") == 0 || strcmp(name, "ROCm") == 0;
 }
 
+// Mirrors the backend's GGML_CUDA_MOE_ASYNC_OUT gate: an async handoff retires after its consumer ran,
+// so an injected retire failure is counted instead of failing the evaluation.
+static bool async_handoff(ggml_backend_dev_t device) {
+    const char * value = getenv("GGML_CUDA_MOE_ASYNC_OUT");
+    return value ? atoi(value) != 0 : strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)), "CUDA") == 0;
+}
+
 static ggml_backend_dev_t find_cuda_device() {
     ggml_backend_load_all();
     for (size_t index = 0; index < ggml_backend_dev_count(); index++) {
@@ -410,6 +417,26 @@ static bool compare_output(
         squared_reference += (double) reference[index] * reference[index];
     }
     return squared_error / std::max(squared_reference, 1e-12) <= max_nmse;
+}
+
+// Per-row NaN count or normalized error, to report the first failing step of a case.
+static std::string row_errors(const std::vector<float> & reference, const std::vector<float> & actual, int64_t ne0) {
+    std::string rows;
+    for (size_t r = 0; r*ne0 < actual.size(); ++r) {
+        int nan = 0;
+        double err = 0, mag = 0;
+        for (int64_t c = 0; c < ne0; ++c) {
+            const float a = actual[r*ne0 + c], e = reference[r*ne0 + c];
+            if (!std::isfinite(a)) {
+                ++nan;
+                continue;
+            }
+            err += double(a - e)*(a - e);
+            mag += double(e)*e;
+        }
+        rows += " r" + std::to_string(r) + ":" + (nan ? "nan" + std::to_string(nan) : std::to_string(err/(mag + 1e-20)));
+    }
+    return rows;
 }
 
 static void configure_cache(
@@ -1628,15 +1655,23 @@ static bool run_pq2_cache(ggml_backend_t cuda, ggml_backend_t cpu, log_capture &
                     ++deferred_failures;
                     continue;
                 }
+                const bool was = pass;
                 pass &= status == GGML_STATUS_SUCCESS;
                 ggml_backend_tensor_get(result, actual.data(), 0, ggml_nbytes(result));
                 pass &= compare_output(expected, actual, 5e-4);
+                if (was && !pass) {
+                    fprintf(stderr, "cache-pq2-device-output-diag: down=%d scenario=%d step=%d status=%d rows:%s\n",
+                            down, scenario, step, int(status), row_errors(expected, actual, result->ne[0]).c_str());
+                }
                 if (scenario == 4) {
                     ggml_backend_tensor_get(projection, actual.data(), 0, ggml_nbytes(projection));
                     pass &= compare_output(fixture.reference, actual, 5e-4);
                 }
             }
-            if (scenario == 3 && handoff_supported) pass &= deferred_failures > 0;
+            // a sync retire surfaces the injected failure; an async one retires after the consumer ran
+            if (scenario == 3 && handoff_supported) {
+                pass &= async_handoff(ggml_backend_get_device(cuda)) ? deferred_failures == 0 : deferred_failures > 0;
+            }
             printf("cache-pq2-device-output: down=%d scenario=%d deferred-failures=%d %s\n",
                     down, scenario, deferred_failures, pass ? "OK" : "FAIL");
             ok &= pass;
@@ -2434,6 +2469,17 @@ static void * fused_begin(
     return node;
 }
 
+// Host expert weights handed straight to the cache; invalidated on free like a weight buffer, since the
+// cache may hold zero-copy registrations of their pages.
+struct host_weights : std::vector<uint8_t> {
+    using std::vector<uint8_t>::vector;
+    ~host_weights() {
+        if (!empty() && ggml_moe_cache.invalidate) {
+            ggml_moe_cache.invalidate(data(), size());
+        }
+    }
+};
+
 static void * create_direct_session(
         ggml_backend_t cuda, ggml_backend_t cpu) {
     if (!ggml_moe_cache.session_create) {
@@ -2671,7 +2717,7 @@ static bool run_single_device_automatic_session(
     constexpr int64_t direct_n_expert = 64;
     const size_t expert_size =
         ggml_row_size(GGML_TYPE_Q4_0, direct_n_in) * direct_n_out;
-    std::vector<uint8_t> weights(expert_size * direct_n_expert);
+    host_weights weights(expert_size * direct_n_expert);
     ggml_moe_cache.session_enter(session);
     const bool pool_ready = wait_for_direct_pool(
             "blk.0.ffn_up_exps.weight", weights.data(), expert_size,
@@ -3654,8 +3700,8 @@ static bool run_shape_liveness(
         ggml_row_size(GGML_TYPE_Q4_0, shape_a_in) * shape_out;
     const size_t shape_b_expert =
         ggml_row_size(GGML_TYPE_Q4_0, shape_b_in) * shape_out;
-    std::vector<uint8_t> shape_a(shape_a_expert * shape_experts);
-    std::vector<uint8_t> shape_b(shape_b_expert * shape_experts);
+    host_weights shape_a(shape_a_expert * shape_experts);
+    host_weights shape_b(shape_b_expert * shape_experts);
 
     ggml_moe_cache.session_enter(session);
     (void)direct_begin_ready(
@@ -3699,9 +3745,9 @@ static bool run_exact_shape_inventory(
     constexpr int64_t second_n_expert = 49;
     const size_t expert_size =
         ggml_row_size(GGML_TYPE_Q4_0, direct_n_in) * direct_n_out;
-    std::vector<uint8_t> first(expert_size * first_n_expert);
-    std::vector<uint8_t> second(expert_size * second_n_expert);
-    std::vector<uint8_t> late(expert_size);
+    host_weights first(expert_size * first_n_expert);
+    host_weights second(expert_size * second_n_expert);
+    host_weights late(expert_size);
 
     ggml_moe_cache.session_enter(session);
     (void)direct_begin_ready(
@@ -3777,9 +3823,9 @@ static bool run_complete_pool_allocation(
         ggml_row_size(GGML_TYPE_Q4_0, direct_n_in) * common_n_out;
     const size_t rare_expert =
         ggml_row_size(GGML_TYPE_Q4_0, direct_n_in) * rare_n_out;
-    std::vector<std::vector<uint8_t>> common_tensors(
-            8, std::vector<uint8_t>(common_expert * direct_n_expert));
-    std::vector<uint8_t> rare_tensor(rare_expert * direct_n_expert);
+    std::vector<host_weights> common_tensors(
+            8, host_weights(common_expert * direct_n_expert));
+    host_weights rare_tensor(rare_expert * direct_n_expert);
 
     ggml_moe_cache.session_enter(session);
     for (const auto & tensor : common_tensors) {
@@ -3844,7 +3890,7 @@ static bool run_shared_budget(
     constexpr int64_t direct_n_expert = 64;
     const size_t expert_size =
         ggml_row_size(GGML_TYPE_Q4_0, direct_n_in) * direct_n_out;
-    std::vector<uint8_t> weights(expert_size * direct_n_expert);
+    host_weights weights(expert_size * direct_n_expert);
 
     ggml_moe_cache.session_enter(first);
     const bool first_ready = wait_for_direct_pool(
@@ -3974,8 +4020,8 @@ static bool run_route_override(
         ggml_row_size(GGML_TYPE_Q4_0, shape_a_in) * shape_a_out;
     const size_t shape_b_expert =
         ggml_row_size(GGML_TYPE_Q4_0, shape_b_in) * shape_b_out;
-    std::vector<uint8_t> shape_a(shape_a_expert * shape_experts);
-    std::vector<uint8_t> shape_b(shape_b_expert * shape_experts);
+    host_weights shape_a(shape_a_expert * shape_experts);
+    host_weights shape_b(shape_b_expert * shape_experts);
 
     ggml_moe_cache.session_enter(session);
     const bool shape_a_ready = wait_for_direct_pool(
@@ -4045,7 +4091,7 @@ static bool run_admission_policy_once(
     constexpr int64_t policy_n_expert = 65;
     const size_t expert_size =
         ggml_row_size(GGML_TYPE_Q4_0, policy_n_in) * policy_n_out;
-    std::vector<uint8_t> weights(expert_size * policy_n_expert);
+    host_weights weights(expert_size * policy_n_expert);
     const char * name = "blk.5.ffn_up_exps.weight";
 
     ggml_moe_cache.session_enter(session);
@@ -4155,7 +4201,7 @@ static bool run_scheduler_overlap_config(ggml_backend_t cuda, ggml_backend_t cpu
     for (auto mode : {GGML_MOE_CACHE_MODE_UNSPECIFIED, GGML_MOE_CACHE_MODE_AUTO}) {
         for (int overlap : {-2, -1, 0, 2}) {
             supplied = false;
-            ggml_backend_sched_set_moe_cache(scheduler, mode, 4, 0, 0, overlap, nullptr);
+            ggml_backend_sched_set_moe_cache(scheduler, mode, 4, 0, nullptr, 0, overlap, nullptr);
             const bool expected_call = mode != GGML_MOE_CACHE_MODE_UNSPECIFIED || overlap != -2;
             const bool matches = supplied == expected_call &&
                 (!supplied || captured.overlap_cpu_rows == (overlap == -2 ? 3 : overlap));
@@ -4166,10 +4212,10 @@ static bool run_scheduler_overlap_config(ggml_backend_t cuda, ggml_backend_t cpu
     }
     // A device limit is an override even under the provider policy.
     supplied = false;
-    ggml_backend_sched_set_moe_cache(scheduler, GGML_MOE_CACHE_MODE_UNSPECIFIED, 4, 1, 0, -2, nullptr);
+    ggml_backend_sched_set_moe_cache(scheduler, GGML_MOE_CACHE_MODE_UNSPECIFIED, 4, 1, nullptr, 0, -2, nullptr);
     ok &= supplied && captured.max_devices == 1;
     supplied = false;
-    ggml_backend_sched_set_moe_cache(scheduler, GGML_MOE_CACHE_MODE_OFF, 4, 0, 0, 2, nullptr);
+    ggml_backend_sched_set_moe_cache(scheduler, GGML_MOE_CACHE_MODE_OFF, 4, 0, nullptr, 0, 2, nullptr);
     ok &= !supplied;
     ggml_backend_sched_free(scheduler);
     ggml_moe_cache.session_create = saved_create;
@@ -4223,6 +4269,7 @@ static bool run_stream_staging_case(ggml_backend_dev_t dev,
     constexpr int topk = 10;
     const int     R    = T * topk;
     GGML_ASSERT(T >= 2 && T <= 4);
+    const bool async = async_handoff(dev);
     uint64_t resident = 0;
     for (int t = 0; t < T; ++t) {
         resident |= 1ULL << (t * topk + 1);
@@ -4282,7 +4329,7 @@ static bool run_stream_staging_case(ggml_backend_dev_t dev,
             }
         };
         auto start = [&](const char * fail = nullptr, const char * profile = nullptr) {
-            configure_cache(fail, "4", "1", boundary ? "46" : "40", dedicated_down);
+            configure_cache(fail, "4", "1", boundary ? "49" : "40", dedicated_down);
             ggml_moe_cache_config config = {};
             GGML_ASSERT(ggml_moe_cache.query_config(0, 0, &config));
             config.profile_path = profile;
@@ -4352,6 +4399,13 @@ static bool run_stream_staging_case(ggml_backend_dev_t dev,
                 auto db = ggml_backend_alloc_ctx_tensors(dc, gpu);
                 GGML_ASSERT(hb && db);
                 ggml_backend_buffer_set_usage(db, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                // Read the destination the way a consumer does: in a graph, which waits for a deferred upload.
+                auto rc = ggml_init({ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+                auto readback = ggml_dup(rc, destination);
+                auto rg = ggml_new_graph(rc);
+                ggml_build_forward_expand(rg, readback);
+                auto rb = ggml_backend_alloc_ctx_tensors(rc, gpu);
+                GGML_ASSERT(rb);
                 if (ggml_moe_cache.output_supported(gpu, source)) {
                     // Scatter a subset into nonconsecutive destination rows;
                     // untouched rows model completed CPU misses. Poison host
@@ -4422,18 +4476,17 @@ static bool run_stream_staging_case(ggml_backend_dev_t dev,
                             pass &= !invalidated.load();
                         }
                         const int copied = ggml_moe_cache.output_copy(s, gpu, source, destination);
+                        pass &= copied == (pattern == 6 && !async ? -1 : pattern == 9 ? 0 : int(collected));
+                        if (copied == 0 && pattern != 9) ggml_backend_tensor_copy(source, destination);
+                        pass &= ggml_backend_graph_compute(gpu, rg) == GGML_STATUS_SUCCESS;
+                        ggml_backend_tensor_get(readback, actual.data(), 0, ggml_nbytes(readback));
+                        pass &= std::memcmp(actual.data(), ref.data(), ggml_nbytes(source)) == 0;
+                        // A retire point: an async handoff releases its source lease here.
+                        pass &= !ggml_moe_cache.output_copy(s, gpu, source, destination);
                         if (invalidator.joinable()) {
                             invalidator.join();
                             pass &= invalidated.load();
                         }
-                        pass &= copied == (pattern == 6 ? -1 : pattern == 9 ? 0 : int(collected));
-                        if (copied == 0 && pattern != 9) ggml_backend_tensor_copy(source, destination);
-                        // Drain output_copy's consumer-stream uploads before the
-                        // buffer read, which also orders after the fallback copy.
-                        ggml_backend_synchronize(gpu);
-                        ggml_backend_tensor_get(destination, actual.data(), 0, ggml_nbytes(destination));
-                        pass &= std::memcmp(actual.data(), ref.data(), ggml_nbytes(source)) == 0;
-                        pass &= !ggml_moe_cache.output_copy(s, gpu, source, destination);
                         if (!pass) {
                             size_t different = 0, first = actual.size();
                             for (size_t i = 0; i < actual.size(); ++i) {
@@ -4487,7 +4540,7 @@ static bool run_stream_staging_case(ggml_backend_dev_t dev,
                         auto glu = ggml_swiglu_split(gc, gg, gu);
                         auto gd = ggml_mul_mat_id(gc, down, glu, routes_tensor);
                         auto result = ggml_scale(gc, gd, .5f);
-                        if (scenario == 3) ggml_set_input(gd);
+                        if (scenario == 3) gd->flags |= GGML_TENSOR_FLAG_INPUT; // ggml_set_input takes leaves only
                         if (scenario == 4) ggml_set_output(gd);
                         ggml_set_output(result);
                         auto graph = ggml_new_graph(gc);
@@ -4516,12 +4569,16 @@ static bool run_stream_staging_case(ggml_backend_dev_t dev,
                             pass &= status == GGML_STATUS_SUCCESS;
                             ggml_backend_tensor_get(result, actual.data(), 0, ggml_nbytes(result));
                             pass &= compare_output(expected, actual, 5e-4);
+                            if (!pass) {
+                                fprintf(stderr, "cache-device-output-scheduler-diag: pinned=%d tokens=%d scenario=%d step=%d status=%d rows:%s\n",
+                                        pinned, T, scenario, step, int(status), row_errors(expected, actual, K).c_str());
+                            }
                             if (scenario == 4) {
                                 ggml_backend_tensor_get(gd, actual.data(), 0, ggml_nbytes(gd));
                                 pass &= compare_output(ref, actual, 5e-4);
                             }
                         }
-                        if (scenario == 7) pass &= deferred_failures > 0;
+                        if (scenario == 7) pass &= async ? deferred_failures == 0 : deferred_failures > 0;
                         printf("cache-device-output-scheduler: pinned=%d tokens=%d scenario=%d failure=%s %s\n",
                                 pinned, T, scenario, fail ? fail : "none", pass ? "OK" : "FAIL");
                         ok &= pass;
@@ -4531,8 +4588,10 @@ static bool run_stream_staging_case(ggml_backend_dev_t dev,
                         ggml_free(ic);
                     }
                 }
+                ggml_backend_buffer_free(rb);
                 ggml_backend_buffer_free(db);
                 ggml_backend_buffer_free(hb);
+                ggml_free(rc);
                 ggml_free(dc);
                 ggml_free(hc);
             }
@@ -4543,9 +4602,14 @@ static bool run_stream_staging_case(ggml_backend_dev_t dev,
                 if (boundary && pinned) {
                     // Four 32-expert sources create a partial pool. Dropping the
                     // unrelated fourth leaves 96 entries: fewer than physical
-                    // slots, but MORE than persistent slots after reservation.
+                    // slots, but MORE than persistent slots after reserving 12
+                    // for staging. A VMM slab rounds down to its granularity.
                     const auto slots = counter("pool[0]: type=q2_0 expert=450 KiB slots=");
-                    GGML_ASSERT(slots >= 96 && slots <= 98);
+                    if (slots < 96 || slots >= 96 + 12) {
+                        // fail without aborting so the cases after this one still report
+                        printf("cache-stream-stage-boundary: slots=%lld FAIL\n", (long long) slots);
+                        ok = false;
+                    }
                     mask = 0;
                     node = plan(mask);
                     GGML_ASSERT(collect(node, mask, out));
@@ -5019,6 +5083,7 @@ int main(int argc, char ** argv) {
     const bool host_buffer = argc == 2 && std::strcmp(argv[1], "--host-buffer") == 0;
     const bool persistent_pool = argc == 2 && std::strcmp(argv[1], "--cpu-persistent-pool") == 0;
     const bool pq2_only = argc == 2 && std::strcmp(argv[1], "--pq2") == 0;
+    const bool staging_only = argc == 2 && std::strcmp(argv[1], "--stream-staging") == 0;
     if (!run_pool_limits()) return 1;
     if (argc > 0 && argv[0]) {
         std::error_code ec;
@@ -5069,7 +5134,7 @@ int main(int argc, char ** argv) {
     }
     // Profile writer subprocesses must reach their rendezvous promptly. They
     // exercise profile I/O, not the parent's complete CPU fallback matrix.
-    if (!profile_writer && !pq2_only) {
+    if (!profile_writer && !pq2_only && !staging_only) {
         for (int threads : { 1, 2, 4, 6 }) {
             if (set_n_threads) set_n_threads(cpu, threads);
             printf("cache-fused-cpu-fallbacks: threads=%d\n", threads);
@@ -5111,8 +5176,8 @@ int main(int argc, char ** argv) {
         ggml_backend_free(cpu);
         return 1;
     }
-    if (pq2_only) {
-        const bool ok = run_pq2_cache(cuda, cpu, capture);
+    if (pq2_only || staging_only) {
+        const bool ok = pq2_only ? run_pq2_cache(cuda, cpu, capture) : run_stream_staging(cuda_device, cuda, cpu, capture);
         ggml_backend_free(cuda);
         ggml_backend_free(cpu);
         return ok ? 0 : 1;

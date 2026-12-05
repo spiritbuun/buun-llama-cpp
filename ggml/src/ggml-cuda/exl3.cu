@@ -30,6 +30,7 @@
 
 #include <cstring>
 #include <mutex>
+#include <vector>
 #include "exl3-dq.cuh"
 #include "exl3-had.cuh"
 #include "exl3-gemv.cuh"
@@ -38,6 +39,8 @@
 #include "exl3-moe-fused.cuh"
 #include "moe-cache.cuh"
 #include "moe-tier.cuh"
+#include "moe-cpu-share.cuh"
+#include "moe-stage.cuh"
 #if !defined(GGML_USE_HIP)
 #include "exl3-gemm.cuh"
 #include "exl3-head.cuh"
@@ -408,7 +411,8 @@ static void exl3_warpk_launch(ggml_backend_cuda_context & ctx, const uint8_t * w
 // MoE path M = 1 with one (token, expert) pair per block-z.
 template <int bits, int cb, int M, bool RESID, bool GROUPED, bool GLU = false>
 void exl3_gemv_int8_launch(ggml_backend_cuda_context & ctx, const uint8_t * B, const float * x, const half * suh, const half * svh,
-        float * y, int k, int n, int pairs, exl3_int8::grouped_args ga, cudaStream_t stream, exl3_int8::glu_args glu = {}) {
+        float * y, int k, int n, int pairs, exl3_int8::grouped_args ga, cudaStream_t stream, exl3_int8::glu_args glu = {},
+        int geometry_pairs = 0) {
     const auto kernel = exl3_int8::gemv_int8_kernel<bits, cb, M, RESID, GROUPED, false, exl3_int8::input_mode::inline_quantize, GLU>;
     const size_t cap = M > exl3_int8::MAX_M
         ? std::min(exl3_int8_smem_cap(ctx.device),
@@ -427,7 +431,7 @@ void exl3_gemv_int8_launch(ggml_backend_cuda_context & ctx, const uint8_t * B, c
     int ksplit, nrows; size_t smem;
     // Keep activation scales and partial-sum order identical to smaller batches.
     // Larger specializations are admitted only when this geometry fits their cap.
-    exl3_int8_geometry(bits, nacc, M, k, colblocks, pairs,
+    exl3_int8_geometry(bits, nacc, M, k, colblocks, geometry_pairs ? geometry_pairs : pairs,
             exl3_int8_smem_cap(ctx.device), ksplit, nrows, smem, ggml_cuda_info().devices[ctx.device].nsm);
     if constexpr (M >= 3 && M <= 8 && exl3_int8::sm86_matrix_shape(bits, cb, M, RESID, GROUPED)) {
         if (exl3_sm86_available(ggml_cuda_info().devices[ctx.device].cc)) {
@@ -905,6 +909,7 @@ void ggml_cuda_exl3_prepare_capture(ggml_backend_cuda_context & ctx, const ggml_
     if (!has_exl3) {
         return;
     }
+    ggml_moe_cpu_share_exl3_prepare_capture(cgraph);
     int max_stream = 0;
     for (const auto & kv : ctx.stream_context().concurrent_events) {
         if (kv.second.is_valid()) {
@@ -1017,6 +1022,19 @@ bool ggml_cuda_exl3_supports_mul_mat_id(const ggml_tensor * dst, bool allow_bare
 
 static void exl3_mul_mat_plane(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
+// one plane per block-z of a grouped launch, at the K-split a single plane would use
+template <int bits, int cb>
+static void exl3_planes_run(ggml_backend_cuda_context & ctx, const float * x, const half * suh, const uint8_t * B, const half * svh,
+        float * y, int k, int n, int planes, exl3_int8::grouped_args ga, cudaStream_t stream) {
+    if constexpr (cb == 2) {
+        if (exl3_int8_resid(bits, false)) {
+            exl3_gemv_int8_launch<bits, cb, 1, true, true>(ctx, B, x, suh, svh, y, k, n, planes, ga, stream, {}, 1);
+        } else {
+            exl3_gemv_int8_launch<bits, cb, 1, false, true>(ctx, B, x, suh, svh, y, k, n, planes, ga, stream, {}, 1);
+        }
+    }
+}
+
 void ggml_cuda_mul_mat_exl3(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     if (src0->ne[2] == 1) {
         exl3_mul_mat_plane(ctx, src0, src1, dst);
@@ -1025,6 +1043,31 @@ void ggml_cuda_mul_mat_exl3(ggml_backend_cuda_context & ctx, const ggml_tensor *
     GGML_ASSERT(ggml_cuda_exl3_supports_mul_mat_batched(dst));
     if (dst->src[2] == nullptr || dst->src[3] == nullptr) {
         GGML_ABORT("EXL3 MUL_MAT on '%s' is missing its svh/suh sources", src0->name);
+    }
+    // Single-row decode runs every plane in one launch.
+    static const bool planes_one_launch = [] {
+        const char * e = getenv("GGML_EXL3_PLANES");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const int bits = ggml_cuda_exl3_bits(src0->type);
+    const int cb   = ggml_cuda_exl3_codebook(src0->type);
+    const int k = int(src0->ne[0]), n = int(src0->ne[1]), planes = int(src0->ne[2]);
+    // Unaligned views need the per-plane staging below; the head uses its own precision policy.
+    if (planes_one_launch && cb == 2 && src1->ne[1] == 1 && src0->ne[2] <= 65535 &&
+            exl3_ptr_aligned(src1, 16) && exl3_ptr_aligned(dst, 16) &&
+            exl3_ptr_aligned(dst->src[2], 4) && exl3_ptr_aligned(dst->src[3], 4) &&
+            strcmp(src0->name, "output.weight") != 0 &&
+            exl3_int8_applicable(bits, 1, k, n, ggml_cuda_info().devices[ctx.device].cc) &&
+            size_t(planes) * ((n + exl3_int8::COLS - 1) / exl3_int8::COLS) <= EXL3_INT8_COUNTERS) {
+        exl3_int8::grouped_args ga = {};
+        ga.n_expert_used = planes;
+        ga.ne11          = planes;
+        ga.x_nb1         = src1->nb[2] / sizeof(float);
+        ga.expert_stride = src0->nb[2];
+        EXL3_DISPATCH_CB(exl3_planes_run, bits, 2, ctx, static_cast<const float *>(src1->data),
+            static_cast<const half *>(dst->src[3]->data), static_cast<const uint8_t *>(src0->data),
+            static_cast<const half *>(dst->src[2]->data), static_cast<float *>(dst->data), k, n, planes, ga, ctx.stream());
+        return;
     }
     // batched MUL_MAT: one 2-D product per weight plane, as the MUL_MAT_ID fallback slices experts
     for (int64_t i2 = 0; i2 < src0->ne[2]; ++i2) {
@@ -1043,6 +1086,14 @@ void ggml_cuda_mul_mat_exl3(ggml_backend_cuda_context & ctx, const ggml_tensor *
         exl3_mul_mat_plane(ctx, &w, &x, &y);
     }
 }
+
+#if !defined(GGML_USE_HIP)
+// Whether exl3_mul_mat_plane runs a K4 mul1 product of m FP16-activation rows on the tiled GEMM.
+static bool exl3_tile_gemm_applicable(int cc, int m, int n, int k) {
+    return (exl3_sm86_available(cc) && m >= 17) ||
+        ggml_cuda_exl3_turing_gemm_supported(cc, ggml_cuda_highest_compiled_arch(cc), m, n, k);
+}
+#endif
 
 static void exl3_mul_mat_plane(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(ggml_cuda_exl3_supports_mul_mat(dst));
@@ -1176,11 +1227,7 @@ static void exl3_mul_mat_plane(ggml_backend_cuda_context & ctx, const ggml_tenso
     // Consume decoded shared tiles instead of reconstructing the entire
     // projection. SM75 wins at short batches, and up to 128 rows on wide
     // outputs; its narrower shapes favor cuBLAS sooner than SM86's do.
-    const int cc_gemm = ggml_cuda_info().devices[ctx.device].cc;
-    const bool turing_gemm = ggml_cuda_exl3_turing_gemm_supported(
-        cc_gemm, ggml_cuda_highest_compiled_arch(cc_gemm), m, n, k);
-    if (bits == 4 && cb == 2 &&
-            ((exl3_sm86_available(cc_gemm) && m >= 17) || turing_gemm)) {
+    if (bits == 4 && cb == 2 && exl3_tile_gemm_applicable(ggml_cuda_info().devices[ctx.device].cc, m, n, k)) {
         const uint8_t * weights = static_cast<const uint8_t *>(src0->data);
         const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
         // Short batches benefit from smaller row tiles. Keep enough blocks for
@@ -1330,83 +1377,13 @@ bool ggml_cuda_exl3_mul_mat_id_fast(const ggml_tensor * dst) {
     return exl3_int8_mode() != 0 && exl3_mul_mat_id_fast_shape(dst);
 }
 
-// The grouped kernel keeps few loads in flight: reading zero-copy host memory through an IOMMU
-// it pays a translation miss per page and falls to ~4 GB/s, while a streaming copy runs near
-// link rate. Routed launches therefore copy their host-resident experts into VRAM scratch first.
-static int exl3_stage_slots(int64_t pairs, int64_t n_expert, size_t expert_size) {
-    static const int slots = [] {
-        int64_t value = 16;
-        moe_cache_env_i64("GGML_CUDA_MOE_STAGE", 0, 256, value);
-        return int(value);
-    }();
-    if (expert_size % sizeof(int4) != 0) {
-        return 0;
-    }
-    return int(std::min<int64_t>({slots, pairs, n_expert}));
-}
-
-// One block: copies the table to out, then points up to slots distinct selected experts that live
-// in host memory [lo, hi) at scratch and lists their sources after the table (null past the last).
-static __global__ void exl3_stage_plan(const void * const * table, const int32_t * ids, int n_used, int n_rows,
-        int64_t stride, int n_expert, const char * lo, const char * hi, char * scratch, size_t expert_size, int slots,
-        const void ** out) {
-    extern __shared__ uint32_t used[];
-    __shared__ int n_staged;
-    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
-        out[e] = table[e];
-    }
-    for (int i = threadIdx.x; i < (n_expert + 31) / 32; i += blockDim.x) {
-        used[i] = 0;
-    }
-    if (threadIdx.x == 0) {
-        n_staged = 0;
-    }
-    __syncthreads();
-    for (int i = threadIdx.x; i < n_used * n_rows; i += blockDim.x) {
-        const int32_t e = ids[(i / n_used) * stride + i % n_used];
-        if (e < 0 || e >= n_expert) {
-            continue;
-        }
-        const char * p = (const char *) table[e];
-        const uint32_t bit = 1u << (e % 32);
-        if (p >= lo && p < hi && !(atomicOr(&used[e / 32], bit) & bit)) {
-            const int k = atomicAdd(&n_staged, 1);
-            if (k < slots) {
-                out[n_expert + k] = p;
-                out[e] = scratch + k * expert_size;
-            }
-        }
-    }
-    __syncthreads();
-    for (int k = n_staged + threadIdx.x; k < slots; k += blockDim.x) {
-        out[n_expert + k] = nullptr;
-    }
-}
-
-// grid (blocks per expert, slots): four independent 16-byte loads in flight per thread
-static __global__ void exl3_stage_copy(const void * const * src, char * scratch, size_t expert_size) {
-    const int4 * s = (const int4 *) src[blockIdx.y];
-    if (!s) {
-        return;
-    }
-    int4 * d = (int4 *) (scratch + blockIdx.y * expert_size);
-    const size_t n = expert_size / sizeof(int4);
-    const size_t step = size_t(gridDim.x) * blockDim.x;
-    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += 4 * step) {
-        int4 v[4];
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-            if (i + j * step < n) {
-                v[j] = s[i + j * step];
-            }
-        }
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-            if (i + j * step < n) {
-                d[i + j * step] = v[j];
-            }
-        }
-    }
+// Expert windows this file's launch takes whole: the stage plan zeroes the rows of other devices' experts.
+bool ggml_cuda_exl3_mul_mat_id_window(const ggml_tensor * dst) {
+    const ggml_tensor * w = dst->src[0], * ids = dst->src[2];
+    ggml_moe_cache_route_table route;
+    return ggml_cuda_is_exl3(w->type) && ggml_cuda_exl3_mul_mat_id_fast(dst) &&
+        ggml_mmid_window_n_local(dst) == w->ne[2] && ggml_moe_cache_route_find(w->data, route) &&
+        ggml_moe_stage_slots(route, ids->ne[0] * ids->ne[1]) > 0;
 }
 
 void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -1424,35 +1401,30 @@ void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     ga.x_nb1         = x->nb[1] / sizeof(float);
     ga.x_nb2         = x->nb[2] / sizeof(float);
     ga.expert_stride = w->nb[2];
+    ga.n_local       = ggml_mmid_window_n_local(dst);
+    ga.id_lo         = ga.n_local != 0 ? ggml_mmid_window_lo(dst) : 0;
     const void * svh_data = svh->data, * suh_data = suh->data;
     cudaStream_t stream = ctx.stream();
     const int pairs = int(ids->ne[0] * ids->ne[1]);
     ggml_moe_cache_route_table route;
-    ggml_cuda_pool_alloc<const void *> stage_table(ctx.pool());
-    ggml_cuda_pool_alloc<char> stage_scratch(ctx.pool());
+    ggml_moe_stage_bufs stage(ctx.pool());
     if (ggml_moe_cache_route_find(w->data, route)) {
-        ga.table     = route.table;
         ga.route_log = route.log;
         if (route.scales[0]) {
             svh_data = route.scales[0];
             suh_data = route.scales[1];
         }
-        ggml_moe_tier_resolve(route, nullptr, ids, x, stream);
-        const int64_t n_expert = w->ne[2];
-        const int slots = exl3_stage_slots(pairs, n_expert, w->nb[2]);
-        if (slots > 0) {
-            if (route.tier) {
-                ggml_moe_tier_arena(route.tier, &route.host_lo, &route.host_hi);
-            }
-            stage_table.alloc(n_expert + slots);
-            stage_scratch.alloc(size_t(slots) * w->nb[2]);
-            exl3_stage_plan<<<1, 256, (n_expert + 31) / 32 * sizeof(uint32_t), stream>>>(route.table, ga.ids,
-                    ga.n_expert_used, int(ids->ne[1]), ga.ids_nb1, int(n_expert), route.host_lo, route.host_hi,
-                    stage_scratch.get(), w->nb[2], slots, stage_table.get());
-            exl3_stage_copy<<<dim3(64, slots), 256, 0, stream>>>(stage_table.get() + n_expert, stage_scratch.get(), w->nb[2]);
-            ga.table = stage_table.get();
-        }
+        ggml_moe_tier_resolve(route, nullptr, ids, x, stream, ga.id_lo);
+        // The host computes its assigned misses without staging them.
+        const uint8_t * host_skip = ggml_moe_cpu_share_exl3_launch(dst, route, stream, ga.id_lo, ga.n_local);
+        ggml_moe_stage_mat mat;
+        mat.route = &route;
+        mat.y = ga.n_local != 0 ? static_cast<float *>(dst->data) : nullptr;
+        mat.n_out = n;
+        ggml_moe_stage(stage, &mat, 1, ids, ga.id_lo, host_skip, stream);
+        ga.table = mat.table;
     }
+    GGML_ASSERT(ga.n_local == 0 || ga.table != route.table); // a window's foreign rows are zeroed by the stage plan
     EXL3_DISPATCH(exl3_moe_run, bits, cb, ctx, static_cast<const float *>(x->data), static_cast<const half *>(suh_data),
         static_cast<const uint8_t *>(w->data), static_cast<const half *>(svh_data), static_cast<float *>(dst->data), k, n, pairs, ga, stream);
 }
@@ -1701,14 +1673,18 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
     }
 
     // Partition active experts by the exact per-expert arithmetic policy of exl3_mul_mat_plane:
-    // experts eligible for exl3_int8_applicable(4, m_e, k, n, cc) keep the INT8 activation path,
-    // while larger FP16-activation experts run in one grouped tensor-core launch.
+    // the FP16-activation experts it would run on the tiled GEMM run in one grouped tensor-core
+    // launch, and every other expert (INT8 activation or not) runs through it.
+    auto grouped = [&](int32_t m_e) {
+        return m_e > 0 && !exl3_int8_applicable(4, m_e, int(k), int(n), cc) &&
+            exl3_tile_gemm_applicable(cc, m_e, int(n), int(k));
+    };
     int64_t fp16_experts = 0;
     int64_t fp16_rows    = 0;
     int64_t fp16_max_m   = 0;
     for (int64_t e = 0; e < n_experts; ++e) {
         const int32_t m_e = tokens_per_expert[e];
-        if (m_e > 0 && !exl3_int8_applicable(4, m_e, int(k), int(n), cc)) {
+        if (grouped(m_e)) {
             ++fp16_experts;
             fp16_rows += m_e;
             if (m_e > fp16_max_m) {
@@ -1729,7 +1705,7 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
         int32_t cur_row = 0;
         for (int64_t e = 0; e < n_experts; ++e) {
             const int32_t m_e = tokens_per_expert[e];
-            if (m_e > 0 && !exl3_int8_applicable(4, m_e, int(k), int(n), cc)) {
+            if (grouped(m_e)) {
                 for (int32_t r = 0; r < m_e; ++r) {
                     meta_host.push_back(cur_row + r);
                 }
@@ -1739,7 +1715,7 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
         cur_row = 0;
         for (int64_t e = 0; e < n_experts; ++e) {
             const int32_t m_e = tokens_per_expert[e];
-            if (m_e > 0 && !exl3_int8_applicable(4, m_e, int(k), int(n), cc)) {
+            if (grouped(m_e)) {
                 for (int32_t r = 0; r < m_e; ++r) {
                     meta_host.push_back(int32_t(e));
                 }
@@ -1750,7 +1726,7 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
         cur_row = 0;
         for (int64_t e = 0; e < n_experts; ++e) {
             const int32_t m_e = tokens_per_expert[e];
-            if (m_e > 0 && !exl3_int8_applicable(4, m_e, int(k), int(n), cc)) {
+            if (grouped(m_e)) {
                 for (int32_t off = 0; off < m_e; off += bm) {
                     meta_host.push_back(int32_t(e));
                     meta_host.push_back(cur_row + off);
@@ -1797,11 +1773,11 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
             int(n), int(fp16_rows));
     }
 
-    // Dispatch remaining INT8-activation-eligible small-count experts via the exact exl3_mul_mat_plane path.
+    // Dispatch the remaining experts via the exact exl3_mul_mat_plane path.
     int32_t cur_row = 0;
     for (int64_t e = 0; e < n_experts; ++e) {
         const int32_t m_e = tokens_per_expert[e];
-        if (m_e > 0 && exl3_int8_applicable(4, m_e, int(k), int(n), cc)) {
+        if (m_e > 0 && !grouped(m_e)) {
             ggml_tensor src0_slice = *src0;
             src0_slice.ne[2] = 1; src0_slice.nb[3] = src0_slice.nb[2];
             src0_slice.op = GGML_OP_VIEW; src0_slice.view_src = dst->src[0];

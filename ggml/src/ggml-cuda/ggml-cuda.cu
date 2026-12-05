@@ -223,7 +223,8 @@ static void ggml_cuda_keep_free_floor(int device, size_t size) {
     constexpr size_t floor_bytes = 4 * ggml_cuda_compute_vmm_chunk;
     size_t free_bytes = 0, total_bytes = 0;
     if (ggml_cuda_device_memory_info(device, &free_bytes, &total_bytes) == cudaSuccess && free_bytes < size + floor_bytes) {
-        ggml_moe_cache_trim(device, size + floor_bytes - free_bytes);
+        // the trim frees the same floor beyond what it is asked for
+        ggml_moe_cache_trim(device, size > free_bytes ? size - free_bytes : 0);
     }
 }
 
@@ -2041,10 +2042,14 @@ static bool ggml_backend_cuda_step_capturable(ggml_backend_t backend, ggml_cgrap
 #endif
 }
 
+// Scratch relocations and changes to which devices route experts both invalidate recorded launches.
+static uint64_t ggml_cuda_capture_epoch(const ggml_backend_cuda_context * ctx) {
+    return ctx->fattn_scratch.epoch + ggml_moe_cache_topology_epoch(ggml_cuda_get_physical_device(ctx->device));
+}
+
 static uint64_t ggml_backend_cuda_step_epoch(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-    // buffers a replay could reference that move without a graph change
-    return (uint64_t) cuda_ctx->fattn_scratch.epoch;
+    return ggml_cuda_capture_epoch(cuda_ctx);
 }
 
 static void ggml_backend_cuda_step_wait_uploads(ggml_backend_t backend) {
@@ -3099,6 +3104,13 @@ static bool ggml_cuda_should_fuse_mmvq_post_silu(const ggml_tensor * mm) {
         ggml_cuda_q8_0_mmv_post_silu_supported(cc, mm->src[0]->ne[0]);
 }
 
+// Host experts the moe cache routes are only readable through its table, which MMVQ reads at any batch.
+static bool ggml_cuda_mmid_host_routed(const ggml_tensor * src0) {
+    ggml_moe_cache_route_table route;
+    return ggml_is_quantized(src0->type) && src0->buffer && ggml_backend_buffer_is_host(src0->buffer) &&
+        ggml_moe_cache_route_find(src0->data, route);
+}
+
 static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const ggml_tensor * gate) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
@@ -3140,7 +3152,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, cons
         return false;
     }
 
-    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc)) {
+    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc) &&
+            !ggml_cuda_mmid_host_routed(src0)) {
         return false;
     }
 
@@ -3656,13 +3669,11 @@ static ggml_cuda_mmid_dispatch ggml_cuda_select_mmid_dispatch(const ggml_tensor 
     if (ggml_cuda_is_exl3(src0->type)) {
         return ggml_cuda_exl3_mul_mat_id_fast(dst) ? ggml_cuda_mmid_dispatch::EXL3_FAST : ggml_cuda_mmid_dispatch::SORTED;
     }
-    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+    if (!ggml_cuda_mul_mat_id_direct_layout(dst)) {
         return ggml_cuda_mmid_dispatch::SORTED;
     }
-    // Direct non-EXL3 executors require contiguous dim-0 floats in src1/dst and dense dim-0 I32 IDs.
-    if (src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) ||
-            ids == nullptr || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t)) {
-        return ggml_cuda_mmid_dispatch::SORTED;
+    if (ggml_cuda_mmid_host_routed(src0)) {
+        return ggml_cuda_mmid_dispatch::MMVQ;
     }
 
     static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
@@ -3706,6 +3717,15 @@ static ggml_cuda_mmid_dispatch ggml_cuda_select_mmid_dispatch(const ggml_tensor 
     }
 
     return ggml_cuda_mmid_dispatch::SORTED;
+}
+
+bool ggml_cuda_mul_mat_id_direct_layout(const ggml_tensor * dst) {
+    // contiguous dim-0 floats in src1/dst and dense dim-0 I32 IDs
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    return src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+        ids != nullptr && ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t);
 }
 
 bool ggml_cuda_mul_mat_id_uses_mmvq(const ggml_tensor * dst, const int cc) {
@@ -4050,6 +4070,10 @@ static __global__ void k_mmid_remap_ids(const int32_t * __restrict__ ids, int32_
 }
 
 static void ggml_cuda_mul_mat_id_windowed(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_cuda_exl3_mul_mat_id_window(dst)) {
+        ggml_cuda_mul_mat_id_exl3(ctx, dst);
+        return;
+    }
     const ggml_tensor * ids = dst->src[2];
     GGML_ASSERT(ids->type == GGML_TYPE_I32);
     const int64_t n = ids->ne[0] * ids->ne[1];
@@ -4778,47 +4802,41 @@ static constexpr uint64_t ggml_cuda_graph_uncapturable_key = 0;
 // prefill (optional): set when the graph is wider than ggml_cuda_graph_max_tokens
 static uint64_t ggml_cuda_graph_get_key(ggml_cgraph * cgraph, int device, bool * prefill = nullptr) {
     // Reused cgraphs keep an immutable topology and uid (same contract as ggml_cuda_graph_update_required).
-    // Caching by (uid, device, n_nodes, pipelined) avoids walking all ~7,000 nodes of looped models on every token
-    // while keeping device-dependent compatibility decisions isolated per device.
+    // Caching the key per (device, uid) avoids walking all ~7,000 nodes of looped models on every token
+    // while keeping device-dependent compatibility decisions isolated per device. A pipelined split
+    // has one uid per input copy.
+    struct key_cache_entry {
+        int      n_nodes;
+        bool     pipelined;
+        bool     wide;
+        uint64_t key;
+    };
+    static thread_local std::unordered_map<uint64_t, key_cache_entry> cache[GGML_CUDA_MAX_DEVICES];
+    auto & device_cache = cache[device];
     if (cgraph->uid != 0) {
-        struct key_cache_entry {
-            uint64_t uid       = 0;
-            int      device    = -1;
-            int      n_nodes   = 0;
-            bool     pipelined = false;
-            bool     wide      = false;
-            uint64_t key       = 0;
-        };
-        static thread_local key_cache_entry cache[4] = {};
-        static thread_local uint32_t next_slot = 0;
-        for (int k = 0; k < 4; ++k) {
-            if (cache[k].uid == cgraph->uid && cache[k].device == device &&
-                    cache[k].n_nodes == cgraph->n_nodes && cache[k].pipelined == cgraph->pipelined) {
-                if (prefill) {
-                    *prefill = cache[k].wide;
-                }
-                return cache[k].key;
+        const auto it = device_cache.find(cgraph->uid);
+        if (it != device_cache.end() && it->second.n_nodes == cgraph->n_nodes && it->second.pipelined == cgraph->pipelined) {
+            if (prefill) {
+                *prefill = it->second.wide;
             }
+            return it->second.key;
         }
-        int64_t n_tokens = 0;
-        const bool compatible = ggml_cuda_graph_check_compability(cgraph, device, &n_tokens);
-        const bool wide = n_tokens > ggml_cuda_graph_max_tokens;
-        const uint64_t key = compatible && (!wide || cgraph->pipelined) ? ggml_cuda_graph_shape_key(cgraph) : ggml_cuda_graph_uncapturable_key;
-        cache[next_slot & 3] = { cgraph->uid, device, cgraph->n_nodes, cgraph->pipelined, wide, key };
-        next_slot++;
-        if (prefill) {
-            *prefill = wide;
-        }
-        return key;
     }
 
     int64_t n_tokens = 0;
     const bool compatible = ggml_cuda_graph_check_compability(cgraph, device, &n_tokens);
     const bool wide = n_tokens > ggml_cuda_graph_max_tokens;
+    const uint64_t key = compatible && (!wide || cgraph->pipelined) ? ggml_cuda_graph_shape_key(cgraph) : ggml_cuda_graph_uncapturable_key;
+    if (cgraph->uid != 0) {
+        if (device_cache.size() >= 4096) {
+            device_cache.clear(); // uids of graphs that were split again are never seen anymore
+        }
+        device_cache[cgraph->uid] = { cgraph->n_nodes, cgraph->pipelined, wide, key };
+    }
     if (prefill) {
         *prefill = wide;
     }
-    return compatible && (!wide || cgraph->pipelined) ? ggml_cuda_graph_shape_key(cgraph) : ggml_cuda_graph_uncapturable_key;
+    return key;
 }
 
 static bool ggml_cuda_graph_update_required(
@@ -4827,13 +4845,10 @@ static bool ggml_cuda_graph_update_required(
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
-    // This context's fattn scratch buffers can move without touching any node's src[]. Check the
-    // context-local epoch FIRST and unconditionally — the
-    // cgraph->uid fast path right below returns early without walking nodes, and a stale-address
-    // graph replayed through it is exactly the hazard this fences.
-    const unsigned long long scratch_epoch_now = cuda_ctx->fattn_scratch.epoch;
-    if (scratch_epoch_now != graph->fattn_scratch_epoch_at_capture) {
-        graph->fattn_scratch_epoch_at_capture = scratch_epoch_now;
+    // Scratch pointers and the CPU-share policy can change without touching any node's src[].
+    const uint64_t epoch = ggml_cuda_capture_epoch(cuda_ctx);
+    if (epoch != graph->epoch_at_capture) {
+        graph->epoch_at_capture = epoch;
         res = true;
     }
 
@@ -4844,8 +4859,7 @@ static bool ggml_cuda_graph_update_required(
             GGML_ASSERT((int)graph->node_props.size() == cgraph->n_nodes);
             return false;
         }
-        // fattn scratch moved since this uid was captured — fall through and recapture even
-        // though the ggml-level graph itself is being reused verbatim.
+        // Fall through and recapture even though the ggml graph itself is unchanged.
     }
 
     graph->uid = cgraph->uid;
@@ -8875,7 +8889,7 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(ggml_backend_cuda_context * 
     if (scale_get && match.expert_scale != scale_get) {
         return 0;
     }
-    if (ggml_moe_cpu_share_merge(match.experts).skip != nullptr) {
+    if (ggml_moe_cpu_share_merge_pending(match.experts)) {
         return 0;
     }
     if (match.experts->ne[3] != 1) {
@@ -10675,6 +10689,33 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
                 if (try_fuse(0)) {
                     return count - 1;
+                }
+            }
+        }
+    }
+
+    // CPU share for unfused routed EXL3 layers: up, gate, GLU and down, then (past any
+    // hoisted shared-expert nodes) the weighted reduction that merges the host's rows
+    if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_is_exl3(node->src[0]->type) && i + 4 < cgraph->n_nodes &&
+            node->src[2]->ne[1] <= 8 && cuda_ctx->stream_context().concurrent_events.empty()) {
+        const ggml_tensor * glu  = cgraph->nodes[i + 2];
+        const ggml_tensor * down = cgraph->nodes[i + 3];
+        if (cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT_ID && glu->op == GGML_OP_GLU && glu->src[1] != nullptr &&
+                ggml_get_op_params_i32(glu, 1) == 0 &&
+                (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU || ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP) &&
+                ((glu->src[0] == node && glu->src[1] == cgraph->nodes[i + 1]) ||
+                 (glu->src[1] == node && glu->src[0] == cgraph->nodes[i + 1])) &&
+                down->op == GGML_OP_MUL_MAT_ID && down->src[1] == glu &&
+                (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU || ggml_get_op_params_f32(glu, 3) > 0.0f)) {
+            const float limit = ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP ? ggml_get_op_params_f32(glu, 3) : 0.0f;
+            for (int j = i + 4; j < std::min(cgraph->n_nodes, i + 80); ++j) {
+                ggml_cuda_moe_weighted_reduction_match match;
+                if (ggml_cuda_match_moe_weighted_reduction(cgraph, j, match)) {
+                    if (match.experts == down && match.expert_scale == nullptr) {
+                        // swiglu: silu(src0) * src1, so src0 is the gate
+                        ggml_moe_cpu_share_exl3_arm(glu->src[1], glu->src[0], down, limit);
+                    }
+                    break;
                 }
             }
         }

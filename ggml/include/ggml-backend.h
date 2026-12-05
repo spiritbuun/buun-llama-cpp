@@ -444,6 +444,12 @@ extern "C" {
     GGML_API bool                       ggml_backend_is_meta               (ggml_backend_t backend);
     GGML_API size_t                     ggml_backend_meta_n_backends       (ggml_backend_t meta_backend);
     GGML_API ggml_backend_t             ggml_backend_meta_simple_backend   (ggml_backend_t meta_backend, size_t index);
+    // relative sizes of the devices' host expert ranges (a device with less expert-cache room takes fewer
+    // experts); a non-positive share restores the even split. Call before the model's first graph is built.
+    GGML_API void                       ggml_backend_meta_set_host_expert_shares(const float * shares, size_t n_devs);
+    // Point device j's op at its range of whole host experts and the corresponding scales.
+    GGML_API void                       ggml_backend_meta_host_expert_op(
+        const struct ggml_tensor * op, size_t n_devs, size_t j, struct ggml_tensor * op_j);
 
     // Like ggml_backend_alloc_ctx_tensors_from_buft on a meta buffer type, but the CALLER allocates each
     // device's memory: for every simple device index the callback receives the ggml context holding that

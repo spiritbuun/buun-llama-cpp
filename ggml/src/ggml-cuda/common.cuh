@@ -1452,8 +1452,8 @@ struct ggml_cuda_graph {
     };
     std::vector<node_properties> node_props;
 
-    // owning backend context's fattn scratch-allocation epoch at last capture
-    unsigned long long fattn_scratch_epoch_at_capture = 0;
+    // Scratch-allocation and routed-device topology epoch at last capture.
+    uint64_t epoch_at_capture = 0;
 
     // identity of the deferred-input wait baked into the captured graph (see ggml_backend_cuda_context::deferred_input)
     int         deferred_input_at    = -1;
@@ -1841,7 +1841,7 @@ struct ggml_backend_cuda_context {
     ggml_cuda_graph * cuda_graph(uint64_t graph_key) {
         const int64_t time_now = ggml_time_us();
 
-        // sweep every 5s, evicting cuda graphs unused for >=10s (never evict the active graph_key)
+        // Sweep every 5 s, evicting graphs idle for 10 s (never the active graph).
         if (time_now - last_graph_eviction_sweep >= 5'000'000) {
             last_graph_eviction_sweep = time_now;
             for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
