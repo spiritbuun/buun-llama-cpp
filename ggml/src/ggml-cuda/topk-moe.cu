@@ -701,6 +701,122 @@ static __global__ void router_gemv_t1_topk_bf16_r2(const nv_bfloat16 * w, const 
     topk_moe_select<n_experts, has_bias>(wt, weights, ids, bias, true, n_expert_used, clamp_val, scale_val, config, lane);
 }
 
+// 2-row-per-CTA BF16 router GEMV + fused top-k for speculative verify (ncols = 5..8):
+// fits 256 experts in 128 CTAs (1 single wave on Blackwell), preloads the entire K=2048 weight row
+// via 16B L2::256B loads before ggml_cuda_pdl_sync(), and reuses each loaded weight across all ncols tokens.
+template <int n_experts, bool has_bias, int ncols, bool static_w>
+__launch_bounds__(8 * WARP_SIZE, 1)
+static __global__ void router_gemv_multi_topk_bf16_r2(const nv_bfloat16 * w, const float * x,
+        float * logits, float * weights, int32_t * ids, const float * bias, unsigned int * ticket_counter,
+        const int k, const int64_t s_w, const int64_t s_x, const int n_expert_used, const float clamp_val,
+        const float scale_val, const topk_moe_config config) {
+    const int lane     = threadIdx.x;
+    const int warp     = threadIdx.y;
+    const int sub_row  = warp >> 2;
+    const int sub_warp = warp & 3;
+    const int tid4     = sub_warp * WARP_SIZE + lane;
+    const int row      = blockIdx.x * 2 + sub_row;
+
+    constexpr int STEP = 4 * WARP_SIZE * 8;
+    const nv_bfloat16 * wr = w + (int64_t) row * s_w;
+    const int c0 = tid4 * 8;
+    const int c1 = c0 + STEP;
+
+    int4 raw0 = {}, raw1 = {};
+    if constexpr (static_w) {
+        if (c0 < k) { raw0 = router_load_bf16_cg(wr + c0); }
+        if (c1 < k) { raw1 = router_load_bf16_cg(wr + c1); }
+    }
+    ggml_cuda_pdl_sync();
+
+    float acc[ncols];
+#pragma unroll
+    for (int t = 0; t < ncols; ++t) {
+        acc[t] = 0.0f;
+    }
+
+    auto accum8 = [&](const int4 & raw, int cc) {
+        const nv_bfloat162 * h = reinterpret_cast<const nv_bfloat162 *>(&raw);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const float2 w0 = __bfloat1622float2(h[0]);
+        const float2 w1 = __bfloat1622float2(h[1]);
+        const float2 w2 = __bfloat1622float2(h[2]);
+        const float2 w3 = __bfloat1622float2(h[3]);
+#else
+        const float2 w0 = make_float2(__bfloat162float(h[0].x), __bfloat162float(h[0].y));
+        const float2 w1 = make_float2(__bfloat162float(h[1].x), __bfloat162float(h[1].y));
+        const float2 w2 = make_float2(__bfloat162float(h[2].x), __bfloat162float(h[2].y));
+        const float2 w3 = make_float2(__bfloat162float(h[3].x), __bfloat162float(h[3].y));
+#endif
+#pragma unroll
+        for (int t = 0; t < ncols; ++t) {
+            const float * xt = x + (int64_t) t * s_x + cc;
+            const float4 x0 = *reinterpret_cast<const float4 *>(xt);
+            const float4 x1 = *reinterpret_cast<const float4 *>(xt + 4);
+            acc[t] = fmaf(w0.x, x0.x, acc[t]); acc[t] = fmaf(w0.y, x0.y, acc[t]);
+            acc[t] = fmaf(w1.x, x0.z, acc[t]); acc[t] = fmaf(w1.y, x0.w, acc[t]);
+            acc[t] = fmaf(w2.x, x1.x, acc[t]); acc[t] = fmaf(w2.y, x1.y, acc[t]);
+            acc[t] = fmaf(w3.x, x1.z, acc[t]); acc[t] = fmaf(w3.y, x1.w, acc[t]);
+        }
+    };
+
+    int c = c0;
+    if constexpr (static_w) {
+        if (c0 < k) { accum8(raw0, c0); }
+        if (c1 < k) { accum8(raw1, c1); }
+        c = c1 + STEP;
+    }
+    for (; c < k; c += STEP) {
+        accum8(router_load_bf16_cg(wr + c), c);
+    }
+
+    __shared__ float s_part[2][ncols][4];
+#pragma unroll
+    for (int t = 0; t < ncols; ++t) {
+        acc[t] = warp_reduce_sum(acc[t]);
+        if (lane == 0) {
+            s_part[sub_row][t][sub_warp] = acc[t];
+        }
+    }
+    __syncthreads();
+
+    if (warp < ncols) {
+        const int t = warp;
+        if (lane < 2) {
+            const int r_i = blockIdx.x * 2 + lane;
+            const float total = (s_part[lane][t][0] + s_part[lane][t][1]) +
+                                (s_part[lane][t][2] + s_part[lane][t][3]);
+            logits[(int64_t) t * n_experts + r_i] = total;
+        }
+    }
+
+    if (ggml_cuda_block_ticket(ticket_counter) != gridDim.x - 1) {
+        return;
+    }
+
+    ggml_cuda_pdl_lc();
+
+    const int t = warp;
+    float wt[topk_moe_experts_per_thread(n_experts)];
+    if (t < ncols) {
+        const float * row_logits = logits + (int64_t) t * n_experts;
+#pragma unroll
+        for (int i = 0; i < n_experts; i += WARP_SIZE) {
+            const int expert  = i + lane;
+            wt[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ?
+                __ldcg(row_logits + expert) : -INFINITY;
+        }
+    }
+    // weights and ids can alias the logits of other tokens
+    __syncthreads();
+    if (t >= ncols) {
+        return;
+    }
+    topk_moe_select<n_experts, has_bias>(
+        wt, weights + (int64_t) t * n_expert_used, ids + (int64_t) t * n_experts,
+        bias, true, n_expert_used, clamp_val, scale_val, config, lane);
+}
+
 // Fused multi-token router GEMV + top-k (5 <= ncols <= 8): 1 CTA per expert (8 warps split K),
 // reads each expert's router weight row ONCE across all ncols tokens in registers, then the last
 // block to finish runs topk_moe_select (1 warp per token), eliminating a separate topk_moe_cuda launch.
@@ -1235,6 +1351,39 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
     }
     if (x->ne[1] > 4) {
         unsigned int * ticket_counter = ggml_cuda_ticket_counter(ctx, GGML_CUDA_TICKET_ROUTER_TOPK_MOE);
+        if constexpr (std::is_same_v<T, nv_bfloat16>) {
+            if (w_override == nullptr && (n_experts % 2) == 0 && n_experts >= 128 &&
+                    (w->ne[0] % 8) == 0 && ((uintptr_t) w_data % 16) == 0 &&
+                    (s_w % 8) == 0 && ((uintptr_t) x->data % 16) == 0 && (s_x % 4) == 0) {
+                const dim3 grid(n_experts / 2, 1, 1);
+                const dim3 block(WARP_SIZE, 8, 1);
+                const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
+                const auto launch_r2 = [&](auto kernel) {
+                    ggml_cuda_kernel_launch(kernel, params, w_data, (const float *) x->data, (float *) mm->data,
+                        weights, ids, bias, ticket_counter, (int) w->ne[0], s_w, s_x, n_expert_used, clamp_val,
+                        scale_val, config);
+                };
+                const auto launch_r2_ncols = [&](auto has_bias_tag, auto static_w_tag) {
+                    constexpr bool has_bias = decltype(has_bias_tag)::value;
+                    constexpr bool sw       = decltype(static_w_tag)::value;
+                    switch (x->ne[1]) {
+                        case 5: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 5, sw>); break;
+                        case 6: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 6, sw>); break;
+                        case 7: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 7, sw>); break;
+                        case 8: launch_r2(router_gemv_multi_topk_bf16_r2<n_experts, has_bias, 8, sw>); break;
+                        default: GGML_ABORT("unsupported token count");
+                    }
+                };
+                if (bias) {
+                    if (static_w) { launch_r2_ncols(std::true_type{}, std::true_type{}); }
+                    else          { launch_r2_ncols(std::true_type{}, std::false_type{}); }
+                } else {
+                    if (static_w) { launch_r2_ncols(std::false_type{}, std::true_type{}); }
+                    else          { launch_r2_ncols(std::false_type{}, std::false_type{}); }
+                }
+                return;
+            }
+        }
         const dim3 grid(n_experts, 1, 1);
         const dim3 block(WARP_SIZE, 8, 1);
         const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());

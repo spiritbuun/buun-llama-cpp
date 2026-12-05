@@ -360,10 +360,10 @@ static __global__ void conv_state_concat(
         int64_t weight_stride,
         float * silu_ptr,
         int64_t silu_seq_stride) {
-    const float * GGML_CUDA_RESTRICT body   = body_ptr;
+    const float * body                      = body_ptr;
     float *       GGML_CUDA_RESTRICT dst    = dst_ptr;
     const float * GGML_CUDA_RESTRICT weight = weight_ptr;
-    float *       GGML_CUDA_RESTRICT silu   = silu_ptr;
+    float *       silu                      = silu_ptr;
     const int64_t channel = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const int64_t seq     = blockIdx.y;
     ggml_cuda_pdl_sync();

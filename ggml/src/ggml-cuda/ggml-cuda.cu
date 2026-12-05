@@ -3833,8 +3833,8 @@ static ggml_type ggml_cuda_bf16_standalone_act_type(int cc, int warp_size, const
     };
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (cc == GGML_CUDA_CC_BLACKWELL && src0->op == GGML_OP_NONE && prec != GGML_PREC_F32 &&
-            ne11 >= 2 && ne11 <= 16 && ne01 >= 256 && ne01 < 32768 && (ne00 % 64) == 0 && ne00 >= 256 &&
+    if (cc == GGML_CUDA_CC_BLACKWELL && ampere_mma_available(cc) && src0->op == GGML_OP_NONE && prec != GGML_PREC_F32 &&
+            ne11 >= 2 && ne11 <= 16 && (ne01 >= 256 || (ne01 >= 128 && (ne01 % 16) == 0)) && ne01 < 32768 && (ne00 % 64) == 0 && ne00 >= 256 &&
             ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
             ((uintptr_t) src0->data & 15) == 0 && ((uintptr_t) src1->data & 15) == 0 &&
             ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(mm)) {
@@ -4448,10 +4448,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     // 1-kernel BF16 m16n8k16 MMA GEMM for small multi-token batches (2 <= T <= 16) on Blackwell:
     // reads F32 (or retained BF16) activations directly, eliminating convert_unary + splitKreduce.
-    if (cc == GGML_CUDA_CC_BLACKWELL && src0->op == GGML_OP_NONE &&
+    if (cc == GGML_CUDA_CC_BLACKWELL && ampere_mma_available(cc) && src0->op == GGML_OP_NONE &&
             src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 &&
             dst->type == GGML_TYPE_F32 && ggml_prec(dst->op_params[0]) != GGML_PREC_F32 &&
-            ne11 >= 2 && ne11 <= 16 && ne01 >= 256 && ne01 < 32768 && (ne00 % 64) == 0 && ne00 >= 256 &&
+            ne11 >= 2 && ne11 <= 16 && (ne01 >= 256 || (ne01 >= 128 && (ne01 % 16) == 0)) && ne01 < 32768 && (ne00 % 64) == 0 && ne00 >= 256 &&
             ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
             ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
         const void * x_data = ctx.retained_bf16_activation_data(src1);

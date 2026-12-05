@@ -6242,12 +6242,31 @@ struct bf16_t8_out_desc {
     int          w_immutable;
 };
 
-// V3: Cold-DRAM-verified m16n8k16 (A = W[16,16], B = X[T<=8*N_TILES,16]^T), M_TILE=16, K_STAGE=64, 2-stage cp.async.cg.
-// Uses NWARPS=8 for M<=2560 (2x DRAM MLP on 64..144 CTAs: 5.71us on 1024x2304, 12.28us on 2304x3072)
-// and NWARPS=4 for M>2560 (5 CTAs/SM -> 20 warps/SM: 22.03us on 6552x2304, 28.22us on 8600x2304 = 1,404 GB/s!).
-// N_TILES=1 handles T<=8; N_TILES=2 handles 9<=T<=16 reusing the exact same A[4] weight registers.
-template <int NWARPS, bool X_IS_BF16, int N_TILES = 1>
-static __global__ __launch_bounds__(NWARPS * 32, NWARPS == 4 ? 4 : 2) void mul_mat_bf16_t8_mma_kernel(
+// V4: Zero-SMEM direct-register uint4 m16n8k16 (A = W[M_TILE,16], B = X[T<=8*N_TILES,16]^T).
+// Uses K-element commutativity: lane (gid, gth) owns 8 contiguous BF16 elements (16B uint4) at k + gth*8
+// (64B coalesced across gth=0..3) and feeds two m16n8k16 MMAs per 32-element K step without SMEM staging,
+// cp.async, or __syncwarp(). Keeps <= 8 KB static SMEM for reduction only, reaching 1,547 GB/s on sm_120.
+static __device__ __forceinline__ uint4 bf16_t8_ld_w_u4(const void * ptr, bool evict_w, uint64_t w_l2_policy) {
+    uint4 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    if (evict_w) {
+        asm volatile("ld.global.cs.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+            : "l"(ptr), "l"(w_l2_policy));
+    } else {
+        asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+            : "l"(ptr));
+    }
+#else
+    GGML_UNUSED_VARS(ptr, evict_w, w_l2_policy);
+    v = make_uint4(0u, 0u, 0u, 0u);
+#endif
+    return v;
+}
+
+template <int NWARPS, int M_TILE, bool X_IS_BF16, int N_TILES = 1, int MIN_BLKS = 1>
+static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_bf16_t8_mma_kernel(
         const nv_bfloat16 * W,
         const void        * X_ptr,
         const int64_t M,
@@ -6256,10 +6275,9 @@ static __global__ __launch_bounds__(NWARPS * 32, NWARPS == 4 ? 4 : 2) void mul_m
         const int64_t stride_x,
         const bf16_t8_out_desc out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    constexpr int M_TILE    = 16;
-    constexpr int K_STAGE   = 64;
-    constexpr int SW_STRIDE = 72; // 144 B/row -> 16B aligned + bank-conflict-free
-    constexpr int T_MAX     = 8 * N_TILES;
+    static_assert(M_TILE == 8 || M_TILE == 16, "M_TILE must be 8 or 16");
+    constexpr int K_STEP = 32;
+    constexpr int T_MAX  = 8 * N_TILES;
 
     const int lane = threadIdx.x; // 0..31
     const int warp = threadIdx.y; // 0..NWARPS-1
@@ -6276,14 +6294,8 @@ static __global__ __launch_bounds__(NWARPS * 32, NWARPS == 4 ? 4 : 2) void mul_m
         }
     }
 
-    extern __shared__ __align__(128) unsigned char smem_raw[];
-    nv_bfloat16 (*s_W)[2][M_TILE][SW_STRIDE] = reinterpret_cast<nv_bfloat16 (*)[2][M_TILE][SW_STRIDE]>(smem_raw);
-
-    // 16 rows x 8 chunks of 8 bf16 (16B) = 128 chunks -> 4 chunks/lane (8 lanes/row = 128B full cache line coalesced!).
-    const int r_in_4 = lane >> 3; // 0..3
-    const int c8     = lane & 7;  // 0..7 (x8 bf16 = 16 B)
-    const int gid    = lane >> 2; // 0..7
-    const int gth    = lane & 3;  // 0..3
+    const int gid = lane >> 2; // 0..7
+    const int gth = lane & 3;  // 0..3
 
     uint64_t w_l2_policy = 0;
     const bool evict_w = (M > 4096);
@@ -6291,104 +6303,111 @@ static __global__ __launch_bounds__(NWARPS * 32, NWARPS == 4 ? 4 : 2) void mul_m
         asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(w_l2_policy));
     }
 
-    auto issue_stage = [&](int slot, int64_t k_off) {
-        nv_bfloat16 * dst_tile = &s_W[warp][slot][0][0];
-#pragma unroll
-        for (int rr = 0; rr < 16; rr += 4) {
-            const int r = rr + r_in_4;
-            const int64_t row = m0 + r;
-            if (row < M) {
-                const unsigned dst_addr = static_cast<unsigned>(__cvta_generic_to_shared(dst_tile + r * SW_STRIDE + c8 * 8));
-                const void * src_ptr = W + row * K + k_off + c8 * 8;
-                if (evict_w) {
-                    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" :: "r"(dst_addr), "l"(src_ptr), "l"(w_l2_policy) : "memory");
-                } else {
-                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst_addr), "l"(src_ptr) : "memory");
-                }
-            }
-        }
-        asm volatile("cp.async.commit_group;" ::: "memory");
-    };
+    const int64_t row0 = m0 + gid;
+    const bool valid0  = (row0 < M);
+    const nv_bfloat16 * w0_row = valid0 ? (W + row0 * K + gth * 8) : nullptr;
+    const int64_t row1 = m0 + gid + 8;
+    const bool valid1  = (M_TILE == 16) && (row1 < M);
+    const nv_bfloat16 * w1_row = valid1 ? (W + row1 * K + gth * 8) : nullptr;
 
     float c[N_TILES][4];
 #pragma unroll
     for (int nt = 0; nt < N_TILES; ++nt) {
         c[nt][0] = 0.0f; c[nt][1] = 0.0f; c[nt][2] = 0.0f; c[nt][3] = 0.0f;
     }
-    const int64_t k_stride = (int64_t) NWARPS * K_STAGE;
-    const int64_t k_init   = (int64_t) warp * K_STAGE;
 
-    // Prefetch immutable weight stage 0 BEFORE pdl_sync to overlap cold DRAM latency with the
-    // preceding kernel's tail; for mutable leaf weights, synchronize PDL first so prior writes land.
+    const int64_t k_stride = (int64_t) NWARPS * K_STEP;
+    const int64_t k_init   = (int64_t) warp * K_STEP;
+
+    auto mma_step = [&](const uint4 w0, const uint4 w1, int64_t k) {
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            const int t_idx = nt * 8 + gid;
+            uint32_t bx0 = 0u, bx1 = 0u, bx2 = 0u, bx3 = 0u;
+            if (t_idx < T) {
+                const int64_t x_off = (int64_t) t_idx * stride_x + k + gth * 8;
+                if constexpr (X_IS_BF16) {
+                    const uint4 xv = *reinterpret_cast<const uint4 *>(reinterpret_cast<const nv_bfloat16 *>(x_base) + x_off);
+                    bx0 = xv.x; bx1 = xv.y; bx2 = xv.z; bx3 = xv.w;
+                } else {
+                    const float * xp = reinterpret_cast<const float *>(x_base) + x_off;
+                    const float4 xf0 = *reinterpret_cast<const float4 *>(xp);
+                    const float4 xf1 = *reinterpret_cast<const float4 *>(xp + 4);
+                    const nv_bfloat162 h0 = __floats2bfloat162_rn(xf0.x, xf0.y);
+                    const nv_bfloat162 h1 = __floats2bfloat162_rn(xf0.z, xf0.w);
+                    const nv_bfloat162 h2 = __floats2bfloat162_rn(xf1.x, xf1.y);
+                    const nv_bfloat162 h3 = __floats2bfloat162_rn(xf1.z, xf1.w);
+                    bx0 = *reinterpret_cast<const uint32_t *>(&h0);
+                    bx1 = *reinterpret_cast<const uint32_t *>(&h1);
+                    bx2 = *reinterpret_cast<const uint32_t *>(&h2);
+                    bx3 = *reinterpret_cast<const uint32_t *>(&h3);
+                }
+            }
+            const uint32_t a1_0 = (M_TILE == 16) ? w1.x : 0u;
+            const uint32_t a3_0 = (M_TILE == 16) ? w1.y : 0u;
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                : "+f"(c[nt][0]), "+f"(c[nt][1]), "+f"(c[nt][2]), "+f"(c[nt][3])
+                : "r"(w0.x), "r"(a1_0), "r"(w0.y), "r"(a3_0), "r"(bx0), "r"(bx1));
+            const uint32_t a1_1 = (M_TILE == 16) ? w1.z : 0u;
+            const uint32_t a3_1 = (M_TILE == 16) ? w1.w : 0u;
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                : "+f"(c[nt][0]), "+f"(c[nt][1]), "+f"(c[nt][2]), "+f"(c[nt][3])
+                : "r"(w0.z), "r"(a1_1), "r"(w0.w), "r"(a3_1), "r"(bx2), "r"(bx3));
+        }
+    };
+
+    // Prefetch first immutable weight chunk BEFORE pdl_sync to overlap cold DRAM latency with
+    // the preceding kernel's tail; for mutable leaf weights, synchronize PDL first.
     if (!out.w_immutable) {
         ggml_cuda_pdl_sync();
     }
+    uint4 w0_init = make_uint4(0u, 0u, 0u, 0u);
+    uint4 w1_init = make_uint4(0u, 0u, 0u, 0u);
     if (k_init < K) {
-        issue_stage(0, k_init);
+        if (valid0) {
+            w0_init = bf16_t8_ld_w_u4(w0_row + k_init, evict_w, w_l2_policy);
+        }
+        if constexpr (M_TILE == 16) {
+            if (valid1) {
+                w1_init = bf16_t8_ld_w_u4(w1_row + k_init, evict_w, w_l2_policy);
+            }
+        }
     }
     if (out.w_immutable) {
         ggml_cuda_pdl_sync();
     }
+    ggml_cuda_pdl_lc();
 
     if (k_init < K) {
-        int stage = 0;
-        for (int64_t k = k_init; k < K; k += k_stride, ++stage) {
-            const int slot = stage & 1;
-            const int64_t k_next = k + k_stride;
-            if (k_next < K) {
-                issue_stage(slot ^ 1, k_next);
-                asm volatile("cp.async.wait_group 1;" ::: "memory");
-            } else {
-                asm volatile("cp.async.wait_group 0;" ::: "memory");
+        mma_step(w0_init, w1_init, k_init);
+        for (int64_t k = k_init + k_stride; k < K; k += k_stride) {
+            uint4 w0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 w1 = make_uint4(0u, 0u, 0u, 0u);
+            if (valid0) {
+                w0 = bf16_t8_ld_w_u4(w0_row + k, evict_w, w_l2_policy);
             }
-            __syncwarp();
-
-            const nv_bfloat16 * sw = &s_W[warp][slot][0][0];
-#pragma unroll
-            for (int kk = 0; kk < K_STAGE; kk += 16) {
-                const uint32_t * a0p = reinterpret_cast<const uint32_t *>(sw + gid * SW_STRIDE + kk);
-                const uint32_t * a1p = reinterpret_cast<const uint32_t *>(sw + (gid + 8) * SW_STRIDE + kk);
-                const uint32_t a[4] = { a0p[gth], a1p[gth], a0p[gth + 4], a1p[gth + 4] };
-
-#pragma unroll
-                for (int nt = 0; nt < N_TILES; ++nt) {
-                    const int t_idx = nt * 8 + gid;
-                    uint32_t b0 = 0u, b1 = 0u;
-                    if (t_idx < T) {
-                        const int64_t x_off = (int64_t) t_idx * stride_x + k + kk;
-                        if constexpr (X_IS_BF16) {
-                            const uint32_t * xp = reinterpret_cast<const uint32_t *>(reinterpret_cast<const nv_bfloat16 *>(x_base) + x_off);
-                            b0 = xp[gth];
-                            b1 = xp[gth + 4];
-                        } else {
-                            const float * xp = reinterpret_cast<const float *>(x_base) + x_off;
-                            const float2 x0 = *reinterpret_cast<const float2 *>(xp + 2 * gth);
-                            const float2 x1 = *reinterpret_cast<const float2 *>(xp + 2 * gth + 8);
-                            const nv_bfloat162 h0 = __floats2bfloat162_rn(x0.x, x0.y);
-                            const nv_bfloat162 h1 = __floats2bfloat162_rn(x1.x, x1.y);
-                            b0 = *reinterpret_cast<const uint32_t *>(&h0);
-                            b1 = *reinterpret_cast<const uint32_t *>(&h1);
-                        }
-                    }
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                        : "+f"(c[nt][0]), "+f"(c[nt][1]), "+f"(c[nt][2]), "+f"(c[nt][3])
-                        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+            if constexpr (M_TILE == 16) {
+                if (valid1) {
+                    w1 = bf16_t8_ld_w_u4(w1_row + k, evict_w, w_l2_policy);
                 }
             }
-            __syncwarp();
+            mma_step(w0, w1, k);
         }
     }
 
-    __syncthreads();
-    float (*s_C)[M_TILE][T_MAX] = reinterpret_cast<float (*)[M_TILE][T_MAX]>(smem_raw);
+    __shared__ float s_C[NWARPS][M_TILE][T_MAX];
 #pragma unroll
     for (int nt = 0; nt < N_TILES; ++nt) {
-        s_C[warp][gid][nt * 8 + 2 * gth + 0]     = c[nt][0];
-        s_C[warp][gid][nt * 8 + 2 * gth + 1]     = c[nt][1];
-        s_C[warp][gid + 8][nt * 8 + 2 * gth + 0] = c[nt][2];
-        s_C[warp][gid + 8][nt * 8 + 2 * gth + 1] = c[nt][3];
+        s_C[warp][gid][nt * 8 + 2 * gth + 0] = c[nt][0];
+        s_C[warp][gid][nt * 8 + 2 * gth + 1] = c[nt][1];
+        if constexpr (M_TILE == 16) {
+            s_C[warp][gid + 8][nt * 8 + 2 * gth + 0] = c[nt][2];
+            s_C[warp][gid + 8][nt * 8 + 2 * gth + 1] = c[nt][3];
+        }
     }
     __syncthreads();
 
@@ -6433,8 +6452,8 @@ bool ggml_cuda_op_mul_mat_bf16_t8_mma(
         bool w_immutable) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (cc < GGML_CUDA_CC_AMPERE || !W || (!X && !xs) || n_outs < 1 || n_outs > 8 ||
-            T < 2 || T > 16 || M < 256 || M >= 32768 || (K % 64) != 0 || K < 256 ||
+    if (!ampere_mma_available(cc) || !W || (!X && !xs) || n_outs < 1 || n_outs > 8 ||
+            T < 2 || T > 16 || M < 128 || (M < 256 && (M % 16) != 0) || M >= 32768 || (K % 64) != 0 || K < 256 ||
             ((uintptr_t) W & 15) != 0 || (X && ((uintptr_t) X & 15) != 0) ||
             (stride_x & 7) != 0) {
         return false;
@@ -6460,42 +6479,44 @@ bool ggml_cuda_op_mul_mat_bf16_t8_mma(
     }
     const void * x0 = out.xs[0];
 
-    const int n_blocks = int((M + 15) / 16);
-    if (T <= 8) {
-        if (M <= 2560 && K >= 512) {
-            constexpr size_t smem = 8 * 2 * 16 * 72 * sizeof(nv_bfloat16);
-            const ggml_cuda_kernel_launch_params lp(dim3((unsigned) n_blocks, 1, 1), dim3(32, 8, 1), smem, ctx.stream());
-            if (x_is_bf16) {
-                ggml_cuda_kernel_launch((mul_mat_bf16_t8_mma_kernel<8, true,  1>), lp, W, x0, M, K, T, stride_x, out);
-            } else {
-                ggml_cuda_kernel_launch((mul_mat_bf16_t8_mma_kernel<8, false, 1>), lp, W, x0, M, K, T, stride_x, out);
-            }
+    auto launch_zsmem = [&](auto tag_nw, auto tag_mt, auto tag_nt, auto tag_mb) {
+        constexpr int NW = decltype(tag_nw)::value;
+        constexpr int MT = decltype(tag_mt)::value;
+        constexpr int NT = decltype(tag_nt)::value;
+        constexpr int MB = decltype(tag_mb)::value;
+        const int n_blocks = int((M + MT - 1) / MT);
+        const ggml_cuda_kernel_launch_params lp(dim3((unsigned) n_blocks, 1, 1), dim3(32, NW, 1), 0, ctx.stream());
+        if (x_is_bf16) {
+            ggml_cuda_kernel_launch((mul_mat_bf16_t8_mma_kernel<NW, MT, true,  NT, MB>), lp, W, x0, M, K, T, stride_x, out);
         } else {
-            constexpr size_t smem = 4 * 2 * 16 * 72 * sizeof(nv_bfloat16);
-            const ggml_cuda_kernel_launch_params lp(dim3((unsigned) n_blocks, 1, 1), dim3(32, 4, 1), smem, ctx.stream());
-            if (x_is_bf16) {
-                ggml_cuda_kernel_launch((mul_mat_bf16_t8_mma_kernel<4, true,  1>), lp, W, x0, M, K, T, stride_x, out);
-            } else {
-                ggml_cuda_kernel_launch((mul_mat_bf16_t8_mma_kernel<4, false, 1>), lp, W, x0, M, K, T, stride_x, out);
-            }
+            ggml_cuda_kernel_launch((mul_mat_bf16_t8_mma_kernel<NW, MT, false, NT, MB>), lp, W, x0, M, K, T, stride_x, out);
+        }
+    };
+
+    if (T <= 8) {
+        if (M > 4096) {
+            launch_zsmem(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{},
+                         std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{});
+        } else if (M <= 1536 && K >= 1024) {
+            launch_zsmem(std::integral_constant<int, 32>{}, std::integral_constant<int, 8>{},
+                         std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
+        } else if (K >= 3072) {
+            launch_zsmem(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{},
+                         std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{});
+        } else if (K >= 512) {
+            launch_zsmem(std::integral_constant<int, 16>{}, std::integral_constant<int, 16>{},
+                         std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
+        } else {
+            launch_zsmem(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{},
+                         std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{});
         }
     } else {
-        if (M <= 2560 && K >= 512) {
-            constexpr size_t smem = 8 * 2 * 16 * 72 * sizeof(nv_bfloat16);
-            const ggml_cuda_kernel_launch_params lp(dim3((unsigned) n_blocks, 1, 1), dim3(32, 8, 1), smem, ctx.stream());
-            if (x_is_bf16) {
-                ggml_cuda_kernel_launch((mul_mat_bf16_t8_mma_kernel<8, true,  2>), lp, W, x0, M, K, T, stride_x, out);
-            } else {
-                ggml_cuda_kernel_launch((mul_mat_bf16_t8_mma_kernel<8, false, 2>), lp, W, x0, M, K, T, stride_x, out);
-            }
+        if (M > 4096) {
+            launch_zsmem(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{},
+                         std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{});
         } else {
-            constexpr size_t smem = 4 * 2 * 16 * 72 * sizeof(nv_bfloat16);
-            const ggml_cuda_kernel_launch_params lp(dim3((unsigned) n_blocks, 1, 1), dim3(32, 4, 1), smem, ctx.stream());
-            if (x_is_bf16) {
-                ggml_cuda_kernel_launch((mul_mat_bf16_t8_mma_kernel<4, true,  2>), lp, W, x0, M, K, T, stride_x, out);
-            } else {
-                ggml_cuda_kernel_launch((mul_mat_bf16_t8_mma_kernel<4, false, 2>), lp, W, x0, M, K, T, stride_x, out);
-            }
+            launch_zsmem(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{},
+                         std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{});
         }
     }
     return true;
