@@ -2546,8 +2546,7 @@ static bool ggml_cuda_graph_has_legacy_pool_humming(ggml_backend_cuda_context * 
 #if !defined(GGML_USE_MUSA)
                 ampere_mma_available(cc) && w->op == GGML_OP_NONE && prec != GGML_PREC_F32 &&
                 ne11 >= 2 && ne11 <= 16 &&
-                (cc >= GGML_CUDA_CC_BLACKWELL ? (ne01 >= 256 || (ne01 >= 128 && (ne01 % 16) == 0))
-                                              : (ne01 >= 128 && (ne01 % 16) == 0)) &&
+                (ne01 >= 256 || (ne01 >= 128 && (ne01 % 16) == 0)) &&
                 ne01 < 32768 && (ne00 % 64) == 0 && ne00 >= 256 &&
                 ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
                 ((uintptr_t) w->data & 15) == 0 && ((uintptr_t) x->data & 15) == 0 &&
@@ -3861,7 +3860,7 @@ static bool ggml_cuda_bf16_t8_mma_wide_head_ok(
     if (ne01 < 32768) {
         return true;
     }
-    const bool cc_ok = (ne11 <= 4) ? (cc >= GGML_CUDA_CC_BLACKWELL) : (cc == GGML_CUDA_CC_BLACKWELL);
+    const bool cc_ok = ampere_mma_available(cc);
     if (!cc_ok || ne11 > 8 || ne01 > 65535 * 16 || ne00 < 1024) {
         return false;
     }
@@ -3889,8 +3888,7 @@ static ggml_type ggml_cuda_bf16_standalone_act_type(int cc, int warp_size, const
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (ampere_mma_available(cc) && src0->op == GGML_OP_NONE && prec != GGML_PREC_F32 &&
             ne11 >= 2 && ne11 <= 16 &&
-            (cc >= GGML_CUDA_CC_BLACKWELL ? (ne01 >= 256 || (ne01 >= 128 && (ne01 % 16) == 0))
-                                          : (ne01 >= 128 && (ne01 % 16) == 0)) &&
+            (ne01 >= 256 || (ne01 >= 128 && (ne01 % 16) == 0)) &&
             ggml_cuda_bf16_t8_mma_wide_head_ok(cc, ne01, ne00, ne11, prec, mm) && (ne00 % 64) == 0 && ne00 >= 256 &&
             ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
             ((uintptr_t) src0->data & 15) == 0 && ((uintptr_t) src1->data & 15) == 0 &&
@@ -4539,8 +4537,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 &&
             dst->type == GGML_TYPE_F32 && ggml_prec(dst->op_params[0]) != GGML_PREC_F32 &&
             ne11 >= 2 && ne11 <= 16 &&
-            (cc >= GGML_CUDA_CC_BLACKWELL ? (ne01 >= 256 || (ne01 >= 128 && (ne01 % 16) == 0))
-                                          : (ne01 >= 128 && (ne01 % 16) == 0)) &&
+            (ne01 >= 256 || (ne01 >= 128 && (ne01 % 16) == 0)) &&
             ggml_cuda_bf16_t8_mma_wide_head_ok(cc, ne01, ne00, ne11, ggml_prec(dst->op_params[0]), dst) && (ne00 % 64) == 0 && ne00 >= 256 &&
             ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
             ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
@@ -11751,8 +11748,78 @@ static int ggml_cuda_try_fuse_gate_up_situ(ggml_backend_cuda_context * cuda_ctx,
         return n_total - 1;
     }
 
+    bool out_bf16_interleaved = false;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+    // If the sole consumer of this NVFP4 SITU output is an immediately following NVFP4
+    // down_reduce_t8_mma, emit pre-interleaved 16-bit (FP16 on Ampere / BF16 on Blackwell)
+    // activations directly to halve activation traffic and remove pack_x from the down K-loop.
+    if (src0->type == GGML_TYPE_NVFP4 &&
+            ampere_mma_available(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+            !ggml_cuda_mm_requires_f32_act(mm) && !ggml_cuda_mm_requires_f32_act(dst) &&
+            dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
+            n_ff >= 128 && (n_ff % 128) == 0 &&
+            dst->ne[1] >= 2 && dst->ne[1] <= 8 &&
+            dst->ne[2] >= 2 && dst->ne[2] <= 16 && dst->ne[3] == 1 &&
+            dst->ne[1] * dst->ne[2] <= 128 &&
+            (dst->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            i + n_total < fuse_end) {
+        const size_t dst_hash = ggml_hash_find(&cgraph->visited_hash_set, dst);
+        if (cgraph->use_counts[dst_hash] == 1) {
+            const int next_idx = ggml_cuda_next_non_view(cgraph, i + n_total, fuse_end);
+            bool views_clean = next_idx < fuse_end;
+            for (int v = i + n_total; views_clean && v < next_idx; ++v) {
+                const ggml_tensor * vn = cgraph->nodes[v];
+                if (vn->src[0] == dst || vn->view_src == dst) {
+                    views_clean = false;
+                }
+            }
+            if (views_clean) {
+                const ggml_tensor * next_mm = cgraph->nodes[next_idx];
+                const size_t ts_nvfp4 = ggml_type_size(GGML_TYPE_NVFP4);
+                ggml_moe_cache_route_table dummy_route;
+                if (next_mm->op == GGML_OP_MUL_MAT_ID &&
+                        next_mm->src[0] && next_mm->src[0]->type == GGML_TYPE_NVFP4 &&
+                        next_mm->src[1] == dst && next_mm->src[2] == ids && next_mm->src[3] == nullptr &&
+                        next_mm->src[0]->ne[0] == n_ff && next_mm->src[0]->ne[1] >= 16 &&
+                        next_mm->src[0]->ne[3] == 1 &&
+                        ggml_cuda_tensor_is_immutable_weights(next_mm->src[0]) &&
+                        !(next_mm->src[0]->buffer && ggml_backend_buffer_is_host(next_mm->src[0]->buffer)) &&
+                        !ggml_moe_cache_route_find(next_mm->src[0]->data, dummy_route) &&
+                        !ggml_cuda_mm_requires_f32_act(next_mm) &&
+                        ((uintptr_t) next_mm->src[0]->data & 7) == 0 &&
+                        next_mm->src[0]->nb[0] == ts_nvfp4 &&
+                        next_mm->src[0]->nb[1] % (2 * ts_nvfp4) == 0 &&
+                        next_mm->src[0]->nb[2] % (2 * ts_nvfp4) == 0 &&
+                        ggml_mmid_window_n_local(next_mm) == 0 &&
+                        !ggml_moe_cpu_share_merge(next_mm).skip &&
+                        ggml_cuda_select_mmid_dispatch(next_mm, ggml_cuda_info().devices[cuda_ctx->device].cc) == ggml_cuda_mmid_dispatch::MMVQ &&
+                        next_idx + 5 < fuse_end &&
+                        cgraph->nodes[next_idx + 4]->op == GGML_OP_MUL) {
+                    const int red_start = ggml_cuda_next_non_view(cgraph, next_idx + 5, fuse_end);
+                    ggml_cuda_moe_weighted_reduction_match red_match;
+                    if (red_start < fuse_end &&
+                            ggml_cuda_match_moe_weighted_reduction(cgraph, red_start, red_match) &&
+                            red_match.experts == cgraph->nodes[next_idx + 4] &&
+                            red_match.expert_scale == nullptr &&
+                            red_start + red_match.node_count <= fuse_end &&
+                            red_match.weights->type == GGML_TYPE_F32 && ggml_is_contiguous(red_match.weights) &&
+                            red_match.dst->type == GGML_TYPE_F32 && ggml_is_contiguous(red_match.dst) &&
+                            !ggml_cuda_mm_requires_f32_act(red_match.dst) &&
+                            !ggml_cuda_tensors_overlap(red_match.dst, next_mm->src[0]) &&
+                            !ggml_cuda_tensors_overlap(red_match.dst, dst) &&
+                            !ggml_cuda_tensors_overlap(red_match.dst, ids) &&
+                            !ggml_cuda_tensors_overlap(red_match.dst, red_match.weights) &&
+                            !blackwell_mma_available(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+                        out_bf16_interleaved = true;
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     ggml_cuda_mul_mat_vec_q_situ(*cuda_ctx, src0, src1, ids, scale_table, situ_s, situ_b, dst,
-        ggml_cuda_mm_requires_f32_act(mm));
+        ggml_cuda_mm_requires_f32_act(mm), out_bf16_interleaved);
     return n_total - 1;
 }
 
@@ -18013,6 +18080,27 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const float s2 = ggml_get_op_params_f32(sc2, 0);
             const auto & dev_info = ggml_cuda_info().devices[cuda_ctx->device];
             const ggml_type act_t = ggml_cuda_bf16_standalone_act_type(dev_info.cc, dev_info.warp_size, node);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (dev_info.cc < GGML_CUDA_CC_BLACKWELL && ampere_mma_available(dev_info.cc) &&
+                    node->src[0]->type == GGML_TYPE_BF16 && act_t == GGML_TYPE_BF16 &&
+                    node->src[1]->ne[1] >= 2 && node->src[1]->ne[1] <= 8 &&
+                    node->src[0]->ne[2] == 1 && node->src[0]->ne[3] == 1 &&
+                    node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1 &&
+                    sc2->ne[2] == 1 && sc2->ne[3] == 1 &&
+                    ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node->src[1]) && ggml_is_contiguous(sc2)) {
+                float * dst_ptr = (float *) sc2->data;
+                const int row_end = (int) node->src[0]->ne[1];
+                if (ggml_cuda_op_mul_mat_bf16_t8_mma(
+                        *cuda_ctx, (const nv_bfloat16 *) node->src[0]->data, node->src[1]->data, false,
+                        node->src[0]->ne[1], node->src[0]->ne[0], node->src[1]->ne[1], node->src[0]->ne[0],
+                        1, &dst_ptr, &row_end, nullptr,
+                        ggml_cuda_tensor_is_immutable_weights(node->src[0]),
+                        nullptr, nullptr, 0, 0, 0.0f, s1, s2)) {
+                    ggml_cuda_q8_cache_invalidate_range(*cuda_ctx, sc2->data, ggml_cuda_tensor_span_bytes(sc2));
+                    return 3;
+                }
+            }
+#endif
             if (act_t != GGML_TYPE_F16 &&
                     ggml_cuda_mul_mat_vec_f_softcap(*cuda_ctx, node->src[0], node->src[1], sc2, s1, s2, act_t == GGML_TYPE_BF16)) {
                 return 3;

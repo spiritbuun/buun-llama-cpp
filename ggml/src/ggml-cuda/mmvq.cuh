@@ -23,7 +23,7 @@ bool ggml_cuda_mul_mat_vec_q_hc_post(ggml_backend_cuda_context & ctx,
 void ggml_cuda_mul_mat_vec_q_situ(ggml_backend_cuda_context & ctx,
         const ggml_tensor * gate_up, const ggml_tensor * src1, const ggml_tensor * ids,
         const ggml_tensor * expert_scale, const float * situ_s, const float * situ_b, ggml_tensor * dst,
-        bool force_f32_act = false);
+        bool force_f32_act = false, bool out_bf16_interleaved = false);
 
 struct ggml_cuda_mmvf_short_conv_epilogue;
 struct ggml_cuda_moe_reduce_short_conv_args;

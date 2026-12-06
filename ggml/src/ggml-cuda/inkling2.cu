@@ -6245,6 +6245,8 @@ struct bf16_t8_out_desc {
     int64_t       hc_inj_sp0;
     int64_t       hc_inj_sp1;
     float         hc_inj_scale;
+    float         softcap_s1;
+    float         softcap_s2;
 };
 
 // V4: Zero-SMEM direct-register uint4 m16n8k16 (A = W[M_TILE,16], B = X[T<=8*N_TILES,16]^T).
@@ -6444,6 +6446,9 @@ static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_bf16_t8_
                         out.dsts[0][hc_idx] = __fadd_rn(out.hc_res[hc_idx], __fmul_rn(val, s_pv[t][hh]));
                     }
                 } else {
+                    if (out.softcap_s1 != 0.0f) {
+                        val = out.softcap_s2 * tanhf(out.softcap_s1 * val);
+                    }
                     out.dsts[0][(int64_t) t * M + row] = val;
                 }
             } else {
@@ -6638,13 +6643,15 @@ bool ggml_cuda_op_mul_mat_bf16_t8_mma(
         const void * const * xs,
         bool w_immutable,
         const float * hc_res, const float * hc_inj,
-        int64_t hc_inj_sp0, int64_t hc_inj_sp1, float hc_inj_scale) {
+        int64_t hc_inj_sp0, int64_t hc_inj_sp1, float hc_inj_scale,
+        float softcap_s1, float softcap_s2) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!ampere_mma_available(cc) || !W || (!X && !xs) || n_outs < 1 || n_outs > 8 ||
             (hc_res != nullptr && (n_outs != 1 || hc_inj == nullptr)) ||
+            (softcap_s1 != 0.0f && (n_outs != 1 || hc_res != nullptr)) ||
             T < 2 || T > 16 || M < 128 || (M < 256 && (M % 16) != 0) ||
-            (M >= 32768 && (cc < GGML_CUDA_CC_BLACKWELL || T > 8 || n_outs != 1 || hc_res != nullptr || M > 65535 * 16)) ||
+            (M >= 32768 && (T > 8 || n_outs != 1 || hc_res != nullptr || M > 65535 * 16)) ||
             (K % 64) != 0 || K < 256 ||
             ((uintptr_t) W & 15) != 0 || (X && ((uintptr_t) X & 15) != 0) ||
             (stride_x & 7) != 0) {
@@ -6660,6 +6667,8 @@ bool ggml_cuda_op_mul_mat_bf16_t8_mma(
     out.hc_inj_sp0   = hc_inj_sp0;
     out.hc_inj_sp1   = hc_inj_sp1;
     out.hc_inj_scale = hc_inj_scale;
+    out.softcap_s1   = softcap_s1;
+    out.softcap_s2   = softcap_s2;
     for (int i = 0; i < n_outs; ++i) {
         out.dsts[i]     = dsts[i];
         out.row_ends[i] = row_ends[i];
@@ -6733,7 +6742,7 @@ bool ggml_cuda_op_mul_mat_bf16_t8_mma(
     return true;
 #else
     GGML_UNUSED_VARS(ctx, W, X, x_is_bf16, M, K, T, stride_x, n_outs, dsts, row_ends, xs, w_immutable,
-        hc_res, hc_inj, hc_inj_sp0, hc_inj_sp1, hc_inj_scale);
+        hc_res, hc_inj, hc_inj_sp0, hc_inj_sp1, hc_inj_scale, softcap_s1, softcap_s2);
     return false;
 #endif
 }

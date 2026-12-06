@@ -236,7 +236,8 @@ bool ggml_cuda_op_mul_mat_bf16_t8_mma(
         const void * const * xs = nullptr,
         bool w_immutable = true,
         const float * hc_res = nullptr, const float * hc_inj = nullptr,
-        int64_t hc_inj_sp0 = 0, int64_t hc_inj_sp1 = 0, float hc_inj_scale = 0.0f);
+        int64_t hc_inj_sp0 = 0, int64_t hc_inj_sp1 = 0, float hc_inj_scale = 0.0f,
+        float softcap_s1 = 0.0f, float softcap_s2 = 0.0f);
 
 // 1-kernel BF16 m16n8k16 MMA fused gate + up -> SwiGLU for small multi-token batches (2 <= T <= 8):
 // reads F32 activations ONCE and runs both W_gate and W_up in the same K-loop without intermediate DRAM.
