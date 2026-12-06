@@ -66,9 +66,10 @@ struct mmvf_multi_args {
 };
 
 // Zero-smem L1-direct 32-lane vectorized GEMV for single-matrix F16/BF16 with F32 accumulation.
+// Optional bias (fused trailing add) has the layout of dst.
 template <typename T, int n_tokens>
 static __global__ void mul_mat_vec_f_vec4(
-        const T * w_base, const float * x, float * dst,
+        const T * w_base, const float * x, const float * bias, float * dst,
         const int ncols, const int nrows, const int64_t stride_row, const int64_t stride_x, const int64_t stride_dst) {
     ggml_cuda_pdl_lc();
     const int row  = blockIdx.x * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE;
@@ -88,7 +89,8 @@ static __global__ void mul_mat_vec_f_vec4(
     for (int t = 0; t < n_tokens; ++t) {
         const float s = warp_reduce_sum(sum[t]);
         if (lane == 0) {
-            dst[int64_t(t) * stride_dst + row] = s;
+            const int64_t i = int64_t(t) * stride_dst + row;
+            dst[i] = bias ? s + bias[i] : s;
         }
     }
 }
@@ -1605,15 +1607,15 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
         const int64_t ids_stride, cudaStream_t stream) {
 
     const bool has_ids = ids != nullptr;
-    const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
     if constexpr ((std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, half>) && std::is_same_v<type_acc, float>) {
-        if (!has_ids && !has_fusion && ncols_dst >= 1 && ncols_dst <= 4 &&
+        const float * bias = (const float *) fusion.x_bias;
+        if (!has_ids && !fusion.gate && !fusion.gate_bias && ncols_dst >= 1 && ncols_dst <= 4 &&
                 nchannels_dst == 1 && nsamples_dst == 1 &&
                 ncols % 8 == 0 && nrows >= 512 &&
                 (uintptr_t) x % 16 == 0 && stride_row % 8 == 0 &&
                 (uintptr_t) y % 16 == 0 && stride_col_y % 4 == 0) {
-            if (ncols_dst == 1 && nrows >= 16384 && ncols >= 512) {
+            if (!bias && ncols_dst == 1 && nrows >= 16384 && ncols >= 512) {
                 constexpr int warps = 4;
                 const dim3 grid((nrows + warps * 4 - 1) / (warps * 4));
                 const dim3 block(warps * WARP_SIZE);
@@ -1626,10 +1628,10 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
             const dim3 block(warps * WARP_SIZE);
             const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
             switch (ncols_dst) {
-                case 1: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4<T, 1>, params, x, y, dst, (int) ncols, (int) nrows, stride_row, stride_col_y, stride_col_dst); return;
-                case 2: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4<T, 2>, params, x, y, dst, (int) ncols, (int) nrows, stride_row, stride_col_y, stride_col_dst); return;
-                case 3: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4<T, 3>, params, x, y, dst, (int) ncols, (int) nrows, stride_row, stride_col_y, stride_col_dst); return;
-                case 4: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4<T, 4>, params, x, y, dst, (int) ncols, (int) nrows, stride_row, stride_col_y, stride_col_dst); return;
+                case 1: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4<T, 1>, params, x, y, bias, dst, (int) ncols, (int) nrows, stride_row, stride_col_y, stride_col_dst); return;
+                case 2: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4<T, 2>, params, x, y, bias, dst, (int) ncols, (int) nrows, stride_row, stride_col_y, stride_col_dst); return;
+                case 3: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4<T, 3>, params, x, y, bias, dst, (int) ncols, (int) nrows, stride_row, stride_col_y, stride_col_dst); return;
+                case 4: ggml_cuda_kernel_launch(mul_mat_vec_f_vec4<T, 4>, params, x, y, bias, dst, (int) ncols, (int) nrows, stride_row, stride_col_y, stride_col_dst); return;
                 default: break;
             }
         }

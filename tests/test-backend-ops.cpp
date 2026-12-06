@@ -15923,6 +15923,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // MUL_MAT + ADD on the vectorized BF16 path (>= 512 rows): DSpark Markov head shape, plus a shape the
+    // bias-less 4-row kernel would take.
+    for (const auto & [n, k] : std::initializer_list<std::pair<int64_t, int64_t>>{ { 4096, 256 }, { 129280, 256 }, { 16384, 1024 } }) {
+        test_cases.emplace_back(new test_mul_mat_vec_fusion(
+            GGML_TYPE_BF16, GGML_GLU_OP_SWIGLU, 1, n, k, false, 1, 1, false, false, false, false, {1, 1}));
+    }
+
     // Dense gate/up graph with a mandatory BF16 scale per F8 output channel.
     test_cases.emplace_back(new test_mul_mat_vec_fusion(
         GGML_TYPE_F8_E4M3, GGML_GLU_OP_SWIGLU, 1, 32, 256,
@@ -16477,6 +16484,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             }
         }
     }
+
+    // DSpark drafter: Q8_0 projections over a 5-row block, and the BF16 Markov head GEMV + bias
+    for (const auto & [m, k] : std::initializer_list<std::pair<int64_t, int64_t>>{
+            { 32768, 1280 }, { 8192, 4096 }, { 5120, 8192 }, { 2304, 5120 }, { 1280, 5120 }, { 5120, 15360 }, { 5120, 2304 }, { 512, 5120 } }) {
+        for (int bs : {3, 4, 5}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, bs, k, {1, 1}, {1, 1}));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_vec_fusion(
+        GGML_TYPE_BF16, GGML_GLU_OP_SWIGLU, 1, 129280, 256, false, 1, 1, false, false, false, false, {1, 1}));
 
     // Q4_K multi-column mat-vec
     for (int64_t m : {4096, 6144, 6272, 14336}) {
