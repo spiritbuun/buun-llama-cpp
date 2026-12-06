@@ -1217,18 +1217,20 @@ llama_kv_cache::llama_kv_cache(
         }
 
         // Turbo head padding: FWHT requires head_dim % 128 == 0
-        // Pad per-head to nearest 128 with zeros (contribute nothing via Parseval's theorem)
+        // Pad per-head to nearest 128 with zeros (contribute nothing via Parseval's theorem).
+        // Flash attention needs equal K and V head widths, so a turbo side pads the other side too.
         uint32_t n_embd_k_alloc = n_embd_k_gqa;
         uint32_t n_embd_v_alloc = n_embd_v_gqa;
         {
-            if (ggml_type_is_turbo(layer_type_k) || dynamic_turbo_layout) {
+            const bool turbo_pad = ggml_type_is_turbo(layer_type_k) || ggml_type_is_turbo(layer_type_v) || dynamic_turbo_layout;
+            if (turbo_pad) {
                 uint32_t head_k = hparams.n_embd_head_k(il);
                 uint32_t padded = ((head_k + 127) / 128) * 128;
                 if (padded > head_k) {
                     n_embd_k_alloc = padded * hparams.n_head_kv(il);
                 }
             }
-            if ((ggml_type_is_turbo(layer_type_v) || dynamic_turbo_layout) && !v_trans) {
+            if (turbo_pad && !v_trans) {
                 uint32_t head_v = hparams.n_embd_head_v(il);
                 uint32_t padded = ((head_v + 127) / 128) * 128;
                 if (padded > head_v) {
