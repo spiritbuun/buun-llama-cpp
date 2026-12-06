@@ -4397,6 +4397,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             src1->ne[0] == src0->ne[0] && dst->ne[0] == src0->ne[1] &&
             ggml_is_contiguous(src0) && ggml_is_contiguous(scale) && ggml_is_contiguous(dst);
         if (generic_fp8_channel) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+            if (ggml_cuda_op_mul_mat_fp8_row_t8_mma(ctx, src0, src1, scale, dst) ||
+                    ggml_cuda_op_mul_mat_fp8_row_prefill(ctx, src0, src1, scale, dst)) {
+                return;
+            }
+#endif
             ggml_cuda_pool_alloc<float> unscaled(ctx.pool(), ggml_nelements(dst));
             ggml_tensor ordinary = *dst;
             ordinary.data = unscaled.get();
@@ -16924,6 +16930,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 fused_node_count  = 3;
                 break;
             }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+            if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                    ggml_cuda_op_mul_mat_fp8_row_t8_mma_swiglu(*cuda_ctx, up, gate, src1, glu)) {
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+#endif
 
             // The generic fusion contract intentionally rejects scale-aware
             // MUL_MAT nodes. The INT8 path above owns that representation;
@@ -17753,13 +17767,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return fused_node_count - 1;
     }
 
-    // Fused BF16 or quantized (Q4_K/Q5_K/Q6_K/Q8_0) MUL_MAT (T=1..8) [+ optional RESHAPE] -> DSV4_HC_POST inject epilogue.
+    // Fused BF16, row-scaled FP8 E4M3, or quantized (Q4_K/Q5_K/Q6_K/Q8_0) MUL_MAT (T=1..8) [+ optional RESHAPE] -> DSV4_HC_POST inject epilogue.
     if (node->op == GGML_OP_MUL_MAT && node->src[0] && node->src[1] &&
             (node->src[0]->type == GGML_TYPE_BF16 ||
+             (node->src[0]->type == GGML_TYPE_F8_E4M3 && node->src[2] != nullptr &&
+              (node->src[2]->type == GGML_TYPE_F32 || node->src[2]->type == GGML_TYPE_BF16) &&
+              node->src[2]->ne[0] == node->src[0]->ne[1] && node->src[2]->ne[1] == 1) ||
              node->src[0]->type == GGML_TYPE_Q4_K || node->src[0]->type == GGML_TYPE_Q5_K ||
              node->src[0]->type == GGML_TYPE_Q6_K || node->src[0]->type == GGML_TYPE_Q8_0) &&
             node->src[1]->type == GGML_TYPE_F32 &&
-            node->src[2] == nullptr && node->src[3] == nullptr &&
+            (node->src[0]->type == GGML_TYPE_F8_E4M3 || node->src[2] == nullptr) && node->src[3] == nullptr &&
             node->src[1]->ne[1] >= 1 && node->src[1]->ne[1] <= 8 &&
             node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1 &&
             ggml_get_op_params_i32(node, 1) != GGML_HINT_SRC0_IS_HADAMARD &&
@@ -17767,18 +17784,19 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             !cuda_ctx->is_retained_bf16_activation(node->src[1])) {
         const auto & dev_info = ggml_cuda_info().devices[cuda_ctx->device];
         const bool is_bf16 = (node->src[0]->type == GGML_TYPE_BF16);
+        const bool is_fp8_row = (node->src[0]->type == GGML_TYPE_F8_E4M3);
         const ggml_type hc_act_type = is_bf16
             ? ggml_cuda_bf16_standalone_act_type(dev_info.cc, dev_info.warp_size, node)
             : GGML_TYPE_COUNT;
         const int32_t node_hint = ggml_get_op_params_i32(node, 1);
-        const bool force_mmq = !is_bf16 && (
+        const bool force_mmq = !is_bf16 && !is_fp8_row && (
             ggml_cuda_use_wide_q5_mmq(dev_info.cc, node->src[0], node) ||
             (node_hint == GGML_HINT_FORCE_MMQ &&
              GGML_CUDA_CC_IS_NVIDIA(dev_info.cc) &&
              dev_info.cc >= GGML_CUDA_CC_AMPERE && dev_info.cc < GGML_CUDA_CC_ADA_LOVELACE));
         const bool eligible = is_bf16
             ? (hc_act_type == GGML_TYPE_F32 || (hc_act_type == GGML_TYPE_BF16 && node->src[1]->ne[1] >= 2))
-            : (!force_mmq && ggml_cuda_should_use_mmvq(node->src[0]->type, dev_info.cc, node->src[1]->ne[1]));
+            : (is_fp8_row ? true : (!force_mmq && ggml_cuda_should_use_mmvq(node->src[0]->type, dev_info.cc, node->src[1]->ne[1])));
         if (eligible) {
             const int hc_idx = ggml_cuda_next_non_view(cgraph, i + 1, fuse_end);
             const int span   = hc_idx - i + 1;
@@ -17809,7 +17827,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                             !ggml_cuda_tensors_overlap(hc_node, src1) &&
                             !ggml_cuda_tensors_overlap(hc_node, hc_inj) &&
                             (!ggml_cuda_tensors_overlap(hc_node, hc_res) || hc_node->data == hc_res->data)) {
-                        if (!is_bf16) {
+                        if (is_fp8_row) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+                            if (ggml_cuda_op_mul_mat_fp8_row_t8_mma(
+                                    *cuda_ctx, src0, src1, node->src[2], hc_node,
+                                    hc_res, hc_inj, ggml_get_op_params_f32(hc_node, 1))) {
+                                ggml_cuda_q8_cache_invalidate_range(*cuda_ctx, hc_node->data, ggml_cuda_tensor_span_bytes(hc_node));
+                                return span - 1;
+                            }
+#endif
+                        } else if (!is_bf16) {
                             if (ggml_cuda_mul_mat_vec_q_hc_post(*cuda_ctx, src0, src1, hc_res, hc_inj,
                                     ggml_get_op_params_f32(hc_node, 1), hc_node)) {
                                 return span - 1;
@@ -21044,6 +21071,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "dflash_crosskv_sync") == 0) {
         return (void *)dflash_crosskv_sync;
+    }
+    if (strcmp(name, "ggml_cuda_quantize_bf16_to_fp8_row") == 0) {
+        return (void *)ggml_cuda_quantize_bf16_to_fp8_row;
+    }
+    if (strcmp(name, "ggml_cuda_quantize_bf16_rows_to_fp8_row") == 0) {
+        return (void *)ggml_cuda_quantize_bf16_rows_to_fp8_row;
     }
     return nullptr;
 }

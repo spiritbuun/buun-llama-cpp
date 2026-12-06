@@ -7,3 +7,46 @@
 // A declined operation launches no work and leaves the ordinary path intact.
 bool ggml_cuda_mul_mat_fp8_channel_bf16(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool fuse_swiglu = false);
+
+// Row-scaled FP8 E4M3 x F32/BF16 Tensor-Core m16n8k16 MMA GEMV for small T (1..16),
+// with optional DSV4_HC_POST 4-stream inject epilogue and L2 evict-first / evict-last hints.
+bool ggml_cuda_op_mul_mat_fp8_row_t8_mma(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * scale,
+        ggml_tensor * dst,
+        const ggml_tensor * hc_res = nullptr,
+        const ggml_tensor * hc_inj = nullptr,
+        float hc_inj_scale = 0.0f);
+
+// Fused row-scaled FP8 E4M3 gate + up + SwiGLU (T=1..16).
+bool ggml_cuda_op_mul_mat_fp8_row_t8_mma_swiglu(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * up_mm,
+        const ggml_tensor * gate_mm,
+        const ggml_tensor * src1,
+        ggml_tensor * dst);
+
+// Fast prefill (T > 16) path for row-scaled FP8 E4M3: unpack to BF16 + cuBLAS GemmEx + row scale.
+bool ggml_cuda_op_mul_mat_fp8_row_prefill(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * scale,
+        ggml_tensor * dst);
+
+extern "C" bool ggml_cuda_quantize_bf16_to_fp8_row(
+        const void * src_bf16,
+        void * dst_fp8,
+        void * dst_scale_f32,
+        int64_t n_rows,
+        int64_t n_cols);
+
+extern "C" bool ggml_cuda_quantize_bf16_rows_to_fp8_row(
+        const void * src_bf16,
+        const int32_t * row_ids_host,
+        void * dst_fp8,
+        void * dst_scale_f32,
+        int64_t n_rows,
+        int64_t n_cols);

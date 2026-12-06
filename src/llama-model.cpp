@@ -4630,6 +4630,210 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
                 dst->dspark_real_vocab = n_vocab_src;
             }
         }
+        // Build a target-lossless narrowed DFlash2 draft LM head for Qwen4-style BPE-ordered
+        // vocabularies (default 32,768 rows: 0..32735 top BPE merges + 248044..248075 core
+        // special tokens) and optionally quantize DFlash2 draft-only weights to row-scaled FP8
+        // on GPU (target verification always uses full 248,320-row BF16 lm_head).
+        if (share_out && dst->output != nullptr && dst->dflash2_selector_hidden != nullptr &&
+                dst->dflash2_draft_head == nullptr && !dst->hparams.no_alloc &&
+                dst->output->type == GGML_TYPE_BF16 && dst->output_s == nullptr &&
+                dst->output_in_s == nullptr && dst->hadamard_rotations.count(dst->output) == 0 &&
+                dst->output->ne[1] == 248320) {
+            using quant_fn_t = bool (*)(const void *, void *, void *, int64_t, int64_t);
+            using quant_rows_fn_t = bool (*)(const void *, const int32_t *, void *, void *, int64_t, int64_t);
+            quant_fn_t quant_fn = nullptr;
+            quant_rows_fn_t quant_rows_fn = nullptr;
+            if (!dst->devices.empty() && dst->devices[0].dev) {
+                if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dst->devices[0].dev)) {
+                    quant_fn = (quant_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_quantize_bf16_to_fp8_row");
+                    quant_rows_fn = (quant_rows_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_quantize_bf16_rows_to_fp8_row");
+                }
+            }
+            const char * fp8_dft_env = std::getenv("GGML_DFLASH_FP8");
+            const bool allow_dft_fp8 = (!fp8_dft_env || std::strcmp(fp8_dft_env, "0") != 0);
+
+            const char * full_env = std::getenv("GGML_DFLASH_FULL_HEAD");
+            const bool use_full = full_env && std::strcmp(full_env, "1") == 0;
+            if (!use_full) {
+                int64_t draft_vocab_n = 32768;
+                if (const char * v_env = std::getenv("GGML_DFLASH_DRAFT_VOCAB")) {
+                    const int64_t v = std::atoll(v_env);
+                    if (v >= 4096 && v < 248044 && (v % 256) == 0) {
+                        draft_vocab_n = v;
+                    }
+                }
+                constexpr int64_t kSpecialBase  = 248044;
+                constexpr int64_t kSpecialCount = 32;
+                const int64_t bpe_count = draft_vocab_n - kSpecialCount;
+                const int64_t n_embd = dst->output->ne[0];
+
+                ggml_backend_buffer_type_t head_buft = dst->devices.empty()
+                    ? ggml_backend_cpu_buffer_type()
+                    : ggml_backend_dev_buffer_type(dst->devices[0].dev);
+
+                std::vector<int32_t> vocab_host((size_t) draft_vocab_n);
+                for (int64_t i = 0; i < bpe_count; ++i) {
+                    vocab_host[(size_t) i] = (int32_t) i;
+                }
+                for (int64_t i = 0; i < kSpecialCount; ++i) {
+                    vocab_host[(size_t) (bpe_count + i)] = (int32_t) (kSpecialBase + i);
+                }
+
+                const bool out_on_gpu = dst->output->buffer && !ggml_backend_buffer_is_host(dst->output->buffer);
+                const bool head_fp8 = allow_dft_fp8 && quant_rows_fn && out_on_gpu &&
+                    (n_embd % 64) == 0 && !dst->devices.empty();
+
+                ggml_init_params dip = { 6 * ggml_tensor_overhead(), nullptr, true };
+                ggml_context_ptr dctx_ptr { ggml_init(dip) };
+                ggml_context * dctx = dctx_ptr.get();
+
+                ggml_tensor * draft_head = ggml_new_tensor_2d(
+                        dctx, head_fp8 ? GGML_TYPE_F8_E4M3 : GGML_TYPE_BF16, n_embd, draft_vocab_n);
+                ggml_set_name(draft_head, "dflash2.draft_head");
+                ggml_tensor * draft_head_s = head_fp8
+                    ? ggml_new_tensor_1d(dctx, GGML_TYPE_F32, draft_vocab_n)
+                    : nullptr;
+                if (draft_head_s) {
+                    ggml_set_name(draft_head_s, "dflash2.draft_head.scale");
+                }
+                ggml_tensor * draft_vocab = ggml_new_tensor_1d(dctx, GGML_TYPE_I32, draft_vocab_n);
+                ggml_set_name(draft_vocab, "dflash2.draft_vocab");
+
+                ggml_backend_buffer_t dbuf = ggml_backend_alloc_ctx_tensors_from_buft(dctx, head_buft);
+                if (dbuf) {
+                    ggml_backend_tensor_set(draft_vocab, vocab_host.data(), 0, vocab_host.size() * sizeof(int32_t));
+                    bool ok = false;
+                    if (head_fp8) {
+                        ok = quant_rows_fn(dst->output->data, vocab_host.data(),
+                                draft_head->data, draft_head_s->data, draft_vocab_n, n_embd);
+                    } else {
+                        std::vector<ggml_backend_ptr> copy_backends;
+                        std::vector<ggml_backend_t>   sched_backends;
+                        std::vector<ggml_backend_buffer_type_t> sched_bufts;
+                        for (const auto & d : dst->devices) {
+                            if (d.dev && !d.is_meta) {
+                                ggml_backend_t b = ggml_backend_dev_init(d.dev, nullptr);
+                                if (b) {
+                                    sched_backends.push_back(b);
+                                    sched_bufts.push_back(ggml_backend_get_default_buffer_type(b));
+                                    copy_backends.emplace_back(b);
+                                }
+                            }
+                        }
+                        {
+                            ggml_backend_t b_cpu = ggml_backend_cpu_init();
+                            sched_backends.push_back(b_cpu);
+                            sched_bufts.push_back(ggml_backend_cpu_buffer_type());
+                            copy_backends.emplace_back(b_cpu);
+                        }
+                        ggml_backend_sched_ptr sched {
+                            ggml_backend_sched_new(sched_backends.data(), sched_bufts.data(), (int) sched_backends.size(), 64, false, true)
+                        };
+                        std::vector<uint8_t> gmem(ggml_tensor_overhead() * 32 + ggml_graph_overhead());
+                        ggml_init_params gip = { gmem.size(), gmem.data(), true };
+                        ggml_context_ptr gctx_ptr { ggml_init(gip) };
+                        ggml_context * gctx = gctx_ptr.get();
+                        ggml_cgraph * gf = ggml_new_graph(gctx);
+
+                        const size_t row_bytes = dst->output->nb[1];
+                        ggml_tensor * src_bpe  = ggml_view_2d(gctx, dst->output, n_embd, bpe_count, row_bytes, 0);
+                        ggml_tensor * dst_bpe  = ggml_view_2d(gctx, draft_head,  n_embd, bpe_count, row_bytes, 0);
+                        ggml_tensor * src_spec = ggml_view_2d(gctx, dst->output, n_embd, kSpecialCount, row_bytes, (size_t) kSpecialBase * row_bytes);
+                        ggml_tensor * dst_spec = ggml_view_2d(gctx, draft_head,  n_embd, kSpecialCount, row_bytes, (size_t) bpe_count * row_bytes);
+                        ggml_build_forward_expand(gf, ggml_cpy(gctx, src_bpe,  dst_bpe));
+                        ggml_build_forward_expand(gf, ggml_cpy(gctx, src_spec, dst_spec));
+                        if (ggml_backend_sched_alloc_graph(sched.get(), gf) &&
+                                ggml_backend_sched_graph_compute(sched.get(), gf) == GGML_STATUS_SUCCESS) {
+                            ggml_backend_sched_synchronize(sched.get());
+                            ok = true;
+                        }
+                    }
+                    if (ok) {
+                        dst->dflash2_draft_head   = draft_head;
+                        dst->dflash2_draft_head_s = draft_head_s;
+                        dst->dflash2_draft_vocab  = draft_vocab;
+                        dst->adopt_buffer(std::move(dctx_ptr), ggml_backend_buffer_ptr(dbuf));
+                        LLAMA_LOG_INFO("%s: DFlash2 narrowed draft head [%" PRId64 ", %" PRId64 "] %s (%.1f MiB on %s; target uses full 248320)\n",
+                                __func__, n_embd, draft_vocab_n, head_fp8 ? "F8_E4M3" : "BF16",
+                                ggml_backend_buffer_get_size(dbuf) / (1024.0 * 1024.0),
+                                ggml_backend_buft_name(head_buft));
+                    } else {
+                        ggml_backend_buffer_free(dbuf);
+                    }
+                }
+            }
+
+            // Quantize DFlash2 draft-only BF16 dense projections on GPU to row-scaled FP8 E4M3.
+            // Target verification remains 100% lossless BF16.
+            if (allow_dft_fp8 && quant_fn && !dst->devices.empty() && dst->devices[0].dev) {
+                struct q_slot {
+                    ggml_tensor ** w;
+                    ggml_tensor ** s;
+                    ggml_tensor *  w_in_s;
+                };
+                std::vector<q_slot> slots;
+                auto add_slot = [&](ggml_tensor *& w, ggml_tensor *& s, ggml_tensor * in_s) {
+                    if (w && !s && !in_s && w->type == GGML_TYPE_BF16 &&
+                            ggml_is_contiguous(w) && w->ne[2] == 1 && w->ne[3] == 1 &&
+                            w->ne[0] >= 128 && (w->ne[0] % 64) == 0 && w->ne[1] >= 16 &&
+                            w->buffer && !ggml_backend_buffer_is_host(w->buffer) &&
+                            dst->hadamard_rotations.count(w) == 0) {
+                        slots.push_back({ &w, &s, in_s });
+                    }
+                };
+                add_slot(dst->fc, dst->fc_s, dst->fc_in_s);
+                for (auto & l : dst->layers) {
+                    add_slot(l.wq, l.wq_s, l.wq_in_s);
+                    add_slot(l.wk, l.wk_s, l.wk_in_s);
+                    add_slot(l.wv, l.wv_s, l.wv_in_s);
+                    add_slot(l.wo, l.wo_s, l.wo_in_s);
+                    add_slot(l.ffn_gate, l.ffn_gate_s, l.ffn_gate_in_s);
+                    add_slot(l.ffn_up,   l.ffn_up_s,   l.ffn_up_in_s);
+                    add_slot(l.ffn_down, l.ffn_down_s, l.ffn_down_in_s);
+                }
+                if (!slots.empty()) {
+                    ggml_backend_buffer_type_t q_buft = ggml_backend_dev_buffer_type(dst->devices[0].dev);
+                    ggml_init_params qip = { (2 * slots.size() + 4) * ggml_tensor_overhead(), nullptr, true };
+                    ggml_context_ptr qctx_ptr { ggml_init(qip) };
+                    ggml_context * qctx = qctx_ptr.get();
+                    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> qpairs;
+                    qpairs.reserve(slots.size());
+                    for (const auto & sl : slots) {
+                        ggml_tensor * src_w = *sl.w;
+                        ggml_tensor * qw = ggml_new_tensor_2d(qctx, GGML_TYPE_F8_E4M3, src_w->ne[0], src_w->ne[1]);
+                        ggml_set_name(qw, (std::string(src_w->name) + ".fp8").c_str());
+                        ggml_tensor * qs = ggml_new_tensor_1d(qctx, GGML_TYPE_F32, src_w->ne[1]);
+                        ggml_set_name(qs, (std::string(src_w->name) + ".fp8_s").c_str());
+                        qpairs.emplace_back(qw, qs);
+                    }
+                    ggml_backend_buffer_t qbuf = ggml_backend_alloc_ctx_tensors_from_buft(qctx, q_buft);
+                    if (qbuf) {
+                        bool all_ok = true;
+                        for (size_t si = 0; si < slots.size(); ++si) {
+                            const ggml_tensor * src_w = *slots[si].w;
+                            if (!quant_fn(src_w->data, qpairs[si].first->data, qpairs[si].second->data,
+                                    src_w->ne[1], src_w->ne[0])) {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        if (all_ok) {
+                            for (size_t si = 0; si < slots.size(); ++si) {
+                                *slots[si].w = qpairs[si].first;
+                                *slots[si].s = qpairs[si].second;
+                            }
+                            dst->adopt_buffer(std::move(qctx_ptr), ggml_backend_buffer_ptr(qbuf));
+                            LLAMA_LOG_INFO("%s: quantized %zu DFlash2 draft projections to row-scaled FP8 (%.1f MiB on %s)\n",
+                                    __func__, slots.size(),
+                                    ggml_backend_buffer_get_size(qbuf) / (1024.0 * 1024.0),
+                                    ggml_backend_buft_name(q_buft));
+                        } else {
+                            ggml_backend_buffer_free(qbuf);
+                        }
+                    }
+                }
+            }
+        }
         // Pre-fold lm_head[:n_vocab_real] @ hidden_out (+ bias) once on the drafter's
         // device so each recurrent Markov step does a [rank, n_vocab_real] GEMV instead
         // of [n_embd, n_vocab_real] (9x faster for Inkling-2-Mini: rank=256 vs n_embd=2304).

@@ -122,13 +122,15 @@ static bool llm_build_dflash2_selector(
         const llama_model & model,
         ggml_tensor * inp_tokens,
         ggml_tensor * hidden,
-        ggml_tensor * logits) {
+        ggml_tensor * logits,
+        bool          logits_skip_row0,
+        ggml_tensor * draft_vocab) {
     if (!g.cparams.dflash_argmax || !model.dflash2_selector_hidden) {
         return false;
     }
-    const int64_t n_tokens = logits->ne[1];
     const int64_t block_size = g.cparams.dflash_block_size > 0
         ? g.cparams.dflash_block_size : g.hparams.dflash_block_size;
+    const int64_t n_tokens = logits_skip_row0 ? (logits->ne[1] + 1) : logits->ne[1];
     const int64_t n_blocks = n_tokens / block_size;
     const int64_t n_steps  = block_size - 1;
     const int64_t rank     = g.hparams.dflash2_selector_rank;
@@ -138,6 +140,9 @@ static bool llm_build_dflash2_selector(
     // shapes. Those are not DFlash2 cycles, so keep the ordinary sampler tail
     // for them; real DFlash2 decode batches are whole anchor+mask blocks.
     if (n_tokens % block_size != 0) {
+        return false;
+    }
+    if (logits_skip_row0 && n_blocks != 1) {
         return false;
     }
     GGML_ASSERT(top_k >= 1 && top_k <= 64);
@@ -153,18 +158,40 @@ static bool llm_build_dflash2_selector(
     ggml_tensor * projected = g.build_lora_mm(model.dflash2_selector_hidden, hidden_steps);
     GGML_ASSERT(projected->ne[0] == rank);
 
-    ggml_tensor * logits_steps = ggml_view_3d(g.ctx0, logits,
-            logits->ne[0], n_steps, n_blocks,
-            logits->nb[1], (size_t) block_size * logits->nb[1], logits->nb[1]);
-    if (!ggml_is_contiguous(logits_steps)) {
-        logits_steps = ggml_cont(g.ctx0, logits_steps);
+    ggml_tensor * logits_steps = nullptr;
+    if (logits_skip_row0) {
+        logits_steps = ggml_reshape_3d(g.ctx0, logits, logits->ne[0], n_steps, 1);
+    } else {
+        logits_steps = ggml_view_3d(g.ctx0, logits,
+                logits->ne[0], n_steps, n_blocks,
+                logits->nb[1], (size_t) block_size * logits->nb[1], logits->nb[1]);
+        if (!ggml_is_contiguous(logits_steps)) {
+            logits_steps = ggml_cont(g.ctx0, logits_steps);
+        }
     }
     // Stochastic DFlash2 assigns proposal probabilities to candidate positions, so it
     // requires a stable candidate set and order.  Greedy selection is a point mass:
     // candidate ordering is immaterial and target verification remains authoritative,
     // so avoid the stable CUDA repair's extra vocabulary scan on that hot path.
-    ggml_tensor * candidates = ggml_top_k_ext(g.ctx0, logits_steps, top_k,
+    ggml_tensor * candidates_local = ggml_top_k_ext(g.ctx0, logits_steps, top_k,
             g.cparams.dflash_sample_temp > 0.0f); // [K, steps, blocks]
+
+    // Gather candidate unary logits in one operation by viewing each vocabulary
+    // column as a scalar row (indexed in draft-head space before vocab remapping).
+    ggml_tensor * scalar_logits = logits_skip_row0
+        ? ggml_reshape_4d(g.ctx0, logits, 1, logits->ne[0], n_steps, 1)
+        : ggml_view_4d(g.ctx0, logits,
+                1, logits->ne[0], n_steps, n_blocks,
+                logits->nb[0], logits->nb[1], (size_t) block_size * logits->nb[1], logits->nb[1]);
+    ggml_tensor * unary = ggml_get_rows(g.ctx0, scalar_logits, candidates_local);
+
+    ggml_tensor * candidates = candidates_local;
+    if (draft_vocab != nullptr) {
+        ggml_tensor * vocab_rows = ggml_reshape_2d(g.ctx0, draft_vocab, 1, draft_vocab->ne[0]);
+        ggml_tensor * flat_local = ggml_reshape_1d(g.ctx0, candidates_local, top_k * n_steps * n_blocks);
+        ggml_tensor * flat_mapped = ggml_get_rows(g.ctx0, vocab_rows, flat_local);
+        candidates = ggml_reshape_3d(g.ctx0, flat_mapped, top_k, n_steps, n_blocks);
+    }
 
     // Step zero has one anchor predecessor per block. Score it separately so we
     // do not materialize a repeated I32 anchor tensor (CUDA's generic REPEAT
@@ -213,12 +240,7 @@ static bool llm_build_dflash2_selector(
     ggml_tensor * scores_rest = ggml_mul_mat(g.ctx0, successors_rest,
             ggml_mul(g.ctx0, predecessors_rest, hidden_rest)); // [successor K, predecessor K, step-1, block]
 
-    // Gather candidate unary logits in one operation by viewing each vocabulary
-    // column as a scalar row. Broadcasting adds them across predecessor choices.
-    ggml_tensor * scalar_logits = ggml_view_4d(g.ctx0, logits,
-            1, logits->ne[0], n_steps, n_blocks,
-            logits->nb[0], logits->nb[1], (size_t) block_size * logits->nb[1], logits->nb[1]);
-    ggml_tensor * unary = ggml_get_rows(g.ctx0, scalar_logits, candidates);
+    // unary was gathered above from scalar_logits using candidates_local.
     unary = ggml_reshape_4d(g.ctx0, unary, top_k, 1, n_steps, n_blocks);
     ggml_tensor * unary_first = ggml_view_4d(g.ctx0, unary,
             top_k, 1, 1, n_blocks,
@@ -242,9 +264,14 @@ static bool llm_build_dflash2_selector(
     ggml_tensor * all_paths = nullptr;
     ggml_tensor * all_q_rows = nullptr;
     for (int64_t block = 0; block < n_blocks; ++block) {
-        const size_t block_logits_off = (size_t) block * block_size * logits->nb[1];
-        ggml_tensor * row0_logits = ggml_view_1d(g.ctx0, logits, logits->ne[0], block_logits_off);
-        ggml_tensor * path = ggml_argmax(g.ctx0, row0_logits);
+        ggml_tensor * path = nullptr;
+        if (logits_skip_row0) {
+            path = ggml_view_1d(g.ctx0, anchor_ids_flat, 1, (size_t) block * anchor_ids_flat->nb[0]);
+        } else {
+            const size_t block_logits_off = (size_t) block * block_size * logits->nb[1];
+            ggml_tensor * row0_logits = ggml_view_1d(g.ctx0, logits, logits->ne[0], block_logits_off);
+            path = ggml_argmax(g.ctx0, row0_logits);
+        }
         ggml_tensor * block_q_rows = nullptr;
         ggml_tensor * previous = nullptr; // step zero uses predecessor slot zero (all K are the anchor)
 
@@ -1678,24 +1705,34 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     // skip computing row 0 in lm_head (7 rows instead of 8), slice padded BF16 output directly to avoid
     // a 6.4 MB D2D cont copy, and use GGML_PREC_F32 so Blackwell streaming BF16 mmvf runs at full GDDR7 BW.
     const int64_t n_blocks_est = ubatch.n_seqs_unq - (cparams.dflash_oneg_n_inject > 0 ? 1 : 0);
+    const int64_t df2_blk_sz = cparams.dflash_block_size > 0
+        ? cparams.dflash_block_size : hparams.dflash_block_size;
     const bool dspark_rnn_ids_only =
         model.dspark_rnn_proj_state != nullptr && n_blocks_est == 1 &&
         cparams.dflash_argmax && cparams.dflash_topk <= 1 && cparams.dflash_sample_temp <= 0.0f &&
         cur->ne[1] > 1;
-    ggml_tensor * lm_in = dspark_rnn_ids_only
+    const bool dflash2_ids_only =
+        model.dflash2_selector_hidden != nullptr && n_blocks_est == 1 &&
+        cparams.dflash_argmax && df2_blk_sz > 2 && cur->ne[1] == df2_blk_sz;
+    const bool use_dflash2_draft_head = dflash2_ids_only &&
+        model.dflash2_draft_head != nullptr && model.dflash2_draft_vocab != nullptr &&
+        (!loras || loras->empty());
+    ggml_tensor * lm_in = (dspark_rnn_ids_only || dflash2_ids_only)
         ? ggml_view_2d(ctx0, cur, cur->ne[0], cur->ne[1] - 1, cur->nb[1], cur->nb[1])
         : cur;
-    ggml_tensor * out_w = output;
-    if (model.dspark_real_vocab > 0 && model.dspark_real_vocab < output->ne[1] &&
+    ggml_tensor * out_w    = use_dflash2_draft_head ? model.dflash2_draft_head   : output;
+    ggml_tensor * out_s    = use_dflash2_draft_head ? model.dflash2_draft_head_s : output_s;
+    ggml_tensor * out_in_s = use_dflash2_draft_head ? nullptr                    : output_in_s;
+    if (!use_dflash2_draft_head && model.dspark_real_vocab > 0 && model.dspark_real_vocab < output->ne[1] &&
             output->type == GGML_TYPE_BF16 && output_s == nullptr && output_in_s == nullptr &&
             ggml_is_contiguous(output) && (!loras || loras->empty())) {
         out_w = ggml_view_2d(ctx0, output, output->ne[0], model.dspark_real_vocab, output->nb[1], 0);
     }
-    cur = build_lora_mm(out_w, lm_in, output_s, output_in_s,
+    cur = build_lora_mm(out_w, lm_in, out_s, out_in_s,
             dspark_rnn_ids_only ? GGML_PREC_F32 : GGML_PREC_DEFAULT);
 
     // Drop padded vocabulary rows when target head is padded (e.g. Inkling-2: 201024 -> 200058)
-    if (model.dspark_real_vocab > 0 && model.dspark_real_vocab < cur->ne[0]) {
+    if (!use_dflash2_draft_head && model.dspark_real_vocab > 0 && model.dspark_real_vocab < cur->ne[0]) {
         cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.dspark_real_vocab, cur->ne[1], cur->nb[1], 0));
     }
 
@@ -1729,7 +1766,8 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
     if (model.dflash2_selector_hidden) {
         ggml_tensor * selector_tokens = dflash_noise_tokens(ctx0, inp_tokens, n_inj);
-        if (!llm_build_dflash2_selector(*this, model, selector_tokens, res->t_embd, res->t_logits)) {
+        if (!llm_build_dflash2_selector(*this, model, selector_tokens, res->t_embd, res->t_logits,
+                dflash2_ids_only, use_dflash2_draft_head ? model.dflash2_draft_vocab : nullptr)) {
             build_dflash_draft_argmax(*this);
         }
     } else {

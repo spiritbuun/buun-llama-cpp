@@ -846,6 +846,10 @@ struct llama_model {
     struct ggml_tensor * dflash2_selector_hidden = nullptr;
     struct ggml_tensor * dflash2_selector_pred   = nullptr;
     struct ggml_tensor * dflash2_selector_succ   = nullptr;
+    // Target-lossless narrowed DFlash2 draft LM head (frequent BPE + special rows).
+    struct ggml_tensor * dflash2_draft_head      = nullptr; // [n_embd, n_draft_vocab] BF16 or F8_E4M3
+    struct ggml_tensor * dflash2_draft_head_s    = nullptr; // [n_draft_vocab] BF16 row scales (if F8_E4M3)
+    struct ggml_tensor * dflash2_draft_vocab     = nullptr; // [n_draft_vocab] I32 -> target token IDs
 
     // Upstream DFlash compatibility schema.
     struct ggml_tensor * dflash_selector_prev   = nullptr;

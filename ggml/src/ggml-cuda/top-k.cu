@@ -864,6 +864,12 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool & pool  = ctx.pool();
     GGML_ASSERT(!stable || k <= 64);
 #if defined(GGML_CUDA_USE_CUB) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // For wide vocabularies with small batch (e.g. 32K..248K DFlash2 draft heads, nrows<=16),
+    // multi-CTA block_top_k fills all SMs (~7 us) vs single-CTA-per-row register_top_k (~55 us).
+    if (ncols >= 16384 && nrows <= 16 && k <= 32 && block_top_k_wins(ncols, nrows, k)) {
+        block_top_k_launch(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream);
+        return;
+    }
     if (!stable && register_top_k_wins(ncols, nrows, k)) {
         register_top_k_launch(src0_d, dst_d, ncols, nrows, k, stream);
         return;

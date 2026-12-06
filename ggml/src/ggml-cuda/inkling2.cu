@@ -6303,7 +6303,9 @@ static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_bf16_t8_
     const int gth = lane & 3;  // 0..3
 
     uint64_t w_l2_policy = 0;
-    const bool evict_w = (M > 4096);
+    // Stream all >= 1 MiB dense BF16 weights with evict-first so activations, GDN state,
+    // and L2-resident draft heads stay hot in the 96 MB Blackwell L2 cache.
+    const bool evict_w = (M * K >= (512LL * 1024LL));
     if (evict_w) {
         asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(w_l2_policy));
     }
