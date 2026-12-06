@@ -607,6 +607,262 @@ static void test_mtp_adaptive() {
             }
         }
     }
+
+    // Cost-aware MTP adaptive mode: steep MoE cost curve selects d=1 on prose
+    // (without thrashing back to d=3), selects d=2 on high-acceptance phases
+    // (without candidate-order bias letting d=1 steal d=2), and steps smoothly
+    // 1 -> 2 when saturation jumps to near-perfect.
+    {
+        common_speculative_mtp_adaptive::calibration moe_cal;
+        for (int i = 0; i < 4; ++i) {
+            moe_cal.record(1, 8470);
+            moe_cal.record(2, 10120);
+            moe_cal.record(3, 11640);
+        }
+        // Prose: ~75% pos-1, ~25% pos-2 -> d=1 (8470/1.75=4840) beats d=2 (10120/1.94=5216) and d=3.
+        common_speculative_mtp_adaptive prose(1, 3);
+        int prose_d1 = 0, prose_d3_late = 0;
+        for (int i = 0; i < 120; ++i) {
+            const int d = prose.depth();
+            const int acc = std::min(d, (i % 4 == 0) ? 0 : (i % 4 == 3) ? 2 : 1);
+            const int us = d == 3 ? 11640 : d == 2 ? 10120 : 8470;
+            prose.accept_timed(us, d, acc, false, /*shape_tag=*/d, &moe_cal);
+            if (i >= 10) {
+                prose_d1 += prose.depth() == 1;
+                prose_d3_late += prose.depth() == 3;
+            }
+        }
+        GGML_ASSERT(prose_d1 >= 100 && prose_d3_late == 0);
+
+        // HiAcc: 100% pos-1, 75% pos-2, 0% pos-3 -> d=2 (10120/2.75=3680) beats d=1 (4235) and d=3 (4233).
+        common_speculative_mtp_adaptive hiacc(1, 3);
+        int hiacc_d2 = 0;
+        for (int i = 0; i < 80; ++i) {
+            const int d = hiacc.depth();
+            const int acc = std::min(d, (i % 4 == 0) ? 1 : 2);
+            const int us = d == 3 ? 11640 : d == 2 ? 10120 : 8470;
+            hiacc.accept_timed(us, d, acc, false, /*shape_tag=*/d, &moe_cal);
+            if (i >= 10) { hiacc_d2 += hiacc.depth() == 2; }
+        }
+        GGML_ASSERT(hiacc_d2 >= 65);
+
+        // Phase change: starts at d=1 (even with 100% pos-1 in opening probe), then
+        // sustained near-perfect saturation smoothly recovers 1 -> 2.
+        common_speculative_mtp_adaptive phase(1, 3);
+        for (int i = 0; i < 4; ++i) {
+            const int d = phase.depth();
+            const int us = d == 3 ? 11640 : d == 2 ? 10120 : 8470;
+            phase.accept_timed(us, d, 1, false, /*shape_tag=*/d, &moe_cal);
+        }
+        GGML_ASSERT(phase.depth() == 1);
+        int recovered_d2 = 0;
+        for (int i = 0; i < 60; ++i) {
+            const int d = phase.depth();
+            const int acc = std::min(d, 2);
+            const int us = d == 3 ? 11640 : d == 2 ? 10120 : 8470;
+            phase.accept_timed(us, d, acc, false, /*shape_tag=*/d, &moe_cal);
+            if (i >= 24) { recovered_d2 += phase.depth() == 2; }
+        }
+        GGML_ASSERT(recovered_d2 >= 30);
+
+        // Flat dense cost curve retains d=3 when pos-3 adds modest tokens.
+        common_speculative_mtp_adaptive::calibration dense_cal;
+        for (int i = 0; i < 4; ++i) {
+            dense_cal.record(1, 6000);
+            dense_cal.record(2, 6200);
+            dense_cal.record(3, 6400);
+        }
+        common_speculative_mtp_adaptive dense(1, 3);
+        for (int i = 0; i < 40; ++i) {
+            const int d = dense.depth();
+            const int acc = std::min(d, (i % 2) ? 3 : 1);
+            const int us = d == 3 ? 6400 : d == 2 ? 6200 : 6000;
+            dense.accept_timed(us, d, acc, false, /*shape_tag=*/d, &dense_cal);
+        }
+        GGML_ASSERT(dense.depth() == 3);
+
+        // Continuous graph rebuilds (shape_tag changes every cycle, zero steady
+        // samples) must fall back to local raw timing without publishing to shared
+        // hardware calibration, and still drop from d=3 to d=1 when rejected.
+        common_speculative_mtp_adaptive::calibration rebuild_cal;
+        common_speculative_mtp_adaptive rebuild(1, 3);
+        int64_t tag = 1;
+        for (int i = 0; i < 40; ++i) {
+            const int d = rebuild.depth();
+            const int us = d == 3 ? 12000 : d == 2 ? 10000 : 8000;
+            rebuild.accept_timed(us, d, 0, false, /*shape_tag=*/++tag, &rebuild_cal);
+        }
+        GGML_ASSERT(!rebuild.searching() && rebuild.depth() == 1);
+        GGML_ASSERT(!rebuild_cal.known(1) && !rebuild_cal.known(2) && !rebuild_cal.known(3));
+
+        // reset_timing() must clear local prices (even when timing == nullptr for
+        // multi-slot) and re-calibrate when the context bucket changes.
+        common_speculative_mtp_adaptive bucketed(1, 3);
+        for (int i = 0; i < 30; ++i) {
+            const int d = bucketed.depth();
+            const int us = d == 1 ? 8000 : 20000;
+            bucketed.accept_timed(us, d, std::min(d, 2), false, /*shape_tag=*/d, nullptr);
+        }
+        GGML_ASSERT(!bucketed.searching() && bucketed.depth() == 1);
+        bucketed.reset_timing();
+        GGML_ASSERT(bucketed.searching() && bucketed.depth() == 3);
+        for (int i = 0; i < 30; ++i) {
+            const int d = bucketed.depth();
+            const int us = d == 3 ? 9000 : 12000;
+            bucketed.accept_timed(us, d, d, false, /*shape_tag=*/100 + d, nullptr);
+        }
+        GGML_ASSERT(!bucketed.searching() && bucketed.depth() == 3);
+
+        // Warm steady-to-rebuild override: even when hardware already trusts
+        // d=3 at 100us vs d=1 at 200us, sustained rebuilds at d=3 (1000us)
+        // must override d=3 locally and switch to d=1 without corrupting
+        // hardware->costs[3].
+        common_speculative_mtp_adaptive::calibration warm_rb_cal;
+        for (int i = 0; i < 4; ++i) {
+            warm_rb_cal.record(1, 200);
+            warm_rb_cal.record(2, 200);
+            warm_rb_cal.record(3, 100);
+        }
+        common_speculative_mtp_adaptive warm_rb(1, 3);
+        int64_t rb_tag = 1000;
+        for (int i = 0; i < 40; ++i) {
+            const int d = warm_rb.depth();
+            const int64_t t = d == 3 ? ++rb_tag : d;
+            const int us = d == 3 ? 1000 : 200;
+            warm_rb.accept_timed(us, d, std::min(d, 1), false, /*shape_tag=*/t, &warm_rb_cal);
+        }
+        GGML_ASSERT(!warm_rb.searching() && warm_rb.depth() == 1);
+        GGML_ASSERT(warm_rb_cal.costs[3].us >= 95.0 && warm_rb_cal.costs[3].us <= 105.0);
+
+        // Multi-slot (!hardware) begin() must clear local timings so a new
+        // request with different batch occupancy re-calibrates instead of
+        // reusing old local prices forever.
+        common_speculative_mtp_adaptive multi(1, 3);
+        for (int i = 0; i < 30; ++i) {
+            const int d = multi.depth();
+            const int us = d == 1 ? 8000 : 20000;
+            multi.accept_timed(us, d, std::min(d, 2), false, /*shape_tag=*/d, nullptr);
+        }
+        GGML_ASSERT(!multi.searching() && multi.depth() == 1);
+        multi.begin();
+        GGML_ASSERT(multi.searching() && multi.depth() == 3);
+        for (int i = 0; i < 30; ++i) {
+            const int d = multi.depth();
+            const int us = d == 3 ? 9000 : 12000;
+            multi.accept_timed(us, d, d, false, /*shape_tag=*/200 + d, nullptr);
+        }
+        GGML_ASSERT(!multi.searching() && multi.depth() == 3);
+
+        // CopySpec suffix yield: even when latency is already calibrated across
+        // all depths, copyspec_active=true probes shallower depths to discover
+        // a profitable CopySpec extension (d=1 emitted=5 in 12ms = 2.4ms/tok
+        // beats d=3 emitted=2 in 12ms = 6.0ms/tok), and begin() clears that
+        // request-specific suffix yield for the next non-CopySpec request.
+        common_speculative_mtp_adaptive::calibration cs_cal;
+        for (int i = 0; i < 4; ++i) {
+            cs_cal.record(1, 12000);
+            cs_cal.record(2, 12000);
+            cs_cal.record(3, 12000);
+        }
+        common_speculative_mtp_adaptive cs(1, 3);
+        for (int i = 0; i < 40; ++i) {
+            const int d = cs.depth();
+            const int acc = std::min(d, 1);
+            const int emitted = d == 1 ? 5 : (acc + 1);
+            cs.accept_timed(12000, d, acc, false, /*shape_tag=*/d, &cs_cal, emitted, /*copyspec_active=*/true);
+        }
+        GGML_ASSERT(!cs.searching() && cs.depth() == 1);
+        // Next request has no CopySpec extensions and strong d=3 native match:
+        // stale CopySpec yield from Request 1 must not keep d=1 ahead of d=3.
+        cs.begin();
+        for (int i = 0; i < 12; ++i) {
+            const int d = cs.depth();
+            cs.accept_timed(12000, d, d, false, /*shape_tag=*/d, &cs_cal, d + 1, /*copyspec_active=*/false);
+        }
+        GGML_ASSERT(!cs.searching() && cs.depth() == 3);
+
+        // Gradual saturation rise (75% -> 87.5% at unchanged d=1) must preserve the
+        // 75% selection baseline and trigger upward recovery to d=2 before hold=256.
+        common_speculative_mtp_adaptive gradual(1, 3);
+        // Opening 4-cycle sweep: 3/4 pos-1 (75%), 0/3 pos-2 -> selects d=1 with baseline 0.75.
+        for (int i = 0; i < 4; ++i) {
+            const int d = gradual.depth();
+            gradual.accept_timed(11640, d, i < 3 ? 1 : 0, false, /*shape_tag=*/d, &moe_cal);
+        }
+        GGML_ASSERT(!gradual.searching() && gradual.depth() == 1);
+        // Sustained 87.5% (7/8) saturation at d=1 (+12.5% over 75% baseline) with
+        // strong pos-2 acceptance on recovery probe -> must reach d=2 quickly.
+        int reached_d2 = 0;
+        for (int i = 0; i < 40; ++i) {
+            const int d = gradual.depth();
+            const int acc = d == 1 ? (i % 8 == 0 ? 0 : 1) : std::min(d, 2);
+            const int us = d == 3 ? 11640 : d == 2 ? 10120 : 8470;
+            gradual.accept_timed(us, d, acc, false, /*shape_tag=*/d, &moe_cal);
+            if (i >= 16) { reached_d2 += gradual.depth() == 2; }
+        }
+        GGML_ASSERT(reached_d2 >= 15);
+
+        // Full periodic sweep must re-probe a depth with a local rebuild-cost
+        // override so it recovers once rebuilds stop (100/110/300us at d=1/2/3).
+        common_speculative_mtp_adaptive::calibration ovr_cal;
+        for (int i = 0; i < 4; ++i) {
+            ovr_cal.record(1, 100);
+            ovr_cal.record(2, 110);
+            ovr_cal.record(3, 300);
+        }
+        common_speculative_mtp_adaptive ovr(1, 3);
+        int64_t ovr_tag = 500;
+        for (int i = 0; i < 4; ++i) {
+            const int d = ovr.depth();
+            ovr.accept_timed(300, d, std::min(d, 2), false, /*shape_tag=*/d, &ovr_cal);
+        }
+        GGML_ASSERT(!ovr.searching() && ovr.depth() == 2);
+        // 8 rebuild-heavy cycles at d=2 (1000us) send controller to d=1 with local override.
+        for (int i = 0; i < 8; ++i) {
+            ovr.accept_timed(1000, 2, 2, false, /*shape_tag=*/++ovr_tag, &ovr_cal);
+        }
+        GGML_ASSERT(ovr.depth() == 1);
+        // Now rebuilds stop; periodic full sweep (hold=256) must re-probe d=2 and recover it.
+        int recovered_ovr_d2 = 0;
+        for (int i = 0; i < 280; ++i) {
+            const int d = ovr.depth();
+            const int us = d == 3 ? 300 : d == 2 ? 110 : 100;
+            ovr.accept_timed(us, d, std::min(d, 2), false, /*shape_tag=*/900 + d, &ovr_cal);
+            if (i >= 260) { recovered_ovr_d2 += ovr.depth() == 2; }
+        }
+        GGML_ASSERT(recovered_ovr_d2 >= 12);
+
+        // Confidence-shortened proposals (attempted_cap=3, drafted=1 under p_min>0)
+        // must advance the sweep and select d=1 rather than stalling at d=3.
+        common_speculative_mtp_adaptive::calibration pmin_cal;
+        common_speculative_mtp_adaptive pmin(1, 3);
+        int pmin_at_one = 0;
+        for (int i = 0; i < 36; ++i) {
+            const int cap = pmin.depth();
+            const int us = cap == 3 ? 12000 : cap == 2 ? 10000 : 8000;
+            pmin.accept_timed(us, /*drafted=*/1, /*accepted=*/1, false,
+                    /*shape_tag=*/cap, &pmin_cal, /*emitted=*/2, /*copyspec_active=*/false,
+                    /*attempted_cap=*/cap, /*verified_width=*/1);
+            if (i >= 12) { pmin_at_one += pmin.depth() == 1; }
+        }
+        GGML_ASSERT(pmin_at_one >= 20 && !pmin.searching() && pmin.depth() == 1);
+        // Non-native verified width (1 != 3) must not publish to hardware->costs[3].
+        GGML_ASSERT(!pmin_cal.known(3));
+
+        // CopySpec-extended verified width (d=1 extended to verified_width=3)
+        // must NOT publish its inflated 25ms latency to shared hardware->costs[1].
+        common_speculative_mtp_adaptive::calibration ext_cal;
+        common_speculative_mtp_adaptive ext(1, 3);
+        for (int i = 0; i < 40; ++i) {
+            const int cap = ext.depth();
+            const int vw = cap == 1 ? 3 : cap;
+            const int us = cap == 1 ? 25000 : 10000;
+            ext.accept_timed(us, cap, std::min(cap, 1), false,
+                    /*shape_tag=*/(10 << 16) | vw, &ext_cal, /*emitted=*/vw + 1,
+                    /*copyspec_active=*/true, /*attempted_cap=*/cap, /*verified_width=*/vw);
+        }
+        GGML_ASSERT(!ext_cal.known(1));
+    }
 }
 
 static void test_copyspec_owner() {

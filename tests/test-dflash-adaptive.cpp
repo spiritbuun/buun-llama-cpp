@@ -896,5 +896,117 @@ int main() {
         assert(zero_cycles >= 450);
         assert(r8f4_cal.costs[7].us >= 4900 && r8f4_cal.costs[7].us <= 5100);
     }
+    // Steep MoE d=5/d=2 slope (>1.25x) must include d=3 (b=4) as a landmark,
+    // pick d=3 when it beats d=2 and d=5, and not jump from shallow d=2/d=3
+    // over a >1.18x T>8 cliff to d=12 under moderate saturation (<75%).
+    {
+        common_speculative_dflash_adaptive::calibration moe_cal;
+        for (int i = 0; i < 4; ++i) {
+            moe_cal.record(0, 7400);
+            moe_cal.record(2, 10600);
+            moe_cal.record(5, 14650);
+            moe_cal.record(7, 17150);
+            moe_cal.record(12, 21050); // 1.227x over d=7 (>1.18x cliff)
+        }
+        // Request 1 calibrates d=3 once and picks d=3 (11750/3.2 = 3672 < d=2 10600/2.6 = 4077, d=5 14650/3.5 = 4186).
+        common_speculative_dflash_adaptive moe;
+        int at_three = 0, at_twelve = 0;
+        for (int i = 0; i < 120; ++i) {
+            const int d = moe.depth(12, 1, &moe_cal, /*max_verify=*/0);
+            if (d == 12) { ++at_twelve; }
+            const int acc = d == 0 ? 0 : std::min(d, i % 2 ? 3 : 1); // 50% sat at d=3 (<75%)
+            const int us = d == 12 ? 21050 : d == 7 ? 17150 : d == 5 ? 14650 : d == 3 ? 11750 : d == 2 ? 10600 : 7400;
+            moe.observe(us, d, acc, acc + 1);
+            if (!moe.searching() && d == 3) { ++at_three; }
+        }
+        assert(moe_cal.trusted(3));
+        assert(at_three >= 80);
+        assert(at_twelve == 0);
+    }
+    // Per-depth mixed_windows: one-time depth entry (2 visits) + one KV-bucket
+    // rebuild (2 visits) on a steady depth must not falsely poison it with use_raw.
+    if (!common_speculative_dflash_adaptive::cost_min()) {
+        common_speculative_dflash_adaptive::calibration entry_cal;
+        for (int i = 0; i < 4; ++i) {
+            entry_cal.record(0, 7400);
+            entry_cal.record(2, 10600);
+            entry_cal.record(3, 12800);
+            entry_cal.record(5, 14650);
+            entry_cal.record(7, 17150);
+        }
+        common_speculative_dflash_adaptive steady_sw;
+        int64_t tag = 100;
+        // 4 warm-start cycles at d=7 (2 entry visits + 2 steady), then switches to d=5.
+        for (int i = 0; i < 4; ++i) {
+            assert(steady_sw.depth(7, 1, &entry_cal) == 7);
+            steady_sw.observe(i < 2 ? 20000 : 17150, 7, 4, 5, (tag << 16) | 7);
+        }
+        assert(!steady_sw.searching() && steady_sw.depth(7, 1, &entry_cal) == 5);
+        // Window 1 at d=5: 2 one-time entry visits + 6 steady.
+        // Window 2 at d=5: 1 KV-bucket boundary (2 visits) + 6 steady.
+        int stayed_five = 0;
+        for (int i = 0; i < 24; ++i) {
+            if (i == 8) { ++tag; } // one-time KV bucket growth
+            const int d = steady_sw.depth(7, 1, &entry_cal);
+            const bool setup = (i < 2) || (i >= 8 && i < 10);
+            steady_sw.observe(setup ? 22000 : 14650, d, std::min(d, 4), std::min(d, 4) + 1, (tag << 16) | d);
+            stayed_five += d == 5;
+        }
+        assert(stayed_five == 24);
+    }
+    // Ceiling=6 must still retain its d=4 midpoint alongside d=3 so a workload
+    // with 4 accepted tokens and a cost step at d=5 can select d=4.
+    {
+        common_speculative_dflash_adaptive ceil6;
+        for (int i = 0; i < 120; ++i) {
+            const int d = ceil6.depth(6, 1);
+            const int acc = d > 0 ? std::min(d, 4) : 0;
+            const int us = d == 4 ? 6000 : d >= 5 ? 12000 : 8000;
+            ceil6.observe(us, d, acc, acc + 1);
+        }
+        assert(!ceil6.searching() && ceil6.depth(6, 1) == 4);
+    }
+    // Cold sweep re-entry: a depth probed during the cold sweep (7->5->2->0->5)
+    // pays 2 setup visits on re-entry into hold mode; one subsequent KV-bucket
+    // change must NOT trigger use_raw and kick it off d=5 to slower d=7.
+    if (!common_speculative_dflash_adaptive::cost_min()) {
+        common_speculative_dflash_adaptive::calibration cold_re_cal;
+        common_speculative_dflash_adaptive cold_re;
+        int64_t tag = 10;
+        int last_d = -1;
+        cold_re.depth(7, 1, &cold_re_cal);
+        for (int i = 0; i < 40 && cold_re.searching(); ++i) {
+            const int d = cold_re.depth(7, 1, &cold_re_cal);
+            if (d != last_d) { ++tag; last_d = d; }
+            const int acc = d == 0 ? 0 : std::min(d, 4);
+            const int us = d == 7 ? 17150 : d == 5 ? 14650 : d == 2 ? 12000 : 7400;
+            cold_re.observe(us, d, acc, acc + 1, (tag << 16) | d);
+        }
+        assert(!cold_re.searching() && cold_re.depth(7, 1, &cold_re_cal) == 5);
+        ++tag; // re-entry into d=5 after probing d=2 and d=0
+        int stayed_five = 0;
+        for (int i = 0; i < 24; ++i) {
+            if (i == 8) { ++tag; } // one-time KV bucket growth
+            const int d = cold_re.depth(7, 1, &cold_re_cal);
+            const bool setup = (i < 2) || (i >= 8 && i < 10);
+            cold_re.observe(setup ? 22000 : 14650, d, std::min(d, 4), std::min(d, 4) + 1, (tag << 16) | d);
+            stayed_five += d == 5;
+        }
+        assert(stayed_five == 24);
+    }
+    // Configured floor=3 with ceiling>=7 and empty calibration must still
+    // include and calibrate d=3 (not require d=2 below floor).
+    {
+        common_speculative_dflash_adaptive::calibration fl3_cal;
+        common_speculative_dflash_adaptive fl3;
+        for (int i = 0; i < 60; ++i) {
+            const int d = fl3.depth(7, 3, &fl3_cal);
+            const int acc = d == 0 ? 0 : std::min(d, 3);
+            const int us = d == 7 ? 18000 : d == 5 ? 15000 : d == 3 ? 9000 : 7400;
+            fl3.observe(us, d, acc, acc + 1);
+        }
+        assert(fl3_cal.trusted(3));
+        assert(!fl3.searching() && fl3.depth(7, 3, &fl3_cal) == 3);
+    }
     std::puts("DFlash2 adaptive policy tests passed");
 }

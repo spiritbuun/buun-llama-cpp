@@ -3010,7 +3010,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // Reversible per-request depth control. Never grow the reserved depth,
     // and keep independently trained heads and shared-KV assistants out.
     bool adaptive_recursive_depth = false;
+    bool has_copyspec = false;
+    int32_t adaptive_min_depth = 1;
+    struct adaptive_pending_outcome {
+        int32_t attempted = 0;
+        int32_t drafted   = 0;
+        int32_t verified  = 0;
+        int32_t accepted  = 0;
+        int32_t emitted   = 0;
+        bool    is_other  = false;
+        bool    valid     = false;
+    };
     std::vector<common_speculative_mtp_adaptive> adaptive;
+    std::vector<common_speculative_mtp_adaptive::calibration> adaptive_timings;
+    std::vector<int64_t> adaptive_timing_key;
+    std::vector<int64_t> adaptive_cycle_start_us;
+    std::vector<llama_pos> adaptive_cycle_pos;
+    std::vector<int32_t> adaptive_cycle_attempted;
+    std::vector<int32_t> adaptive_cycle_verified;
+    std::vector<adaptive_pending_outcome> adaptive_pending;
     std::vector<int32_t> adaptive_last_draft_size;
 
     // Greedy single-sequence drafting chains its decodes on the device: each draft
@@ -3124,13 +3142,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // type; the fixed draft-mtp path keeps its given n_max untouched.
         const bool adaptive_type = params.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE);
         adaptive_recursive_depth = n_mtp_layers == 1 && !is_mem_shared && adaptive_type;
+        // Never allow the adaptive controller to probe below params.n_min,
+        // which finish_draft() would discard and strand the sweep.
+        adaptive_min_depth = std::min(this->params.n_max,
+                std::max<int32_t>({1, this->params.n_min, this->params.n_min_adaptive}));
         adaptive.assign(n_seq, common_speculative_mtp_adaptive(
-                std::max(1, std::min(this->params.n_min_adaptive, this->params.n_max)),
+                adaptive_min_depth,
                 this->params.n_max));
+        adaptive_timings.assign(n_seq, {});
+        adaptive_timing_key.assign(n_seq, 0);
+        adaptive_cycle_start_us.assign(n_seq, 0);
+        adaptive_cycle_pos.assign(n_seq, 0);
+        adaptive_cycle_attempted.assign(n_seq, 0);
+        adaptive_cycle_verified.assign(n_seq, 0);
+        adaptive_pending.assign(n_seq, {});
         adaptive_last_draft_size.assign(n_seq, 0);
         if (adaptive_recursive_depth) {
             SPC_TRC("- adaptive draft depth: min %d, max %d\n",
-                    std::max(1, std::min(this->params.n_min_adaptive, this->params.n_max)),
+                    adaptive_min_depth,
                     this->params.n_max);
         }
 
@@ -3246,8 +3275,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         proposals[seq_id].clear();
-        adaptive[seq_id].begin();
+        adaptive_cycle_start_us[seq_id] = 0;
+        adaptive_cycle_attempted[seq_id] = 0;
+        adaptive_cycle_verified[seq_id] = 0;
+        adaptive_pending[seq_id] = {};
         adaptive_last_draft_size[seq_id] = 0;
+        adaptive[seq_id].begin();
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
             return;
@@ -3600,9 +3633,91 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        // Determine the effective drafting mode before timing key comparison so
+        // greedy device-chained vs step-by-step p/q drafting never share prices.
         if (draft_chain_supported) {
             set_draft_chain(!(pq_enabled && q_smpls[0]));
         }
+
+        if (adaptive_recursive_depth) {
+            const int64_t t_now = ggml_time_us();
+            static const bool graph_reuse_disabled =
+                getenv("LLAMA_GRAPH_REUSE_DISABLE") && atoi(getenv("LLAMA_GRAPH_REUSE_DISABLE")) != 0;
+            static const bool trace = getenv("LLAMA_DECODE_TRACE") != nullptr;
+            const int64_t build_gen = (!graph_reuse_disabled && params.ctx_tgt)
+                ? llama_perf_context_graph_builds(params.ctx_tgt) : 0;
+
+            int32_t n_active_drafting = 0;
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                if (dparams[s].drafting) { ++n_active_drafting; }
+            }
+            const int64_t occ_key = n_seq > 1 ? std::min<int64_t>(n_active_drafting, 255) : 1;
+
+            auto make_timing_key = [&](llama_seq_id seq_id, llama_pos pos) -> int64_t {
+                int64_t bucket = 2048;
+                while (bucket < pos) { bucket *= 2; }
+                const int64_t mode_key = draft_chain_active ? 1 : ((pq_enabled && q_smpls[seq_id]) ? 2 : 3);
+                return (bucket << 10) | (occ_key << 2) | mode_key;
+            };
+
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (!dparams[seq_id].drafting) {
+                    continue;
+                }
+                // Finalize the previous cycle at the next draft boundary so elapsed_us
+                // and build_gen include non-RS recurrent rollback/re-decode work.
+                if (adaptive_pending[seq_id].valid) {
+                    const auto pend = adaptive_pending[seq_id];
+                    adaptive_pending[seq_id] = {};
+                    // Exclude timing if intervening target-only cycles occurred
+                    // (pos0 did not advance by exactly pend.emitted).
+                    const bool contiguous = dparams[seq_id].pos0 == adaptive_cycle_pos[seq_id] + pend.emitted;
+                    const int64_t elapsed_us = (contiguous && adaptive_cycle_start_us[seq_id] > 0)
+                        ? t_now - adaptive_cycle_start_us[seq_id] : 0;
+                    if (elapsed_us > 0) {
+                        auto * timing = n_seq == 1 ? &adaptive_timings[seq_id] : nullptr;
+                        const int previous = adaptive[seq_id].depth();
+                        const bool was_searching = adaptive[seq_id].searching();
+                        const int32_t verify_w = pend.verified > 0 ? pend.verified : pend.drafted;
+                        const int64_t shape_tag = (build_gen << 16) | (int64_t(verify_w) & 0xFFFF);
+
+                        adaptive[seq_id].accept_timed(elapsed_us, pend.drafted, pend.accepted,
+                                pend.is_other, shape_tag, timing, pend.emitted, has_copyspec,
+                                pend.attempted, verify_w);
+
+                        const int now = adaptive[seq_id].depth();
+                        if (trace && (!adaptive[seq_id].searching() && (was_searching || now != previous))) {
+                            std::string line;
+                            char buf[96];
+                            for (int d = params.n_max; d >= adaptive_min_depth; --d) {
+                                const int n_hw = timing ? timing->count(d) : 0;
+                                snprintf(buf, sizeof(buf), " d%d:%.0fus/%.2ftok(hw%d)",
+                                        d, adaptive[seq_id].depth_us(d), adaptive[seq_id].expected_emitted(d), n_hw);
+                                line += buf;
+                            }
+                            LOG_INF("mtp-rank seq %d pos %d %d->%d%s\n", (int) seq_id,
+                                    (int) adaptive_cycle_pos[seq_id], previous, now, line.c_str());
+                        }
+                        if (previous != now) {
+                            SPC_DBG("MTP seq %d adaptive draft cap %d -> %d\n", seq_id, previous, now);
+                        }
+                    }
+                }
+                const int64_t next_key = make_timing_key(seq_id, dparams[seq_id].pos0);
+                if (adaptive_timing_key[seq_id] == 0) {
+                    adaptive_timing_key[seq_id] = next_key;
+                } else if (adaptive_timing_key[seq_id] != next_key) {
+                    adaptive_timing_key[seq_id] = next_key;
+                    adaptive_timings[seq_id] = {};
+                    adaptive[seq_id].reset_timing();
+                }
+                adaptive_cycle_start_us[seq_id] = t_now;
+                adaptive_cycle_pos[seq_id] = dparams[seq_id].pos0;
+                adaptive_cycle_attempted[seq_id] = draft_cap(seq_id, dparams[seq_id]);
+                adaptive_cycle_verified[seq_id] = 0;
+            }
+        }
+
         if (draft_chain_active) {
             if (dparams[0].drafting) {
                 draft_chained(dparams[0]);
@@ -3796,21 +3911,41 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
+    void note_verify_width(llama_seq_id seq_id, int32_t n_draft_verified) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) adaptive_cycle_verified.size()) {
+            adaptive_cycle_verified[seq_id] = n_draft_verified;
+        }
+    }
+
+    void set_copyspec_enabled(bool enabled) override {
+        has_copyspec = enabled;
+    }
+
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
 
         if (adaptive_recursive_depth) {
-            const int previous = adaptive[seq_id].depth();
+            const int attempted = adaptive_cycle_attempted[seq_id];
             const int drafted = adaptive_last_draft_size[seq_id];
-            // CopySpec can append a suffix while MTP still owns acceptance.
-            // Count only acceptance of MTP's own prefix for depth selection.
-            adaptive[seq_id].accept(drafted, std::min<int>(n_accepted, drafted), is_other);
+            const int verified = adaptive_cycle_verified[seq_id];
+            adaptive_cycle_attempted[seq_id] = 0;
             adaptive_last_draft_size[seq_id] = 0;
-            if (previous != adaptive[seq_id].depth()) {
-                SPC_DBG("MTP seq %d adaptive draft cap %d -> %d\n", seq_id, previous, adaptive[seq_id].depth());
-            }
+            adaptive_cycle_verified[seq_id] = 0;
+            // Defer timing finalization to the next draft() boundary so non-RS
+            // rollback/re-decode work is included in elapsed_us and build_gen.
+            // Keep attempted cap separate from returned prefix (for p_min early
+            // stops) and preserve actual verified width + CopySpec emitted count.
+            adaptive_pending[seq_id] = {
+                attempted,
+                drafted,
+                verified,
+                std::min<int>(n_accepted, drafted),
+                (int) n_accepted + 1,
+                is_other,
+                true,
+            };
         }
 
         refresh_carry(seq_id, n_accepted);
@@ -3847,6 +3982,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // A restored state changes the drafter's hidden state, so any recorded
         // q rows no longer match it: drop the in-flight proposal (no replay).
         proposals[seq_id].clear();
+        adaptive_cycle_start_us[seq_id] = 0;
+        adaptive_cycle_attempted[seq_id] = 0;
+        adaptive_cycle_verified[seq_id] = 0;
+        adaptive_pending[seq_id] = {};
         adaptive[seq_id].begin();
         return common_speculative_mtp_carry_state_load(
             pending_h_lifecycle[seq_id], pending_h[seq_id], data);
@@ -3864,6 +4003,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         verify_h_rows[seq_id] = 0;
         i_last[seq_id] = -1;
         adaptive_last_draft_size[seq_id] = 0;
+        adaptive_cycle_start_us[seq_id] = 0;
+        adaptive_cycle_attempted[seq_id] = 0;
+        adaptive_cycle_verified[seq_id] = 0;
+        adaptive_pending[seq_id] = {};
         adaptive[seq_id].begin();
         if (chain_heads) {
             chain_h[seq_id].clear();

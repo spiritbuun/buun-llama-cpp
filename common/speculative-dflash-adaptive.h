@@ -121,13 +121,12 @@ public:
             // If d=7 saturates, upward recovery still explores ceiling.
             if (hardware && ceiling > 7 && floor <= 7 &&
                     hardware->trusted(ceiling) && hardware->trusted(7) &&
-                    hardware->costs[ceiling].us > hardware->costs[7].us * 1.25) {
+                    hardware->costs[ceiling].us > hardware->costs[7].us * 1.18) {
                 selected = 7;
             }
             initial = true;
             failed_recoveries = 0;
             recovery_cursor = 0;
-            mixed_windows = 0;
             local_override_us.assign(ceiling + 1, 0.0);
             start_sweep();
         }
@@ -214,7 +213,6 @@ public:
             }
             if (!cost_min() && sample.obs > 0.0) {
                 sample.rebuild_ema = (sample.obs - sample.steady) / sample.obs;
-                if (sample.steady < sample.obs) { mixed_windows = 1; }
             }
             // High-acceptance full-depth drafting already amortizes verification
             // well. Avoid spending a short code response on exploration. This
@@ -343,24 +341,23 @@ public:
                     costs[j].raw_us = costs[j].raw_us > 0.0
                         ? costs[j].raw_us * 0.5 + win_us * 0.5 : win_us;
                     costs[j].rebuild_ema = costs[j].rebuild_ema * 0.5 + win_rebuild * 0.5;
-                    if (hold_steady > 0) {
-                        const double win_steady_us = hold_steady_us / hold_steady;
-                        costs[j].us = costs[j].steady > 0
-                            ? costs[j].us * 0.5 + win_steady_us * 0.5 : win_steady_us;
-                        costs[j].steady += hold_steady;
-                    }
                     if (!cost_min()) {
-                        if (win_rebuild > 0.0) {
-                            ++mixed_windows;
+                        // The first hold window after entering a depth pays at most
+                        // 2 one-time entry visits (warmup + capture); don't count
+                        // that initial re-entry as a recurring rebuild.
+                        const bool entry_only = costs[j].hold_windows == 0 && (cycles - hold_steady) <= 2;
+                        ++costs[j].hold_windows;
+                        if (win_rebuild > 0.0 && !entry_only) {
+                            ++costs[j].mixed_windows;
                         } else if (costs[j].rebuild_ema < 0.04) {
-                            mixed_windows = 0;
+                            costs[j].mixed_windows = 0;
                         }
                         if (costs[j].rebuild_ema < 0.04) {
                             costs[j].use_raw = false;
                             if (cap < (int) local_override_us.size()) {
                                 local_override_us[cap] = 0.0;
                             }
-                        } else if (hold_steady * 2 <= cycles || mixed_windows >= 2) {
+                        } else if (hold_steady * 2 <= cycles || costs[j].mixed_windows >= 2) {
                             costs[j].use_raw = true;
                             if (measured_us(cap) > 0.0 && cap < (int) local_override_us.size()) {
                                 local_override_us[cap] = costs[j].raw_us;
@@ -381,6 +378,11 @@ public:
             }
             choose();
             cap = selected;
+            if (selected != before_choose) {
+                for (int j = 0; j < n_candidates; ++j) {
+                    if (candidates[j] == selected) { costs[j].hold_windows = 0; }
+                }
+            }
             if (cap == 0) {
                 hold = std::min(hold, idle_hold());
                 if (before_choose != 0) { ++idle; }
@@ -461,7 +463,9 @@ private:
             const double risk = (middle_us / full_us - dominance) / (1.0 - dominance);
             prior = 2 * prior_decay * std::clamp(risk, 0.0, 1.0);
         }
-        const int common_prefix = floor <= 2 ? 2 : floor <= 5 ? 5 : floor <= 7 ? 7 : ceiling;
+        const int common_prefix = floor <= 2 ? 2
+            : (use_depth3() && floor <= 3) ? 3
+            : floor <= 5 ? 5 : floor <= 7 ? 7 : ceiling;
         double best_cost = std::numeric_limits<double>::infinity();
         double best_acceptance = 0.0;
         ranking = {};
@@ -530,13 +534,22 @@ private:
         hold_extra = 0;
     }
 
+    bool use_depth3() const {
+        if (ceiling < 5 || floor > 3) { return false; }
+        if (ceiling < 7 || floor == 3) { return true; }
+        if (!hardware) { return false; }
+        if (hardware->trusted(3)) { return true; }
+        return hardware->trusted(5) && hardware->trusted(2) &&
+               hardware->costs[5].us > hardware->costs[2].us * 1.25;
+    }
+
     int next_upward_target(double emitted, double sat_rate, double current_us) const {
         // Test each higher landmark independently against its optimistic upper
         // bound (allowing CopySpec suffix extensions up to ceiling+1 when
         // current depth saturates) and rotate across passing targets on
         // repeated failed recoveries so an unproductive d=7 cannot hide a
         // profitable d=5 (or ceiling).
-        std::array<int, 4> targets{};
+        std::array<int, 6> targets{};
         int n = 0;
         auto push = [&](int d) {
             if (d > cap && d <= ceiling && d >= floor &&
@@ -548,12 +561,21 @@ private:
             push(7);
             push(5);
             if (ceiling < 7) { push((ceiling + 2) / 2); }
+            if (use_depth3()) { push(3); }
         }
         push(ceiling);
-        std::array<int, 4> passing{};
+        std::array<int, 6> passing{};
         int n_passing = 0;
         for (int i = 0; i < n; ++i) {
             const int d = targets[i];
+            // Don't jump directly from a shallow depth (<7) over a steep T>8
+            // cost cliff unless saturation is genuinely high (>=75%); let d=7
+            // (or d=5/3) handle moderate saturation first.
+            if (cap < 7 && d > 7 && sat_rate < 0.75 && hardware &&
+                    hardware->trusted(d) && hardware->trusted(7) &&
+                    hardware->costs[d].us > hardware->costs[7].us * 1.18) {
+                continue;
+            }
             const double d_us = (d >= 0 && d < (int) local_override_us.size() && local_override_us[d] > 0.0)
                 ? local_override_us[d] : measured_us(d);
             const int max_d = extend_ceiling > 0 ? std::max(d, extend_ceiling) : d;
@@ -569,7 +591,7 @@ private:
 
     int sweep_anchor() const {
         if (!hardware) { return selected; }
-        std::array<int, 6> marks{};
+        std::array<int, 8> marks{};
         int n = 0;
         auto push = [&](int d) {
             if (d >= floor && d <= ceiling &&
@@ -581,6 +603,7 @@ private:
         push(7);
         push(5);
         if (ceiling < 7) { push((ceiling + 2) / 2); }
+        if (use_depth3()) { push(3); }
         push(2);
         push(selected);
         for (int i = 1; i < n; ++i) {
@@ -601,11 +624,11 @@ private:
         for (int i = 0; i < n; ++i) {
             const int d = marks[i];
             if (!hardware->trusted(d)) { return d; }
-            // Keep the 1.25x warm-start cliff shortcut for initial sweeps only;
+            // Keep the 1.18x warm-start cliff shortcut for initial sweeps only;
             // periodic sweeps must still explore any ceiling not excluded by the
             // exact dominance bound below.
             if (initial && d > 7 && d > selected && floor <= 7 && hardware->trusted(7) &&
-                    hardware->costs[d].us > hardware->costs[7].us * 1.25) {
+                    hardware->costs[d].us > hardware->costs[7].us * 1.18) {
                 continue;
             }
             bool dominated = false;
@@ -654,16 +677,18 @@ private:
             if (selected < 5 && next > 5 && hardware && hardware->trusted(5)) {
                 add(5);
             }
+            if (selected < 3 && next > 3 && use_depth3() && hardware && hardware->trusted(3)) {
+                add(3);
+            }
         } else {
             add(sweep_anchor());
             add(selected);
             add(ceiling);
             add(7);
             add(5);
-            add(2);
-            // short-block drafters (DSpark) have no native landmark between 2 and
-            // their ceiling; measure the midpoint too (including ceiling=5 -> 3)
             if (ceiling < 7) { add((ceiling + 2) / 2); }
+            if (use_depth3()) { add(3); }
+            add(2);
             if (offramp() || n_candidates == 0) { add(0); }
         }
         // The hold window already supplied observations of the incumbent. An
@@ -674,7 +699,6 @@ private:
         saturated_native = false;
         skip_initial_offramp = false;
         sweep = true;
-        mixed_windows = 0;
         stable_windows = 0;
         costs = {};
         if (upwards) {
@@ -709,7 +733,7 @@ private:
 
     std::array<int, 8> candidates{};
     calibration * hardware = nullptr;
-    struct cost_sample { double us = 0, raw_us = 0, obs = 0, extra = 0, rebuild_ema = 0; int cycles = 0, steady = 0; bool use_raw = false; };
+    struct cost_sample { double us = 0, raw_us = 0, obs = 0, extra = 0, rebuild_ema = 0; int cycles = 0, steady = 0, mixed_windows = 0, hold_windows = 0; bool use_raw = false; };
     std::array<cost_sample, 8> costs{};
     std::vector<double> attempts, matches, local_override_us;
     int ceiling = -1, floor = 1, extend_ceiling = 0, cap = 0, selected = 0;
@@ -721,7 +745,6 @@ private:
     int recovery_wait = 0;
     int failed_recoveries = 0;
     int recovery_cursor = 0;
-    int mixed_windows = 0;
     int stable_windows = 0;
     bool saturated_native = false;
     bool skip_initial_offramp = false;
