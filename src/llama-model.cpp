@@ -4822,7 +4822,7 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
                     vocab_host[(size_t) (base_vocab_n + i)] = (int32_t) (bpe_count + i);
                 }
 
-                ggml_init_params dip = { 8 * ggml_tensor_overhead(), nullptr, true };
+                ggml_init_params dip = { 4 * ggml_tensor_overhead(), nullptr, true };
                 ggml_context_ptr dctx_ptr { ggml_init(dip) };
                 ggml_context * dctx = dctx_ptr.get();
 
@@ -4835,17 +4835,26 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
                 if (draft_head_s) {
                     ggml_set_name(draft_head_s, "dflash2.draft_head.scale");
                 }
-                ggml_tensor * draft_vocab = ggml_new_tensor_1d(dctx, GGML_TYPE_I32, draft_vocab_n);
+
+                // Keep dynamically-updated OOV vocab/scratch metadata in a separate non-WEIGHTS
+                // buffer so ggml_backend_tensor_set() during llama_model_dflash2_draft_vocab_ingest()
+                // does not bump ggml_cuda_weight_buffer_epoch() and invalidate cached CUDA graphs.
+                ggml_init_params vip = { 4 * ggml_tensor_overhead(), nullptr, true };
+                ggml_context_ptr vctx_ptr { ggml_init(vip) };
+                ggml_context * vctx = vctx_ptr.get();
+
+                ggml_tensor * draft_vocab = ggml_new_tensor_1d(vctx, GGML_TYPE_I32, draft_vocab_n);
                 ggml_set_name(draft_vocab, "dflash2.draft_vocab");
                 ggml_tensor * scratch_ids = supp_cap > 0
-                    ? ggml_new_tensor_1d(dctx, GGML_TYPE_I32, 2 * supp_cap)
+                    ? ggml_new_tensor_1d(vctx, GGML_TYPE_I32, 2 * supp_cap)
                     : nullptr;
                 if (scratch_ids) {
                     ggml_set_name(scratch_ids, "dflash2.draft_supp_scratch");
                 }
 
                 ggml_backend_buffer_t dbuf = ggml_backend_alloc_ctx_tensors_from_buft(dctx, head_buft);
-                if (dbuf) {
+                ggml_backend_buffer_t vbuf = dbuf ? ggml_backend_alloc_ctx_tensors_from_buft(vctx, head_buft) : nullptr;
+                if (dbuf && vbuf) {
                     ggml_backend_buffer_set_usage(dbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
                     ggml_backend_tensor_set(draft_vocab, vocab_host.data(), 0, vocab_host.size() * sizeof(int32_t));
                     bool ok = false;
@@ -4923,12 +4932,21 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
                             }
                         }
                         dst->adopt_buffer(std::move(dctx_ptr), ggml_backend_buffer_ptr(dbuf));
+                        dst->adopt_buffer(std::move(vctx_ptr), ggml_backend_buffer_ptr(vbuf));
                         LLAMA_LOG_INFO("%s: DFlash2 narrowed draft head [%" PRId64 ", %" PRId64 "] %s (base=%" PRId64 "+supp=%" PRId64 ", %.1f MiB on %s; target uses full 248320)\n",
                                 __func__, n_embd, draft_vocab_n, head_fp8 ? "F8_E4M3" : "BF16",
                                 base_vocab_n, supp_cap,
                                 ggml_backend_buffer_get_size(dbuf) / (1024.0 * 1024.0),
                                 ggml_backend_buft_name(head_buft));
                     } else {
+                        ggml_backend_buffer_free(vbuf);
+                        ggml_backend_buffer_free(dbuf);
+                    }
+                } else {
+                    if (vbuf) {
+                        ggml_backend_buffer_free(vbuf);
+                    }
+                    if (dbuf) {
                         ggml_backend_buffer_free(dbuf);
                     }
                 }
