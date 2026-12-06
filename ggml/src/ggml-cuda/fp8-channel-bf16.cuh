@@ -8,7 +8,7 @@
 bool ggml_cuda_mul_mat_fp8_channel_bf16(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool fuse_swiglu = false);
 
-// Row-scaled FP8 E4M3 x F32/BF16 Tensor-Core m16n8k16 MMA GEMV for small T (1..16),
+// Row-scaled FP8 E4M3 x F32 Tensor-Core m16n8k16 FP16 MMA GEMV for small T (1..16),
 // with optional DSV4_HC_POST 4-stream inject epilogue and L2 evict-first / evict-last hints.
 bool ggml_cuda_op_mul_mat_fp8_row_t8_mma(
         ggml_backend_cuda_context & ctx,
@@ -19,6 +19,13 @@ bool ggml_cuda_op_mul_mat_fp8_row_t8_mma(
         const ggml_tensor * hc_res = nullptr,
         const ggml_tensor * hc_inj = nullptr,
         float hc_inj_scale = 0.0f);
+
+// Zero-copy multi-GEMV fusion for 2..4 consecutive row-scaled FP8 E4M3 projections sharing src1
+// (e.g. wqkv + wqkv_gate, wq + wk + wv, ple_key + ple_value).
+bool ggml_cuda_op_mul_mat_fp8_row_t8_mma_multi(
+        ggml_backend_cuda_context & ctx,
+        int n_mats,
+        ggml_tensor * const * mms);
 
 // Fused row-scaled FP8 E4M3 gate + up + SwiGLU (T=1..16).
 bool ggml_cuda_op_mul_mat_fp8_row_t8_mma_swiglu(

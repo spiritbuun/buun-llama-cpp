@@ -707,7 +707,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
         ggml_tensor *  w_inject,
         ggml_tensor *  w_down_inject,
         ggml_tensor ** inject,
-        int            il) {
+        int            il,
+        ggml_tensor *  w_down_s,
+        ggml_tensor *  w_up_s,
+        ggml_tensor *  w_inject_s) {
     const int64_t hc     = hparams.dsv4_hc_mult;
     const int64_t hc_dim = hc * n_embd;
     const int64_t nt     = x->ne[2];
@@ -716,8 +719,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     // it also reads all its projections as one type, which mixed quants break
     const ggml_type down_type = w_down_inject ? w_down_inject->type : w_down->type;
     const bool same_type = w_up->type == down_type && (!inject || w_down_inject != nullptr || w_inject->type == down_type);
-    const bool mix_type_ok = same_type && (down_type == GGML_TYPE_BF16 || down_type == GGML_TYPE_Q8_0);
-    if (cparams.fused_dsv4_hc_mix && nt <= 8 && loras->empty() && mix_type_ok) {
+    const bool fp8_scales_ok = down_type == GGML_TYPE_F8_E4M3 && !w_down_inject &&
+        w_down_s != nullptr && w_up_s != nullptr && (!inject || w_inject_s != nullptr);
+    const bool mix_type_ok = same_type && (down_type == GGML_TYPE_BF16 || down_type == GGML_TYPE_Q8_0 || fp8_scales_ok);
+    const int64_t max_fused_nt = (down_type == GGML_TYPE_BF16 || fp8_scales_ok) ? 16 : 8;
+    if (cparams.fused_dsv4_hc_mix && nt <= max_fused_nt && loras->empty() && mix_type_ok) {
         ggml_tensor * w_d = w_down;
         ggml_tensor * w_i = w_inject;
         if (w_down_inject) {
@@ -730,6 +736,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
         // decode and short verify batches: norm, down, up, gate, mean and inject in one op
         ggml_tensor * out = ggml_dsv4_hc_mix(ctx0, x, w_norm, w_d, w_up, inject ? w_i : nullptr,
                 hparams.f_norm_rms_eps, 1.0f / (float) hc);
+        if (fp8_scales_ok) {
+            out->src[5] = w_down_s;
+            out->src[6] = w_up_s;
+            out->src[7] = inject ? w_inject_s : nullptr;
+        }
         if (il >= 0) {
             res->add_fused_node({LLM_FUSED_OP_DSV4_HC_MIX, out, il});
         }
@@ -755,7 +766,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     // after xn so CUDA can fuse it into DSV4_HC_POST + RMS_NORM + MUL while xn is
     // still in registers (and release xn's buffer immediately after hc_pre).
     if (inject && !w_down_inject) {
-        *inject = build_lora_mm(w_inject, xn);
+        *inject = build_lora_mm(w_inject, xn, w_inject_s);
         cb(*inject, "hc_inject", il);
         ggml_build_forward_expand(gf, *inject);
     }
@@ -774,10 +785,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
             const int64_t n_lo = w_down_inject->ne[1] - hc;
             w_down = ggml_view_2d(ctx0, w_down_inject, hc_dim, n_lo, w_down_inject->nb[1], 0);
         }
-        lo = build_lora_mm(w_down, xn);
+        lo = build_lora_mm(w_down, xn, w_down_s);
     }
     lo = ggml_silu(ctx0, ggml_scale(ctx0, lo, 1.0f / (float) hc));
-    ggml_tensor * gate = build_lora_mm(w_up, lo);
+    ggml_tensor * gate = build_lora_mm(w_up, lo, w_up_s);
     cb(gate, "hc_gate", il);
 
     ggml_tensor * mixed = nullptr;
@@ -909,7 +920,10 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 model.layers[il].hc_attn_up,
                 model.layers[il].hc_attn_inject,
                 model.layers[il].hc_attn_down_inject,
-                &inject, il);
+                &inject, il,
+                model.layers[il].hc_attn_down_s,
+                model.layers[il].hc_attn_up_s,
+                model.layers[il].hc_attn_inject_s);
 
         ggml_build_forward_expand(gf, cur);
         res->t_layer_inp[il] = cur;
@@ -938,7 +952,10 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 model.layers[il].hc_ffn_up,
                 model.layers[il].hc_ffn_inject,
                 model.layers[il].hc_ffn_down_inject,
-                &inject, il);
+                &inject, il,
+                model.layers[il].hc_ffn_down_s,
+                model.layers[il].hc_ffn_up_s,
+                model.layers[il].hc_ffn_inject_s);
 
         cur = build_layer_ffn(cur, il);
         cb(cur, "ffn_out", il);
@@ -970,7 +987,8 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     // the final mixer is the output norm: there is no separate one
     ggml_tensor * cur = build_hc_mix(res_hc,
             model.hc_head_norm, model.hc_head_down, model.hc_head_up,
-            nullptr, nullptr, nullptr, -1);
+            nullptr, nullptr, nullptr, -1,
+            model.hc_head_down_s, model.hc_head_up_s, nullptr);
 
     cb(cur, "result_norm", -1);
     if (!cparams.embeddings) {
@@ -1444,7 +1462,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s, model.layers[il].wv_in_s);
     cb(Vcur, "Vcur", il);
 
-    if (n_tokens <= 8) {
+    if (n_tokens <= 16) {
         // Schedule Q/K/V projections contiguously for decode/verify multi-GEMV fusion.
         ggml_build_forward_expand(gf, Qcur_full);
         ggml_build_forward_expand(gf, Kcur);
@@ -1543,7 +1561,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         // Schedule z before GDN so CUDA FLA unpack can fuse sigmoid(z) and BF16 output;
         // for decode/verify, also schedule wqkv immediately after z for multi-GEMV fusion.
         ggml_build_forward_expand(gf, z);
-        if (n_seq_tokens * n_seqs <= 8 && qkv_mixed != nullptr &&
+        if (n_seq_tokens * n_seqs <= 16 && qkv_mixed != nullptr &&
                 qkv_mixed->op == GGML_OP_RESHAPE && qkv_mixed->src[0] != nullptr) {
             ggml_build_forward_expand(gf, qkv_mixed->src[0]);
         }
@@ -1994,8 +2012,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t hc      = hparams.dsv4_hc_mult;
     const int64_t hc_dim  = hc * n_embd;
 
-    ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb);
-    ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);
+    ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb, model.layers[il].ple_key_s);
+    ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb, model.layers[il].ple_value_s);
 
     // both norms group over one hc stream, with a [n_embd, hc] weight
     auto grouped_norm = [&](ggml_tensor * x, ggml_tensor * w) {

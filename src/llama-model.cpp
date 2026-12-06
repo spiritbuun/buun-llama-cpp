@@ -2998,6 +2998,119 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 rotations.size(), sign_tensors.size());
     }
 
+    // Strictly opt-in on-GPU row-scaled FP8 E4M3 quantization of Qwen4exp target BF16 dense
+    // projections (GGML_QWEN4_DENSE_FP8=1). Default mode leaves all target weights untouched BF16.
+    if (arch == LLM_ARCH_QWEN4EXP && !ml.no_alloc && !devices.empty() && devices[0].dev) {
+        const char * dense_fp8_env = std::getenv("GGML_QWEN4_DENSE_FP8");
+        if (dense_fp8_env && std::strcmp(dense_fp8_env, "1") == 0) {
+            using quant_fn_t = bool (*)(const void *, void *, void *, int64_t, int64_t);
+            quant_fn_t quant_fn = nullptr;
+            if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(devices[0].dev)) {
+                quant_fn = (quant_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_quantize_bf16_to_fp8_row");
+            }
+            if (quant_fn) {
+                struct q_slot {
+                    ggml_tensor ** w;
+                    ggml_tensor ** s;
+                };
+                std::vector<q_slot> slots;
+                auto add_slot = [&](ggml_tensor *& w, ggml_tensor *& s, ggml_tensor * in_s, int64_t min_rows = 16) {
+                    if (w && !s && !in_s && w->type == GGML_TYPE_BF16 &&
+                            ggml_is_contiguous(w) && w->ne[2] == 1 && w->ne[3] == 1 &&
+                            w->ne[0] >= 128 && (w->ne[0] % 64) == 0 && w->ne[1] >= min_rows &&
+                            w->buffer && !ggml_backend_buffer_is_host(w->buffer) &&
+                            hadamard_rotations.count(w) == 0) {
+                        slots.push_back({ &w, &s });
+                    }
+                };
+                // Optionally keep lm_head BF16 if GGML_QWEN4_DENSE_FP8_KEEP_HEAD=1
+                const char * keep_head_env = std::getenv("GGML_QWEN4_DENSE_FP8_KEEP_HEAD");
+                if (!keep_head_env || std::strcmp(keep_head_env, "1") != 0) {
+                    add_slot(output, output_s, output_in_s);
+                }
+                const char * hc_fp8_env = std::getenv("GGML_QWEN4_HC_FP8");
+                const bool quant_hc = (!hc_fp8_env || std::strcmp(hc_fp8_env, "0") != 0);
+                if (quant_hc) {
+                    add_slot(hc_head_down, hc_head_down_s, nullptr);
+                    add_slot(hc_head_up,   hc_head_up_s,   nullptr);
+                }
+                const uint32_t n_trunk = std::min<uint32_t>(hparams.n_layer(), (uint32_t) layers.size());
+                for (uint32_t il = 0; il < n_trunk; ++il) {
+                    auto & l = layers[il];
+                    add_slot(l.wq, l.wq_s, l.wq_in_s);
+                    add_slot(l.wk, l.wk_s, l.wk_in_s);
+                    add_slot(l.wv, l.wv_s, l.wv_in_s);
+                    add_slot(l.wo, l.wo_s, l.wo_in_s);
+                    add_slot(l.wqkv, l.wqkv_s, l.wqkv_in_s);
+                    add_slot(l.wqkv_gate, l.wqkv_gate_s, l.wqkv_gate_in_s);
+                    add_slot(l.ssm_out, l.ssm_out_s, l.ssm_out_in_s);
+                    add_slot(l.index_q_proj, l.index_q_proj_s, l.index_q_proj_in_s);
+                    add_slot(l.index_k_proj, l.index_k_proj_s, l.index_k_proj_in_s);
+                    add_slot(l.ffn_gate_shexp, l.ffn_gate_shexp_s, l.ffn_gate_shexp_in_s);
+                    add_slot(l.ffn_up_shexp,   l.ffn_up_shexp_s,   l.ffn_up_shexp_in_s);
+                    add_slot(l.ffn_down_shexp, l.ffn_down_shexp_s, l.ffn_down_shexp_in_s);
+                    add_slot(l.ple_key,   l.ple_key_s,   nullptr);
+                    add_slot(l.ple_value, l.ple_value_s, nullptr);
+                    if (quant_hc && !l.hc_attn_down_inject && l.hc_attn_down && l.hc_attn_up && l.hc_attn_inject) {
+                        add_slot(l.hc_attn_down,   l.hc_attn_down_s,   nullptr);
+                        add_slot(l.hc_attn_up,     l.hc_attn_up_s,     nullptr);
+                        add_slot(l.hc_attn_inject, l.hc_attn_inject_s, nullptr, 4);
+                    }
+                    if (quant_hc && !l.hc_ffn_down_inject && l.hc_ffn_down && l.hc_ffn_up && l.hc_ffn_inject) {
+                        add_slot(l.hc_ffn_down,    l.hc_ffn_down_s,    nullptr);
+                        add_slot(l.hc_ffn_up,      l.hc_ffn_up_s,      nullptr);
+                        add_slot(l.hc_ffn_inject,  l.hc_ffn_inject_s,  nullptr, 4);
+                    }
+                }
+                if (!slots.empty()) {
+                    ggml_backend_buffer_type_t q_buft = ggml_backend_dev_buffer_type(devices[0].dev);
+                    ggml_init_params qip = { (2 * slots.size() + 4) * ggml_tensor_overhead(), nullptr, true };
+                    ggml_context_ptr qctx_ptr { ggml_init(qip) };
+                    ggml_context * qctx = qctx_ptr.get();
+                    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> qpairs;
+                    qpairs.reserve(slots.size());
+                    size_t orig_bytes = 0;
+                    for (const auto & sl : slots) {
+                        ggml_tensor * src_w = *sl.w;
+                        orig_bytes += ggml_nbytes(src_w);
+                        ggml_tensor * qw = ggml_new_tensor_2d(qctx, GGML_TYPE_F8_E4M3, src_w->ne[0], src_w->ne[1]);
+                        ggml_set_name(qw, (std::string(src_w->name) + ".fp8").c_str());
+                        ggml_tensor * qs = ggml_new_tensor_1d(qctx, GGML_TYPE_F32, src_w->ne[1]);
+                        ggml_set_name(qs, (std::string(src_w->name) + ".fp8_s").c_str());
+                        qpairs.emplace_back(qw, qs);
+                    }
+                    ggml_backend_buffer_t qbuf = ggml_backend_alloc_ctx_tensors_from_buft(qctx, q_buft);
+                    if (qbuf) {
+                        ggml_backend_buffer_set_usage(qbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                        bool all_ok = true;
+                        for (size_t si = 0; si < slots.size(); ++si) {
+                            const ggml_tensor * src_w = *slots[si].w;
+                            if (!quant_fn(src_w->data, qpairs[si].first->data, qpairs[si].second->data,
+                                    src_w->ne[1], src_w->ne[0])) {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        if (all_ok) {
+                            for (size_t si = 0; si < slots.size(); ++si) {
+                                *slots[si].w = qpairs[si].first;
+                                *slots[si].s = qpairs[si].second;
+                            }
+                            adopt_buffer(std::move(qctx_ptr), ggml_backend_buffer_ptr(qbuf));
+                            LLAMA_LOG_WARN("%s: GGML_QWEN4_DENSE_FP8=1: quantized %zu target BF16 dense projections to row-scaled FP8 (%.1f MiB -> %.1f MiB on %s)\n",
+                                    __func__, slots.size(),
+                                    orig_bytes / (1024.0 * 1024.0),
+                                    ggml_backend_buffer_get_size(qbuf) / (1024.0 * 1024.0),
+                                    ggml_backend_buft_name(q_buft));
+                        } else {
+                            ggml_backend_buffer_free(qbuf);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     return true;
 }
 

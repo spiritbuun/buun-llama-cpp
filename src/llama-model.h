@@ -643,19 +643,27 @@ struct llama_layer {
 
     struct ggml_tensor * hc_attn_norm   = nullptr;
     struct ggml_tensor * hc_attn_down   = nullptr;
+    struct ggml_tensor * hc_attn_down_s = nullptr;
     struct ggml_tensor * hc_attn_up     = nullptr;
+    struct ggml_tensor * hc_attn_up_s   = nullptr;
     struct ggml_tensor * hc_attn_inject = nullptr;
+    struct ggml_tensor * hc_attn_inject_s = nullptr;
     struct ggml_tensor * hc_ffn_norm    = nullptr;
     struct ggml_tensor * hc_ffn_down    = nullptr;
+    struct ggml_tensor * hc_ffn_down_s  = nullptr;
     struct ggml_tensor * hc_ffn_up      = nullptr;
+    struct ggml_tensor * hc_ffn_up_s    = nullptr;
     struct ggml_tensor * hc_ffn_inject  = nullptr;
+    struct ggml_tensor * hc_ffn_inject_s = nullptr;
     struct ggml_tensor * hc_attn_down_inject = nullptr; // [hc_attn_down | hc_attn_inject] in one weight
     struct ggml_tensor * hc_ffn_down_inject  = nullptr; // [hc_ffn_down | hc_ffn_inject] in one weight
     struct ggml_tensor * wqkv_z              = nullptr; // [wqkv | wqkv_gate] in one weight
     struct ggml_tensor * ssm_beta_alpha_cat  = nullptr; // [ssm_beta | ssm_alpha] in one weight, unlike the grouped ssm_beta_alpha
 
     struct ggml_tensor * ple_key        = nullptr;
+    struct ggml_tensor * ple_key_s      = nullptr;
     struct ggml_tensor * ple_value      = nullptr;
+    struct ggml_tensor * ple_value_s    = nullptr;
     struct ggml_tensor * ple_norm_key   = nullptr;
     struct ggml_tensor * ple_norm_query = nullptr;
     struct ggml_tensor * ple_norm_conv  = nullptr;
@@ -799,9 +807,11 @@ struct llama_model {
     struct ggml_tensor * per_layer_tok_embd_scale = nullptr;
     struct ggml_tensor * per_layer_tok_embd_bias  = nullptr;   // EXL3 n-gram tables: per-head bias [head_dim, n_heads]
 
-    struct ggml_tensor * hc_head_norm = nullptr;
-    struct ggml_tensor * hc_head_down = nullptr;
-    struct ggml_tensor * hc_head_up   = nullptr;
+    struct ggml_tensor * hc_head_norm   = nullptr;
+    struct ggml_tensor * hc_head_down   = nullptr;
+    struct ggml_tensor * hc_head_down_s = nullptr;
+    struct ggml_tensor * hc_head_up     = nullptr;
+    struct ggml_tensor * hc_head_up_s   = nullptr;
     struct ggml_tensor * per_layer_model_proj = nullptr;
     struct ggml_tensor * per_layer_proj_norm  = nullptr;
 

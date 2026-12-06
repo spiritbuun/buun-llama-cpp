@@ -12980,6 +12980,56 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
         return 0;
     }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+    // Zero-copy multi-GEMV fusion for 2..4 consecutive row-scaled FP8 E4M3 MUL_MATs sharing src[1]
+    // (e.g. wqkv + wqkv_gate, wq + wk + wv, ple_key + ple_value). Skip pairs followed by GLU so
+    // the fused SwiGLU kernel handles ffn_gate + ffn_up.
+    if (node->src[0] && node->src[1] && node->src[2] && node->src[3] == nullptr &&
+            node->src[0]->type == GGML_TYPE_F8_E4M3 && !ggml_cuda_humming_fp8_is_repacked(node->src[0]) &&
+            node->src[1]->type == GGML_TYPE_F32 &&
+            (node->src[2]->type == GGML_TYPE_F32 || node->src[2]->type == GGML_TYPE_BF16) &&
+            node->src[2]->ne[0] == node->src[0]->ne[1] && node->src[2]->ne[1] == 1 &&
+            node->src[1]->ne[1] >= 1 && node->src[1]->ne[1] <= 16 &&
+            node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1 &&
+            !cuda_ctx->is_retained_bf16_activation(node->src[1])) {
+        ggml_tensor * fp8_mms[4];
+        int n_fp8 = 0;
+        const ggml_tensor * ref_s1 = node->src[1];
+        const ggml_type ref_st = node->src[2]->type;
+        while (n_fp8 < 4 && i + n_fp8 < fuse_end) {
+            ggml_tensor * mm = cgraph->nodes[i + n_fp8];
+            if (mm->op != GGML_OP_MUL_MAT || (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                    !mm->src[0] || mm->src[1] != ref_s1 || !mm->src[2] || mm->src[3] != nullptr ||
+                    mm->src[0]->type != GGML_TYPE_F8_E4M3 || ggml_cuda_humming_fp8_is_repacked(mm->src[0]) ||
+                    mm->src[2]->type != ref_st || mm->src[2]->ne[0] != mm->src[0]->ne[1] ||
+                    mm->src[2]->ne[1] != 1 || mm->type != GGML_TYPE_F32 ||
+                    ggml_cuda_tensors_overlap(mm, ref_s1) || ggml_cuda_tensors_overlap(mm, mm->src[0])) {
+                break;
+            }
+            bool overlap_prev = false;
+            for (int k = 0; k < n_fp8; ++k) {
+                if (ggml_cuda_tensors_overlap(mm, fp8_mms[k])) {
+                    overlap_prev = true;
+                    break;
+                }
+            }
+            if (overlap_prev) {
+                break;
+            }
+            fp8_mms[n_fp8++] = mm;
+        }
+        // Leave [gate, up] -> GLU to the fused SwiGLU path.
+        if (n_fp8 == 2 && i + 2 < fuse_end && cgraph->nodes[i + 2]->op == GGML_OP_GLU &&
+                ((cgraph->nodes[i + 2]->src[0] == fp8_mms[0] && cgraph->nodes[i + 2]->src[1] == fp8_mms[1]) ||
+                 (cgraph->nodes[i + 2]->src[0] == fp8_mms[1] && cgraph->nodes[i + 2]->src[1] == fp8_mms[0]))) {
+            n_fp8 = 0;
+        }
+        if (n_fp8 >= 2 && ggml_cuda_op_mul_mat_fp8_row_t8_mma_multi(*cuda_ctx, n_fp8, fp8_mms)) {
+            return n_fp8 - 1;
+        }
+    }
+#endif
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     // Consecutive multi-token (T >= 4) BF16 MUL_MATs sharing the same F32 src[1]:
     // pack their immutable BF16 weights once (reusing contiguous subslices across looped passes)
@@ -17777,7 +17827,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
              node->src[0]->type == GGML_TYPE_Q6_K || node->src[0]->type == GGML_TYPE_Q8_0) &&
             node->src[1]->type == GGML_TYPE_F32 &&
             (node->src[0]->type == GGML_TYPE_F8_E4M3 || node->src[2] == nullptr) && node->src[3] == nullptr &&
-            node->src[1]->ne[1] >= 1 && node->src[1]->ne[1] <= 8 &&
+            node->src[1]->ne[1] >= 1 && node->src[1]->ne[1] <= (node->src[0]->type == GGML_TYPE_F8_E4M3 ? 16 : 8) &&
             node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1 &&
             ggml_get_op_params_i32(node, 1) != GGML_HINT_SRC0_IS_HADAMARD &&
             !ggml_cuda_mul_mat_bad_padding_clear(node->src[0]) &&
@@ -19251,13 +19301,18 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
             i = stop - 1;
         }
-        // Keep inputs live for fused BF16 MUL_MAT [+ RESHAPE] -> DSV4_HC_POST inject.
+        // Keep inputs live for fused BF16 and row-scaled FP8 MUL_MAT [+ RESHAPE] -> DSV4_HC_POST inject.
         for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
             ggml_tensor * mm = cgraph->nodes[i];
-            if (mm->op != GGML_OP_MUL_MAT || !mm->src[0] || !mm->src[1] ||
-                    mm->src[0]->type != GGML_TYPE_BF16 || mm->src[1]->type != GGML_TYPE_F32 ||
-                    mm->src[2] != nullptr || mm->src[3] != nullptr ||
-                    mm->src[1]->ne[1] < 1 || mm->src[1]->ne[1] > 8) {
+            const bool is_bf16_mm = mm->op == GGML_OP_MUL_MAT && mm->src[0] && mm->src[1] &&
+                mm->src[0]->type == GGML_TYPE_BF16 && mm->src[2] == nullptr;
+            const bool is_fp8_mm  = mm->op == GGML_OP_MUL_MAT && mm->src[0] && mm->src[1] &&
+                mm->src[0]->type == GGML_TYPE_F8_E4M3 && mm->src[2] != nullptr &&
+                (mm->src[2]->type == GGML_TYPE_F32 || mm->src[2]->type == GGML_TYPE_BF16) &&
+                mm->src[2]->ne[0] == mm->src[0]->ne[1] && mm->src[2]->ne[1] == 1;
+            if ((!is_bf16_mm && !is_fp8_mm) || mm->src[1]->type != GGML_TYPE_F32 ||
+                    mm->src[3] != nullptr ||
+                    mm->src[1]->ne[1] < 1 || mm->src[1]->ne[1] > (is_fp8_mm ? 16 : 8)) {
                 continue;
             }
             int hc_i = i + 1;
