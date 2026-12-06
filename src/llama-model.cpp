@@ -1070,13 +1070,17 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             // align V tensors to whole V heads at the same head-index scale as Q and K so all
             // three stay in lockstep per device
             const int64_t granularity_v  = (granularity_kv / hparams.n_embd_head_k(il)) * hparams.n_embd_head_v(il);
+            if (std::regex_match(tensor_name, pattern_kv_cache)) {
+                GGML_ASSERT(segments.size() == 1);
+                // whole heads at the cache's stored head width, which a turbo cache pads to a multiple of 128
+                return {(granularity_kv / hparams.n_embd_head_k(il)) * (tensor->ne[0] / hparams.n_head_kv(il))};
+            }
             if (std::regex_match(tensor_name, pattern_kv_weight) ||
                 std::regex_match(tensor_name, pattern_kv_scale) ||
                 std::regex_match(tensor_name, pattern_v_exps_weight) ||
-                std::regex_match(tensor_name, pattern_kv_bias) ||
-                std::regex_match(tensor_name, pattern_kv_cache)) {
+                std::regex_match(tensor_name, pattern_kv_bias)) {
                 GGML_ASSERT(segments.size() == 1);
-                const bool is_v = tensor_name.find("attn_v") != std::string::npos || tensor_name.find("cache_v") != std::string::npos;
+                const bool is_v = tensor_name.find("attn_v") != std::string::npos;
                 return {is_v ? granularity_v : granularity_kv};
             }
             if (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_qkv_scale) ||
