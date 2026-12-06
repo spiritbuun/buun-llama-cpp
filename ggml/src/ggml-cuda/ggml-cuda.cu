@@ -3054,7 +3054,7 @@ static bool ggml_cuda_mmvf_layout_supported(
     return true;
 }
 
-static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, const ggml_tensor * gate = nullptr) {
+static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, const ggml_tensor * gate = nullptr, const ggml_tensor * gate_node = nullptr) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -3065,6 +3065,15 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     }
 
     if (!is_mul_mat_id && tensor->src[3] != nullptr) {
+        return false;
+    }
+
+    // a fused launch takes its precision from the fused output node, so an F16 GEMV that asks for F32 stays unfused
+    const auto wants_f32 = [](const ggml_tensor * node) {
+        return node && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
+               node->src[0]->type == GGML_TYPE_F16 && ggml_prec(node->op_params[0]) == GGML_PREC_F32;
+    };
+    if (wants_f32(tensor) || wants_f32(gate_node)) {
         return false;
     }
 
@@ -12207,7 +12216,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const ggml_tensor * src1 = up_n->src[1];
             const ggml_tensor * ids  = up_n->src[2];
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_f(up_n, gate_n->src[0])) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_f(up_n, gate_n->src[0], gate_n)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate_n->src[0];
                 fusion_data.x_bias    = up_bias_tensor;
@@ -12298,7 +12307,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             }
 
 #endif
-            if (ggml_cuda_should_fuse_mul_mat_vec_f(up, gate->src[0])) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_f(up, gate->src[0], gate)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
