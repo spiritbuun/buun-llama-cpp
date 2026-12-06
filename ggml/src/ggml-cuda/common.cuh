@@ -2045,6 +2045,7 @@ struct ggml_backend_cuda_context {
 
     const ggml_tensor * last_nvfp4_moe_gemv_dst = nullptr;
     const ggml_tensor * prev_nvfp4_moe_gemv_dst = nullptr;
+    const ggml_tensor * last_nvfp4_moe_bf16_dst = nullptr;
     int                 last_nvfp4_moe_gemv_stream = -1;
 
     explicit ggml_backend_cuda_context(int device) :
@@ -2220,6 +2221,7 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
     bool force_f32_act = false;
+    bool out_bf16_interleaved = false;
 };
 
 static inline bool ggml_cuda_mm_requires_f32_act(const ggml_tensor * mm) {
