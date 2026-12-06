@@ -75,7 +75,7 @@ void * ggml_host_feed_acquire(ggml_host_feed_ring * feed, int32_t seq) {
     });
     if (!ok) {
         // a graph that was never computed, or a consumer that stopped running the op: forget the consumer
-        // (it registers again at its next launch) instead of stalling every later seq
+        // instead of stalling every later seq
         for (int c = 0; c < GGML_HOST_FEED_MAX_CONSUMERS; ++c) {
             if (!consumed(c)) {
                 GGML_LOG_WARN("%s: consumer %d never acknowledged seq %d, dropping it\n", __func__, c, prev);
