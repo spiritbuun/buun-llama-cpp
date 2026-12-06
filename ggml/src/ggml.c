@@ -7416,7 +7416,8 @@ struct ggml_tensor * ggml_dsv4_hc_mix(
     GGML_ASSERT(x->ne[3] == 1);
     GGML_ASSERT(w_norm->ne[0] == n_embd && w_norm->ne[1] == hc && ggml_is_contiguous(w_norm));
     GGML_ASSERT(w_down->ne[0] == hc_dim && w_down->ne[2] == 1 && w_down->ne[3] == 1);
-    GGML_ASSERT(w_up->type == w_down->type);
+    GGML_ASSERT(w_up->type == w_down->type ||
+            (w_down->type == GGML_TYPE_Q8_0 && w_up->type == GGML_TYPE_Q6_K));
     GGML_ASSERT(w_up->ne[0] == r && w_up->ne[1] == hc_dim && w_up->ne[2] == 1 && w_up->ne[3] == 1);
     if (w_inject) {
         GGML_ASSERT(w_inject->type == w_down->type);

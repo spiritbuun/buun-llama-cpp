@@ -1182,3 +1182,77 @@ extern "C" bool ggml_cuda_copy_fp8_rows_scatter(const void *, const void *, cons
     return false;
 }
 #endif
+
+namespace {
+
+__global__ void copy_bytes_rows_kernel(
+        const uint8_t * __restrict__ src,
+        const int32_t * __restrict__ src_rows,
+        const int32_t * __restrict__ dst_slots,
+        uint8_t       * __restrict__ dst,
+        int64_t n_updates,
+        int64_t row_bytes) {
+    const int64_t u = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
+    if (u >= n_updates) {
+        return;
+    }
+    const int lane = threadIdx.x & (WARP_SIZE - 1);
+    const int64_t srow = src_rows[u];
+    const int64_t drow = dst_slots ? (int64_t) dst_slots[u] : u;
+    const uint8_t * s = src + srow * row_bytes;
+    uint8_t       * d = dst + drow * row_bytes;
+    if ((row_bytes & 15) == 0 && (((uintptr_t) s & 15) == 0) && (((uintptr_t) d & 15) == 0)) {
+        const uint4 * s16 = reinterpret_cast<const uint4 *>(s);
+        uint4       * d16 = reinterpret_cast<uint4 *>(d);
+        const int64_t n16 = row_bytes >> 4;
+        for (int64_t c = lane; c < n16; c += WARP_SIZE) {
+            d16[c] = s16[c];
+        }
+    } else if ((row_bytes & 3) == 0 && (((uintptr_t) s & 3) == 0) && (((uintptr_t) d & 3) == 0)) {
+        const uint32_t * s4 = reinterpret_cast<const uint32_t *>(s);
+        uint32_t       * d4 = reinterpret_cast<uint32_t *>(d);
+        const int64_t n4 = row_bytes >> 2;
+        for (int64_t c = lane; c < n4; c += WARP_SIZE) {
+            d4[c] = s4[c];
+        }
+    } else {
+        for (int64_t c = lane; c < row_bytes; c += WARP_SIZE) {
+            d[c] = s[c];
+        }
+    }
+}
+
+} // namespace
+
+extern "C" bool ggml_cuda_copy_bytes_rows_scatter(
+        const void * src,
+        const int32_t * src_rows_dev,
+        const int32_t * dst_slots_dev,
+        void * dst,
+        int64_t n_updates,
+        int64_t row_bytes) {
+    if (!src || !src_rows_dev || !dst || n_updates <= 0 || row_bytes <= 0) {
+        return false;
+    }
+    int prev_dev = -1;
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, dst) == cudaSuccess && attr.type == cudaMemoryTypeDevice) {
+        cudaGetDevice(&prev_dev);
+        if (prev_dev != attr.device) {
+            cudaSetDevice(attr.device);
+        } else {
+            prev_dev = -1;
+        }
+    }
+    const int threads = n_updates < 8 ? WARP_SIZE : 256;
+    const int warps   = threads / WARP_SIZE;
+    const int blocks  = (int) ((n_updates + warps - 1) / warps);
+    copy_bytes_rows_kernel<<<blocks, threads>>>(
+        static_cast<const uint8_t *>(src), src_rows_dev, dst_slots_dev,
+        static_cast<uint8_t *>(dst), n_updates, row_bytes);
+    const cudaError_t err = cudaStreamSynchronize(0);
+    if (prev_dev >= 0) {
+        cudaSetDevice(prev_dev);
+    }
+    return err == cudaSuccess;
+}

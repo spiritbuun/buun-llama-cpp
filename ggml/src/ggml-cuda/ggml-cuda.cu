@@ -4050,6 +4050,9 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, cons
         dst->src[2] != nullptr && dst->src[2]->ne[0] <= 8 &&
         ampere_mma_available(cc) && ggml_cuda_tensor_is_immutable_weights(src0) &&
         (gate == nullptr || (gate->type == GGML_TYPE_NVFP4 && ggml_cuda_tensor_is_immutable_weights(gate)));
+    const bool sparse_quant_mmid = tensor->op == GGML_OP_MUL_MAT_ID &&
+        ggml_is_quantized(src0->type) && src0->ne[2] >= 64 &&
+        GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING;
     bool use_mul_mat_vec_q = (ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_F8_E4M3) &&
                              ggml_cuda_quantized_layout_aligned(src0) &&
                              (gate == nullptr || ggml_cuda_quantized_layout_aligned(gate)) &&
@@ -4061,7 +4064,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, cons
 #endif
                              dst->type == GGML_TYPE_F32 &&
                              (nvfp4_t16_mmid || (mmvq_batch <= MMVQ_MAX_BATCH_SIZE &&
-                                                 ggml_cuda_should_use_mmvq(src0->type, cc, mmvq_batch)));
+                                                 (sparse_quant_mmid || ggml_cuda_should_use_mmvq(src0->type, cc, mmvq_batch))));
 
     // fusion is not universally faster on Pascal
     if (cc <= GGML_CUDA_CC_PASCAL) {
@@ -4594,7 +4597,11 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return;
     }
     const bool wide_q5_mmq = ggml_cuda_use_wide_q5_mmq(cc, src0, dst);
-    const bool force_mmq = wide_q5_mmq || (hint == GGML_HINT_FORCE_MMQ &&
+    const bool sm86_wide_mmq = GGML_CUDA_CC_IS_NVIDIA(cc) && cc > GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_ADA_LOVELACE &&
+            dst->ne[2] == 1 && dst->ne[3] == 1 &&
+            (((src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K) && src0->ne[1] >= 12288 && dst->ne[1] >= 2) ||
+             (src0->type == GGML_TYPE_Q8_0 && src0->ne[1] >= 32768 && dst->ne[1] >= 6));
+    const bool force_mmq = wide_q5_mmq || sm86_wide_mmq || (hint == GGML_HINT_FORCE_MMQ &&
             GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_ADA_LOVELACE);
     const bool src0_block_aligned = ggml_cuda_quantized_layout_aligned(src0);
     if (!force_mmq && src0_block_aligned && ggml_cuda_f8_mmvq_layout_supported(src0) &&
@@ -4659,7 +4666,10 @@ static ggml_cuda_mmid_dispatch ggml_cuda_select_mmid_dispatch(const ggml_tensor 
     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
         const bool host_experts = ggml_is_quantized(src0->type) && src0->buffer &&
             ggml_backend_buffer_is_host(src0->buffer);
-        if (src0_block_aligned && (host_experts || (ggml_cuda_f8_mmvq_layout_supported(src0) && ggml_cuda_should_use_mmvq(src0->type, cc, dst->ne[2])))) {
+        const bool sparse_quant_mmid = ggml_is_quantized(src0->type) && src0->ne[2] >= 64 &&
+            GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING;
+        if (src0_block_aligned && (host_experts || (ggml_cuda_f8_mmvq_layout_supported(src0) &&
+                (sparse_quant_mmid || ggml_cuda_should_use_mmvq(src0->type, cc, dst->ne[2]))))) {
             if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
                 return ggml_cuda_mmid_dispatch::MMVQ;
             }
@@ -13367,7 +13377,8 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
         ggml_tensor * mms[MMVQ_MULTI_MAX];
         int n_mats = 0;
         const ggml_tensor * ref_src1 = node->src[1];
-        while (n_mats < MMVQ_MULTI_MAX && i + n_mats < fuse_end) {
+        const int max_mats = (ref_src1 != nullptr && ref_src1->ne[1] > MMVQ_MULTI_MAX_TOKENS) ? 4 : MMVQ_MULTI_MAX;
+        while (n_mats < max_mats && i + n_mats < fuse_end) {
             ggml_tensor * mm = cgraph->nodes[i + n_mats];
             if ((mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
                     mm->src[2] != nullptr || mm->src[3] != nullptr ||
@@ -14794,9 +14805,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
-    // Qwen4 merged ssm_beta_alpha_cat recurrent gates for T == 1:
+    // Qwen4 merged ssm_beta_alpha_cat recurrent gates (BF16 T == 1, Q8_0 T == 1..8):
     // MUL_MAT(ba) -> VIEW(alpha) -> ADD(dt) -> SOFTPLUS -> MUL(a) -> RESHAPE(gate), VIEW(beta) -> SIGMOID(beta)
-    if (qwen35_gates && i + 7 < cgraph->n_nodes && node->op == GGML_OP_MUL_MAT && node->src[3] == nullptr) {
+    if (qwen35_gates && i + 7 < cgraph->n_nodes && node->op == GGML_OP_MUL_MAT && node->src[2] == nullptr && node->src[3] == nullptr) {
         constexpr ggml_op ops[] = {
             GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_ADD, GGML_OP_UNARY,
             GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_UNARY,
@@ -14819,6 +14830,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const ggml_tensor * w     = ba_mm->src[0];
             const ggml_tensor * input = ba_mm->src[1];
             const int64_t       H     = w ? w->ne[1] / 2 : 0;
+            const int64_t       T     = input ? input->ne[1] : 0;
 
             const bool edges_ok = w && input && dt && a &&
                 !ggml_cuda_tensor_produced_in_range(cgraph, i, 8, dt) &&
@@ -14828,23 +14840,34 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_get_unary_op(alpha_softplus) == GGML_UNARY_OP_SOFTPLUS &&
                 gate->src[0] == gate_mul && beta->src[0] == beta_view &&
                 ggml_get_unary_op(beta) == GGML_UNARY_OP_SIGMOID;
-            const bool layout_ok = edges_ok &&
-                !cuda_ctx->is_retained_bf16_activation(input) &&
+            const bool w_is_bf16 = edges_ok && w->type == GGML_TYPE_BF16 && T == 1 &&
                 ggml_cuda_bf16_t1_standalone_uses_mmvf(*cuda_ctx, w, input, ba_mm) &&
-                w->type == GGML_TYPE_BF16 && (w->ne[1] & 1) == 0 && H > 0 && (w->ne[0] & 1) == 0 &&
+                (w->ne[0] & 1) == 0 && ((uintptr_t) input->data % 8) == 0 &&
+                ((uintptr_t) w->data % 4) == 0 && (w->nb[1] % 4) == 0;
+            const bool w_is_q8_0 = edges_ok && w->type == GGML_TYPE_Q8_0 && T >= 1 && T <= 8 &&
+                (w->ne[0] % QK8_0) == 0 && w->nb[0] == sizeof(block_q8_0) && (w->nb[1] % sizeof(block_q8_0)) == 0 &&
+                ((uintptr_t) input->data % 16) == 0 && (T == 1 || (input->nb[1] % 16) == 0);
+            const bool views_ok = edges_ok &&
+                beta_view->view_offs == 0 && alpha_view->view_offs == (size_t) H * sizeof(float) &&
+                ggml_nelements(beta_view) == H * T && ggml_nelements(alpha_view) == H * T &&
+                ((T == 1 && ggml_is_contiguous(alpha_view) && ggml_is_contiguous(beta_view)) ||
+                 (T > 1 &&
+                  alpha_view->ne[0] == H && alpha_view->ne[1] == T && alpha_view->ne[2] == 1 && alpha_view->ne[3] == 1 &&
+                  alpha_view->nb[0] == sizeof(float) && alpha_view->nb[1] == ba_mm->nb[1] &&
+                  beta_view->ne[0] == 1 && beta_view->ne[1] == H && beta_view->ne[2] == T && beta_view->ne[3] == 1 &&
+                  beta_view->nb[0] == sizeof(float) && beta_view->nb[1] == sizeof(float) && beta_view->nb[2] == ba_mm->nb[1]));
+            const bool layout_ok = edges_ok && views_ok && (w_is_bf16 || w_is_q8_0) &&
+                !cuda_ctx->is_retained_bf16_activation(input) &&
+                (w->ne[1] & 1) == 0 && H > 0 &&
                 w->ne[2] == 1 && w->ne[3] == 1 &&
-                input->type == GGML_TYPE_F32 && input->ne[1] == 1 && input->ne[2] == 1 && input->ne[3] == 1 &&
+                input->type == GGML_TYPE_F32 && input->ne[2] == 1 && input->ne[3] == 1 &&
                 dt->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 &&
                 ba_mm->type == GGML_TYPE_F32 && alpha_view->type == GGML_TYPE_F32 && beta_view->type == GGML_TYPE_F32 &&
                 gate->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 &&
                 ggml_is_contiguous(w) && ggml_is_contiguous(input) &&
                 ggml_is_contiguous(dt) && ggml_is_contiguous(a) &&
-                ggml_is_contiguous(alpha_view) && ggml_is_contiguous(beta_view) &&
                 ggml_is_contiguous(gate) && ggml_is_contiguous(beta) &&
-                ((uintptr_t) input->data % 8) == 0 && ((uintptr_t) w->data % 4) == 0 && (w->nb[1] % 4) == 0 &&
-                beta_view->view_offs == 0 && alpha_view->view_offs == (size_t) H * sizeof(float) &&
-                ggml_nelements(beta_view) == H && ggml_nelements(alpha_view) == H &&
-                ggml_nelements(gate) == H && ggml_nelements(beta) == H &&
+                ggml_nelements(gate) == H * T && ggml_nelements(beta) == H * T &&
                 ggml_nelements(dt) == H && ggml_nelements(a) == H;
             if (layout_ok) {
                 if (ggml_cuda_tensors_overlap(gate, beta)) {
@@ -17860,8 +17883,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             ? ggml_cuda_bf16_standalone_act_type(dev_info.cc, dev_info.warp_size, node)
             : GGML_TYPE_COUNT;
         const int32_t node_hint = ggml_get_op_params_i32(node, 1);
+        const bool sm86_wide_mmq = GGML_CUDA_CC_IS_NVIDIA(dev_info.cc) &&
+            dev_info.cc > GGML_CUDA_CC_AMPERE && dev_info.cc < GGML_CUDA_CC_ADA_LOVELACE &&
+            node->ne[2] == 1 && node->ne[3] == 1 &&
+            (((node->src[0]->type == GGML_TYPE_Q5_K || node->src[0]->type == GGML_TYPE_Q6_K) &&
+              node->src[0]->ne[1] >= 12288 && node->ne[1] >= 2) ||
+             (node->src[0]->type == GGML_TYPE_Q8_0 && node->src[0]->ne[1] >= 32768 && node->ne[1] >= 6));
         const bool force_mmq = !is_bf16 && !is_fp8_row && (
             ggml_cuda_use_wide_q5_mmq(dev_info.cc, node->src[0], node) ||
+            sm86_wide_mmq ||
             (node_hint == GGML_HINT_FORCE_MMQ &&
              GGML_CUDA_CC_IS_NVIDIA(dev_info.cc) &&
              dev_info.cc >= GGML_CUDA_CC_AMPERE && dev_info.cc < GGML_CUDA_CC_ADA_LOVELACE));
@@ -21158,6 +21188,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_cuda_copy_fp8_rows_scatter") == 0) {
         return (void *)ggml_cuda_copy_fp8_rows_scatter;
+    }
+    if (strcmp(name, "ggml_cuda_copy_bytes_rows_scatter") == 0) {
+        return (void *)ggml_cuda_copy_bytes_rows_scatter;
     }
     return nullptr;
 }

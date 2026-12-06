@@ -716,12 +716,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     const int64_t nt     = x->ne[2];
 
     // the fused op has no LoRA hook, so adapters keep the unfused matmuls;
-    // it also reads all its projections as one type, which mixed quants break
+    // supports uniform BF16/Q8_0/FP8 projections as well as mixed Q8_0 down + Q6_K up
     const ggml_type down_type = w_down_inject ? w_down_inject->type : w_down->type;
-    const bool same_type = w_up->type == down_type && (!inject || w_down_inject != nullptr || w_inject->type == down_type);
+    const bool inject_same_type = !inject || w_down_inject != nullptr || w_inject->type == down_type;
+    const bool same_type = w_up->type == down_type && inject_same_type;
+    const bool q8_q6k_mix = down_type == GGML_TYPE_Q8_0 && w_up->type == GGML_TYPE_Q6_K && inject_same_type;
     const bool fp8_scales_ok = down_type == GGML_TYPE_F8_E4M3 && !w_down_inject &&
         w_down_s != nullptr && w_up_s != nullptr && (!inject || w_inject_s != nullptr);
-    const bool mix_type_ok = same_type && (down_type == GGML_TYPE_BF16 || down_type == GGML_TYPE_Q8_0 || fp8_scales_ok);
+    const bool mix_type_ok = q8_q6k_mix || (same_type && (down_type == GGML_TYPE_BF16 || down_type == GGML_TYPE_Q8_0 || fp8_scales_ok));
     const int64_t max_fused_nt = (down_type == GGML_TYPE_BF16 || fp8_scales_ok) ? 16 : 8;
     if (cparams.fused_dsv4_hc_mix && nt <= max_fused_nt && loras->empty() && mix_type_ok) {
         ggml_tensor * w_d = w_down;

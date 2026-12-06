@@ -76,3 +76,11 @@ extern "C" bool ggml_cuda_copy_fp8_rows_scatter(
         void * dst_scale_f32,
         int64_t n_updates,
         int64_t n_cols);
+
+extern "C" bool ggml_cuda_copy_bytes_rows_scatter(
+        const void * src,
+        const int32_t * src_rows_dev,
+        const int32_t * dst_slots_dev,
+        void * dst,
+        int64_t n_updates,
+        int64_t row_bytes);

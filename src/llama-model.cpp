@@ -4766,22 +4766,25 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
         const bool out_is_fp8  = dst->output != nullptr &&
             dst->output->type == GGML_TYPE_F8_E4M3 && dst->output_s != nullptr &&
             dst->output_s->type == GGML_TYPE_F32;
+        const bool out_is_quant = dst->output != nullptr &&
+            dst->output_s == nullptr && ggml_is_quantized(dst->output->type) &&
+            ggml_is_contiguous(dst->output);
         if (share_out && dst->output != nullptr && dst->dflash2_selector_hidden != nullptr &&
-                dst->dflash2_draft_head == nullptr && !dst->hparams.no_alloc &&
-                (out_is_bf16 || out_is_fp8) &&
-                dst->output_in_s == nullptr && dst->hadamard_rotations.count(dst->output) == 0 &&
-                dst->output->ne[1] == 248320) {
+                !dst->hparams.no_alloc) {
             using quant_fn_t = bool (*)(const void *, void *, void *, int64_t, int64_t);
             using quant_rows_fn_t = bool (*)(const void *, const int32_t *, void *, void *, int64_t, int64_t);
             using copy_fp8_scatter_fn_t = bool (*)(const void *, const void *, const int32_t *, const int32_t *, void *, void *, int64_t, int64_t);
+            using copy_bytes_scatter_fn_t = bool (*)(const void *, const int32_t *, const int32_t *, void *, int64_t, int64_t);
             quant_fn_t quant_fn = nullptr;
             quant_rows_fn_t quant_rows_fn = nullptr;
             copy_fp8_scatter_fn_t copy_fp8_scatter_fn = nullptr;
+            copy_bytes_scatter_fn_t copy_bytes_scatter_fn = nullptr;
             if (!dst->devices.empty() && dst->devices[0].dev) {
                 if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dst->devices[0].dev)) {
                     quant_fn = (quant_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_quantize_bf16_to_fp8_row");
                     quant_rows_fn = (quant_rows_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_quantize_bf16_rows_to_fp8_row");
                     copy_fp8_scatter_fn = (copy_fp8_scatter_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_copy_fp8_rows_scatter");
+                    copy_bytes_scatter_fn = (copy_bytes_scatter_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_copy_bytes_rows_scatter");
                 }
             }
             const char * fp8_dft_env = std::getenv("GGML_DFLASH_FP8");
@@ -4789,7 +4792,13 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
 
             const char * full_env = std::getenv("GGML_DFLASH_FULL_HEAD");
             const bool use_full = full_env && std::strcmp(full_env, "1") == 0;
-            if (!use_full) {
+            const bool out_on_gpu = dst->output->buffer && !ggml_backend_buffer_is_host(dst->output->buffer);
+            const bool head_quant = out_is_quant && out_on_gpu && !dst->devices.empty() && copy_bytes_scatter_fn != nullptr;
+            const bool can_narrow_head = dst->dflash2_draft_head == nullptr &&
+                dst->output_in_s == nullptr && dst->hadamard_rotations.count(dst->output) == 0 &&
+                dst->output->ne[1] == 248320 &&
+                (out_is_bf16 || (out_is_fp8 && out_on_gpu && copy_fp8_scatter_fn) || head_quant);
+            if (!use_full && can_narrow_head) {
                 int64_t base_vocab_n = 32768;
                 if (const char * v_env = std::getenv("GGML_DFLASH_DRAFT_VOCAB")) {
                     const int64_t v = std::atoll(v_env);
@@ -4808,12 +4817,11 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
                     }
                 }
                 const int64_t n_embd = dst->output->ne[0];
-                const bool out_on_gpu = dst->output->buffer && !ggml_backend_buffer_is_host(dst->output->buffer);
                 const bool head_fp8 = out_on_gpu && (n_embd % 64) == 0 && !dst->devices.empty() &&
                     ((out_is_bf16 && allow_dft_fp8 && quant_rows_fn) ||
                      (out_is_fp8 && copy_fp8_scatter_fn));
-                if (!head_fp8) {
-                    supp_cap = 0; // dynamic GPU scatter requires FP8 head on GPU
+                if (!head_fp8 && !head_quant) {
+                    supp_cap = 0; // dynamic GPU scatter requires FP8 or quantized head on GPU
                 }
 
                 const int64_t bpe_count     = base_vocab_n - kSpecialCount;
@@ -4839,8 +4847,9 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
                 ggml_context_ptr dctx_ptr { ggml_init(dip) };
                 ggml_context * dctx = dctx_ptr.get();
 
+                const ggml_type head_type = head_fp8 ? GGML_TYPE_F8_E4M3 : (head_quant ? dst->output->type : GGML_TYPE_BF16);
                 ggml_tensor * draft_head = ggml_new_tensor_2d(
-                        dctx, head_fp8 ? GGML_TYPE_F8_E4M3 : GGML_TYPE_BF16, n_embd, draft_vocab_n);
+                        dctx, head_type, n_embd, draft_vocab_n);
                 ggml_set_name(draft_head, "dflash2.draft_head");
                 ggml_tensor * draft_head_s = head_fp8
                     ? ggml_new_tensor_1d(dctx, GGML_TYPE_F32, draft_vocab_n)
@@ -4878,6 +4887,10 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
                         ok = copy_fp8_scatter_fn(dst->output->data, dst->output_s->data,
                                 (const int32_t *) draft_vocab->data, nullptr,
                                 draft_head->data, draft_head_s->data, draft_vocab_n, n_embd);
+                    } else if (head_quant) {
+                        ok = copy_bytes_scatter_fn(dst->output->data,
+                                (const int32_t *) draft_vocab->data, nullptr,
+                                draft_head->data, draft_vocab_n, (int64_t) dst->output->nb[1]);
                     } else if (out_is_bf16) {
                         std::vector<ggml_backend_ptr> copy_backends;
                         std::vector<ggml_backend_t>   sched_backends;
@@ -4947,7 +4960,7 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
                         dst->adopt_buffer(std::move(dctx_ptr), ggml_backend_buffer_ptr(dbuf));
                         dst->adopt_buffer(std::move(vctx_ptr), ggml_backend_buffer_ptr(vbuf));
                         LLAMA_LOG_INFO("%s: DFlash2 narrowed draft head [%" PRId64 ", %" PRId64 "] %s (base=%" PRId64 "+supp=%" PRId64 ", %.1f MiB on %s; target uses full 248320)\n",
-                                __func__, n_embd, draft_vocab_n, head_fp8 ? "F8_E4M3" : "BF16",
+                                __func__, n_embd, draft_vocab_n, ggml_type_name(head_type),
                                 base_vocab_n, supp_cap,
                                 ggml_backend_buffer_get_size(dbuf) / (1024.0 * 1024.0),
                                 ggml_backend_buft_name(head_buft));
@@ -5715,8 +5728,9 @@ void llama_model_dflash2_draft_vocab_ingest(
         return;
     }
     auto & sp = model->dflash2_supp;
+    const bool head_is_fp8 = model->dflash2_draft_head && model->dflash2_draft_head->type == GGML_TYPE_F8_E4M3;
     if (sp.supp_cap <= 0 || !sp.src_output || !sp.scratch_ids ||
-            !model->dflash2_draft_head || !model->dflash2_draft_head_s || !model->dflash2_draft_vocab) {
+            !model->dflash2_draft_head || (head_is_fp8 && !model->dflash2_draft_head_s) || !model->dflash2_draft_vocab) {
         return;
     }
     const int64_t n_vocab = sp.src_output->ne[1];
@@ -5808,6 +5822,14 @@ void llama_model_dflash2_draft_vocab_ingest(
                 if (fn) {
                     fn(sp.src_output->data, sp.src_output_s->data, d_src, d_dst,
                        model->dflash2_draft_head->data, model->dflash2_draft_head_s->data, n_upd, n_embd);
+                }
+            } else if (model->dflash2_draft_head->type == sp.src_output->type &&
+                       ggml_is_quantized(sp.src_output->type)) {
+                using cb_scatter_t = bool (*)(const void *, const int32_t *, const int32_t *, void *, int64_t, int64_t);
+                auto fn = (cb_scatter_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_copy_bytes_rows_scatter");
+                if (fn) {
+                    fn(sp.src_output->data, d_src, d_dst,
+                       model->dflash2_draft_head->data, n_upd, (int64_t) sp.src_output->nb[1]);
                 }
             }
         }

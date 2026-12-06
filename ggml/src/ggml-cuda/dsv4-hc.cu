@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "dsv4-hc.cuh"
 #include "unary.cuh"
+#include "vecdotq.cuh"
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
 #include <cuda_fp8.h>
@@ -3673,6 +3674,493 @@ static void dsv4_hc_mix_launch_q8_0(
             x, gamma, rs, lo, w_up, mixed, n_embd, r, sw_up, scale);
 }
 
+template <int nt>
+static __global__ void dsv4_hc_mix_up_q6_k(
+        const float * x, const float * gamma, const float * rs, const float * lo, const block_q6_K * w_up,
+        float * mixed, const int n_embd, const int r, const int64_t sw_up, const float scale) {
+    const int warp   = threadIdx.x / WARP_SIZE;
+    const int lane   = threadIdx.x % WARP_SIZE;
+    const int il     = lane & 31;
+    const int hc_dim = DSV4_HC * n_embd;
+    const int i      = blockIdx.x * DSV4_HC_MIX_UP_WARPS + warp;
+
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+
+    extern __shared__ float lo_s[]; // [nt][r]
+    float4 * lo_s4 = reinterpret_cast<float4 *>(lo_s);
+    const float4 * lo4 = reinterpret_cast<const float4 *>(lo);
+    for (int k = threadIdx.x; k < nt * r / 4; k += blockDim.x) {
+        lo_s4[k] = lo4[k];
+    }
+    __syncthreads();
+
+    const int n_blk_r = r / QK_K;
+    constexpr int ip_step = WARP_SIZE >= 64 ? 2 : 1;
+    const int ip_start = WARP_SIZE >= 64 ? (lane >> 5) : 0;
+
+    float sum[nt] = {};
+#pragma unroll
+    for (int h = 0; h < DSV4_HC; ++h) {
+        const int ih = i + n_embd * h;
+        const block_q6_K * w = w_up + (int64_t) ih * sw_up;
+        float acc[nt] = {};
+        for (int b = 0; b < n_blk_r; ++b) {
+            const block_q6_K * blk = w + b;
+            const float d = __half2float(blk->d);
+            float bacc[nt] = {};
+#pragma unroll
+            for (int ip = ip_start; ip < 2; ip += ip_step) {
+                const int is = 8 * ip + (il >> 4);
+                const uint8_t * ql = blk->ql + 64 * ip + il;
+                const uint8_t   qh = blk->qh[32 * ip + il];
+                const int8_t  * sc = blk->scales + is;
+                const float w0 = (float) ((int) sc[0] * ((int) ((ql[ 0] & 0xF) | (((qh >> 0) & 3) << 4)) - 32));
+                const float w1 = (float) ((int) sc[2] * ((int) ((ql[32] & 0xF) | (((qh >> 2) & 3) << 4)) - 32));
+                const float w2 = (float) ((int) sc[4] * ((int) ((ql[ 0] >> 4)  | (((qh >> 4) & 3) << 4)) - 32));
+                const float w3 = (float) ((int) sc[6] * ((int) ((ql[32] >> 4)  | (((qh >> 6) & 3) << 4)) - 32));
+                const int base = b * QK_K + 128 * ip + il;
+#pragma unroll
+                for (int t = 0; t < nt; ++t) {
+                    const float * lt = lo_s + t * r + base;
+                    bacc[t] += w0 * lt[0] + w1 * lt[32] + w2 * lt[64] + w3 * lt[96];
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < nt; ++t) {
+                acc[t] += d * bacc[t];
+            }
+        }
+        const float gv = lane == 0 ? gamma[ih] : 0.0f;
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            const float g = warp_reduce_sum(acc[t]);
+            if (lane == 0) {
+                const float xn = rs[t * DSV4_HC + h] * x[t * hc_dim + ih] * gv;
+                const float p  = __fmul_rn(xn, 1.0f / (1.0f + expf(-g)));
+                sum[t] = (h == 0) ? p : __fadd_rn(sum[t], p);
+            }
+        }
+    }
+
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            mixed[t * n_embd + i] = scale * sum[t];
+        }
+    }
+}
+
+static __global__ void dsv4_hc_mix_up_q6_k_t1_fast(
+        const float * x,
+        const float * gamma,
+        const float * rs,
+        const float * lo,
+        const block_q6_K * w_up,
+        float * mixed,
+        const int n_embd,
+        const int r,
+        const int64_t sw_up,
+        const float scale) {
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+
+    const int lane = threadIdx.x;
+    const int il   = lane & 31;
+    const int i    = blockIdx.x * 2 + threadIdx.y;
+
+    const int n_blk_r = r / QK_K;
+    constexpr int ip_step = WARP_SIZE >= 64 ? 2 : 1;
+    const int ip_start = WARP_SIZE >= 64 ? (lane >> 5) : 0;
+
+    float acc[DSV4_HC] = {};
+    for (int b = 0; b < n_blk_r; ++b) {
+        float ds[DSV4_HC];
+        float bacc[DSV4_HC] = {};
+#pragma unroll
+        for (int h = 0; h < DSV4_HC; ++h) {
+            const int ih = i + h * n_embd;
+            ds[h] = __half2float(w_up[(int64_t) ih * sw_up + b].d);
+        }
+#pragma unroll
+        for (int ip = ip_start; ip < 2; ip += ip_step) {
+            const int base = b * QK_K + 128 * ip + il;
+            const float lo0 = lo[base +  0];
+            const float lo1 = lo[base + 32];
+            const float lo2 = lo[base + 64];
+            const float lo3 = lo[base + 96];
+            const int is = 8 * ip + (il >> 4);
+#pragma unroll
+            for (int h = 0; h < DSV4_HC; ++h) {
+                const int ih = i + h * n_embd;
+                const block_q6_K * blk = w_up + (int64_t) ih * sw_up + b;
+                const uint8_t * ql = blk->ql + 64 * ip + il;
+                const uint8_t   qh = blk->qh[32 * ip + il];
+                const int8_t  * sc = blk->scales + is;
+                const float w0 = (float) ((int) sc[0] * ((int) ((ql[ 0] & 0xF) | (((qh >> 0) & 3) << 4)) - 32));
+                const float w1 = (float) ((int) sc[2] * ((int) ((ql[32] & 0xF) | (((qh >> 2) & 3) << 4)) - 32));
+                const float w2 = (float) ((int) sc[4] * ((int) ((ql[ 0] >> 4)  | (((qh >> 4) & 3) << 4)) - 32));
+                const float w3 = (float) ((int) sc[6] * ((int) ((ql[32] >> 4)  | (((qh >> 6) & 3) << 4)) - 32));
+                bacc[h] += w0 * lo0 + w1 * lo1 + w2 * lo2 + w3 * lo3;
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < DSV4_HC; ++h) {
+            acc[h] += ds[h] * bacc[h];
+        }
+    }
+
+#pragma unroll
+    for (int h = 0; h < DSV4_HC; ++h) {
+        acc[h] = warp_reduce_sum(acc[h]);
+    }
+
+    if (lane == 0) {
+        float p[DSV4_HC];
+#pragma unroll
+        for (int h = 0; h < DSV4_HC; ++h) {
+            const int ih = i + h * n_embd;
+            const float xn = rs[h] * x[ih] * gamma[ih];
+            p[h] = __fmul_rn(xn, 1.0f / (1.0f + expf(-acc[h])));
+        }
+        mixed[i] = scale * __fadd_rn(__fadd_rn(__fadd_rn(p[0], p[1]), p[2]), p[3]);
+    }
+}
+
+template <int nt>
+static void dsv4_hc_mix_launch_q8_0_q6_k(
+        cudaStream_t stream, const float * x, const float * gamma, const block_q8_0 * w_down, const block_q8_0 * w_inject,
+        const block_q6_K * w_up, float * lo, float * rs, float * mixed, float * inject, int n_embd, int r, int n_inject,
+        int64_t sw_down, int64_t sw_inject, int64_t sw_up, float eps, float scale) {
+    const int n_rows = r + n_inject;
+    const ggml_cuda_kernel_launch_params down(dim3(n_rows),
+            dim3(DSV4_HC_MIX_DOWN_WARPS*WARP_SIZE), 0, stream);
+    ggml_cuda_kernel_launch(dsv4_hc_mix_down_q8_0<nt>, down,
+            x, gamma, w_down, w_inject, lo, inject, rs, n_embd, r, sw_down, sw_inject, eps, scale);
+
+    static_assert(16 % DSV4_HC_MIX_UP_WARPS == 0);
+    const ggml_cuda_kernel_launch_params up(dim3(n_embd/DSV4_HC_MIX_UP_WARPS),
+            dim3(DSV4_HC_MIX_UP_WARPS*WARP_SIZE), nt*r*sizeof(float), stream);
+    ggml_cuda_kernel_launch(dsv4_hc_mix_up_q6_k<nt>, up,
+            x, gamma, rs, lo, w_up, mixed, n_embd, r, sw_up, scale);
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Fast dp4a path for Q8_0 down + Q6_K/Q8_0 up dsv4_hc_mix (1 <= nt <= 8).
+// Computes per-stream RMSNorm once into Q8_1, runs 2-row-per-CTA dp4a for w_down + w_inject,
+// and runs cooperative-SMEM Q8_1 + dp4a vec_dot_q6_K for w_up (matching standard MMVQ precision).
+static __global__ void dsv4_hc_mix_norm_q8_1_kernel(
+        const float * __restrict__ x,
+        const float * __restrict__ gamma,
+        block_q8_1  * __restrict__ xn_q8,
+        float       * __restrict__ rs,
+        const int n_embd,
+        const float eps) {
+    ggml_cuda_pdl_sync();
+
+    const int b      = blockIdx.x;
+    const int t      = b / DSV4_HC;
+    const int h      = b % DSV4_HC;
+    const int tid    = threadIdx.x;
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int hc_dim = DSV4_HC * n_embd;
+    const int nb_emb = n_embd / QK8_1;
+
+    const float * xs = x + (int64_t) t * hc_dim + (int64_t) h * n_embd;
+    const float * gs = gamma + (int64_t) h * n_embd;
+    block_q8_1  * qo = xn_q8 + (int64_t) t * (hc_dim / QK8_1) + (int64_t) h * nb_emb;
+
+    float sq = 0.0f;
+    if (n_embd == 2048) {
+        float xv[8], gv[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int blk = warp + k * 8;
+            const int idx = blk * QK8_1 + lane;
+            const float v = xs[idx];
+            xv[k] = v;
+            gv[k] = gs[idx];
+            sq += v * v;
+        }
+        sq = warp_reduce_sum(sq);
+        __shared__ float s_sq[8];
+        if (lane == 0) {
+            s_sq[warp] = sq;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float v = (lane < 8) ? s_sq[lane] : 0.0f;
+            v = warp_reduce_sum(v);
+            if (lane == 0) {
+                const float s = rsqrtf(v / (float) n_embd + eps);
+                s_sq[0] = s;
+                rs[t * DSV4_HC + h] = s;
+            }
+        }
+        __syncthreads();
+        const float s = s_sq[0];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int blk = warp + k * 8;
+            const float val = (s * xv[k]) * gv[k];
+            const float amax = warp_reduce_max(fabsf(val));
+            const float d     = amax / 127.0f;
+            const float inv_d = amax > 0.0f ? 127.0f / amax : 0.0f;
+            qo[blk].qs[lane]  = (int8_t) __float2int_rn(val * inv_d);
+            if (lane == 0) {
+                qo[blk].ds = make_half2(__float2half(d), __float2half(0.0f));
+            }
+        }
+    } else {
+        for (int blk = warp; blk < nb_emb; blk += 8) {
+            const float v = xs[blk * QK8_1 + lane];
+            sq += v * v;
+        }
+        sq = warp_reduce_sum(sq);
+        __shared__ float s_sq[8];
+        if (lane == 0) {
+            s_sq[warp] = sq;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float v = (lane < 8) ? s_sq[lane] : 0.0f;
+            v = warp_reduce_sum(v);
+            if (lane == 0) {
+                const float s = rsqrtf(v / (float) n_embd + eps);
+                s_sq[0] = s;
+                rs[t * DSV4_HC + h] = s;
+            }
+        }
+        __syncthreads();
+        const float s = s_sq[0];
+        for (int blk = warp; blk < nb_emb; blk += 8) {
+            const int idx = blk * QK8_1 + lane;
+            const float val = (s * xs[idx]) * gs[idx];
+            const float amax = warp_reduce_max(fabsf(val));
+            const float d     = amax / 127.0f;
+            const float inv_d = amax > 0.0f ? 127.0f / amax : 0.0f;
+            qo[blk].qs[lane]  = (int8_t) __float2int_rn(val * inv_d);
+            if (lane == 0) {
+                qo[blk].ds = make_half2(__float2half(d), __float2half(0.0f));
+            }
+        }
+    }
+    ggml_cuda_pdl_lc();
+}
+
+template <int nt>
+static __global__ void dsv4_hc_mix_down_q8_0_dp4a(
+        const block_q8_1 * __restrict__ xn_q8,
+        const block_q8_0 * __restrict__ w_down,
+        const block_q8_0 * __restrict__ w_inject,
+        float * __restrict__ lo,
+        float * __restrict__ inject,
+        const int n_embd,
+        const int r,
+        const int n_rows,
+        const int64_t sw_down,
+        const int64_t sw_inject,
+        const float scale) {
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+
+    const int tid   = threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int g0    = tid >> 2;        // 0..31 blocks per step (128 threads = 4 warps)
+    const int iqs   = (tid & 3) * 2;   // 0, 2, 4, 6 int32s within block_q8_0/q8_1
+    const int row0  = blockIdx.x * 2;
+    const int row1  = row0 + 1;
+    const bool has1 = row1 < n_rows;
+    const int n_blk = (DSV4_HC * n_embd) / QK8_0;
+
+    const block_q8_0 * w0 = row0 < r ? (w_down + (int64_t) row0 * sw_down)
+                                     : (w_inject + (int64_t) (row0 - r) * sw_inject);
+    const block_q8_0 * w1 = has1 ? (row1 < r ? (w_down + (int64_t) row1 * sw_down)
+                                             : (w_inject + (int64_t) (row1 - r) * sw_inject))
+                                 : nullptr;
+
+    float acc0[nt] = {};
+    float acc1[nt] = {};
+    for (int b = g0; b < n_blk; b += 32) {
+        int u0[nt], u1[nt];
+        float d8[nt];
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            const block_q8_1 * bq8 = xn_q8 + (int64_t) t * n_blk + b;
+            u0[t] = get_int_b4(bq8->qs, iqs + 0);
+            u1[t] = get_int_b4(bq8->qs, iqs + 1);
+            d8[t] = __low2float(bq8->ds);
+        }
+        {
+            const block_q8_0 * blk = w0 + b;
+            const int v0 = get_int_b2(blk->qs, iqs + 0);
+            const int v1 = get_int_b2(blk->qs, iqs + 1);
+            const float d0 = __half2float(blk->d);
+#pragma unroll
+            for (int t = 0; t < nt; ++t) {
+                const int dp = ggml_cuda_dp4a(v0, u0[t], ggml_cuda_dp4a(v1, u1[t], 0));
+                acc0[t] += (d0 * d8[t]) * (float) dp;
+            }
+        }
+        if (has1) {
+            const block_q8_0 * blk = w1 + b;
+            const int v0 = get_int_b2(blk->qs, iqs + 0);
+            const int v1 = get_int_b2(blk->qs, iqs + 1);
+            const float d1 = __half2float(blk->d);
+#pragma unroll
+            for (int t = 0; t < nt; ++t) {
+                const int dp = ggml_cuda_dp4a(v0, u0[t], ggml_cuda_dp4a(v1, u1[t], 0));
+                acc1[t] += (d1 * d8[t]) * (float) dp;
+            }
+        }
+    }
+
+    __shared__ float s_acc[4][2][nt];
+#pragma unroll
+    for (int t = 0; t < nt; ++t) {
+        acc0[t] = warp_reduce_sum(acc0[t]);
+        if (has1) {
+            acc1[t] = warp_reduce_sum(acc1[t]);
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            s_acc[warp][0][t] = acc0[t];
+            if (has1) {
+                s_acc[warp][1][t] = acc1[t];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < 2 * nt) {
+        const int rloc = tid / nt;
+        const int t    = tid % nt;
+        const int row  = row0 + rloc;
+        if (row < n_rows) {
+            const float sum = s_acc[0][rloc][t] + s_acc[1][rloc][t]
+                            + s_acc[2][rloc][t] + s_acc[3][rloc][t];
+            if (row < r) {
+                const float v = scale * sum;
+                lo[t * r + row] = v / (1.0f + expf(-v));
+            } else {
+                inject[t * DSV4_HC + row - r] = sum;
+            }
+        }
+    }
+}
+
+template <int nt>
+static __global__ void dsv4_hc_mix_up_q6_k_dp4a(
+        const float * __restrict__ x,
+        const float * __restrict__ gamma,
+        const float * __restrict__ rs,
+        const float * __restrict__ lo,
+        const block_q6_K * __restrict__ w_up,
+        float * __restrict__ mixed,
+        const int n_embd,
+        const int r,
+        const int64_t sw_up,
+        const float scale) {
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+
+    const int lane     = threadIdx.x;
+    const int warp     = threadIdx.y; // 0..3
+    const int i        = blockIdx.x * 4 + warp;
+    const int hc_dim   = DSV4_HC * n_embd;
+    const int n_blk_r  = r / QK_K;
+    const int n_blk_q8 = r / QK8_1;
+    const int total_q8 = nt * n_blk_q8;
+
+    extern __shared__ block_q8_1 lo_q8[];
+    for (int tb = warp; tb < total_q8; tb += 4) {
+        const float val = lo[(int64_t) tb * QK8_1 + lane];
+        const float amax = warp_reduce_max(fabsf(val));
+        const float d     = amax / 127.0f;
+        const float inv_d = amax > 0.0f ? 127.0f / amax : 0.0f;
+        lo_q8[tb].qs[lane] = (int8_t) __float2int_rn(val * inv_d);
+        if (lane == 0) {
+            lo_q8[tb].ds = make_half2(__float2half(d), __float2half(0.0f));
+        }
+    }
+    __syncthreads();
+
+    const int bq8_offset   = 4 * (lane >> 4) + ((lane & 15) >> 3);
+    const int scale_offset = 8 * (lane >> 4) + ((lane & 15) >> 2);
+    const int vh_shift     = 2 * ((lane & 15) >> 3);
+    const int qh_idx       = 8 * (lane >> 4) + (lane & 7);
+    const int q8_word      = lane & 7;
+
+    float sum[nt] = {};
+#pragma unroll
+    for (int h = 0; h < DSV4_HC; ++h) {
+        const int ih = i + h * n_embd;
+        const block_q6_K * w = w_up + (int64_t) ih * sw_up;
+        float acc[nt] = {};
+        for (int b = 0; b < n_blk_r; ++b) {
+            const block_q6_K * blk = w + b;
+            const int vl = get_int_b2(blk->ql, lane);
+            const int vh = get_int_b2(blk->qh, qh_idx) >> vh_shift;
+            const int vi0 = __vsub4(((vl >> 0) & 0x0F0F0F0F) | (((vh >> 0) << 4) & 0x30303030), 0x20202020);
+            const int vi1 = __vsub4(((vl >> 4) & 0x0F0F0F0F) | (((vh >> 4) << 4) & 0x30303030), 0x20202020);
+            const float d   = __half2float(blk->d);
+            const float ds0 = d * (float) blk->scales[scale_offset + 0];
+            const float ds1 = d * (float) blk->scales[scale_offset + 4];
+#pragma unroll
+            for (int t = 0; t < nt; ++t) {
+                const block_q8_1 * y0 = &lo_q8[t * n_blk_q8 + b * 8 + bq8_offset + 0];
+                const block_q8_1 * y1 = &lo_q8[t * n_blk_q8 + b * 8 + bq8_offset + 2];
+                const int u0 = get_int_b4(y0->qs, q8_word);
+                const int u1 = get_int_b4(y1->qs, q8_word);
+                acc[t] += (ds0 * __low2float(y0->ds)) * (float) ggml_cuda_dp4a(vi0, u0, 0)
+                        + (ds1 * __low2float(y1->ds)) * (float) ggml_cuda_dp4a(vi1, u1, 0);
+            }
+        }
+        const float gv = lane == 0 ? gamma[ih] : 0.0f;
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            const float g = warp_reduce_sum(acc[t]);
+            if (lane == 0) {
+                const float xn = rs[t * DSV4_HC + h] * x[t * hc_dim + ih] * gv;
+                const float p  = __fmul_rn(xn, 1.0f / (1.0f + expf(-g)));
+                sum[t] = (h == 0) ? p : __fadd_rn(sum[t], p);
+            }
+        }
+    }
+
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            mixed[t * n_embd + i] = scale * sum[t];
+        }
+    }
+}
+
+template <int nt>
+static void dsv4_hc_mix_launch_q8_0_q6_k_dp4a(
+        cudaStream_t stream, const float * x, const float * gamma, const block_q8_0 * w_down, const block_q8_0 * w_inject,
+        const block_q6_K * w_up, block_q8_1 * xn_q8, float * lo, float * rs, float * mixed, float * inject,
+        int n_embd, int r, int n_inject, int64_t sw_down, int64_t sw_inject, int64_t sw_up, float eps, float scale) {
+    const int n_rows = r + n_inject;
+    const ggml_cuda_kernel_launch_params p_norm(dim3(DSV4_HC * nt), dim3(256), 0, stream);
+    ggml_cuda_kernel_launch(dsv4_hc_mix_norm_q8_1_kernel, p_norm,
+            x, gamma, xn_q8, rs, n_embd, eps);
+
+    const ggml_cuda_kernel_launch_params p_down(dim3((n_rows + 1) / 2), dim3(4 * WARP_SIZE), 0, stream);
+    ggml_cuda_kernel_launch(dsv4_hc_mix_down_q8_0_dp4a<nt>, p_down,
+            xn_q8, w_down, w_inject, lo, inject, n_embd, r, n_rows, sw_down, sw_inject, scale);
+
+    const size_t smem_up = (size_t) nt * (r / QK8_1) * sizeof(block_q8_1);
+    const ggml_cuda_kernel_launch_params p_up(dim3(n_embd / 4), dim3(WARP_SIZE, 4), smem_up, stream);
+    ggml_cuda_kernel_launch(dsv4_hc_mix_up_q6_k_dp4a<nt>, p_up,
+            x, gamma, rs, lo, w_up, mixed, n_embd, r, sw_up, scale);
+}
+#endif
+
 bool ggml_cuda_dsv4_hc_mix_supported(const ggml_tensor * op) {
     const ggml_tensor * x = op->src[0];
     const ggml_tensor * w_down = op->src[2];
@@ -3725,17 +4213,25 @@ bool ggml_cuda_dsv4_hc_mix_supported(const ggml_tensor * op) {
         if (x->ne[2] > 8) {
             return false;
         }
-        // Bound rank so dsv4_hc_mix_up_q8_0 dynamic SMEM (nt * r * 4B <= 32 KiB) stays within default SMEM limits.
+        // Bound rank so dsv4_hc_mix_up_q8_0 / q6_k dynamic SMEM (nt * r * 4B <= 32 KiB) stays within default SMEM limits.
         if (n_embd % 64 != 0 || r % QK8_0 != 0 || r > 1024) {
             return false;
         }
-        for (int i = 2; i <= 4; ++i) {
-            const ggml_tensor * w = op->src[i];
-            if (w && (w->type != GGML_TYPE_Q8_0 || w->nb[0] != sizeof(block_q8_0) || w->nb[1] % sizeof(block_q8_0) != 0)) {
-                return false;
-            }
+        const ggml_tensor * w_up     = op->src[3];
+        const ggml_tensor * w_inject = op->src[4];
+        if (w_down->nb[0] != sizeof(block_q8_0) || w_down->nb[1] % sizeof(block_q8_0) != 0) {
+            return false;
         }
-        return true;
+        if (w_inject && (w_inject->type != GGML_TYPE_Q8_0 || w_inject->nb[0] != sizeof(block_q8_0) || w_inject->nb[1] % sizeof(block_q8_0) != 0)) {
+            return false;
+        }
+        if (w_up->type == GGML_TYPE_Q8_0) {
+            return w_up->nb[0] == sizeof(block_q8_0) && w_up->nb[1] % sizeof(block_q8_0) == 0;
+        }
+        if (w_up->type == GGML_TYPE_Q6_K) {
+            return (r % QK_K == 0) && w_up->nb[0] == sizeof(block_q6_K) && w_up->nb[1] % sizeof(block_q6_K) == 0;
+        }
+        return false;
     }
     return false;
 }
@@ -4063,6 +4559,66 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         const block_q8_0 * wi = w_inject ? (const block_q8_0 *) w_inject->data : nullptr;
         const int64_t swd = w_down->nb[1]/sizeof(block_q8_0);
         const int64_t swi = w_inject ? w_inject->nb[1]/sizeof(block_q8_0) : 0;
+        if (w_up->type == GGML_TYPE_Q6_K) {
+            const int64_t swu = w_up->nb[1]/sizeof(block_q6_K);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (nt >= 2 && nt <= 8 && (r % QK_K) == 0 && (n_embd % 64) == 0 &&
+                    ggml_is_contiguous(x) && ggml_is_contiguous(w_norm)) {
+                ggml_cuda_pool_alloc<block_q8_1> xn_q8(ctx.pool(), (size_t) (hc * n_embd / QK8_1) * nt);
+#define DSV4_HC_MIX_Q8_Q6K_DP4A_CASE(N) case N: dsv4_hc_mix_launch_q8_0_q6_k_dp4a<N>(stream, \
+                (const float *) x->data, (const float *) w_norm->data, \
+                (const block_q8_0 *) w_down->data, wi, (const block_q6_K *) w_up->data, \
+                xn_q8.get(), lo.get(), rs.get(), mixed, inject, n_embd, r, \
+                w_inject ? hc : 0, swd, swi, swu, eps, scale); break;
+                switch (nt) {
+                    DSV4_HC_MIX_Q8_Q6K_DP4A_CASE(1)
+                    DSV4_HC_MIX_Q8_Q6K_DP4A_CASE(2)
+                    DSV4_HC_MIX_Q8_Q6K_DP4A_CASE(3)
+                    DSV4_HC_MIX_Q8_Q6K_DP4A_CASE(4)
+                    DSV4_HC_MIX_Q8_Q6K_DP4A_CASE(5)
+                    DSV4_HC_MIX_Q8_Q6K_DP4A_CASE(6)
+                    DSV4_HC_MIX_Q8_Q6K_DP4A_CASE(7)
+                    DSV4_HC_MIX_Q8_Q6K_DP4A_CASE(8)
+                    default: GGML_ABORT("hc_mix: unsupported token count %d", nt);
+                }
+#undef DSV4_HC_MIX_Q8_Q6K_DP4A_CASE
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+#endif
+            if (nt == 1 && (r % QK_K) == 0 && (n_embd % 2) == 0) {
+                const int n_rows = r + (w_inject ? hc : 0);
+                const ggml_cuda_kernel_launch_params p_down(dim3(n_rows),
+                        dim3(DSV4_HC_MIX_DOWN_WARPS*WARP_SIZE), 0, stream);
+                ggml_cuda_kernel_launch(dsv4_hc_mix_down_q8_0<1>, p_down,
+                        (const float *) x->data, (const float *) w_norm->data,
+                        (const block_q8_0 *) w_down->data, wi, lo.get(), inject, rs.get(),
+                        n_embd, r, swd, swi, eps, scale);
+                const ggml_cuda_kernel_launch_params p_up(dim3(n_embd / 2), dim3(WARP_SIZE, 2), 0, stream);
+                ggml_cuda_kernel_launch(dsv4_hc_mix_up_q6_k_t1_fast, p_up,
+                        (const float *) x->data, (const float *) w_norm->data, rs.get(),
+                        lo.get(), (const block_q6_K *) w_up->data, mixed, n_embd, r, swu, scale);
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+#define DSV4_HC_MIX_Q8_Q6K_CASE(N) case N: dsv4_hc_mix_launch_q8_0_q6_k<N>(stream, (const float *) x->data, (const float *) w_norm->data, \
+                (const block_q8_0 *) w_down->data, wi, (const block_q6_K *) w_up->data, lo.get(), rs.get(), mixed, inject, n_embd, r, \
+                w_inject ? hc : 0, swd, swi, swu, eps, scale); break;
+            switch (nt) {
+                DSV4_HC_MIX_Q8_Q6K_CASE(1)
+                DSV4_HC_MIX_Q8_Q6K_CASE(2)
+                DSV4_HC_MIX_Q8_Q6K_CASE(3)
+                DSV4_HC_MIX_Q8_Q6K_CASE(4)
+                DSV4_HC_MIX_Q8_Q6K_CASE(5)
+                DSV4_HC_MIX_Q8_Q6K_CASE(6)
+                DSV4_HC_MIX_Q8_Q6K_CASE(7)
+                DSV4_HC_MIX_Q8_Q6K_CASE(8)
+                default: GGML_ABORT("hc_mix: unsupported token count %d", nt);
+            }
+#undef DSV4_HC_MIX_Q8_Q6K_CASE
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         const int64_t swu = w_up->nb[1]/sizeof(block_q8_0);
         if (nt == 1 && (r % 256) == 0 && (n_embd % 2) == 0) {
             const int n_rows = r + (w_inject ? hc : 0);

@@ -1482,6 +1482,8 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
             case GGML_TYPE_Q6_K:
             case GGML_TYPE_IQ4_NL:
                 return ne11 <= 4;
+            case GGML_TYPE_Q8_0:
+                return ne11 <= 8;
             default:
                 return ne11 <= 5;
         }
@@ -7449,6 +7451,27 @@ static __device__ __forceinline__ void mmvq_multi_dot_row(
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
     const int blocks_per_row_x = ncols_x / qk;
 
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        constexpr int blocks_per_iter = warp_size / kqs_per_block;
+        const int kqs = vdr * (lane % kqs_per_block);
+        const block_q8_0 * x_row = static_cast<const block_q8_0 *>(vx) + kbx_offset;
+        for (int kbx = lane / kqs_per_block; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            const block_q8_0 * bq8_0 = x_row + kbx;
+            const int v0 = get_int_b2(bq8_0->qs, kqs + 0);
+            const int v1 = get_int_b2(bq8_0->qs, kqs + 1);
+            const float d0 = __half2float(bq8_0->d);
+#pragma unroll
+            for (int t = 0; t < ncols_dst; ++t) {
+                const block_q8_1 * bq8_1 = &y[t * stride_col_y + kbx];
+                const int u0 = get_int_b4(bq8_1->qs, kqs + 0);
+                const int u1 = get_int_b4(bq8_1->qs, kqs + 1);
+                const int dp = ggml_cuda_dp4a(v0, u0, ggml_cuda_dp4a(v1, u1, 0));
+                sum[t] += (d0 * __low2float(bq8_1->ds)) * (float) dp;
+            }
+        }
+        return;
+    }
+
     if constexpr (warp_size >= kqs_per_block) {
         constexpr int blocks_per_iter = warp_size / kqs_per_block;
         const int kqs = vdr * (lane % kqs_per_block);
@@ -7799,6 +7822,7 @@ bool ggml_cuda_mul_mat_vec_q_multi_supported(const ggml_tensor * mm, const ggml_
     }
     const int device = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[device].cc;
+    const int max_multi_tokens = (src0->type == GGML_TYPE_Q8_0) ? 8 : MMVQ_MULTI_MAX_TOKENS;
     return ggml_cuda_quantized_layout_aligned(src0) &&
         src1->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
         src0->ne[0] == src1->ne[0] && src1->ne[0] == ref_src1->ne[0] &&
@@ -7806,7 +7830,7 @@ bool ggml_cuda_mul_mat_vec_q_multi_supported(const ggml_tensor * mm, const ggml_
         src0->ne[0] % ggml_blck_size(src0->type) == 0 &&
         src0->ne[0] % QK8_1 == 0 &&
         src0->ne[2] == 1 && src0->ne[3] == 1 &&
-        src1->ne[1] >= 1 && src1->ne[1] <= MMVQ_MULTI_MAX_TOKENS && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        src1->ne[1] >= 1 && src1->ne[1] <= max_multi_tokens && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         src1->nb[0] == sizeof(float) && mm->nb[0] == sizeof(float) &&
         ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]);
 }
@@ -7819,12 +7843,26 @@ static void mul_mat_vec_q_multi_launch_tokens(
     const dim3 grid((args.row_end[n_mats - 1] + warps - 1) / warps);
     const dim3 block(warp_size, warps);
     const ggml_cuda_kernel_launch_params params(grid, block, 0, stream);
-    switch (n_tokens) {
-        case 1: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 1>, params, args, ncols_x, stride_col_y); break;
-        case 2: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 2>, params, args, ncols_x, stride_col_y); break;
-        case 3: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 3>, params, args, ncols_x, stride_col_y); break;
-        case 4: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 4>, params, args, ncols_x, stride_col_y); break;
-        default: GGML_ABORT("fatal error");
+    if constexpr (type == GGML_TYPE_Q8_0 && n_mats <= 4) {
+        switch (n_tokens) {
+            case 1: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 1>, params, args, ncols_x, stride_col_y); break;
+            case 2: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 2>, params, args, ncols_x, stride_col_y); break;
+            case 3: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 3>, params, args, ncols_x, stride_col_y); break;
+            case 4: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 4>, params, args, ncols_x, stride_col_y); break;
+            case 5: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 5>, params, args, ncols_x, stride_col_y); break;
+            case 6: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 6>, params, args, ncols_x, stride_col_y); break;
+            case 7: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 7>, params, args, ncols_x, stride_col_y); break;
+            case 8: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 8>, params, args, ncols_x, stride_col_y); break;
+            default: GGML_ABORT("fatal error");
+        }
+    } else {
+        switch (n_tokens) {
+            case 1: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 1>, params, args, ncols_x, stride_col_y); break;
+            case 2: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 2>, params, args, ncols_x, stride_col_y); break;
+            case 3: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 3>, params, args, ncols_x, stride_col_y); break;
+            case 4: ggml_cuda_kernel_launch(mul_mat_vec_q_multi<type, n_mats, 4>, params, args, ncols_x, stride_col_y); break;
+            default: GGML_ABORT("fatal error");
+        }
     }
 }
 

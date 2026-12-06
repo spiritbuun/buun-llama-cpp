@@ -1678,12 +1678,86 @@ static __global__ void qwen35_recurrent_gates_bf16(
     }
 }
 
+template <int block_size>
+static __global__ void qwen35_recurrent_gates_q8_0(
+        const block_q8_0 * alpha_weight, const block_q8_0 * beta_weight,
+        const float * input, const float * dt, const float * a,
+        float * gate, float * beta, int ncols, int64_t sw_alpha, int64_t sw_beta) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int row     = blockIdx.x;
+    const int n_rows  = gridDim.x;
+    const int tid     = threadIdx.x;
+    const bool is_beta = blockIdx.y != 0;
+    const int tok     = blockIdx.z;
+
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+
+    const block_q8_0 * weight = is_beta
+        ? (beta_weight + (int64_t) row * sw_beta)
+        : (alpha_weight + (int64_t) row * sw_alpha);
+    const float4 * input4 = reinterpret_cast<const float4 *>(input + (size_t) tok * ncols);
+
+    const int n_blk = ncols / QK8_0;
+    const int g0    = tid >> 2;
+    const int sub   = tid & 3;
+    const int bstep = block_size >> 2;
+
+    float sum = 0.0f;
+    for (int b = g0; b < n_blk; b += bstep) {
+        const block_q8_0 * blk = weight + b;
+        const float d = __half2float(blk->d);
+        uint16_t q16[4];
+        memcpy(q16, blk->qs + sub * 8, 8);
+        const int elem8 = b * 4 + sub;
+        const float4 x0 = input4[2 * elem8 + 0];
+        const float4 x1 = input4[2 * elem8 + 1];
+        const float qdot =
+            (float) (int8_t) (q16[0] & 0xff) * x0.x +
+            (float) (int8_t) (q16[0] >> 8)   * x0.y +
+            (float) (int8_t) (q16[1] & 0xff) * x0.z +
+            (float) (int8_t) (q16[1] >> 8)   * x0.w +
+            (float) (int8_t) (q16[2] & 0xff) * x1.x +
+            (float) (int8_t) (q16[2] >> 8)   * x1.y +
+            (float) (int8_t) (q16[3] & 0xff) * x1.z +
+            (float) (int8_t) (q16[3] >> 8)   * x1.w;
+        sum += d * qdot;
+    }
+
+    sum = warp_reduce_sum<warp_size>(sum);
+
+    __shared__ float warp_sum[warp_size];
+    if (tid >= block_size / warp_size && tid < warp_size) {
+        warp_sum[tid] = 0.0f;
+    }
+    if (tid % warp_size == 0) {
+        warp_sum[tid / warp_size] = sum;
+    }
+    __syncthreads();
+
+    if (tid < warp_size) {
+        sum = warp_reduce_sum<warp_size>(warp_sum[tid]);
+    }
+    if (tid == 0) {
+        const size_t out_idx = (size_t) tok * n_rows + row;
+        if (is_beta) {
+            beta[out_idx] = 1.0f / (1.0f + expf(-sum));
+        } else {
+            const float alpha_biased = sum + dt[row];
+            const float alpha_softplus = alpha_biased > 20.0f
+                ? alpha_biased : log1pf(expf(alpha_biased));
+            gate[out_idx] = alpha_softplus * a[row];
+        }
+    }
+}
+
 void ggml_cuda_op_qwen35_recurrent_gates(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * alpha_weight, const ggml_tensor * beta_weight,
         const ggml_tensor * input, const ggml_tensor * dt, const ggml_tensor * a,
         ggml_tensor * gate, ggml_tensor * beta) {
-    GGML_ASSERT(alpha_weight->type == GGML_TYPE_BF16 && beta_weight->type == GGML_TYPE_BF16);
+    GGML_ASSERT((alpha_weight->type == GGML_TYPE_BF16 && beta_weight->type == GGML_TYPE_BF16) ||
+                (alpha_weight->type == GGML_TYPE_Q8_0 && beta_weight->type == GGML_TYPE_Q8_0));
     GGML_ASSERT(input->type == GGML_TYPE_F32 && dt->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32);
     GGML_ASSERT(gate->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous(alpha_weight) && ggml_is_contiguous(beta_weight));
@@ -1695,15 +1769,35 @@ void ggml_cuda_op_qwen35_recurrent_gates(
     GGML_ASSERT(ggml_nelements(dt) == alpha_weight->ne[1] && ggml_nelements(a) == alpha_weight->ne[1]);
     GGML_ASSERT(ggml_nelements(gate) == alpha_weight->ne[1] * input->ne[1] &&
                 ggml_nelements(beta) == alpha_weight->ne[1] * input->ne[1]);
+
+    constexpr int block_size = 256;
+    const ggml_cuda_kernel_launch_params params(
+        dim3((unsigned) alpha_weight->ne[1], 2, (unsigned) input->ne[1]), dim3(block_size), 0, ctx.stream());
+    if (alpha_weight->type == GGML_TYPE_Q8_0) {
+        GGML_ASSERT(alpha_weight->ne[0] % QK8_0 == 0);
+        GGML_ASSERT(alpha_weight->nb[0] == sizeof(block_q8_0) && beta_weight->nb[0] == sizeof(block_q8_0));
+        GGML_ASSERT((alpha_weight->nb[1] % sizeof(block_q8_0)) == 0 && (beta_weight->nb[1] % sizeof(block_q8_0)) == 0);
+        GGML_ASSERT(((uintptr_t) input->data % 16) == 0);
+        ggml_cuda_kernel_launch(qwen35_recurrent_gates_q8_0<block_size>, params,
+            static_cast<const block_q8_0 *>(alpha_weight->data),
+            static_cast<const block_q8_0 *>(beta_weight->data),
+            static_cast<const float *>(input->data),
+            static_cast<const float *>(dt->data),
+            static_cast<const float *>(a->data),
+            static_cast<float *>(gate->data),
+            static_cast<float *>(beta->data),
+            (int) alpha_weight->ne[0],
+            (int64_t) (alpha_weight->nb[1] / sizeof(block_q8_0)),
+            (int64_t) (beta_weight->nb[1] / sizeof(block_q8_0)));
+        return;
+    }
+
     GGML_ASSERT(alpha_weight->ne[0] % 2 == 0);
     GGML_ASSERT(((uintptr_t) input->data % 8) == 0);
     GGML_ASSERT(((uintptr_t) alpha_weight->data % 4) == 0 && ((uintptr_t) beta_weight->data % 4) == 0);
 
-    constexpr int block_size = 256;
     const bool static_w = ggml_cuda_tensor_is_immutable_weights(alpha_weight) &&
                           ggml_cuda_tensor_is_immutable_weights(beta_weight);
-    const ggml_cuda_kernel_launch_params params(
-        dim3((unsigned) alpha_weight->ne[1], 2, (unsigned) input->ne[1]), dim3(block_size), 0, ctx.stream());
     if (alpha_weight->ne[0] == 2048 && static_w) {
         ggml_cuda_kernel_launch(qwen35_recurrent_gates_bf16<block_size, 2048>, params,
             static_cast<const nv_bfloat16 *>(alpha_weight->data),
