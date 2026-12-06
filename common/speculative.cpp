@@ -1385,6 +1385,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     __func__, block_size);
         }
         this->n_max = this->params.n_max;
+        if (is_dspark) {
+            // the draft loop never reads past n_max proposals: the drafter heads skip those rows
+            llama_set_dflash_n_emit(ctx_dft, (sample_from_anchor ? 0 : 1) + this->params.n_max);
+        }
 
         // fused encoder+injection: the inject decode carries raw concatenated target
         // features and applies fc + enc-norm in-graph, replacing the per-chunk

@@ -1058,6 +1058,7 @@ struct llm_graph_params {
             cparams.dflash_oneg_n_inject    == other.cparams.dflash_oneg_n_inject    &&
             cparams.dflash_argmax           == other.cparams.dflash_argmax           &&
             cparams.dflash_topk             == other.cparams.dflash_topk             &&
+            cparams.dflash_n_emit           == other.cparams.dflash_n_emit           &&
             cparams.dflash_target_argmax_k  == other.cparams.dflash_target_argmax_k  &&
             cparams.dflash_target_mmq_batch == other.cparams.dflash_target_mmq_batch &&
             cparams.capture_stage           == other.cparams.capture_stage           &&

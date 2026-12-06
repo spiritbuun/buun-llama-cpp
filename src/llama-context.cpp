@@ -2333,6 +2333,10 @@ void llama_context::set_dflash_block_size(int n) {
     }
 }
 
+void llama_context::set_dflash_n_emit(int n) {
+    cparams.dflash_n_emit = std::max(0, n);
+}
+
 void llama_context::set_dflash_n_slots(int n) {
     const int clamped = std::max(1, std::min(n, (int) LLAMA_DFLASH_MAX_SLOTS));
     if (cparams.dflash_n_slots == clamped) {
@@ -8376,6 +8380,10 @@ void llama_set_dflash_n_slots(llama_context * ctx, int n) {
 
 void llama_set_dflash_block_size(llama_context * ctx, int n) {
     ctx->set_dflash_block_size(n);
+}
+
+void llama_set_dflash_n_emit(llama_context * ctx, int n) {
+    ctx->set_dflash_n_emit(n);
 }
 
 void llama_set_tape_recording(llama_context * ctx, bool enable) {
