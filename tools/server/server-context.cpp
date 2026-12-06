@@ -22705,7 +22705,8 @@ private:
         const bool spec_type_target_argmax =
             spec_type == COMMON_SPECULATIVE_TYPE_DFLASH ||
             is_shared_block_diffusion_type(spec_type) ||
-            spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+            spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+            spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
         // Tensor split shards result_output across the vocabulary axis. Its Meta
         // backend cannot reduce GGML_OP_ARGMAX across that axis, so keep the ordinary
         // host-logits verifier there; this tail is only an optional transfer shortcut.

@@ -373,6 +373,7 @@ struct llama_context {
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_nextn_layer_offset(int32_t offset);
     bool set_mtp_draft_chain(bool enable);
+    void set_mtp_draft_chain_prob(bool need_prob);
     void mtp_draft_chain_seed(llama_token token, const float * h);
     void mtp_draft_chain_record(int32_t i);
     const llama_token * mtp_draft_chain_tokens(const float ** probs);
@@ -907,6 +908,7 @@ public:
     ggml_tensor *              mtp_chain_p       = nullptr;
     ggml_tensor *              mtp_chain_e       = nullptr;
     ggml_tensor *              mtp_chain_embd    = nullptr;
+    bool                       mtp_chain_need_prob = true;
     static constexpr int32_t   mtp_chain_hist_max = 64; // history: tokens, then as many probs
 
     // MTP device-resident t_h_nextn staging (target ctx) + device-resident D2D feed (draft ctx)

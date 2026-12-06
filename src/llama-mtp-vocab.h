@@ -30,3 +30,8 @@ std::vector<int32_t> llama_mtp_vocab_builtin_ids();
 // LLAMA_MTP_VOCAB_MAP=0, or allocation failure. Consumers: arch graph builds
 // under cparams.embeddings_nextn_masked (draft decode only).
 bool llama_model_init_mtp_draft_vocab(const struct llama_model * model);
+
+void llama_model_mtp_draft_vocab_ingest(
+        const struct llama_model * model,
+        const int32_t            * tokens,
+        int32_t                    n_tokens);

@@ -828,10 +828,22 @@ struct llama_model {
     // output head's own quant type (bit-identical row gather).
     struct mtp_draft_vocab_state {
         ggml_context_ptr        ctx;
-        ggml_backend_buffer_ptr buf;
-        struct ggml_tensor * ids     = nullptr;
-        struct ggml_tensor * compact = nullptr;
-        bool                   attempted = false;
+        ggml_backend_buffer_ptr buf;  // USAGE_WEIGHTS: compact head rows
+        ggml_context_ptr        vctx;
+        ggml_backend_buffer_ptr vbuf; // USAGE_ANY: dynamic ids + scratch_ids (no CUDA graph invalidation)
+        struct ggml_tensor * ids         = nullptr;
+        struct ggml_tensor * compact     = nullptr;
+        struct ggml_tensor * scratch_ids = nullptr; // [2 * supp_cap] I32 (src_rows | dst_slots)
+        const struct ggml_tensor * src_output = nullptr;
+        ggml_backend_dev_t   dev         = nullptr;
+        int64_t              supp_offset = 0;
+        int64_t              supp_cap    = 0;
+        int64_t              ring_pos    = 0;
+        std::vector<uint64_t> base_bitmap;
+        std::vector<int32_t>  slot_tok;
+        std::unordered_map<int32_t, int32_t> tok_to_slot;
+        std::mutex           mtx;
+        bool                 attempted = false;
     } mtp_draft_vocab;
 
     // dspark

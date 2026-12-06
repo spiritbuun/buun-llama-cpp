@@ -21,6 +21,8 @@ constexpr const char * TOKENIZER_DIGEST = "fbbabd2048cbbddc2db0bd24f8812fa652156
 // defines QWEN27B_65K_VOCAB: std::array<uint64_t, 3880> selection bitmap over
 // the 248320-token vocabulary (bit i of word j = token j*64 + i selected)
 #include "mtp-vocab-qwen27b-65k.inc"
+// defines QWEN27B_BALANCED_VOCAB: 32,768 frequency-ranked tokens over the same vocabulary
+#include "../common/mtp-vocab-qwen27b-balanced.inc"
 
 constexpr size_t bit_count(uint64_t value) {
     size_t count = 0;
@@ -158,50 +160,231 @@ bool llama_model_init_mtp_draft_vocab(const llama_model * model_c) {
         return false;
     }
 
-    const int64_t n_sel = LLAMA_MTP_VOCAB_BUILTIN_N_SEL;
-    const std::vector<int32_t> ids = llama_mtp_vocab_builtin_ids();
-
     const int64_t t0 = ggml_time_us();
 
-    ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
+    using copy_bytes_scatter_fn_t = bool (*)(const void *, const int32_t *, const int32_t *, void *, int64_t, int64_t);
+    copy_bytes_scatter_fn_t copy_bytes_scatter_fn = nullptr;
+    if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev)) {
+        copy_bytes_scatter_fn = (copy_bytes_scatter_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_copy_bytes_rows_scatter");
+    }
+
+    const int il_mtp = model->hparams.n_layer();
+    const ggml_tensor * embd_w = (il_mtp >= 0 && il_mtp < (int) model->layers.size() && model->layers[il_mtp].nextn.embed_tokens)
+        ? model->layers[il_mtp].nextn.embed_tokens : model->tok_embd;
+    const bool embd_on_host = embd_w != nullptr && embd_w->buffer != nullptr && ggml_backend_buffer_is_host(embd_w->buffer);
+    const bool force_65k = env != nullptr && (std::strcmp(env, "65k") == 0 || std::strcmp(env, "65536") == 0);
+    const bool use_32k_oov = !force_65k && copy_bytes_scatter_fn != nullptr && !embd_on_host;
+
+    int64_t supp_cap = 0;
+    std::vector<int32_t> ids;
+    if (use_32k_oov) {
+        supp_cap = 512;
+        if (const char * s_env = std::getenv("LLAMA_MTP_VOCAB_SUPP")) {
+            const int64_t s = std::atoll(s_env);
+            if (s == 0 || (s >= 64 && s <= 4096 && (s % 64) == 0)) {
+                supp_cap = s;
+            }
+        }
+        ids.reserve(32768 + (size_t) supp_cap);
+        for (size_t w = 0; w < QWEN27B_BALANCED_VOCAB.size(); ++w) {
+            for (int bit = 0; bit < 64; ++bit) {
+                if (QWEN27B_BALANCED_VOCAB[w] & (uint64_t(1) << bit)) {
+                    const int64_t id = (int64_t) w * 64 + bit;
+                    if (id < LLAMA_MTP_VOCAB_BUILTIN_N_VOCAB) {
+                        ids.push_back((int32_t) id);
+                    }
+                }
+            }
+        }
+        const int64_t base_n = (int64_t) ids.size();
+        // Seed dynamic OOV slots with distinct high-frequency tokens from 65K \ 32K (zero duplicates).
+        for (size_t w = 0; w < QWEN27B_65K_VOCAB.size() && (int64_t) ids.size() < base_n + supp_cap; ++w) {
+            const uint64_t extra = QWEN27B_65K_VOCAB[w] & ~QWEN27B_BALANCED_VOCAB[w];
+            if (extra == 0) {
+                continue;
+            }
+            for (int bit = 0; bit < 64 && (int64_t) ids.size() < base_n + supp_cap; ++bit) {
+                if (extra & (uint64_t(1) << bit)) {
+                    const int64_t id = (int64_t) w * 64 + bit;
+                    if (id < LLAMA_MTP_VOCAB_BUILTIN_N_VOCAB) {
+                        ids.push_back((int32_t) id);
+                    }
+                }
+            }
+        }
+    } else {
+        ids = llama_mtp_vocab_builtin_ids();
+    }
+
+    const int64_t n_sel = (int64_t) ids.size();
+
+    ggml_init_params ip = { 2 * ggml_tensor_overhead(), nullptr, true };
     st.ctx.reset(ggml_init(ip));
-    if (st.ctx == nullptr) {
+    ggml_init_params vip = { 4 * ggml_tensor_overhead(), nullptr, true };
+    st.vctx.reset(ggml_init(vip));
+    if (st.ctx == nullptr || st.vctx == nullptr) {
+        st.ctx.reset();
+        st.vctx.reset();
         return false;
     }
-    st.ids = ggml_new_tensor_1d(st.ctx.get(), GGML_TYPE_I32, n_sel);
-    ggml_set_name(st.ids, "mtp_draft_vocab_ids");
     st.compact = ggml_new_tensor_2d(st.ctx.get(), head->type, head->ne[0], n_sel);
     ggml_set_name(st.compact, "mtp_draft_vocab_compact");
+    st.ids = ggml_new_tensor_1d(st.vctx.get(), GGML_TYPE_I32, n_sel);
+    ggml_set_name(st.ids, "mtp_draft_vocab_ids");
+    st.scratch_ids = supp_cap > 0
+        ? ggml_new_tensor_1d(st.vctx.get(), GGML_TYPE_I32, 2 * supp_cap)
+        : nullptr;
+    if (st.scratch_ids) {
+        ggml_set_name(st.scratch_ids, "mtp_draft_vocab_scratch");
+    }
 
     st.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(st.ctx.get(), buft));
-    if (st.buf == nullptr) {
+    st.vbuf.reset(st.buf ? ggml_backend_alloc_ctx_tensors_from_buft(st.vctx.get(), buft) : nullptr);
+    if (st.buf == nullptr || st.vbuf == nullptr) {
         LLAMA_LOG_WARN("%s: failed to allocate the compact draft head (%.1f MiB); keeping the full head\n",
                 __func__, (double) (ggml_row_size(head->type, head->ne[0]) * n_sel) / (1024.0*1024.0));
-        st.ids     = nullptr;
-        st.compact = nullptr;
+        st.ids         = nullptr;
+        st.compact     = nullptr;
+        st.scratch_ids = nullptr;
+        st.vbuf.reset();
+        st.buf.reset();
+        st.vctx.reset();
         st.ctx.reset();
         return false;
     }
+    // Keep weights in USAGE_WEIGHTS and dynamic ids/scratch in USAGE_ANY so OOV
+    // ingest never bumps the weight buffer epoch or invalidates CUDA graphs.
     ggml_backend_buffer_set_usage(st.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
     ggml_backend_tensor_set(st.ids, ids.data(), 0, ids.size() * sizeof(int32_t));
 
-    // row-gather: every ggml quant layout packs whole rows contiguously
-    // (nb[1] == row_size), so selected rows copy verbatim and keep the head's
-    // exact quant encoding - no dequant/requant round-trip, bit-identical rows.
     const size_t row_bytes = ggml_row_size(head->type, head->ne[0]);
-    std::vector<uint8_t> head_bytes(ggml_nbytes(head));
-    ggml_backend_tensor_get(head, head_bytes.data(), 0, head_bytes.size());
-    std::vector<uint8_t> compact_bytes(row_bytes * (size_t) n_sel);
-    for (int64_t i = 0; i < n_sel; ++i) {
-        const size_t src = (size_t) ids[(size_t) i] * row_bytes;
-        GGML_ASSERT(src + row_bytes <= head_bytes.size());
-        std::memcpy(compact_bytes.data() + (size_t) i * row_bytes, head_bytes.data() + src, row_bytes);
+    bool gpu_copied = false;
+    if (copy_bytes_scatter_fn != nullptr) {
+        gpu_copied = copy_bytes_scatter_fn(
+            head->data, (const int32_t *) st.ids->data, nullptr,
+            st.compact->data, n_sel, (int64_t) row_bytes);
     }
-    ggml_backend_tensor_set(st.compact, compact_bytes.data(), 0, compact_bytes.size());
+    if (!gpu_copied) {
+        std::vector<uint8_t> head_bytes(ggml_nbytes(head));
+        ggml_backend_tensor_get(head, head_bytes.data(), 0, head_bytes.size());
+        std::vector<uint8_t> compact_bytes(row_bytes * (size_t) n_sel);
+        for (int64_t i = 0; i < n_sel; ++i) {
+            const size_t src = (size_t) ids[(size_t) i] * row_bytes;
+            GGML_ASSERT(src + row_bytes <= head_bytes.size());
+            std::memcpy(compact_bytes.data() + (size_t) i * row_bytes, head_bytes.data() + src, row_bytes);
+        }
+        ggml_backend_tensor_set(st.compact, compact_bytes.data(), 0, compact_bytes.size());
+    }
 
-    LLAMA_LOG_INFO("%s: built compact MTP draft head: %lld/%lld rows, %s, %.1f MiB (%.0f ms)\n",
-            __func__, (long long) n_sel, (long long) head->ne[1], ggml_type_name(head->type),
-            (double) compact_bytes.size() / (1024.0*1024.0), (double) (ggml_time_us() - t0) / 1000.0);
+    if (use_32k_oov && supp_cap > 0 && gpu_copied) {
+        st.src_output  = head;
+        st.dev         = dev;
+        st.supp_offset = n_sel - supp_cap;
+        st.supp_cap    = supp_cap;
+        st.ring_pos    = 0;
+        st.base_bitmap.assign(QWEN27B_BALANCED_VOCAB.begin(), QWEN27B_BALANCED_VOCAB.end());
+        st.slot_tok.resize((size_t) supp_cap);
+        st.tok_to_slot.clear();
+        st.tok_to_slot.reserve((size_t) supp_cap * 2);
+        for (int64_t i = 0; i < supp_cap; ++i) {
+            const int32_t tid = ids[(size_t) (st.supp_offset + i)];
+            st.slot_tok[(size_t) i] = tid;
+            st.tok_to_slot[tid] = (int32_t) i;
+        }
+    }
+
+    LLAMA_LOG_INFO("%s: built compact MTP draft head: %lld/%lld rows (base=%lld+supp=%lld), %s, %.1f MiB (%.1f ms, %s)\n",
+            __func__, (long long) n_sel, (long long) head->ne[1],
+            (long long) (n_sel - (gpu_copied ? supp_cap : 0)), (long long) (gpu_copied ? supp_cap : 0),
+            ggml_type_name(head->type),
+            (double) (row_bytes * (size_t) n_sel) / (1024.0*1024.0),
+            (double) (ggml_time_us() - t0) / 1000.0,
+            gpu_copied ? "GPU scatter" : "CPU gather");
     return true;
+}
+
+void llama_model_mtp_draft_vocab_ingest(
+        const llama_model * model_c,
+        const int32_t     * tokens,
+        int32_t             n_tokens) {
+    if (model_c == nullptr || tokens == nullptr || n_tokens <= 0) {
+        return;
+    }
+    llama_model * model = const_cast<llama_model *>(model_c);
+    auto & st = model->mtp_draft_vocab;
+    if (st.supp_cap <= 0 || !st.src_output || !st.compact || !st.ids || !st.scratch_ids || !st.dev) {
+        return;
+    }
+    const int64_t n_vocab = st.src_output->ne[1];
+    // Lock-free O(1) bitmap fast filter: skip immediately when all tokens are in the 32K base.
+    bool any_oov = false;
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const int32_t t = tokens[i];
+        if (t >= 0 && (int64_t) t < n_vocab) {
+            const size_t w = (size_t) t >> 6;
+            if (w >= st.base_bitmap.size() || (st.base_bitmap[w] & (uint64_t(1) << (t & 63))) == 0) {
+                any_oov = true;
+                break;
+            }
+        }
+    }
+    if (!any_oov) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(st.mtx);
+    std::vector<int32_t> src_rows;
+    std::vector<int32_t> dst_slots;
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const int32_t t = tokens[i];
+        if (t < 0 || (int64_t) t >= n_vocab) {
+            continue;
+        }
+        const size_t w = (size_t) t >> 6;
+        if (w < st.base_bitmap.size() && (st.base_bitmap[w] & (uint64_t(1) << (t & 63))) != 0) {
+            continue;
+        }
+        if (st.tok_to_slot.find(t) != st.tok_to_slot.end()) {
+            continue;
+        }
+        const int32_t slot = (int32_t) st.ring_pos;
+        st.ring_pos = (st.ring_pos + 1) % st.supp_cap;
+        const int32_t old_tid = st.slot_tok[(size_t) slot];
+        auto it_old = st.tok_to_slot.find(old_tid);
+        if (it_old != st.tok_to_slot.end() && it_old->second == slot) {
+            st.tok_to_slot.erase(it_old);
+        }
+        st.slot_tok[(size_t) slot] = t;
+        st.tok_to_slot[t] = slot;
+        src_rows.push_back(t);
+        dst_slots.push_back((int32_t) (st.supp_offset + slot));
+    }
+    if (src_rows.empty()) {
+        return;
+    }
+    if ((int64_t) src_rows.size() > st.supp_cap) {
+        const size_t drop = src_rows.size() - (size_t) st.supp_cap;
+        src_rows.erase(src_rows.begin(), src_rows.begin() + drop);
+        dst_slots.erase(dst_slots.begin(), dst_slots.begin() + drop);
+    }
+    const int64_t n_upd = (int64_t) src_rows.size();
+    ggml_backend_tensor_set(
+        st.ids, st.slot_tok.data(),
+        (size_t) st.supp_offset * sizeof(int32_t), (size_t) st.supp_cap * sizeof(int32_t));
+    ggml_backend_tensor_set(
+        st.scratch_ids, src_rows.data(), 0, (size_t) n_upd * sizeof(int32_t));
+    ggml_backend_tensor_set(
+        st.scratch_ids, dst_slots.data(), (size_t) st.supp_cap * sizeof(int32_t), (size_t) n_upd * sizeof(int32_t));
+
+    if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(st.dev)) {
+        using cb_scatter_t = bool (*)(const void *, const int32_t *, const int32_t *, void *, int64_t, int64_t);
+        auto fn = (cb_scatter_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_copy_bytes_rows_scatter");
+        if (fn) {
+            const int32_t * d_src = (const int32_t *) st.scratch_ids->data;
+            const int32_t * d_dst = d_src + st.supp_cap;
+            fn(st.src_output->data, d_src, d_dst,
+               st.compact->data, n_upd, (int64_t) st.src_output->nb[1]);
+        }
+    }
 }

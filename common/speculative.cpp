@@ -3026,6 +3026,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = params.ctx_dft;
         // chained draft graphs emit no logits, so the backend sampler must be detached
         if (enable) {
+            llama_set_mtp_draft_chain_prob(ctx_dft, params.p_min > 0.0f);
             if (!llama_set_mtp_draft_chain(ctx_dft, true)) {
                 SPC_WRN("%s", "MTP draft chain unsupported; drafting step by step\n");
                 draft_chain_supported = false;
@@ -3253,6 +3254,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         auto * ctx_dft = this->params.ctx_dft;
+        llama_model_mtp_draft_vocab_ingest(llama_get_model(ctx_dft), prompt.data(), N);
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
 
         if (pos_max < N - 1 && !is_mem_shared) {
@@ -3563,6 +3565,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (carry == nullptr) {
             return;
         }
+        llama_model_mtp_draft_vocab_ingest(llama_get_model(ctx_dft), &dp.id_last, 1);
         llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, dp.pos0, -1);
         llama_mtp_draft_chain_seed(ctx_dft, dp.id_last, carry);
 
@@ -3633,6 +3636,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // Truncate stale draft positions: process() only cleans sequences
             // present in the verify batch, so a previous draft() may have
             // advanced this sequence past dp.pos0.
+            llama_model_mtp_draft_vocab_ingest(llama_get_model(ctx_dft), &dp.id_last, 1);
             llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, dp.pos0, -1);
 
             n_drafting++;

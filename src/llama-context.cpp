@@ -4865,10 +4865,17 @@ bool llama_context::set_mtp_draft_chain(bool enable) {
     }
     cparams.mtp_chain_tok  = enable ? mtp_chain_tok  : nullptr;
     cparams.mtp_chain_h    = enable ? mtp_chain_h    : nullptr;
-    cparams.mtp_chain_p    = enable ? mtp_chain_p    : nullptr;
+    cparams.mtp_chain_p    = (enable && mtp_chain_need_prob) ? mtp_chain_p : nullptr;
     cparams.mtp_chain_e    = enable ? mtp_chain_e    : nullptr;
     cparams.mtp_chain_embd = enable ? mtp_chain_embd : nullptr;
     return true;
+}
+
+void llama_context::set_mtp_draft_chain_prob(bool need_prob) {
+    mtp_chain_need_prob = need_prob;
+    if (cparams.mtp_chain_tok) {
+        cparams.mtp_chain_p = need_prob ? mtp_chain_p : nullptr;
+    }
 }
 
 void llama_context::mtp_draft_chain_seed(llama_token token, const float * h) {
@@ -4892,7 +4899,11 @@ void llama_context::mtp_draft_chain_record(int32_t i) {
     auto * toks  = (llama_token *) ggml_backend_buffer_get_base(mtp_chain_hist_buf.get());
     auto * probs = (float *) (toks + mtp_chain_hist_max);
     ggml_backend_tensor_get_async(mtp_chain_backend, mtp_chain_tok, toks  + i, 0, sizeof(llama_token));
-    ggml_backend_tensor_get_async(mtp_chain_backend, mtp_chain_p,   probs + i, 0, sizeof(float));
+    if (cparams.mtp_chain_p) {
+        ggml_backend_tensor_get_async(mtp_chain_backend, mtp_chain_p, probs + i, 0, sizeof(float));
+    } else {
+        probs[i] = 1.0f;
+    }
     is_synchronized = false;
 }
 
@@ -9379,6 +9390,10 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
 
 bool llama_set_mtp_draft_chain(llama_context * ctx, bool enable) {
     return ctx->set_mtp_draft_chain(enable);
+}
+
+void llama_set_mtp_draft_chain_prob(llama_context * ctx, bool need_prob) {
+    ctx->set_mtp_draft_chain_prob(need_prob);
 }
 
 void llama_mtp_draft_chain_seed(llama_context * ctx, llama_token token, const float * h) {
