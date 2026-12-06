@@ -2146,10 +2146,6 @@ void llama_context::set_dflash_argmax(bool enable) {
         return;
     }
     cparams.dflash_argmax = enable;
-    // invalidate graph cache: the tail's presence changes graph topology and the
-    // reuse check does not compare cparams (a stale reused graph would keep
-    // producing t_logits_argmax and skip the raw logits extraction)
-    invalidate_graph_results();
     if (!enable) {
         // drop stale tail results: subsequent decodes will not refill these, and
         // consumers key the GPU-vs-host sampling path on get_logits_argmax()
@@ -2165,7 +2161,6 @@ void llama_context::set_dflash_target_argmax(int32_t k) {
         return;
     }
     cparams.dflash_target_argmax_k = k;
-    invalidate_graph_results();
 }
 
 void llama_context::set_dflash_target_mmq_batch(int32_t n_tokens) {
@@ -2174,7 +2169,6 @@ void llama_context::set_dflash_target_mmq_batch(int32_t n_tokens) {
         return;
     }
     cparams.dflash_target_mmq_batch = n_tokens;
-    invalidate_graph_results();
 }
 
 void llama_context::set_dflash_fused_inject(bool enable) {
@@ -2329,8 +2323,6 @@ void llama_context::set_dflash_oneg_inject(ggml_tensor * carry, int32_t n_inject
 
 void llama_context::set_dflash_topk(int k) {
     cparams.dflash_topk = (k >= 1) ? k : 1;
-    // invalidate graph cache since output tensor shape changes with K
-    invalidate_graph_results();
 }
 
 void llama_context::set_dflash_block_size(int n) {
@@ -5222,9 +5214,8 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
             }
 
             // GPU capture staging covers this ubatch iff it is the whole batch (single
-            // ubatch), single-slot single-seq, and fits the staging capacity. Toggling
-            // changes graph topology (embedded copies), so invalidate the graph cache
-            // on a switch.
+            // ubatch), single-slot single-seq, and fits the staging capacity. Graph
+            // reuse compares capture_stage, so a switch needs no cache wipe.
             {
                 const bool stage_ok = dflash_capture->stage_enabled
                     && !dflash_capture->stage_tensors.empty()
@@ -5235,10 +5226,7 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
                     && (int) ubatch.n_tokens <= dflash_capture->stage_max_tokens;
                 dflash_capture->stage_active = stage_ok;
                 ggml_tensor ** stage_want = stage_ok ? dflash_capture->stage_tensors.data() : nullptr;
-                if (stage_want != cparams.capture_stage) {
-                    cparams.capture_stage = stage_want;
-                    invalidate_graph_results();
-                }
+                cparams.capture_stage = stage_want;
                 if (stage_ok) {
                     dflash_capture->stage_n_tokens = (int) ubatch.n_tokens;
                 }

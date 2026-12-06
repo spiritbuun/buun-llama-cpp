@@ -1051,9 +1051,16 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
+            cparams.dflash_fused_inject     == other.cparams.dflash_fused_inject     &&
+            cparams.dflash_oneg_stage       == other.cparams.dflash_oneg_stage       &&
+            cparams.dflash_sample_temp      == other.cparams.dflash_sample_temp      &&
             cparams.dflash_inject_stage     == other.cparams.dflash_inject_stage     &&
             cparams.dflash_oneg_n_inject    == other.cparams.dflash_oneg_n_inject    &&
+            cparams.dflash_argmax           == other.cparams.dflash_argmax           &&
+            cparams.dflash_topk             == other.cparams.dflash_topk             &&
+            cparams.dflash_target_argmax_k  == other.cparams.dflash_target_argmax_k  &&
             cparams.dflash_target_mmq_batch == other.cparams.dflash_target_mmq_batch &&
+            cparams.capture_stage           == other.cparams.capture_stage           &&
             cparams.mtp_chain_tok           == other.cparams.mtp_chain_tok           &&
             arch  == other.arch  &&
             gtype == other.gtype &&
