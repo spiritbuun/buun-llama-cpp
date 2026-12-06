@@ -208,6 +208,7 @@ static __global__ void dsv4_hc_params_f32(
 // With norm, the blocks also accumulate the Gram matrix G of the streams: the mixed row y = scale*x*pre
 // has sum(y^2) = scale^2 pre^T G pre, so the last block publishes its rms scale with pre and the mixing
 // blocks apply the norm without another grid barrier.
+// A launch takes at most 4 tokens; a node of up to 8 runs as two.
 static constexpr int DSV4_HC_PRE_FUSED_MAX_TOKENS = 4;
 
 // a warp per token for the sinkhorn. The grid never exceeds the block size, so the last block reduces one
@@ -544,7 +545,7 @@ bool ggml_cuda_dsv4_hc_pre_fused_supported(const ggml_tensor * rms, const ggml_t
     const ggml_tensor * x = rms->src[0];
     const ggml_tensor * w = mm->src[0];
     return x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && mm->src[1] == rms && params->src[0] == mm &&
-        x->ne[1] >= 1 && x->ne[1] <= DSV4_HC_PRE_FUSED_MAX_TOKENS && x->ne[2] == 1 && x->ne[3] == 1 &&
+        x->ne[1] >= 1 && x->ne[1] <= 2*DSV4_HC_PRE_FUSED_MAX_TOKENS && x->ne[2] == 1 && x->ne[3] == 1 &&
         x->nb[0] == sizeof(float) && w->nb[0] == sizeof(float) &&
         w->ne[0] == x->ne[0] && w->ne[1] == DSV4_HC_MIX && w->ne[2] == 1 && w->ne[3] == 1 &&
         mm->ne[0] == DSV4_HC_MIX && mm->ne[1] == x->ne[1] && mm->ne[2] == 1 && mm->ne[3] == 1 &&
@@ -635,17 +636,16 @@ void ggml_cuda_op_dsv4_hc_pre_fused(ggml_backend_cuda_context & ctx,
 
     const int64_t k  = x->ne[0];
     const int     nt = (int) x->ne[1];
-    const dsv4_hc_pre_fused_kernel_t kernel = dsv4_hc_pre_fused_kernel(nt, hc_pre, hc_post, norm);
+    // tokens are independent, so more than a launch takes run as balanced chunks
+    const int nchunk = (nt + DSV4_HC_PRE_FUSED_MAX_TOKENS - 1)/DSV4_HC_PRE_FUSED_MAX_TOKENS;
+    const int ntc    = (nt + nchunk - 1)/nchunk;
     // a stream column per thread, at least two blocks: with apply, the last block computes params while the others mix
     const int nthreads = DSV4_HC_PRE_FUSED_THREADS;
-    int nblocks = (int) std::max<int64_t>(2, std::min<int64_t>(nthreads, k/DSV4_HC/nthreads));
-    if (hc_pre) {
-        nblocks = std::min(nblocks, dsv4_hc_pre_fused_max_resident(ctx.device, kernel, nt, hc_post, norm));
-    }
+    const int nblocks_max = (int) std::max<int64_t>(2, std::min<int64_t>(nthreads, k/DSV4_HC/nthreads));
 
     // the norm's rms scales follow the block partials
-    const size_t nacc = size_t(nt)*(DSV4_HC_MIX + 1 + (norm ? DSV4_HC_GRAM : 0));
-    ggml_cuda_pool_alloc<float> partials(ctx.pool(), nblocks*nacc + (norm ? nt : 0));
+    const size_t nmix = DSV4_HC_MIX + 1 + (norm ? DSV4_HC_GRAM : 0);
+    ggml_cuda_pool_alloc<float> partials(ctx.pool(), nblocks_max*ntc*nmix + (norm ? ntc : 0));
 
     const float rms_eps = ggml_get_op_params_f32(rms, 0);
     const float eps     = ggml_get_op_params_f32(params, 0);
@@ -687,22 +687,48 @@ void ggml_cuda_op_dsv4_hc_pre_fused(ggml_backend_cuda_context & ctx,
         const bool rms_first = norm->src[0]->op == GGML_OP_RMS_NORM && norm->src[0]->src[0] == hc_pre;
         np.w        = (const float *) norm->src[rms_first ? 1 : 0]->data;
         np.dst      = (float *) norm->data;
-        np.rs       = partials.get() + nblocks*nacc;
         np.sd1      = norm->nb[1]/sizeof(float);
         np.eps      = ggml_get_op_params_f32(norm->src[rms_first ? 0 : 1], 0);
     }
 
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
-            dim3(nblocks, 1, 1), dim3(nthreads, 1, 1), 0, ctx.stream());
+    const int64_t sx1 = x->nb[1]/sizeof(float);
+    const int64_t sd1 = params->nb[1]/sizeof(float);
+    for (int t0 = 0; t0 < nt; t0 += ntc) {
+        const int ntk = std::min(ntc, nt - t0);
+        const dsv4_hc_pre_fused_kernel_t kernel = dsv4_hc_pre_fused_kernel(ntk, hc_pre, hc_post, norm);
+        int nblocks = nblocks_max;
+        dsv4_hc_pre_apply_args apk = ap;
+        dsv4_hc_post_fold_args hpk = hp;
+        dsv4_hc_pre_norm_args  npk = np;
+        if (hc_pre) {
+            nblocks = std::min(nblocks, dsv4_hc_pre_fused_max_resident(ctx.device, kernel, ntk, hc_post, norm));
+            apk.x   += t0*ap.sx2;
+            apk.dst += t0*ap.sd1;
+        }
+        if (hc_post) {
+            hpk.x        += t0*hp.sx1;
+            hpk.residual += t0*hp.sr2;
+            hpk.post     += t0*hp.sp1;
+            hpk.comb     += t0*hp.sc2;
+            hpk.dst      += t0*sx1;
+        }
+        if (norm) {
+            npk.dst += t0*np.sd1;
+            npk.rs   = partials.get() + nblocks*ntk*nmix;
+        }
 
-    ggml_cuda_kernel_launch(kernel, launch_params,
-            (const float *) x->data, (const float *) w->data, (const float *) scale->data,
-            (const float *) base->data, partials.get(), (float *) params->data,
-            ggml_cuda_ticket_counter(ctx, GGML_CUDA_TICKET_DSV4_HC_PRE),
-            ggml_cuda_ticket_counter(ctx, GGML_CUDA_TICKET_DSV4_HC_PRE_EPOCH), k,
-            int64_t(x->nb[1]/sizeof(float)), int64_t(w->nb[1]/sizeof(float)),
-            int64_t(scale->nb[0]/sizeof(float)), int64_t(base->nb[0]/sizeof(float)),
-            int64_t(params->nb[1]/sizeof(float)), rms_eps, eps, n_iter, ap, hp, np);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+                dim3(nblocks, 1, 1), dim3(nthreads, 1, 1), 0, ctx.stream());
+
+        ggml_cuda_kernel_launch(kernel, launch_params,
+                (const float *) x->data + t0*sx1, (const float *) w->data, (const float *) scale->data,
+                (const float *) base->data, partials.get(), (float *) params->data + t0*sd1,
+                ggml_cuda_ticket_counter(ctx, GGML_CUDA_TICKET_DSV4_HC_PRE),
+                ggml_cuda_ticket_counter(ctx, GGML_CUDA_TICKET_DSV4_HC_PRE_EPOCH), k,
+                sx1, int64_t(w->nb[1]/sizeof(float)),
+                int64_t(scale->nb[0]/sizeof(float)), int64_t(base->nb[0]/sizeof(float)),
+                sd1, rms_eps, eps, n_iter, apk, hpk, npk);
+    }
 }
 
 static __global__ void dsv4_hc_comb_f32(

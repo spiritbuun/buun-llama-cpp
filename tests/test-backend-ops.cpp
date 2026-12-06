@@ -13404,9 +13404,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
     }
-    // 4096 = GLM-5 decode shape; 64 runs the minimum grid; 5 tokens exceeds the fused path
+    // 4096 = GLM-5 decode shape; 64 runs the minimum grid; 5 and 8 tokens run two launches, 9 exceeds the fused path
     for (int64_t n_embd : {64, 1024, 4096}) {
-        for (int64_t n_tokens : {1, 2, 4, 5}) {
+        for (int64_t n_tokens : {1, 2, 4, 5, 8, 9}) {
             test_cases.emplace_back(new test_dsv4_hc_pre_chain(n_embd, n_tokens, 20));
             test_cases.emplace_back(new test_dsv4_hc_pre_chain(n_embd, n_tokens, 20, true));
             test_cases.emplace_back(new test_dsv4_hc_pre_chain(n_embd, n_tokens, 20, true, true));
@@ -16259,10 +16259,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t nt : {1, 4}) {
         test_cases.emplace_back(new test_dsv4_hc_pre_chain(4096, nt, 20, true, true));
     }
-    // DeepSeek-V4.1-Flash decode (n_embd 5120): every fold/norm variant the graph fuses
-    for (bool post_in : {false, true}) {
-        for (bool norm_out : {false, true}) {
-            test_cases.emplace_back(new test_dsv4_hc_pre_chain(5120, 1, 20, post_in, norm_out));
+    // DeepSeek-V4.1-Flash decode (n_embd 5120): every fold/norm variant the graph fuses; 5 = a DSpark drafter block
+    for (int64_t nt : {1, 5}) {
+        for (bool post_in : {false, true}) {
+            for (bool norm_out : {false, true}) {
+                test_cases.emplace_back(new test_dsv4_hc_pre_chain(5120, nt, 20, post_in, norm_out));
+            }
         }
     }
 
