@@ -1690,7 +1690,7 @@ void ggml_cuda_op_qwen35_recurrent_gates(
     GGML_ASSERT(ggml_is_contiguous(input) && ggml_is_contiguous(dt) && ggml_is_contiguous(a));
     GGML_ASSERT(ggml_is_contiguous(gate) && ggml_is_contiguous(beta));
     GGML_ASSERT(alpha_weight->ne[0] == beta_weight->ne[0] && alpha_weight->ne[1] == beta_weight->ne[1]);
-    GGML_ASSERT(input->ne[0] == alpha_weight->ne[0] && input->ne[1] >= 1 && input->ne[1] <= 8 &&
+    GGML_ASSERT(input->ne[0] == alpha_weight->ne[0] && input->ne[1] >= 1 && input->ne[1] <= 16 &&
                 input->ne[2] == 1 && input->ne[3] == 1);
     GGML_ASSERT(ggml_nelements(dt) == alpha_weight->ne[1] && ggml_nelements(a) == alpha_weight->ne[1]);
     GGML_ASSERT(ggml_nelements(gate) == alpha_weight->ne[1] * input->ne[1] &&

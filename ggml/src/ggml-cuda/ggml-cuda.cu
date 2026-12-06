@@ -4040,6 +4040,11 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, cons
     }
 
     const int64_t mmvq_batch = tensor->op == GGML_OP_MUL_MAT_ID ? dst->ne[2] : src1->ne[1];
+    const bool nvfp4_t16_mmid = tensor->op == GGML_OP_MUL_MAT_ID &&
+        src0->type == GGML_TYPE_NVFP4 && dst->ne[2] <= 16 &&
+        dst->src[2] != nullptr && dst->src[2]->ne[0] <= 8 &&
+        ampere_mma_available(cc) && ggml_cuda_tensor_is_immutable_weights(src0) &&
+        (gate == nullptr || (gate->type == GGML_TYPE_NVFP4 && ggml_cuda_tensor_is_immutable_weights(gate)));
     bool use_mul_mat_vec_q = (ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_F8_E4M3) &&
                              ggml_cuda_quantized_layout_aligned(src0) &&
                              (gate == nullptr || ggml_cuda_quantized_layout_aligned(gate)) &&
@@ -4049,8 +4054,9 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, cons
 #if !defined(GGML_USE_HIP)
                              !ggml_cuda_marlin_owner_is_repacked(src0) &&
 #endif
-                             dst->type == GGML_TYPE_F32 && mmvq_batch <= MMVQ_MAX_BATCH_SIZE &&
-                             ggml_cuda_should_use_mmvq(src0->type, cc, mmvq_batch);
+                             dst->type == GGML_TYPE_F32 &&
+                             (nvfp4_t16_mmid || (mmvq_batch <= MMVQ_MAX_BATCH_SIZE &&
+                                                 ggml_cuda_should_use_mmvq(src0->type, cc, mmvq_batch)));
 
     // fusion is not universally faster on Pascal
     if (cc <= GGML_CUDA_CC_PASCAL) {
@@ -4061,7 +4067,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, cons
         return false;
     }
 
-    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc) &&
+    if (tensor->op == GGML_OP_MUL_MAT_ID && !nvfp4_t16_mmid &&
+            dst->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc) &&
             !ggml_cuda_mmid_host_routed(src0)) {
         return false;
     }
@@ -4629,6 +4636,16 @@ static ggml_cuda_mmid_dispatch ggml_cuda_select_mmid_dispatch(const ggml_tensor 
     const bool src0_block_aligned = ggml_cuda_quantized_layout_aligned(src0);
 
     static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
+    if (src0->type == GGML_TYPE_NVFP4 && dst->ne[2] >= 2 && dst->ne[2] <= 16 &&
+            ids != nullptr && ids->ne[0] >= 1 && ids->ne[0] <= 8 &&
+            src0_block_aligned && ampere_mma_available(cc) &&
+            ggml_cuda_tensor_is_immutable_weights(src0) &&
+            src0->ne[0] >= 256 && (src0->ne[0] % 128) == 0 &&
+            ((uintptr_t) src0->data & 7) == 0 &&
+            (src0->nb[1] % (2 * ggml_type_size(GGML_TYPE_NVFP4))) == 0 &&
+            (src0->nb[2] % (2 * ggml_type_size(GGML_TYPE_NVFP4))) == 0) {
+        return ggml_cuda_mmid_dispatch::MMVQ;
+    }
     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
         const bool host_experts = ggml_is_quantized(src0->type) && src0->buffer &&
             ggml_backend_buffer_is_host(src0->buffer);
@@ -14701,15 +14718,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (layout_ok) {
                 const auto & dev_info = ggml_cuda_info().devices[cuda_ctx->device];
                 const bool bf16_small_t_ok = alpha_mm->src[0]->type == GGML_TYPE_BF16 &&
-                    input->ne[1] >= 1 && input->ne[1] <= 8 && input->ne[2] == 1 && input->ne[3] == 1 &&
+                    input->ne[1] >= 1 && input->ne[1] <= 16 && input->ne[2] == 1 && input->ne[3] == 1 &&
                     alpha_mm->src[2] == nullptr && alpha_mm->src[3] == nullptr &&
                     beta_mm->src[2] == nullptr && beta_mm->src[3] == nullptr &&
                     ggml_get_op_params_i32(alpha_mm, 1) != GGML_HINT_SRC0_IS_HADAMARD &&
                     ggml_get_op_params_i32(beta_mm, 1) != GGML_HINT_SRC0_IS_HADAMARD &&
                     !ggml_cuda_mul_mat_bad_padding_clear(alpha_mm->src[0]) &&
                     !ggml_cuda_mul_mat_bad_padding_clear(beta_mm->src[0]) &&
-                    ggml_cuda_bf16_standalone_act_type(dev_info.cc, dev_info.warp_size, alpha_mm) == GGML_TYPE_F32 &&
-                    ggml_cuda_bf16_standalone_act_type(dev_info.cc, dev_info.warp_size, beta_mm) == GGML_TYPE_F32;
+                    (input->ne[1] > 8 ||
+                     (ggml_cuda_bf16_standalone_act_type(dev_info.cc, dev_info.warp_size, alpha_mm) == GGML_TYPE_F32 &&
+                      ggml_cuda_bf16_standalone_act_type(dev_info.cc, dev_info.warp_size, beta_mm) == GGML_TYPE_F32));
                 if ((bf16_small_t_ok || alpha_mm->src[0]->type == GGML_TYPE_F16) &&
                         !cuda_ctx->is_retained_bf16_activation(input) &&
                         ((uintptr_t) input->data % 8) == 0 &&
@@ -14947,7 +14965,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             slot_cpys[0] = cpy;
             int last_cpy_index = cpy_index;
             bool all_views_private = !(view->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, i + 1) == 1;
-            if (n_t <= 8) {
+            if (n_t <= 16) {
                 int cur = cpy_index + 1;
                 while (state_slots.n_slots < GGML_CUDA_CONV_STATE_MAX_SLOTS && cur + 1 < fuse_end) {
                     const ggml_tensor * v_tail = cgraph->nodes[cur];
@@ -15014,7 +15032,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const bool prefill_conv = n_t > 32 && n_t <= 65535LL * 32 && node->ne[2] <= 65535 && n_prefix == 3 &&
                 ggml_node_get_use_count(cgraph, i) == 2 && ggml_node_get_use_count(cgraph, i + 1) == 1 &&
                 !(node->flags & GGML_TENSOR_FLAG_OUTPUT) && !(view->flags & GGML_TENSOR_FLAG_OUTPUT);
-            if (n_t <= 8 || prefill_conv) {
+            if (n_t <= 16 || prefill_conv) {
                 for (int j = last_cpy_index + 1; j < fuse_end; ++j) {
                     ggml_tensor * cand = cgraph->nodes[j];
                     if (cand->op != GGML_OP_SSM_CONV || cand->src[0] != node) {
@@ -15022,9 +15040,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     }
                     ggml_tensor * next = j + 1 < fuse_end ? cgraph->nodes[j + 1] : nullptr;
                     // Decode-width in-place SiLU owns the same channel column it
-                    // loaded into its register window across all n_t <= 8 tokens.
+                    // loaded into its register window across all n_t <= 16 tokens.
                     // No intervening operation may still observe the original projected value.
-                    const bool inplace_body = next && n_t <= 8 && body->ne[2] == 1 &&
+                    const bool inplace_body = next && n_t <= 16 && body->ne[2] == 1 &&
                         j == last_cpy_index + 1 && next->data == body->data &&
                         !(body->flags & GGML_TENSOR_FLAG_OUTPUT) &&
                         body->nb[0] == size_t(node->ne[1]) * sizeof(float) &&
@@ -15452,7 +15470,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
             }
 #endif
-            const bool elide_concat_dst = (n_t <= 8) && (silu != nullptr) &&
+            const bool elide_concat_dst = (n_t <= 16) && (silu != nullptr) &&
                 (conv_idx == last_cpy_index + 1) && all_views_private &&
                 !(node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
                 ggml_node_get_use_count(cgraph, i) == state_slots.n_slots + 1;
@@ -15707,7 +15725,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                                 const ggml_tensor * cand_shexp = (sh_mul->src[0] == sh_sig) ? sh_mul->src[1] : sh_mul->src[0];
                                 const auto & dev_info = ggml_cuda_info().devices[cuda_ctx->device];
                                 const bool act_prec_ok = (sh_mm->src[0]->type == GGML_TYPE_BF16)
-                                    ? (ggml_cuda_bf16_standalone_act_type(dev_info.cc, dev_info.warp_size, sh_mm) == GGML_TYPE_F32)
+                                    ? (ggml_cuda_bf16_standalone_act_type(dev_info.cc, dev_info.warp_size, sh_mm) == GGML_TYPE_F32 ||
+                                       (sh_mm->src[1] && sh_mm->src[1]->ne[1] <= 16))
                                     : (ggml_cuda_f32_standalone_act_type(dev_info.cc, dev_info.warp_size, sh_mm) == GGML_TYPE_F32);
                                 if (act_prec_ok &&
                                         !ggml_cuda_tensor_produced_in_range(cgraph, i, end_idx + 4 - i, cand_shexp) &&
@@ -16813,8 +16832,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                         fusion_data.glu_op == GGML_GLU_OP_SWIGLU && !fusion_data.force_f32_act &&
                         glu->type == GGML_TYPE_F32 && ggml_is_contiguous(glu) &&
                         glu->ne[0] == 512 && glu->ne[1] >= 2 && glu->ne[1] <= 8 &&
-                        glu->ne[2] >= 2 && glu->ne[2] <= 8 && glu->ne[3] == 1 &&
-                        glu->ne[1] * glu->ne[2] <= 64 && !ggml_cuda_mm_requires_f32_act(glu) &&
+                        glu->ne[2] >= 2 && glu->ne[2] <= 16 && glu->ne[3] == 1 &&
+                        glu->ne[1] * glu->ne[2] <= 128 && !ggml_cuda_mm_requires_f32_act(glu) &&
                         i + n_ops < fuse_end) {
                     const size_t glu_hash = ggml_hash_find(&cgraph->visited_hash_set, glu);
                     if (cgraph->use_counts[glu_hash] == 1) {
@@ -17624,7 +17643,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                                 const ggml_tensor * cand_shexp = (sh_mul->src[0] == sh_sig) ? sh_mul->src[1] : sh_mul->src[0];
                                 const auto & dev_info = ggml_cuda_info().devices[cuda_ctx->device];
                                 const bool act_prec_ok = (sh_mm->src[0]->type == GGML_TYPE_BF16)
-                                    ? (ggml_cuda_bf16_standalone_act_type(dev_info.cc, dev_info.warp_size, sh_mm) == GGML_TYPE_F32)
+                                    ? (ggml_cuda_bf16_standalone_act_type(dev_info.cc, dev_info.warp_size, sh_mm) == GGML_TYPE_F32 ||
+                                       (sh_mm->src[1] && sh_mm->src[1]->ne[1] <= 16))
                                     : (ggml_cuda_f32_standalone_act_type(dev_info.cc, dev_info.warp_size, sh_mm) == GGML_TYPE_F32);
                                 if (act_prec_ok &&
                                         !ggml_cuda_tensor_produced_in_range(cgraph, i, end_idx + 4 - i, cand_shexp) &&

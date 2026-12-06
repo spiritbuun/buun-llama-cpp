@@ -376,7 +376,7 @@ static __global__ void conv_state_concat(
 
     // The saved prefix may be read from the very slot it is written back to,
     // so the whole window stays in registers until everything is written.
-    float window[24];
+    float window[32];
     for (int j = 0; j < n_prefix; ++j) {
         window[j] = prefix_row[j];
     }
@@ -589,7 +589,7 @@ void ggml_cuda_op_conv_state_concat(
     const int64_t n_t      = body->ne[0];
     GGML_ASSERT(n_prefix <= 16);
     GGML_ASSERT(silu == nullptr || (conv_weight != nullptr && conv_weight->ne[0] == n_prefix + 1));
-    if (silu != nullptr && n_t > 8) {
+    if (silu != nullptr && n_t > 16) {
         GGML_ASSERT(extra_slots == nullptr || extra_slots->n_slots <= 1);
         GGML_ASSERT(n_prefix == 3 && n_t > 32 && ggml_is_contiguous(conv_weight));
         const int n_tiles = int((n_t + 31) / 32);
@@ -620,7 +620,7 @@ void ggml_cuda_op_conv_state_concat(
         }
         return;
     }
-    if (n_t <= 8) {
+    if (n_t <= 16) {
         ggml_cuda_conv_state_slots slots{};
         if (extra_slots != nullptr && extra_slots->n_slots > 0) {
             slots = *extra_slots;
