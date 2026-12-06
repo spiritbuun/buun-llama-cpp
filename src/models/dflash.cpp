@@ -828,18 +828,13 @@ static ggml_tensor * llm_build_dflash2_conv_finish(
 // rows (anchor + drafted positions); false when a block outgrows the trained block_size (no head)
 static bool dspark_blocks(const llm_graph_context & g, const llama_model & model, int64_t n_tok,
         int64_t & n_blocks, int64_t & block_drafts) {
-    const auto it = model.gguf_kv.find("dflash.block_size");
-    GGML_ASSERT(it != model.gguf_kv.end() && "DSpark draft requires 'dflash.block_size' in GGUF metadata");
-    const int64_t block_size = std::stoi(it->second);
-    GGML_ASSERT(block_size > 0);
-
     n_blocks = g.ubatch.n_seqs_unq;
     if (g.cparams.dflash_oneg_n_inject > 0) {
         n_blocks -= 1; // fused cycles carry a scratch padding seq that has no noise rows
     }
     GGML_ASSERT(n_blocks > 0 && n_tok % n_blocks == 0 && "DSpark markov head requires equal-size blocks");
     block_drafts = n_tok / n_blocks;
-    return block_drafts <= block_size;
+    return block_drafts <= (int64_t) model.hparams.dflash_block_size;
 }
 
 // DSpark (DFlash + Markov & Confidence head): Markov bias on the draft logits, chained per block position.
@@ -934,8 +929,9 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     // cat is position-major; restore ubatch block-major order, unread positions zero
     const auto to_blocks = [&](ggml_tensor * t) {
-        t = ggml_reshape_3d(ctx0, t, t->ne[0], n_blocks, n_pos);
-        t = ggml_cont(ctx0, ggml_permute(ctx0, t, 0, 2, 1, 3)); // [w, n_pos, n_blocks]
+        t = n_blocks > 1
+            ? ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_3d(ctx0, t, t->ne[0], n_blocks, n_pos), 0, 2, 1, 3))
+            : ggml_reshape_3d(ctx0, t, t->ne[0], n_pos, 1); // [w, n_pos, n_blocks]
         if (n_pos < block_drafts) {
             t = ggml_pad(ctx0, t, 0, block_drafts - n_pos, 0, 0);
         }
@@ -1522,15 +1518,16 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
 
     // single-graph fused cycle: rows [0, n_inj) are staged injections from the carry tensor,
     // spliced in after attn_norm so their KV takes the inject-graph math (see graph_dsv4).
-    // Nothing reads their queries or outputs, so with a sliceable (single-stream) mask they
-    // only write KV and the layer stack runs rows [q0, n_tokens)
+    // With a single-stream mask they only write KV: the layer stack runs rows [q0, n_tokens)
     const int64_t n_inj = cparams.dflash_oneg_stage ? cparams.dflash_oneg_n_inject : 0;
     GGML_ASSERT(n_inj < n_tokens);
 
     ggml_tensor * m = inp_attn->self_kq_mask_swa_cnv;
-    const bool    kv_inj = n_inj > 0 && m && m->ne[2] == 1 && m->ne[3] == 1 && ggml_is_contiguous(m);
-    const int64_t q0     = kv_inj ? n_inj : 0;
-    const int64_t n_q    = n_tokens - q0;
+    const bool    m_flat  = m && m->ne[2] == 1 && ggml_is_contiguous(m);
+    const bool    kv_inj  = n_inj > 0 && m_flat && m->ne[3] == 1;
+    const int64_t q0      = kv_inj ? n_inj : 0;
+    const int64_t n_q     = n_tokens - q0;
+    const int64_t n_inj_q = n_inj - q0; // injection rows the layer stack still carries
     ggml_tensor * pos_q  = dflash_noise_tokens(ctx0, inp_pos, q0);
 
     auto * tok_embd = model.tok_embd;
@@ -1550,9 +1547,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
 
     ggml_tensor * inpL = build_get_rows_embd(tok_embd, dflash_noise_tokens(ctx0, inp->tokens, q0));
     cb(inpL, "inp_noise_embd", -1);
-    // the target's token embedding lives on the host: gather first, so its split precedes the
-    // device work instead of cutting the graph after the staged encoder (the upload of its rows
-    // would wait on the device and stall the host before the second launch)
+    // host-side gather first: its split must precede the device work (staged encoder)
     ggml_build_forward_expand(gf, inpL);
 
     res->add_input(std::move(inp));
@@ -1577,7 +1572,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
     cb(inpL, "hc_init", -1);
 
     // window of a block = window of its first query, see n_swa. A fused cycle rewrites only the
-    // noise rows: the injection prefix (its scratch seq) keeps its own rows, or has none when KV-only.
+    // noise rows; it reaches the block rewrite only when KV-only (no injection query rows).
     if (m) {
         const int64_t n_blocks = (int64_t) ubatch.n_seqs_unq - (n_inj > 0 ? 1 : 0);
         const int64_t n_noise  = n_tokens - n_inj;
@@ -1585,14 +1580,10 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
         const size_t  off      = (size_t) n_inj * m->nb[1];
         ggml_tensor * mn = nullptr;
         // blocks may not straddle the per-stream planes of a non-unified mask
-        if (bd > 1 && n_noise % n_blocks == 0 && m->ne[2] == 1 && ggml_is_contiguous(m) &&
-                (m->ne[3] == 1 || (n_inj == 0 && m->ne[1] % bd == 0))) {
+        if (bd > 1 && n_noise % n_blocks == 0 && m_flat && (m->ne[3] == 1 || (n_inj == 0 && m->ne[1] % bd == 0))) {
             mn = ggml_view_3d(ctx0, m, m->ne[0], bd, n_blocks, m->nb[1], bd*m->nb[1], off);
             ggml_tensor * r0 = ggml_view_3d(ctx0, m, m->ne[0], 1,  n_blocks, m->nb[1], bd*m->nb[1], off);
             mn = ggml_reshape_2d(ctx0, ggml_repeat(ctx0, r0, mn), m->ne[0], n_noise);
-            if (n_inj > 0 && !kv_inj) {
-                mn = ggml_concat(ctx0, ggml_view_2d(ctx0, m, m->ne[0], n_inj, m->nb[1], 0), mn, 1);
-            }
         } else if (kv_inj) {
             mn = ggml_view_2d(ctx0, m, m->ne[0], n_q, m->nb[1], off);
         }
@@ -1627,7 +1618,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
 
         ggml_tensor * kv_in = cur;
         if (inp_g) {
-            kv_in = ggml_concat(ctx0, inp_g, dflash_noise_rows(ctx0, cur, n_inj - q0), 1);
+            kv_in = ggml_concat(ctx0, inp_g, dflash_noise_rows(ctx0, cur, n_inj_q), 1);
             if (!kv_inj) {
                 cur = kv_in;
             }
@@ -1723,7 +1714,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
     cb(cur, "hc_out", -1);
 
     // only the noise rows produce outputs
-    cur = dflash_noise_rows(ctx0, cur, n_inj - q0);
+    cur = dflash_noise_rows(ctx0, cur, n_inj_q);
 
     // confidence head takes the un-normed collapsed state
     res->t_embd = cur;
@@ -1732,8 +1723,10 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
     int64_t n_blk, bd;
     if (model.dspark_markov_w1 && cparams.dflash_n_emit > 0 && dspark_blocks(*this, model, cur->ne[1], n_blk, bd) &&
             cparams.dflash_n_emit < bd) {
-        cur = ggml_view_3d(ctx0, cur, n_embd, cparams.dflash_n_emit, n_blk, cur->nb[1], bd*cur->nb[1], 0);
-        cur = ggml_cont_2d(ctx0, cur, n_embd, cparams.dflash_n_emit*n_blk);
+        const int64_t n_emit = cparams.dflash_n_emit;
+        cur = n_blk == 1
+            ? ggml_view_2d(ctx0, cur, n_embd, n_emit, cur->nb[1], 0)
+            : ggml_cont_2d(ctx0, ggml_view_3d(ctx0, cur, n_embd, n_emit, n_blk, cur->nb[1], bd*cur->nb[1], 0), n_embd, n_emit*n_blk);
     }
     ggml_tensor * head_inp = cur;
 

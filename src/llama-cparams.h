@@ -98,7 +98,6 @@ struct llama_cparams {
     int dflash_topk = 1;
     // Runtime proposal lattice width; zero uses the model's configured maximum.
     int dflash_block_size = 0;
-    // DSpark: proposal rows read per block, the heads skip the rest; zero = every row
     int dflash_n_emit = 0;
 
     // Upstream block-diffusion drafter (arch "dflash"): build the in-graph top-K/argmax

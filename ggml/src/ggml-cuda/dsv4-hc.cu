@@ -208,8 +208,8 @@ static __global__ void dsv4_hc_params_f32(
 // With norm, the blocks also accumulate the Gram matrix G of the streams: the mixed row y = scale*x*pre
 // has sum(y^2) = scale^2 pre^T G pre, so the last block publishes its rms scale with pre and the mixing
 // blocks apply the norm without another grid barrier.
-// A launch takes at most 4 tokens; a node of up to 8 runs as two.
-static constexpr int DSV4_HC_PRE_FUSED_MAX_TOKENS = 4;
+static constexpr int DSV4_HC_PRE_FUSED_MAX_TOKENS      = 4; // per launch
+static constexpr int DSV4_HC_PRE_FUSED_MAX_NODE_TOKENS = 2*DSV4_HC_PRE_FUSED_MAX_TOKENS;
 
 // a warp per token for the sinkhorn. The grid never exceeds the block size, so the last block reduces one
 // partial row per thread; 64-thread blocks would cap the grid below one pass over n_embd 5120
@@ -545,7 +545,7 @@ bool ggml_cuda_dsv4_hc_pre_fused_supported(const ggml_tensor * rms, const ggml_t
     const ggml_tensor * x = rms->src[0];
     const ggml_tensor * w = mm->src[0];
     return x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && mm->src[1] == rms && params->src[0] == mm &&
-        x->ne[1] >= 1 && x->ne[1] <= 2*DSV4_HC_PRE_FUSED_MAX_TOKENS && x->ne[2] == 1 && x->ne[3] == 1 &&
+        x->ne[1] >= 1 && x->ne[1] <= DSV4_HC_PRE_FUSED_MAX_NODE_TOKENS && x->ne[2] == 1 && x->ne[3] == 1 &&
         x->nb[0] == sizeof(float) && w->nb[0] == sizeof(float) &&
         w->ne[0] == x->ne[0] && w->ne[1] == DSV4_HC_MIX && w->ne[2] == 1 && w->ne[3] == 1 &&
         mm->ne[0] == DSV4_HC_MIX && mm->ne[1] == x->ne[1] && mm->ne[2] == 1 && mm->ne[3] == 1 &&

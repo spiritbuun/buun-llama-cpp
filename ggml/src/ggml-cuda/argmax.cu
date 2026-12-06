@@ -412,11 +412,29 @@ static __global__ void topk_f32(
 }
 
 // Two-stage parallel argmax for wide single/few-row vocab tensors (e.g. 200k logits in DSpark).
-// Stage 1: grid=(n_parts, nrows, 1) reduces strided chunks to per-CTA (maxval, argmax) pairs.
-// Stage 2: grid=(nrows, 1, 1) reduces n_parts pairs with exact lowest-index tie breaking.
-static constexpr int ARGMAX_PART_BLOCKS = 64;
+// Stage 1: grid=(ARGMAX_PART_BLOCKS, nrows, 1) reduces strided chunks to per-CTA (maxval, argmax) pairs.
+// Stage 2: grid=(nrows, 1, 1) reduces the pairs with exact lowest-index tie breaking.
+static constexpr int ARGMAX_PART_BLOCKS  = 64;
+static constexpr int ARGMAX_PART_THREADS = 256;
 
-static __global__ void argmax_f32_stage1(
+// col < 0 marks an empty candidate
+static __device__ __forceinline__ void argmax_take(float & maxval, int & argmax, const float val, const int col) {
+    if (col >= 0 && (val > maxval || (val == maxval && (argmax < 0 || col < argmax)))) {
+        maxval = val;
+        argmax = col;
+    }
+}
+
+static __device__ __forceinline__ void argmax_warp_reduce(float & maxval, int & argmax) {
+#pragma unroll
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        const float val = __shfl_xor_sync(0xFFFFFFFFULL, maxval, offset, WARP_SIZE);
+        const int   col = __shfl_xor_sync(0xFFFFFFFFULL, argmax, offset, WARP_SIZE);
+        argmax_take(maxval, argmax, val, col);
+    }
+}
+
+static __global__ void __launch_bounds__(ARGMAX_PART_THREADS) argmax_f32_stage1(
         const float * __restrict__ x,
         float * __restrict__ part_val,
         int32_t * __restrict__ part_idx,
@@ -428,28 +446,15 @@ static __global__ void argmax_f32_stage1(
     float maxval = -FLT_MAX;
     int   argmax = -1;
 
-    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
-    for (int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; col < ncols; col += stride) {
-        const float val = rowx[col] * inv_temp;
-        if (val > maxval || (val == maxval && (argmax < 0 || (int) col < argmax))) {
-            maxval = val;
-            argmax = (int) col;
-        }
+    const int64_t stride = (int64_t) gridDim.x * ARGMAX_PART_THREADS;
+    for (int64_t col = (int64_t) blockIdx.x * ARGMAX_PART_THREADS + threadIdx.x; col < ncols; col += stride) {
+        argmax_take(maxval, argmax, rowx[col] * inv_temp, (int) col);
     }
+    argmax_warp_reduce(maxval, argmax);
 
-#pragma unroll
-    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-        const float val = __shfl_xor_sync(0xFFFFFFFFULL, maxval, offset, WARP_SIZE);
-        const int   col = __shfl_xor_sync(0xFFFFFFFFULL, argmax, offset, WARP_SIZE);
-        if (val > maxval || (val == maxval && col >= 0 && (argmax < 0 || col < argmax))) {
-            maxval = val;
-            argmax = col;
-        }
-    }
-
-    constexpr int MAX_WARPS = 256 / WARP_SIZE;
-    __shared__ float s_val[MAX_WARPS];
-    __shared__ int   s_idx[MAX_WARPS];
+    constexpr int n_warps = ARGMAX_PART_THREADS / WARP_SIZE;
+    __shared__ float s_val[n_warps];
+    __shared__ int   s_idx[n_warps];
     const int lane = threadIdx.x % WARP_SIZE;
     const int warp = threadIdx.x / WARP_SIZE;
     if (lane == 0) {
@@ -459,18 +464,9 @@ static __global__ void argmax_f32_stage1(
     __syncthreads();
 
     if (warp == 0) {
-        const int nwarps = blockDim.x / WARP_SIZE;
-        maxval = lane < nwarps ? s_val[lane] : -FLT_MAX;
-        argmax = lane < nwarps ? s_idx[lane] : -1;
-#pragma unroll
-        for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-            const float val = __shfl_xor_sync(0xFFFFFFFFULL, maxval, offset, WARP_SIZE);
-            const int   col = __shfl_xor_sync(0xFFFFFFFFULL, argmax, offset, WARP_SIZE);
-            if (val > maxval || (val == maxval && col >= 0 && (argmax < 0 || col < argmax))) {
-                maxval = val;
-                argmax = col;
-            }
-        }
+        maxval = lane < n_warps ? s_val[lane] : -FLT_MAX;
+        argmax = lane < n_warps ? s_idx[lane] : -1;
+        argmax_warp_reduce(maxval, argmax);
         if (lane == 0) {
             part_val[row * gridDim.x + blockIdx.x] = maxval;
             part_idx[row * gridDim.x + blockIdx.x] = argmax;
@@ -484,30 +480,15 @@ static __global__ void argmax_f32_stage2(
         int32_t * __restrict__ dst,
         const int n_parts) {
     const int64_t row = blockIdx.x;
-    const int tid = threadIdx.x;
 
     float maxval = -FLT_MAX;
     int   argmax = -1;
-    for (int i = tid; i < n_parts; i += blockDim.x) {
-        const float val = part_val[row * n_parts + i];
-        const int   col = part_idx[row * n_parts + i];
-        if (col >= 0 && (val > maxval || (val == maxval && (argmax < 0 || col < argmax)))) {
-            maxval = val;
-            argmax = col;
-        }
+    for (int i = threadIdx.x; i < n_parts; i += blockDim.x) {
+        argmax_take(maxval, argmax, part_val[row * n_parts + i], part_idx[row * n_parts + i]);
     }
+    argmax_warp_reduce(maxval, argmax);
 
-#pragma unroll
-    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-        const float val = __shfl_xor_sync(0xFFFFFFFFULL, maxval, offset, WARP_SIZE);
-        const int   col = __shfl_xor_sync(0xFFFFFFFFULL, argmax, offset, WARP_SIZE);
-        if (col >= 0 && (val > maxval || (val == maxval && (argmax < 0 || col < argmax)))) {
-            maxval = val;
-            argmax = col;
-        }
-    }
-
-    if (tid == 0) {
+    if (threadIdx.x == 0) {
         dst[row] = argmax;
     }
 }
@@ -554,14 +535,13 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const dim3 blocks_num(num_blocks, 1, 1);
 
     if (K == 1) {
-        if (!output_logprob && seed == 0 && ne00 >= 32768 && nrows >= 1 && nrows <= 16) {
-            const int n_parts = ARGMAX_PART_BLOCKS;
-            ggml_cuda_pool_alloc<float>   part_val(ctx.pool(), (size_t) nrows * n_parts);
-            ggml_cuda_pool_alloc<int32_t> part_idx(ctx.pool(), (size_t) nrows * n_parts);
-            argmax_f32_stage1<<<dim3(n_parts, (unsigned) nrows, 1), dim3(256, 1, 1), 0, stream>>>(
+        if (!output_logprob && seed == 0 && ne00 >= 32768 && nrows <= 16) {
+            ggml_cuda_pool_alloc<float>   part_val(ctx.pool(), (size_t) nrows * ARGMAX_PART_BLOCKS);
+            ggml_cuda_pool_alloc<int32_t> part_idx(ctx.pool(), (size_t) nrows * ARGMAX_PART_BLOCKS);
+            argmax_f32_stage1<<<dim3(ARGMAX_PART_BLOCKS, (unsigned) nrows, 1), dim3(ARGMAX_PART_THREADS, 1, 1), 0, stream>>>(
                 src0_d, part_val.get(), part_idx.get(), ne00, inv_temp);
             argmax_f32_stage2<<<dim3((unsigned) nrows, 1, 1), dim3(WARP_SIZE, 1, 1), 0, stream>>>(
-                part_val.get(), part_idx.get(), dst_d, n_parts);
+                part_val.get(), part_idx.get(), dst_d, ARGMAX_PART_BLOCKS);
         } else {
             argmax_f32<<<blocks_num, blocks_dim, 0, stream>>>(src0_d, dst_d, ne00, nrows, inv_temp, seed, output_logprob);
         }
