@@ -2166,6 +2166,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         if (free_mem > (4ULL << 30)) {
             pimpl->dev_input = get_layer_buft_list(0);
         }
+        // On high-VRAM single-GPU full-offload setups (>= 64 GiB, e.g. RTX PRO 6000 / H100 / B200),
+        // keep large lookup tables (like Qwen4 PLE ~19 GiB) in VRAM under AUTO lazy mode to avoid
+        // splitting CUDA graphs with a per-step CPU GET_ROWS + H2D sync.
+        if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && n_devices() == 1 && free_mem >= (64ULL << 30)) {
+            ml.lazy.auto_min_size = std::max(ml.lazy.auto_min_size, free_mem / 3);
+        }
     }
 
     // assign the repeating layers to the devices according to the splits

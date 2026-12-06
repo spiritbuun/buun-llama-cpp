@@ -2414,9 +2414,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
             }
 
-            // the drafter attends non-causally across its block, so decode the trained block
-            // and emit the first n_draft rows: a shorter block shifts every row's state
-            const int32_t n_block_tokens = is_dflash2 && adaptive && n_seq == 1
+            // DFlash2 attends causally across its noise block, so decoding only
+            // n_draft + 1 rows preserves the exact state of positions 0..n_draft
+            // whether adaptive depth is enabled or a fixed --draft-max is used.
+            const int32_t n_block_tokens = is_dflash2 && n_seq == 1
                 ? std::min(block_size, std::max(3, n_draft + 1))
                 : block_size;
             n_pos  [seq_id] = n;
@@ -2474,7 +2475,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     // Retain all committed history and at least one scratch
                     // row. A shorter adaptive cap need not compute padding for
                     // the configured maximum on every subsequent fused cycle.
-                    const int32_t n_inject = adaptive && is_dflash2
+                    const int32_t n_inject = is_dflash2 && n_seq == 1
                         ? std::min(oneg_n_inject, std::max(n_acc + 1, n_draft + 2))
                         : oneg_n_inject;
                     stage_rows.resize(n_inject);
@@ -2518,7 +2519,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         // decode all sequence's noise block in a single batch
         if (is_dflash2) {
-            llama_set_dflash_block_size(ctx_dft, adaptive && n_seq == 1 ? n_block[0] : 0);
+            llama_set_dflash_block_size(ctx_dft, n_seq == 1 ? n_block[0] : 0);
         }
         const int64_t t_dec0 = ggml_time_us();
         int ret = llama_decode(ctx_dft, batch);

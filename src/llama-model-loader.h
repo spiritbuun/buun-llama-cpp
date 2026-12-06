@@ -116,6 +116,7 @@ struct llama_model_loader {
     struct lazy_read {
         // set by the caller before the create_tensor() calls
         enum llama_lazy_mode mode = LLAMA_LAZY_MODE_OFF;
+        size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
 
         // decide whether this tensor is read lazily
         // pass w to also record it, or nullptr to only ask
