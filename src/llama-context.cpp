@@ -5161,6 +5161,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     } else {
         dtr_mark(DTR_REUSE);
         dtr_builds++;
+        n_graph_builds++;
         gf_res_prev_alloc[slot] = false;
         res->reset();
 
@@ -10610,6 +10611,10 @@ llama_perf_context_data llama_perf_context(const llama_context * ctx) {
     data = ctx->perf_get_data();
 
     return data;
+}
+
+int64_t llama_perf_context_graph_builds(const llama_context * ctx) {
+    return ctx ? ctx->perf_get_graph_builds() : 0;
 }
 
 void llama_perf_context_print(const llama_context * ctx) {

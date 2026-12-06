@@ -44,5 +44,22 @@ int main() {
     other_graph.nodes = other_nodes;
     assert(key_2 != ggml_cuda_graph_shape_key(&other_graph));
 
+    // Distinct KV-cache bucket sizes must map to distinct keys even when
+    // first/last node shapes and graph node count are identical.
+    ggml_tensor kv_256 = tensor_with_shape(128, 256);
+    ggml_tensor kv_512 = tensor_with_shape(128, 512);
+    ggml_tensor fa_256 = tensor_with_shape(128, 8);
+    fa_256.op = GGML_OP_FLASH_ATTN_EXT;
+    fa_256.src[1] = &kv_256;
+    ggml_tensor fa_512 = fa_256;
+    fa_512.src[1] = &kv_512;
+    ggml_tensor * fa_nodes_256[] = { &first, &fa_256, &last_2 };
+    ggml_tensor * fa_nodes_512[] = { &first, &fa_512, &last_2 };
+    ggml_cgraph g_kv256 = graph_2;
+    g_kv256.nodes = fa_nodes_256;
+    ggml_cgraph g_kv512 = graph_2;
+    g_kv512.nodes = fa_nodes_512;
+    assert(ggml_cuda_graph_shape_key(&g_kv256) != ggml_cuda_graph_shape_key(&g_kv512));
+
     return 0;
 }

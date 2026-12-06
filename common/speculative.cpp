@@ -374,6 +374,9 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
+    virtual void note_verify_width(llama_seq_id /*seq_id*/, int32_t /*n_draft_verified*/) {}
+    virtual void set_copyspec_enabled(bool /*enabled*/) {}
+
     virtual void configure_sampling(llama_seq_id, const common_params_sampling &) {}
     virtual const common_speculative_proposal * get_proposal(llama_seq_id) const { return nullptr; }
 
@@ -1245,6 +1248,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // Adaptive depth is per sequence. Ordinary DFlash retains its lightweight
     // acceptance controller; DFlash2 measures throughput at several verify depths.
     bool adaptive = false;
+    bool has_copyspec = false;
     struct adaptive_seq_state {
         int32_t n_draft_last = 0;
         int32_t n_low_acc = 0;
@@ -1256,6 +1260,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         int32_t cycle_drafted = -1;
         int32_t cycle_accepted = 0;
         int32_t cycle_depth = 0; // depth requested this cycle, before confidence truncation
+        int32_t cycle_verified = 0; // actual draft tokens verified by target (including CopySpec extension)
         int32_t n_cycles = 0;
     };
     std::vector<adaptive_seq_state> adpt;
@@ -1851,7 +1856,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         return true;
     }
 
-    int32_t dflash2_adaptive_depth(llama_seq_id seq_id, int32_t n_max, llama_pos position) {
+    int32_t dflash2_adaptive_depth(llama_seq_id seq_id, int32_t n_max, llama_pos position, int32_t copyspec_budget) {
         auto & st = adpt[seq_id];
         // Reuse single-slot shape costs only within a context-depth band;
         // acceptance and depth decisions remain request-local.
@@ -1863,13 +1868,28 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             st = {};
         }
         auto * timing = n_seq == 1 ? &dflash2_timings[seq_id] : nullptr;
-        // params.n_max is already clamped to the drafter's ceiling (a full block for anchor-first DSpark)
+        // params.n_max is already clamped to the drafter's ceiling (a full block for anchor-first DSpark);
+        // copyspec_budget is 0 when CopySpec extension is disabled, or the unclamped slot dp.n_max when enabled.
         const int maximum = is_dflash2 ? std::min(params.n_max, block_size - 1) : params.n_max;
-        const int before = st.dflash2.depth(maximum, params.n_min, timing);
+        const int verify_budget = copyspec_budget > 0 ? std::max(maximum, (int) copyspec_budget) : 0;
+        const int before = st.dflash2.depth(maximum, params.n_min, timing, verify_budget);
         const bool was_searching = st.dflash2.searching();
         if (st.cycle_start_us > 0 && st.cycle_tokens > 0) {
             const int64_t elapsed_us = ggml_time_us() - st.cycle_start_us;
-            st.dflash2.observe(elapsed_us, st.cycle_drafted, st.cycle_accepted, st.cycle_tokens);
+            // Tag each cycle with the target's monotonic graph-build generation
+            // plus actual verified draft width (including CopySpec extensions
+            // and truncated empty proposals). Any graph rebuild during the timed
+            // interval (verify, multi-ubatch split, or rollback re-decode)
+            // advances the generation so warmup/capture spikes are excluded.
+            // When host graph reuse is explicitly disabled, keep generation 0
+            // so repeatable eager timings calibrate cleanly.
+            static const bool graph_reuse_disabled =
+                getenv("LLAMA_GRAPH_REUSE_DISABLE") && atoi(getenv("LLAMA_GRAPH_REUSE_DISABLE")) != 0;
+            const int64_t build_gen = (!graph_reuse_disabled && params.ctx_tgt)
+                ? llama_perf_context_graph_builds(params.ctx_tgt)
+                : 0;
+            const int64_t shape_tag = (build_gen << 16) | (int64_t(st.cycle_verified) & 0xFFFF);
+            st.dflash2.observe(elapsed_us, st.cycle_drafted, st.cycle_accepted, st.cycle_tokens, shape_tag);
             // EXP: LLAMA_DECODE_TRACE logs each request's first cycles, sweep cycles and rankings
             static const bool trace = getenv("LLAMA_DECODE_TRACE") != nullptr;
             ++st.n_cycles;
@@ -1878,7 +1898,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         (int) seq_id, st.n_cycles, (int) position, st.cycle_depth, st.cycle_drafted,
                         st.cycle_accepted, st.cycle_tokens, elapsed_us);
             }
-            const int now = st.dflash2.depth(maximum, params.n_min, timing);
+            const int now = st.dflash2.depth(maximum, params.n_min, timing, verify_budget);
             if (trace && !st.dflash2.searching() && (was_searching || now != before)) {
                 std::string line;
                 char buf[96];
@@ -1900,7 +1920,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         before, now, line.c_str());
             }
         }
-        const int selected = st.dflash2.depth(maximum, params.n_min, timing);
+        const int selected = st.dflash2.depth(maximum, params.n_min, timing, verify_budget);
         if (selected != before || was_searching != st.dflash2.searching()) {
             LOG_DBG("%s: seq %d depth %d -> %d (%s)\n", __func__, (int) seq_id,
                     before, selected, st.dflash2.searching() ? "probe" : "selected");
@@ -1908,6 +1928,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         const int depth = std::min(selected, n_max);
         st.cycle_start_us = ggml_time_us();
         st.cycle_depth = depth;
+        st.cycle_verified = 0; // updated by note_verify_width() for nonempty proposals
         st.cycle_drafted = -1;
         st.cycle_accepted = 0;
         st.cycle_tokens = 0;
@@ -2338,7 +2359,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             int32_t n_draft = n_max_eff;
             if (adaptive) {
                 if (cost_adaptive) {
-                    n_draft = dflash2_adaptive_depth(seq_id, n_max_eff, dp.pos0);
+                    const int32_t copyspec_budget = has_copyspec
+                        ? (dp.n_max > 0 ? dp.n_max : n_max_eff)
+                        : 0;
+                    n_draft = dflash2_adaptive_depth(seq_id, n_max_eff, dp.pos0, copyspec_budget);
                 } else if (adpt[seq_id].cap > 0) {
                     n_draft = std::min(adpt[seq_id].cap, n_max_eff);
                 }
@@ -2694,6 +2718,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
         } // for grp_width
+    }
+
+    void note_verify_width(llama_seq_id seq_id, int32_t n_draft_verified) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) adpt.size()) {
+            adpt[seq_id].cycle_verified = n_draft_verified;
+        }
+    }
+
+    void set_copyspec_enabled(bool enabled) override {
+        has_copyspec = enabled;
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
@@ -6692,6 +6726,7 @@ void common_speculative_draft(common_speculative * spec) {
     for (auto & impl : spec->impls) {
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
+            impl->set_copyspec_enabled(copyspec != nullptr && impl.get() != copyspec);
             impl->draft(dparams);
             impl->n_call_draft++;
         }
@@ -6745,6 +6780,7 @@ void common_speculative_draft(common_speculative * spec) {
                             copyspec->n_gen_tokens += result.size() - n_before;
                         }
                     }
+                    impl->note_verify_width(seq_id, (int32_t) result.size());
                 }
             }
 

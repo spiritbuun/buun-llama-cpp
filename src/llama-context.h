@@ -475,6 +475,7 @@ struct llama_context {
     //
 
     llama_perf_context_data perf_get_data() const;
+    int64_t perf_get_graph_builds() const { return n_graph_builds; }
     void perf_reset();
 
     llama_memory_breakdown memory_breakdown() const;
@@ -724,6 +725,7 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+    mutable int64_t n_graph_builds = 0; // monotonic lifetime count of host compute graph builds
 
     // EXP: LLAMA_DECODE_TRACE=N logs this context's host time per decode phase,
     // averaged over N single-ubatch decodes (see decode())
