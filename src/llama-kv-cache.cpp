@@ -344,6 +344,11 @@ static bool ggml_type_is_turbo(enum ggml_type t) {
     return ggml_is_turbo_kv_type(t);
 }
 
+// latent channels ahead of the rope ones in an MLA K head ([nope | rope]); 0 for any other K
+static uint32_t k_n_nope(const llama_hparams & hparams, uint32_t il) {
+    return hparams.n_lora_kv > 0 ? hparams.n_embd_head_k(il) - hparams.n_rot(il) : 0;
+}
+
 // Resolve the backend's turbo/VBR vtable (ggml-vbr.h) for a KV buffer type. Returns nullptr
 // when the owning backend does not export GGML_VBR_BACKEND_IFACE_PROC — i.e. it cannot host
 // turbo-typed KV at all (CPU, or a GPU backend without the kernels). libllama never links
@@ -2033,10 +2038,14 @@ llama_kv_cache::llama_kv_cache(
         const bool classic_dynamic = vbr_params_.dynamic &&
             vbr_params_.codec == LLAMA_VBR_CODEC_CLASSIC;
 
+        // the K-only MLA writer (build_attn_inp_k) stores K unrotated; only DSv4 rotates its K-only caches itself
+        const bool k_written_unrotated = hparams.is_mla() &&
+            model.arch != LLM_ARCH_DEEPSEEK4 && model.arch != LLM_ARCH_DEEPSEEK41;
+
         bool attn_rot_k =
             !attn_rot_disable &&
             n_embd_head_k_all > 0 &&
-            (ggml_is_quantized(type_k) || classic_dynamic) && !is_turbo_k &&
+            (ggml_is_quantized(type_k) || classic_dynamic) && !is_turbo_k && !k_written_unrotated &&
             hparams.n_embd_head_k() % 64 == 0;
 
         // always create Hadamard rotation tensors for DeepSeek lightning indexers
@@ -11946,8 +11955,9 @@ bool llama_kv_cache::get_can_shift() const {
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
     }
-    // the K-shift ropes an n_rot slice of each stored head: turbo K (no turbo <-> f32 copy) cannot take it, and on
-    // a quantized K the slice must not cut a quant block or the Hadamard group build_rope_shift undoes
+    // turbo K has no turbo <-> f32 copy. The K-shift ropes whole stored heads, except an MLA K whose rope channels
+    // trail n_nope latent ones: that n_rot slice must not cut a quant block or the Hadamard group build_rope_shift
+    // undoes, and a CPU copy cannot requantize it (strided quantized dst)
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
         if (hparams.rope_type == LLAMA_ROPE_TYPE_NONE || !hparams.has_rope(il)) {
@@ -11957,10 +11967,14 @@ bool llama_kv_cache::get_can_shift() const {
         if (ggml_type_is_turbo(type)) {
             return false;
         }
-        const uint32_t g      = ggml_is_quantized(type) ? std::lcm(std::max(n_rot_k, 1u), (uint32_t) ggml_blck_size(type)) : 1;
         const uint32_t n_rot  = hparams.n_rot(il);
-        const uint32_t n_nope = hparams.n_lora_kv > 0 ? hparams.n_embd_head_k(il) - n_rot : 0;
-        if (n_rot % g != 0 || n_nope % g != 0) {
+        const uint32_t n_nope = k_n_nope(hparams, il);
+        if (n_nope == 0) {
+            continue;
+        }
+        const bool     quant = ggml_is_quantized(type);
+        const uint32_t g     = std::lcm(std::max(n_rot_k, 1u), quant ? (uint32_t) ggml_blck_size(type) : 1u);
+        if (n_rot % g != 0 || n_nope % g != 0 || (quant && ggml_backend_buffer_is_host(layer.k->buffer))) {
             return false;
         }
     }
@@ -12646,11 +12660,11 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
                                 : hparams.rope_type;
     ggml_tensor * tmp;
 
-    if (ggml_is_quantized(cur->type)) {
-        // dequantize to f32 -> RoPE -> quantize back
+    if (rot || (cur->type != GGML_TYPE_F16 && cur->type != GGML_TYPE_F32)) {
+        // RoPE takes f32/f16 only, and a rotated K must be rotated back first: f32 -> RoPE -> copy back
         tmp = ggml_cast(ctx, cur, GGML_TYPE_F32);
 
-        // rotate back (no rotation tensor when this quantized K was written unrotated)
+        // rotate back
         if (rot) {
             tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
         }
@@ -12727,19 +12741,20 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 
         const int64_t n_head_kv = hparams.n_head_kv(il);
 
-        const auto n_rot         = hparams.n_rot(il);
-        const auto n_embd_head_k = hparams.n_embd_head_k(il);
-        const auto n_embd_nope   = hparams.n_lora_kv > 0 ? n_embd_head_k - n_rot : 0;
+        const uint32_t n_rot       = hparams.n_rot(il);
+        const uint32_t n_embd_nope = k_n_nope(hparams, il);
 
         const float freq_base_l  = model.get_rope_freq_base (cparams, il);
         const float freq_scale_l = model.get_rope_freq_scale(cparams, il);
 
         ggml_tensor * rope_factors = model.get_rope_factors(cparams, il);
 
+        // MLA K: its trailing n_rot channels; any other K: whole stored heads (see get_can_shift)
+        const int64_t head_w = layer.k->ne[0] / n_head_kv;
         ggml_tensor * k =
             ggml_view_3d(ctx, layer.k,
-                n_rot, n_head_kv, get_size()*n_stream,
-                ggml_row_size(layer.k->type, layer.k->ne[0] / n_head_kv), // stored (maybe turbo-padded) head width
+                n_embd_nope > 0 ? n_rot : head_w, n_head_kv, get_size()*n_stream,
+                ggml_row_size(layer.k->type, head_w),
                 layer.k->nb[1],
                 ggml_row_size(layer.k->type, n_embd_nope));
 
