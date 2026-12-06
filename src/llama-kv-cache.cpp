@@ -1181,14 +1181,14 @@ llama_kv_cache::llama_kv_cache(
                 };
                 const ggml_type cpu_type_k = cpu_type(layer_type_k, vbr_params_.pin_k, hparams.n_embd_head_k(il));
                 const ggml_type cpu_type_v = cpu_type(layer_type_v, vbr_params_.pin_v, hparams.n_embd_head_v(il));
-                const bool pinned_to_q8 = cpu_type_k != layer_type_k || cpu_type_v != layer_type_v;
+                const bool cpu_retyped = cpu_type_k != layer_type_k || cpu_type_v != layer_type_v;
                 layer_type_k = cpu_type_k;
                 layer_type_v = cpu_type_v;
-                if (pinned_to_q8) {
+                if (cpu_retyped) {
                     static bool warned = false;
                     if (!warned) {
-                        LLAMA_LOG_WARN("llama_kv_cache: CPU-bound movable KV sides pinned at q8_0, or f16 for heads "
-                                "q8_0 cannot tile (partial offload; excluded from the VBR degrade ladder)\n");
+                        LLAMA_LOG_WARN("llama_kv_cache: CPU-bound movable KV sides retyped to q8_0 (f16 where the head is not a "
+                                "multiple of the q8_0 block); excluded from the VBR degrade ladder\n");
                         warned = true;
                     }
                 }
@@ -12707,7 +12707,7 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
             continue;
         }
 
-        const int64_t n_head_kv    = hparams.n_head_kv(il);
+        const int64_t n_head_kv = hparams.n_head_kv(il);
 
         const auto n_rot         = hparams.n_rot(il);
         const auto n_embd_head_k = hparams.n_embd_head_k(il);

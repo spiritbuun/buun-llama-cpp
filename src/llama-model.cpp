@@ -1069,11 +1069,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             // the V head size can differ from the K head size (e.g. MiMo d_k=192 d_v=128):
             // align V tensors to whole V heads at the same head-index scale as Q and K so all
             // three stay in lockstep per device
-            const int64_t granularity_v  = (granularity_kv / hparams.n_embd_head_k(il)) * hparams.n_embd_head_v(il);
+            const int64_t heads_kv       = granularity_kv / hparams.n_embd_head_k(il);
+            const int64_t granularity_v  = heads_kv * hparams.n_embd_head_v(il);
             if (std::regex_match(tensor_name, pattern_kv_cache)) {
                 GGML_ASSERT(segments.size() == 1);
                 // whole heads at the cache's stored head width, which a turbo cache pads to a multiple of 128
-                return {(granularity_kv / hparams.n_embd_head_k(il)) * (tensor->ne[0] / hparams.n_head_kv(il))};
+                return {heads_kv * (tensor->ne[0] / hparams.n_head_kv(il))};
             }
             if (std::regex_match(tensor_name, pattern_kv_weight) ||
                 std::regex_match(tensor_name, pattern_kv_scale) ||
