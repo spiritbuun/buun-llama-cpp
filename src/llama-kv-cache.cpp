@@ -11943,6 +11943,13 @@ bool llama_kv_cache::get_can_shift() const {
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
     }
+    // turbo K is stored WHT-rotated in 128-wide blocks: the n_rot RoPE view cannot slice it and
+    // no backend copies turbo <-> f32 for the dequant/requant round trip
+    for (const auto & layer : layers) {
+        if (hparams.has_rope(layer.il) && ggml_type_is_turbo(layer.k->type)) {
+            return false;
+        }
+    }
     if (hparams.n_pos_per_embd() > 1) {
         return supports_qwen4_text_mrope_shift();
     }
