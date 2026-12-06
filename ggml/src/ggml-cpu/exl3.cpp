@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <new>
 
@@ -150,10 +149,10 @@ void dot_tile(const uint8_t * tile, const float * x, const float * lut, float * 
 #endif
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__F16C__)
-// Same arithmetic as codebook_value(), sixteen states at a time; cb 0/1 are
-// cheaper to compute than to gather from the 256 KB table.
+// Same arithmetic as codebook_value(), sixteen states at a time: cheaper to
+// compute than to gather from the 256 KB table.
 template<int cb>
-__m512 codebook16(__m512i state, const float * lut) {
+__m512 codebook16(__m512i state) {
     if constexpr (cb == 2) {
         // 0x6400 + byte sum read as fp16 is exactly 1024 + byte sum
         const __m512i x = _mm512_mullo_epi32(state, _mm512_set1_epi32(int(0x83dcd12du)));
@@ -180,8 +179,7 @@ __m512 codebook16(__m512i state, const float * lut) {
 // All sixteen columns per row: tiles of up to 4 bits hold at most 32 words,
 // so two registers and a permute replace the word gathers.
 template<int bits, int cb, int nx>
-void dot_tiles16(const uint8_t * weights, const float * const * x, const float * lut,
-                 int64_t k, int64_t col0, float * sum) {
+void dot_tiles16(const uint8_t * weights, const float * const * x, int64_t k, int64_t col0, float * sum) {
     static constexpr window_indices<bits> index;
     constexpr int words = 8*bits;
     for (int col = 0; col < had_size; col += 16) {
@@ -202,7 +200,7 @@ void dot_tiles16(const uint8_t * weights, const float * const * x, const float *
                                                 _mm512_sllv_epi32(a, _mm512_loadu_si512(index.al[r])));
                 state = _mm512_or_si512(state, _mm512_srlv_epi32(b, _mm512_loadu_si512(index.br[r])));
 #endif
-                const __m512 value = codebook16<cb>(_mm512_and_si512(state, _mm512_set1_epi32(65535)), lut);
+                const __m512 value = codebook16<cb>(_mm512_and_si512(state, _mm512_set1_epi32(65535)));
                 for (int j = 0; j < nx; ++j) acc[j] = _mm512_fmadd_ps(value, _mm512_set1_ps(x[j][kt*16+r]), acc[j]);
             }
         }
@@ -219,10 +217,10 @@ void dot128(const uint8_t * weights, const float * const * x, int nx, const floa
     if constexpr (bits <= 4) {
         for (int j = 0; j < nx; j += tile_rows) {
             switch (nx - j) {
-                case 1:  dot_tiles16<bits, cb, 1>(weights, x+j, lut, k, col0, sum + j*had_size); break;
-                case 2:  dot_tiles16<bits, cb, 2>(weights, x+j, lut, k, col0, sum + j*had_size); break;
-                case 3:  dot_tiles16<bits, cb, 3>(weights, x+j, lut, k, col0, sum + j*had_size); break;
-                default: dot_tiles16<bits, cb, 4>(weights, x+j, lut, k, col0, sum + j*had_size); break;
+                case 1:  dot_tiles16<bits, cb, 1>(weights, x+j, k, col0, sum + j*had_size); break;
+                case 2:  dot_tiles16<bits, cb, 2>(weights, x+j, k, col0, sum + j*had_size); break;
+                case 3:  dot_tiles16<bits, cb, 3>(weights, x+j, k, col0, sum + j*had_size); break;
+                default: dot_tiles16<bits, cb, 4>(weights, x+j, k, col0, sum + j*had_size); break;
             }
         }
         return;
@@ -268,12 +266,6 @@ struct byte_indices {
     }
 };
 
-// EXP: GGML_EXL3_PREFETCH_TILES, how far ahead each tile stream is prefetched
-int64_t int8_prefetch_tiles() {
-    static const int64_t n = getenv("GGML_EXL3_PREFETCH_TILES") ? atoll(getenv("GGML_EXL3_PREFETCH_TILES")) : 16;
-    return n;
-}
-
 // The cb 2 codebook is affine in the byte sum of state * 0x83dcd12d, so with
 // int8 activations one vpdpbusd accumulates sixteen weights. Each group of tg
 // tiles of one Hadamard output block keeps its sums in registers while its
@@ -290,7 +282,7 @@ void int8_block(const uint8_t * weights, const int32_t * const * xs, int64_t k,
     const __m512i mult = _mm512_set1_epi32(int(0x83dcd12du));
     const __m512i low16 = _mm512_set1_epi32(65535);
     const uint8_t * base = weights + block*8*(k/16)*bytes;
-    const int64_t pf = int8_prefetch_tiles();
+    constexpr int64_t pf = 16;
     for (int t0 = 0; t0 < 8; t0 += tg) {
         __m512i acc[tg][nx];
         for (int t = 0; t < tg; ++t) for (int j = 0; j < nx; ++j) acc[t][j] = _mm512_setzero_si512();
@@ -338,11 +330,13 @@ bool auxiliary_shape(const ggml_tensor * tensor, int64_t width, int64_t experts)
 
 } // namespace
 
-bool ggml_cpu_exl3_int8_supports(enum ggml_type type) {
+// each weight adds at most 4*255*128 to an int32 sum, so a row up to 16384 wide stays in range
+bool ggml_cpu_exl3_int8_supports(enum ggml_type type, int64_t k) {
 #ifdef GGML_CPU_EXL3_INT8
-    return ggml_type_is_exl3(type) && ggml_exl3_codebook(type) == 2 && ggml_exl3_bits(type) <= 4;
+    return ggml_type_is_exl3(type) && ggml_exl3_codebook(type) == 2 && ggml_exl3_bits(type) <= 4 && k <= 16384;
 #else
     (void) type;
+    (void) k;
     return false;
 #endif
 }

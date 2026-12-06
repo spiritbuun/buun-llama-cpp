@@ -30,6 +30,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -344,6 +345,11 @@ static bool ggml_type_is_turbo_tcq(enum ggml_type t) {
 
 static bool ggml_type_is_turbo(enum ggml_type t) {
     return ggml_is_turbo_kv_type(t);
+}
+
+// latent channels ahead of the rope ones in an MLA K head ([nope | rope]); 0 for any other K
+static uint32_t k_n_nope(const llama_hparams & hparams, uint32_t il) {
+    return hparams.n_lora_kv > 0 ? hparams.n_embd_head_k(il) - hparams.n_rot(il) : 0;
 }
 
 // Resolve the backend's turbo/VBR vtable (ggml-vbr.h) for a KV buffer type. Returns nullptr
@@ -1174,21 +1180,24 @@ llama_kv_cache::llama_kv_cache(
             // The no-alloc fit construction takes this same path, so its host-memory price and
             // the real allocation stay identical.
             if (cpu_bound_kv) {
-                const auto cpu_type = [&](ggml_type type, bool pinned) {
+                // without turbo padding a quantized head must hold whole blocks, else it stays f16
+                const auto cpu_type = [&](ggml_type type, bool pinned, uint32_t head) {
                     const bool needs_q8 = ggml_type_is_turbo(type) ||
                         (vbr_params_.dynamic && !pinned && type == GGML_TYPE_F16);
-                    return needs_q8 ? GGML_TYPE_Q8_0 : type;
+                    const ggml_type t = needs_q8 ? GGML_TYPE_Q8_0 : type;
+                    return dynamic_turbo_layout || head % ggml_blck_size(t) == 0 ? t : GGML_TYPE_F16;
                 };
-                const ggml_type cpu_type_k = cpu_type(layer_type_k, vbr_params_.pin_k);
-                const ggml_type cpu_type_v = cpu_type(layer_type_v, vbr_params_.pin_v);
-                const bool pinned_to_q8 = cpu_type_k != layer_type_k || cpu_type_v != layer_type_v;
+                const ggml_type cpu_type_k = cpu_type(layer_type_k, vbr_params_.pin_k, hparams.n_embd_head_k(il));
+                // a transposed V is written one element per row, which no quantized type can hold
+                const ggml_type cpu_type_v = cpu_type(layer_type_v, vbr_params_.pin_v || v_trans, hparams.n_embd_head_v(il));
+                const bool cpu_retyped = cpu_type_k != layer_type_k || cpu_type_v != layer_type_v;
                 layer_type_k = cpu_type_k;
                 layer_type_v = cpu_type_v;
-                if (pinned_to_q8) {
+                if (cpu_retyped) {
                     static bool warned = false;
                     if (!warned) {
-                        LLAMA_LOG_WARN("llama_kv_cache: CPU-bound movable KV sides pinned at q8_0 "
-                                "(partial offload; excluded from the VBR degrade ladder)\n");
+                        LLAMA_LOG_WARN("llama_kv_cache: CPU-bound movable KV sides retyped to q8_0 (f16 where the head is not a "
+                                "multiple of the q8_0 block); excluded from the VBR degrade ladder\n");
                         warned = true;
                     }
                 }
@@ -1196,15 +1205,16 @@ llama_kv_cache::llama_kv_cache(
         }
 
         // Turbo FA vec kernel supports head_dim <= 512.
-        // Fall back to f16 for layers with larger head dimensions.
+        // Fall back to f16 for layers with larger head dimensions, and for a K-only MLA head that would need
+        // padding (its V is a prefix view of K).
         {
             const uint32_t head_k = hparams.n_embd_head_k(il);
             const uint32_t head_v = hparams.n_embd_head_v(il);
-            if (ggml_type_is_turbo(layer_type_k) && head_k > 512) {
+            if (ggml_type_is_turbo(layer_type_k) && (head_k > 512 || (!has_v && head_k % 128 != 0))) {
                 layer_type_k = GGML_TYPE_F16;
                 static bool logged_k = false;
                 if (!logged_k) {
-                    LLAMA_LOG_WARN("llama_kv_cache: layer %d head_dim_k=%u > 512, falling back to f16 K (turbo FA limit)\n", il, head_k);
+                    LLAMA_LOG_WARN("llama_kv_cache: layer %d head_dim_k=%u unsupported by turbo FA, falling back to f16 K\n", il, head_k);
                     logged_k = true;
                 }
             }
@@ -1218,32 +1228,24 @@ llama_kv_cache::llama_kv_cache(
             }
         }
 
-        // Turbo head padding: FWHT requires head_dim % 128 == 0
-        // Pad per-head to nearest 128 with zeros (contribute nothing via Parseval's theorem)
+        // Turbo head padding: the FWHT needs heads that are a multiple of 128, so a turbo side zero-pads K and V
+        // to one common head width (zeros contribute nothing via Parseval; flash attention needs equal K and V
+        // widths). A K-only MLA cache has no V side, so its unused V type must not pad K.
         uint32_t n_embd_k_alloc = n_embd_k_gqa;
         uint32_t n_embd_v_alloc = n_embd_v_gqa;
-        {
-            if (ggml_type_is_turbo(layer_type_k) || dynamic_turbo_layout) {
-                uint32_t head_k = hparams.n_embd_head_k(il);
-                uint32_t padded = ((head_k + 127) / 128) * 128;
-                if (padded > head_k) {
-                    n_embd_k_alloc = padded * hparams.n_head_kv(il);
-                }
+        if (ggml_type_is_turbo(layer_type_k) || (has_v && ggml_type_is_turbo(layer_type_v)) || dynamic_turbo_layout) {
+            const uint32_t n_head_kv = hparams.n_head_kv(il);
+            const uint32_t head_pad  = GGML_PAD(has_v ? std::max(hparams.n_embd_head_k(il), hparams.n_embd_head_v(il))
+                                                      : hparams.n_embd_head_k(il), 128);
+            n_embd_k_alloc = head_pad * n_head_kv;
+            if (!v_trans) {
+                n_embd_v_alloc = head_pad * n_head_kv;
             }
-            if ((ggml_type_is_turbo(layer_type_v) || dynamic_turbo_layout) && !v_trans) {
-                uint32_t head_v = hparams.n_embd_head_v(il);
-                uint32_t padded = ((head_v + 127) / 128) * 128;
-                if (padded > head_v) {
-                    n_embd_v_alloc = padded * hparams.n_head_kv(il);
-                }
-            }
-            if (n_embd_k_alloc != n_embd_k_gqa || n_embd_v_alloc != n_embd_v_gqa) {
-                static bool logged = false;
-                if (!logged) {
-                    LLAMA_LOG_INFO("llama_kv_cache: turbo head padding: %u -> %u per head\n",
-                        hparams.n_embd_head_k(il), ((hparams.n_embd_head_k(il) + 127) / 128) * 128);
-                    logged = true;
-                }
+            static bool logged = false;
+            if (!logged && (n_embd_k_alloc != n_embd_k_gqa || n_embd_v_alloc != n_embd_v_gqa)) {
+                LLAMA_LOG_INFO("llama_kv_cache: turbo head padding: K %u -> %u, V %u -> %u per head\n",
+                    hparams.n_embd_head_k(il), n_embd_k_alloc / n_head_kv, hparams.n_embd_head_v(il), n_embd_v_alloc / n_head_kv);
+                logged = true;
             }
         }
 
@@ -1257,8 +1259,8 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_alloc, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_alloc, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         map_layer_ids[il] = layers.size();
@@ -2038,10 +2040,14 @@ llama_kv_cache::llama_kv_cache(
         const bool classic_dynamic = vbr_params_.dynamic &&
             vbr_params_.codec == LLAMA_VBR_CODEC_CLASSIC;
 
+        // the K-only MLA writer (build_attn_inp_k) stores K unrotated; only DSv4 rotates its K-only caches itself
+        const bool k_written_unrotated = hparams.is_mla() &&
+            model.arch != LLM_ARCH_DEEPSEEK4 && model.arch != LLM_ARCH_DEEPSEEK41;
+
         bool attn_rot_k =
             !attn_rot_disable &&
             n_embd_head_k_all > 0 &&
-            (ggml_is_quantized(type_k) || classic_dynamic) && !is_turbo_k &&
+            (ggml_is_quantized(type_k) || classic_dynamic) && !is_turbo_k && !k_written_unrotated &&
             hparams.n_embd_head_k() % 64 == 0;
 
         // always create Hadamard rotation tensors for DeepSeek lightning indexers
@@ -11974,6 +11980,29 @@ bool llama_kv_cache::get_can_shift() const {
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
     }
+    // turbo K has no turbo <-> f32 copy. The K-shift ropes whole stored heads, except an MLA K whose rope channels
+    // trail n_nope latent ones: that n_rot slice must not cut a quant block or the Hadamard group build_rope_shift
+    // undoes, and a CPU copy cannot requantize it (strided quantized dst)
+    for (const auto & layer : layers) {
+        const uint32_t il = layer.il;
+        if (hparams.rope_type == LLAMA_ROPE_TYPE_NONE || !hparams.has_rope(il)) {
+            continue;
+        }
+        const ggml_type type = layer.k->type;
+        if (ggml_type_is_turbo(type)) {
+            return false;
+        }
+        const uint32_t n_rot  = hparams.n_rot(il);
+        const uint32_t n_nope = k_n_nope(hparams, il);
+        if (n_nope == 0) {
+            continue;
+        }
+        const bool     quant = ggml_is_quantized(type);
+        const uint32_t g     = std::lcm(std::max(n_rot_k, 1u), quant ? (uint32_t) ggml_blck_size(type) : 1u);
+        if (n_rot % g != 0 || n_nope % g != 0 || (quant && ggml_backend_buffer_is_host(layer.k->buffer))) {
+            return false;
+        }
+    }
     if (hparams.n_pos_per_embd() > 1) {
         return supports_qwen4_text_mrope_shift();
     }
@@ -12756,19 +12785,23 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
                                 : hparams.rope_type;
     ggml_tensor * tmp;
 
-    if (ggml_is_quantized(cur->type)) {
-        // dequantize to f32 -> RoPE -> quantize back
+    if (rot || (cur->type != GGML_TYPE_F16 && cur->type != GGML_TYPE_F32)) {
+        // RoPE takes f32/f16 only, and a rotated K must be rotated back first: f32 -> RoPE -> copy back
         tmp = ggml_cast(ctx, cur, GGML_TYPE_F32);
 
         // rotate back
-        tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
+        if (rot) {
+            tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
+        }
 
         tmp = ggml_rope_ext(ctx, tmp,
                 shift, factors, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
                 yarn_ext_factor, yarn_attn_factor, yarn_beta_fast, yarn_beta_slow);
 
         // rotate fwd
-        tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
+        if (rot) {
+            tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
+        }
 
         tmp = ggml_cpy(ctx, tmp, cur);
     } else {
@@ -12831,23 +12864,23 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
             continue;
         }
 
-        const int64_t n_head_kv    = hparams.n_head_kv(il);
-        const int64_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+        const int64_t n_head_kv = hparams.n_head_kv(il);
 
-        const auto n_rot         = hparams.n_rot(il);
-        const auto n_embd_head_k = hparams.n_embd_head_k(il);
-        const auto n_embd_nope   = hparams.n_lora_kv > 0 ? n_embd_head_k - n_rot : 0;
+        const uint32_t n_rot       = hparams.n_rot(il);
+        const uint32_t n_embd_nope = k_n_nope(hparams, il);
 
         const float freq_base_l  = model.get_rope_freq_base (cparams, il);
         const float freq_scale_l = model.get_rope_freq_scale(cparams, il);
 
         ggml_tensor * rope_factors = model.get_rope_factors(cparams, il);
 
+        // MLA K: its trailing n_rot channels; any other K: whole stored heads (see get_can_shift)
+        const int64_t head_w = layer.k->ne[0] / n_head_kv;
         ggml_tensor * k =
             ggml_view_3d(ctx, layer.k,
-                n_rot, n_head_kv, get_size()*n_stream,
-                ggml_row_size(layer.k->type, n_embd_head_k),
-                ggml_row_size(layer.k->type, n_embd_k_gqa),
+                n_embd_nope > 0 ? n_rot : head_w, n_head_kv, get_size()*n_stream,
+                ggml_row_size(layer.k->type, head_w),
+                layer.k->nb[1],
                 ggml_row_size(layer.k->type, n_embd_nope));
 
         ggml_tensor * cur = build_rope_shift(cparams, ctx, k, inp->k_shift, inp->k_rot, rope_factors, freq_base_l, freq_scale_l, il);
@@ -13287,10 +13320,6 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
     for (const auto & layer : layers) {
-        const uint32_t il = layer.il;
-
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
         auto * k = layer.k_stream[cr.strm];
 
         // Write key type
@@ -13298,7 +13327,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         io.write(&k_type_i, sizeof(k_type_i));
 
         // Write row size of key
-        const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const uint64_t k_size_row = ggml_row_size(k->type, k->ne[0]);
         io.write(&k_size_row, sizeof(k_size_row));
 
         // Read each range of cells of k_size length and write out
@@ -13311,10 +13340,6 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
     if (!v_trans) {
         for (const auto & layer : layers) {
-            const uint32_t il = layer.il;
-
-            const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
-
             auto * v = layer.v_stream[cr.strm];
             if (!v) {
                 continue;
@@ -13325,7 +13350,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             io.write(&v_type_i, sizeof(v_type_i));
 
             // Write row size of value
-            const uint64_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+            const uint64_t v_size_row = ggml_row_size(v->type, v->ne[0]);
             io.write(&v_size_row, sizeof(v_size_row));
 
             // Read each range of cells of v_size length and write out
@@ -13665,8 +13690,6 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
 
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
         auto * k = layer.k_stream[strm];
 
         // Read type of key
@@ -13681,7 +13704,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         // Read row size of key
         uint64_t k_size_row_ref;
         io.read(&k_size_row_ref, sizeof(k_size_row_ref));
-        const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const size_t k_size_row = ggml_row_size(k->type, k->ne[0]);
         if (k_size_row != k_size_row_ref) {
             LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
             return false;
@@ -13696,8 +13719,6 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     if (!this->v_trans) {
         for (const auto & layer : layers) {
             const uint32_t il = layer.il;
-
-            const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
             auto * v = layer.v_stream[strm];
             if (!v) {
@@ -13716,7 +13737,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             // Read row size of value
             uint64_t v_size_row_ref;
             io.read(&v_size_row_ref, sizeof(v_size_row_ref));
-            const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+            const size_t v_size_row = ggml_row_size(v->type, v->ne[0]);
             if (v_size_row != v_size_row_ref) {
                 LLAMA_LOG_ERROR("%s: mismatched value row size (%zu != %zu, layer %d)\n", __func__, v_size_row, (size_t) v_size_row_ref, il);
                 return false;
@@ -13859,13 +13880,9 @@ void llama_kv_cache::state_clear_data(uint32_t strm, const slot_info & attempted
     const bool is_contiguous = sinfo.is_contiguous();
 
     for (const auto & layer : layers) {
-        const uint32_t il = layer.il;
-
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
         auto * k = layer.k_stream[strm];
 
-        const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const size_t k_size_row = ggml_row_size(k->type, k->ne[0]);
 
         if (is_contiguous) {
             llama_clear_tensor_data(k, sinfo.head() * k_size_row, cell_count * k_size_row);
@@ -13887,7 +13904,7 @@ void llama_kv_cache::state_clear_data(uint32_t strm, const slot_info & attempted
         }
 
         if (!v_trans) {
-            const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+            const size_t v_size_row = ggml_row_size(v->type, v->ne[0]);
 
             if (is_contiguous) {
                 llama_clear_tensor_data(v, sinfo.head() * v_size_row, cell_count * v_size_row);

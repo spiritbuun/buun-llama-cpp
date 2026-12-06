@@ -321,21 +321,6 @@ llama_context::llama_context(
             cparams.moe_cache_device      = llama_moe_layer_device(model, hparams.n_layer());
         }
     }
-    // EXP: LLAMA_DRAFT_MOE_CACHE_MIB caps the expert cache of a drafter context (one that names its target
-    // through ctx_other) on one device, like the MTP cap above, instead of an even split of what is left
-    if (params.ctx_other != nullptr && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && cparams.moe_cache_budget_mib == 0 &&
-        cparams.moe_cache_mode != LLAMA_MOE_CACHE_MODE_OFF) {
-        if (const char * env = getenv("LLAMA_DRAFT_MOE_CACHE_MIB")) {
-            const long mib = atol(env);
-            if (mib > 0) {
-                cparams.moe_cache_budget_mib  = (size_t) mib;
-                cparams.moe_cache_max_devices = 1;
-                cparams.moe_cache_device      = llama_moe_layer_device(model, 0);
-                LLAMA_LOG_INFO("%s: drafter expert cache capped at %ld MiB on %s (LLAMA_DRAFT_MOE_CACHE_MIB)\n", __func__, mib,
-                        cparams.moe_cache_device ? ggml_backend_dev_name(cparams.moe_cache_device) : "the device with the most free memory");
-            }
-        }
-    }
     cparams.rope_scaling_type = params.rope_scaling_type;
     cparams.pooling_type      = params.pooling_type;
 
@@ -1597,7 +1582,6 @@ void llama_context::dtr_begin() {
         dtr_cur[DTR_GAP]  = dtr_t - g_dtr_last_return_us - g_dtr_sync_us;
     }
     g_dtr_sync_us = 0;
-    llama_prefetch_rows_take_us();
 }
 
 void llama_context::dtr_end(uint32_t n_tokens) {
@@ -5208,11 +5192,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             dtr_inputs_cur.emplace_back(typeid(*input).name(), ggml_time_us() - t);
         }
         dtr_mark(DTR_INPUT);
-        int64_t stats[3];
-        dtr_cur[DTR_PREFETCH] += llama_prefetch_rows_take_us(stats);
-        dtr_cur[DTR_ROWS] += stats[0];
-        dtr_cur[DTR_COLD] += stats[1];
-        dtr_cur[DTR_SEEN] += stats[2];
     } else {
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
@@ -7374,6 +7353,12 @@ private:
     std::vector<uint8_t> temp_buffer;
 };
 
+// element count of a byte span of a (possibly block-quantized) tensor type
+static int64_t llama_io_span_nelements(ggml_type type, size_t nbytes) {
+    GGML_ASSERT(nbytes % ggml_type_size(type) == 0);
+    return (int64_t) (nbytes / ggml_type_size(type)) * ggml_blck_size(type);
+}
+
 class llama_io_write_device : public llama_io_write_i {
 public:
     llama_io_write_device(uint8_t * p, size_t len, llama_memory_buffers & mbufs) : ptr(p), buf_size(len), mbufs(mbufs)  {
@@ -7405,7 +7390,7 @@ public:
         for (const auto & winfo : winfos) {
             auto * buft = ggml_backend_buffer_get_type(winfo.tensor->buffer);
 
-            const int64_t n = winfo.size/ggml_element_size(winfo.tensor);
+            const int64_t n = llama_io_span_nelements(winfo.tensor->type, winfo.size);
 
             auto & mbuf = mbufs_new[buft];
 
@@ -7536,7 +7521,7 @@ public:
         for (const auto & rinfo : rinfos) {
             auto * buft = ggml_backend_buffer_get_type(rinfo.tensor->buffer);
 
-            const int64_t n = rinfo.size/ggml_element_size(rinfo.tensor);
+            const int64_t n = llama_io_span_nelements(rinfo.tensor->type, rinfo.size);
 
             auto & mbuf = mbufs_new[buft];
 
@@ -7603,8 +7588,7 @@ public:
 
                 const size_t n_copy = std::min(src_size - src_off, dst_size - dst_off);
 
-                const size_t   el   = ggml_element_size(src_t);
-                const int64_t n_el = (int64_t) (n_copy / el);
+                const int64_t n_el = llama_io_span_nelements(src_t->type, n_copy);
 
                 auto * src_v = ggml_view_1d(ctx_scratch, src_t, n_el, src_off);
                 ggml_backend_view_init(src_v);
@@ -9110,10 +9094,16 @@ llama_context * llama_init_from_model(
         }
     }
 
+    // a turbo side zero-pads the heads of both sides to a multiple of 128, so the block must divide the padded width
+    const bool turbo_pad = ggml_is_turbo_kv_type(params.type_k) || ggml_is_turbo_kv_type(params.type_v);
+    const auto kv_head_width = [turbo_pad](uint32_t head) {
+        return turbo_pad ? GGML_PAD(head, 128) : head;
+    };
+
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {
         const uint32_t blck_size = ggml_blck_size(params.type_k);
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
-            if (model->hparams.n_embd_head_k(il) % blck_size != 0) {
+            if (kv_head_width(model->hparams.n_embd_head_k(il)) % blck_size != 0) {
                 LLAMA_LOG_ERROR("%s: K cache type %s with block size %u does not divide n_embd_head_k=%u\n",
                     __func__, ggml_type_name(params.type_k), blck_size, model->hparams.n_embd_head_k(il));
                 return nullptr;
@@ -9124,7 +9114,7 @@ llama_context * llama_init_from_model(
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_v)) {
         const uint32_t blck_size = ggml_blck_size(params.type_v);
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
-            if (model->hparams.n_embd_head_v(il) % blck_size != 0) {
+            if (kv_head_width(model->hparams.n_embd_head_v(il)) % blck_size != 0) {
                 LLAMA_LOG_ERROR("%s: V cache type %s with block size %u does not divide n_embd_head_v=%u\n",
                     __func__, ggml_type_name(params.type_v), blck_size, model->hparams.n_embd_head_v(il));
                 return nullptr;

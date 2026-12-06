@@ -40,7 +40,7 @@ LLAMA_API void llama_set_dflash_proposal_uniforms(
 
 // Hint: these tokens will be decoded next in seq_id from pos on. Starts reading, in the background, the
 // host lookup-table rows they will gather, so a speculative caller can overlap the reads with its drafter.
-// EXP: LLAMA_PREFETCH_HINT=0 disables it.
+// LLAMA_PREFETCH_HINT=0 disables it.
 LLAMA_API void llama_prefetch_tokens(
         struct llama_context * ctx,
         llama_seq_id seq_id,

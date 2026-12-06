@@ -196,6 +196,18 @@ static const std::vector<float> * turbo_vmean_table(
     return entry.state == 1 ? &entry.tab : nullptr;
 }
 
+// turbo KV pads every head to a multiple of 128: crop the attention output back to the model's V head width
+static ggml_tensor * crop_padded_attn_heads(ggml_context * ctx, ggml_tensor * cur, int64_t n_head, int64_t head_v) {
+    const int64_t head_out = cur->ne[0] / n_head;
+    if (head_out <= head_v) {
+        return cur;
+    }
+    const int64_t n_tok = cur->ne[1];
+    cur = ggml_reshape_3d(ctx, cur, head_out, n_head, n_tok);
+    cur = ggml_view_3d(ctx, cur, head_v, n_head, n_tok, cur->nb[1], cur->nb[2], 0);
+    return ggml_cont_2d(ctx, cur, head_v * n_head, n_tok);
+}
+
 static bool turbo_ragged_v_rotated_enabled() {
     static int enabled = -1;
     if (enabled < 0) {
@@ -3561,6 +3573,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * bias_idxs) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
+    // a turbo K cache zero-pads each head to a multiple of 128
+    if (q->ne[0] < k->ne[0]) {
+        q = ggml_pad(ctx0, q, k->ne[0] - q->ne[0], 0, 0, 0);
+    }
+
     // split the batch into streams if needed
     const auto n_stream = k->ne[3];
 
@@ -3942,31 +3959,11 @@ ggml_tensor * llm_graph_context::build_attn(
     // - Vec kernel: shared memory FWHT (fattn-vec.cuh)
     // - Prefill MMA: separate Q rotation kernel (fattn.cu)
 
-    // Pad Q to match K's padded head_dim (turbo FWHT requires 128-aligned heads)
-    const int64_t orig_head_dim = q->ne[0];
-    const bool head_padded = (q->ne[0] < k->ne[0]);
-    if (head_padded) {
-        q = ggml_pad(ctx0, q, k->ne[0] - q->ne[0], 0, 0, 0);
-    }
-
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il);
     cb(cur, "kqv_out", il);
 
     cur = build_attn_v_unrotate(cur, v, inp->self_v_rot, cparams.training ? nullptr : inp->self_vmean, il);
-
-    // Crop output back to original head_dim after turbo head padding
-    // cur is 2D [padded_head * n_head_q, n_tokens] — unflatten, crop per-head, reflatten
-    if (head_padded) {
-        const int64_t padded_head = k->ne[0];
-        const int64_t n_head_q = cur->ne[0] / padded_head;
-        const int64_t n_tok = cur->ne[1];
-        cur = ggml_reshape_3d(ctx0, cur, padded_head, n_head_q, n_tok);
-        cur = ggml_view_3d(ctx0, cur,
-            orig_head_dim, n_head_q, n_tok,
-            cur->nb[1], cur->nb[2], 0);
-        cur = ggml_cont(ctx0, cur);
-        cur = ggml_reshape_2d(ctx0, cur, orig_head_dim * n_head_q, n_tok);
-    }
+    cur = crop_padded_attn_heads(ctx0, cur, q->ne[1], hparams.n_embd_head_v(il));
 
     if (wo) {
         if (arch == LLM_ARCH_GLM4 || arch == LLM_ARCH_GLM4_MOE || arch == LLM_ARCH_JAIS2) {
@@ -4231,6 +4228,7 @@ ggml_tensor * llm_graph_context::build_attn(
     if (!v_mla || !ggml_is_turbo_kv_type(v->type)) {
         cur = build_attn_v_unrotate(cur, v, v_rot, use_kv_cur ? nullptr : inp->self_vmean, il);
     }
+    cur = crop_padded_attn_heads(ctx0, cur, q->ne[1], hparams.n_embd_head_v(il));
 
     if (wo) {
         cur = build_lora_mm(wo, cur, wo_s);
@@ -5022,30 +5020,12 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
-    // Pad Q to match K's padded head_dim (turbo FWHT requires 128-aligned heads)
-    const int64_t orig_head_v = hparams.n_embd_head_v(il);
-    const int64_t n_head_q    = q->ne[1];
-    if (q->ne[0] < k->ne[0]) {
-        q = ggml_pad(ctx0, q, k->ne[0] - q->ne[0], 0, 0, 0);
-    }
-
     ggml_tensor * cur = build_attn_mha(q, k, v, bias, kq_mask, sinks, nullptr, 0, kq_scale, il, false, bias_idxs);
     cb(cur, "kqv_out", il);
 
     // V-mean tap assumes attention weights over real V rows sum to 1 (invalid when sinks take probability mass).
     cur = build_attn_v_unrotate(cur, v, v_rot, (use_kv_cur || sinks != nullptr) ? nullptr : attn->self_vmean, il);
-
-    // Crop V output back to original head_dim_v independently of K padding / V layout.
-    const int64_t actual_head_v = n_head_q > 0 ? cur->ne[0] / n_head_q : orig_head_v;
-    if (actual_head_v > orig_head_v) {
-        const int64_t n_tok = cur->ne[1];
-        cur = ggml_reshape_3d(ctx0, cur, actual_head_v, n_head_q, n_tok);
-        cur = ggml_view_3d(ctx0, cur,
-            orig_head_v, n_head_q, n_tok,
-            cur->nb[1], cur->nb[2], 0);
-        cur = ggml_cont(ctx0, cur);
-        cur = ggml_reshape_2d(ctx0, cur, orig_head_v * n_head_q, n_tok);
-    }
+    cur = crop_padded_attn_heads(ctx0, cur, q->ne[1], hparams.n_embd_head_v(il));
 
     if (wo) {
         cur = build_lora_mm(wo, cur);

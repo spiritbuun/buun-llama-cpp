@@ -6,8 +6,6 @@
 #include "inkling2.cuh"
 #include "mmvq.cuh"
 
-#include <atomic>
-
 #define EXL3_DISPATCH_CB(fn, bits, cb, ...)                    \
     switch (bits) {                                          \
         case 1: fn<1, cb>(__VA_ARGS__); break;                \
@@ -30,12 +28,9 @@
         default: GGML_ABORT("invalid EXL3 codebook");         \
     }
 
-#include <climits>
 #include <cstring>
-#include <map>
 #include <mutex>
 #include <vector>
-#include <cstdio>
 #include "exl3-dq.cuh"
 #include "exl3-had.cuh"
 #include "exl3-gemv.cuh"
@@ -914,6 +909,7 @@ void ggml_cuda_exl3_prepare_capture(ggml_backend_cuda_context & ctx, const ggml_
     if (!has_exl3) {
         return;
     }
+    ggml_moe_cpu_share_exl3_prepare_capture(cgraph);
     int max_stream = 0;
     for (const auto & kv : ctx.stream_context().concurrent_events) {
         if (kv.second.is_valid()) {
@@ -1026,34 +1022,6 @@ bool ggml_cuda_exl3_supports_mul_mat_id(const ggml_tensor * dst, bool allow_bare
 
 static void exl3_mul_mat_plane(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
-// EXP: GGML_EXL3_CENSUS=1 lists the dense launches host code issued, by layer-stripped name and shape
-static void exl3_census(const ggml_tensor * src0, const ggml_tensor * src1) {
-    static const bool on = getenv("GGML_EXL3_CENSUS") != nullptr;
-    if (!on) {
-        return;
-    }
-    struct census {
-        std::mutex mu;
-        std::map<std::string, long long> counts;
-        ~census() {
-            for (const auto & entry : counts) {
-                fprintf(stderr, "EXL3_CENSUS %8lld %s\n", entry.second, entry.first.c_str());
-            }
-        }
-    };
-    static census c;
-    int layer = 0, end = 0;
-    const char * name = src0->name;
-    if (sscanf(name, "blk.%d.%n", &layer, &end) == 1 && end > 0) {
-        name += end;
-    }
-    char key[256];
-    snprintf(key, sizeof(key), "%s type=%s k=%d n=%d planes=%d m=%d", name, ggml_type_name(src0->type),
-            int(src0->ne[0]), int(src0->ne[1]), int(src0->ne[2]), int(src1->ne[1]));
-    std::lock_guard<std::mutex> lock(c.mu);
-    c.counts[key]++;
-}
-
 // one plane per block-z of a grouped launch, at the K-split a single plane would use
 template <int bits, int cb>
 static void exl3_planes_run(ggml_backend_cuda_context & ctx, const float * x, const half * suh, const uint8_t * B, const half * svh,
@@ -1068,7 +1036,6 @@ static void exl3_planes_run(ggml_backend_cuda_context & ctx, const float * x, co
 }
 
 void ggml_cuda_mul_mat_exl3(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    exl3_census(src0, src1);
     if (src0->ne[2] == 1) {
         exl3_mul_mat_plane(ctx, src0, src1, dst);
         return;
@@ -1077,12 +1044,19 @@ void ggml_cuda_mul_mat_exl3(ggml_backend_cuda_context & ctx, const ggml_tensor *
     if (dst->src[2] == nullptr || dst->src[3] == nullptr) {
         GGML_ABORT("EXL3 MUL_MAT on '%s' is missing its svh/suh sources", src0->name);
     }
-    // EXP: single-row decode runs every plane in one launch
-    static const bool planes_one_launch = getenv("GGML_EXL3_PLANES") != nullptr && atoi(getenv("GGML_EXL3_PLANES")) != 0;
+    // Single-row decode runs every plane in one launch.
+    static const bool planes_one_launch = [] {
+        const char * e = getenv("GGML_EXL3_PLANES");
+        return e == nullptr || atoi(e) != 0;
+    }();
     const int bits = ggml_cuda_exl3_bits(src0->type);
     const int cb   = ggml_cuda_exl3_codebook(src0->type);
     const int k = int(src0->ne[0]), n = int(src0->ne[1]), planes = int(src0->ne[2]);
-    if (planes_one_launch && cb == 2 && src1->ne[1] == 1 &&
+    // Unaligned views need the per-plane staging below; the head uses its own precision policy.
+    if (planes_one_launch && cb == 2 && src1->ne[1] == 1 && src0->ne[2] <= 65535 &&
+            exl3_ptr_aligned(src1, 16) && exl3_ptr_aligned(dst, 16) &&
+            exl3_ptr_aligned(dst->src[2], 4) && exl3_ptr_aligned(dst->src[3], 4) &&
+            strcmp(src0->name, "output.weight") != 0 &&
             exl3_int8_applicable(bits, 1, k, n, ggml_cuda_info().devices[ctx.device].cc) &&
             size_t(planes) * ((n + exl3_int8::COLS - 1) / exl3_int8::COLS) <= EXL3_INT8_COUNTERS) {
         exl3_int8::grouped_args ga = {};
@@ -1435,30 +1409,13 @@ void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     ggml_moe_cache_route_table route;
     ggml_moe_stage_bufs stage(ctx.pool());
     if (ggml_moe_cache_route_find(w->data, route)) {
-        // EXP: GGML_EXL3_ID_TRACE=<file> appends one text line of routed expert ids per row (synchronous readback)
-        static FILE * id_trace = getenv("GGML_EXL3_ID_TRACE") ? fopen(getenv("GGML_EXL3_ID_TRACE"), "a") : nullptr;
-        if (id_trace) {
-            static std::mutex id_trace_mu;
-            std::vector<int32_t> host(size_t(ga.ids_nb1) * ids->ne[1]);
-            CUDA_CHECK(cudaMemcpyAsync(host.data(), ids->data, host.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            std::lock_guard<std::mutex> lock(id_trace_mu);
-            for (int64_t r = 0; r < ids->ne[1]; r++) {
-                fprintf(id_trace, "%d %s", ctx.device, w->name);
-                for (int j = 0; j < ga.n_expert_used; j++) {
-                    fprintf(id_trace, " %d", host[size_t(r) * ga.ids_nb1 + j]);
-                }
-                fputc('\n', id_trace);
-            }
-            fflush(id_trace);
-        }
         ga.route_log = route.log;
         if (route.scales[0]) {
             svh_data = route.scales[0];
             suh_data = route.scales[1];
         }
         ggml_moe_tier_resolve(route, nullptr, ids, x, stream, ga.id_lo);
-        // EXP moe-cpu-share: the layer's host-assigned misses run on the host, uncopied
+        // The host computes its assigned misses without staging them.
         const uint8_t * host_skip = ggml_moe_cpu_share_exl3_launch(dst, route, stream, ga.id_lo, ga.n_local);
         ggml_moe_stage_mat mat;
         mat.route = &route;
@@ -1873,13 +1830,6 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
         const char * e = getenv("GGML_EXL3_MOE_FUSED");
         return e == nullptr || atoi(e) != 0;
     }();
-    {
-        static int said = 0;
-        if (up->src[2]->ne[1] == 1 && said < 6) {
-            said++;
-            GGML_LOG_WARN("EXP exl3 fused enter %s sh=%d enabled=%d int8=%d\n", up->src[0]->name, int(sh_gate != nullptr), int(enabled), exl3_int8_mode());
-        }
-    }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!enabled || GGML_CUDA_CC_IS_AMD(cc) || cc < GGML_CUDA_CC_AMPERE ||
             ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE || exl3_int8_mode() == 0) {
@@ -1898,12 +1848,6 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
             if (!ggml_cuda_exl3_supports_mul_mat(mm) || mm->src[2] == nullptr || mm->src[3] == nullptr ||
                     ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 || ggml_cuda_exl3_bits(mm->src[0]->type) != bs ||
                     exl3_int8_resid(bs, false)) {
-                static int said = 0;
-                if (n_tok == 1 && said < 4) {
-                    said++;
-                    GGML_LOG_WARN("EXP exl3 fused shared reject %s sup=%d cb=%d bits=%d bs=%d\n", mm->src[0]->name, int(ggml_cuda_exl3_supports_mul_mat(mm)),
-                        ggml_cuda_exl3_codebook(mm->src[0]->type), ggml_cuda_exl3_bits(mm->src[0]->type), bs);
-                }
                 return false;
             }
         }
@@ -1913,56 +1857,30 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
         if ((bs != bg && bs != 4) || sh_up->src[1] != sx || sroot != xroot || sx->data != x->data ||sx->ne[1] != n_tok || sx->nb[1] != x->nb[2] ||
                 sh_gate->src[0]->ne[0] != k1 || sh_gate->src[0]->ne[1] != n1 || !ggml_are_same_shape(sh_up->src[0], sh_gate->src[0]) ||
                 sh_down->src[0]->ne[0] != n1 || sh_down->src[0]->ne[1] != k1) {
-            static int said = 0;
-            if (n_tok == 1 && said < 4) {
-                said++;
-                GGML_LOG_WARN("EXP exl3 fused shared layout reject bs=%d bg=%d sg=%dx%d\n", bs, bg, int(sh_gate->src[0]->ne[0]), int(sh_gate->src[0]->ne[1]));
-            }
             return false;
         }
     }
     const int n_shared = sh_gate ? n_tok : 0, pairs = n_shared + n_used * n_tok;
     for (const ggml_tensor * mm : { up, gate, down }) {
         ggml_moe_cache_route_table route;
-        const bool r = ggml_moe_cache_route_find(mm->src[0]->data, route);
-        // routed experts are read through staged tables, and the stage's route log holds every pair
-        const bool unstaged = r && (ggml_moe_stage_slots(route, pairs) <= 0 || n_used * n_tok > moe_cache_route_log_max);
-        // EXP: why a layer stays unfused
-        const int why = !ggml_cuda_is_exl3(mm->src[0]->type) ? 1 : ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 ? 2 :
-            !exl3_mul_mat_id_fast_shape(mm) ? 3 : ggml_mmid_window_n_local(mm) != 0 ? 4 : unstaged ? 5 :
-            exl3_int8_resid(ggml_cuda_exl3_bits(mm->src[0]->type), false) ? 7 : 0;
-        if (why) {
-            static int said = 0;
-            if (said < 8) {
-                said++;
-                GGML_LOG_WARN("EXP exl3 fused reject why=%d routed=%d %s n_tok=%d\n", why, int(r), mm->src[0]->name, n_tok);
-            }
+        if (!ggml_cuda_is_exl3(mm->src[0]->type) || ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 ||
+                !exl3_mul_mat_id_fast_shape(mm) || ggml_mmid_window_n_local(mm) != 0 ||
+                ggml_moe_cache_route_find(mm->src[0]->data, route) ||
+                exl3_int8_resid(ggml_cuda_exl3_bits(mm->src[0]->type), false)) {
             return false;
         }
     }
     // a few tokens, gate/up with identical layout, down mapping n1 back to k1
     if (wu->type != wg->type || bg != bd || bg < 2 || bg > 4 || gate->src[1] != x || gate->src[2] != ids || down->src[2] != ids ||
             !ggml_are_same_shape(wu, wg) || wu->nb[2] != wg->nb[2] || wd->ne[0] != n1 || wd->ne[1] != k1 ||
-            k1 % (128 * exl3_moe_fused::NG1) != 0 || n1 % 128 != 0 ||
+            k1 % (128 * exl3_moe_fused::NG1) != 0 || n1 % (128 * exl3_moe_fused::NG2) != 0 ||
             n_tok > exl3_moe_fused::MAX_TOKENS || x->ne[1] != 1 || x->ne[2] != n_tok || x->ne[3] != 1 ||
             weights->nb[1] != sizeof(float) || dst->ne[0] != k1 || ggml_nrows(dst) != n_tok || !ggml_is_contiguous(dst) ||
             size_t(exl3_moe_fused::sync_count(pairs, k1)) > EXL3_INT8_COUNTERS) {
-        static int said = 0;
-        if (n_tok <= exl3_moe_fused::MAX_TOKENS && said < 4) {
-            said++;
-            GGML_LOG_WARN("EXP exl3 fused shape reject %s n_tok=%d bg=%d bd=%d types=%d k1=%d n1=%d\n", wg->name, n_tok, bg, bd, int(wu->type == wg->type), k1, n1);
-        }
         return false;
     }
 
-    {
-        static int said = 0;
-        if (said < 4) {
-            said++;
-            GGML_LOG_WARN("EXP exl3 fused launch %s n_tok=%d shared=%d\n", wg->name, n_tok, int(sh_gate != nullptr));
-        }
-    }
-    const int KW1 = k1 / 128 / exl3_moe_fused::NG1, KW2 = (n1 / 128 + exl3_moe_fused::NG2 - 1) / exl3_moe_fused::NG2;
+    const int KW1 = k1 / 128 / exl3_moe_fused::NG1, KW2 = n1 / 128 / exl3_moe_fused::NG2;
     ggml_cuda_pool_alloc<float> part1(ctx.pool(), size_t(pairs) * 2 * KW1 * n1);
     ggml_cuda_pool_alloc<float> part2(ctx.pool(), size_t(pairs) * KW2 * k1);
     ggml_cuda_pool_alloc<uint32_t> xq2(ctx.pool(), size_t(pairs) * n1);
@@ -1980,37 +1898,8 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
             // MUL_MAT_ID carries svh/suh in src[3]/src[4], MUL_MAT in src[2]/src[3]
             const ggml_tensor * mm = mats[s][m];
             a.m[s][m] = { static_cast<const uint8_t *>(mm->src[0]->data), s ? 0 : mm->src[0]->nb[2],
-                static_cast<const half *>(mm->src[s ? 3 : 4]->data), static_cast<const half *>(mm->src[s ? 2 : 3]->data), nullptr };
+                static_cast<const half *>(mm->src[s ? 3 : 4]->data), static_cast<const half *>(mm->src[s ? 2 : 3]->data) };
         }
-    }
-    // device-routed experts: gate and up resolve together (their launch input hints the next layer), then down
-    ggml_moe_cache_route_table routes[3];
-    ggml_moe_stage_bufs stage(ctx.pool());
-    bool routed[3];
-    for (int m = 0; m < 3; ++m) {
-        routed[m] = ggml_moe_cache_route_find(mats[0][m]->src[0]->data, routes[m]);
-    }
-    if (routed[0] || routed[1]) {
-        const int first = routed[0] ? 0 : 1;
-        ggml_moe_tier_resolve(routes[first], routed[0] && routed[1] ? &routes[1] : nullptr, ids, x, ctx.stream());
-    }
-    if (routed[2]) {
-        ggml_moe_tier_resolve(routes[2], nullptr, ids, nullptr, ctx.stream());
-    }
-    ggml_moe_stage_mat stage_mats[3];
-    for (int m = 0; m < 3; ++m) {
-        if (routed[m]) {
-            if (routes[m].scales[0]) {
-                a.m[0][m].svh = static_cast<const half *>(routes[m].scales[0]);
-                a.m[0][m].suh = static_cast<const half *>(routes[m].scales[1]);
-            }
-            stage_mats[m].route = &routes[m];
-            stage_mats[m].log = true;
-        }
-    }
-    ggml_moe_stage(stage, stage_mats, 3, ids, 0, nullptr, ctx.stream());
-    for (int m = 0; m < 3; ++m) {
-        a.m[0][m].table = stage_mats[m].table;
     }
     a.x = static_cast<const float *>(x->data);           a.x_nb1 = int(x->nb[2] / sizeof(float));
     a.ids = static_cast<const int32_t *>(ids->data);     a.ids_nb1 = int(ids->nb[1] / sizeof(int32_t));

@@ -59,21 +59,25 @@ static __global__ void k_host_feed(
 }
 
 bool ggml_cuda_host_feed_supported(const ggml_tensor * op) {
-    return op->src[0]->type == GGML_TYPE_I32 && op->ne[0] % 4 == 0;
+    if (op->src[0]->type != GGML_TYPE_I32 || op->ne[0] % 4 != 0) {
+        return false;
+    }
+    // the kernel reads the feed through its host address, which needs pinned memory under unified addressing
+    ggml_host_feed_ring * feed;
+    memcpy(&feed, op->op_params, sizeof(feed));
+    cudaPointerAttributes attributes;
+    if (cudaPointerGetAttributes(&attributes, feed) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return attributes.type == cudaMemoryTypeHost;
 }
 
 void ggml_cuda_op_host_feed(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_host_feed_ring * feed;
     memcpy(&feed, dst->op_params, sizeof(feed));
     GGML_ASSERT(ctx.device < GGML_HOST_FEED_CPU);
-
     if (!feed->users[ctx.device]) {
-        // the kernel reads the feed through its host address, which needs pinned memory under unified addressing
-        cudaPointerAttributes attributes;
-        const bool pinned = cudaPointerGetAttributes(&attributes, feed) == cudaSuccess && attributes.type == cudaMemoryTypeHost;
-        if (!pinned) {
-            GGML_ABORT("%s: the feed is not in pinned host memory", __func__);
-        }
         feed->users[ctx.device] = 1;
     }
 

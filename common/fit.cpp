@@ -95,6 +95,12 @@ struct common_fit_extra_measurement {
     common_fit_extra_mapped_memory mapped;
 };
 
+// the provider's switches default on: unset or nonzero
+static bool common_fit_env_on(const char * name) {
+    const char * value = getenv(name);
+    return !value || atoi(value) != 0;
+}
+
 static std::vector<const common_fit_extra_model *> common_fit_extra_model_chain(
         const common_fit_extra_model * extra) {
     std::vector<const common_fit_extra_model *> result;
@@ -1630,13 +1636,15 @@ static void common_params_fit_impl(
                     LOG_WRN("%s: tensor-sharded dense weights fit with CPU experts, but a complete MoE cache layout is unavailable (%s); uncached experts stay on CPU\n",
                             __func__, cache_fit.reason.c_str());
                 }
-                // EXL3 banks stay mapped behind the provider's RAM tier: every device of the meta device
-                // routes its own range of each bank. Other formats serve cache misses on the CPU here.
-                const char * route_env = getenv("GGML_CUDA_MOE_ROUTE_META");
-                if (exl3_experts && (!route_env || atoi(route_env) != 0) && !mparams->no_host &&
-                        mparams->load_mode == LLAMA_LOAD_MODE_AUTO &&
+                // Expert banks stay mapped behind the provider's RAM tier: every device of the meta device
+                // routes its own range of each bank. Without the route, cache misses run on the CPU.
+                // Expert fanout would claim the cache pools the route needs, so the route replaces it.
+                if (common_fit_env_on("GGML_CUDA_MOE_ROUTE") && common_fit_env_on("GGML_CUDA_MOE_ROUTE_META") && !mparams->no_host &&
+                        mparams->load_mode == LLAMA_LOAD_MODE_AUTO && cparams->moe_cache_expert_parallel <= 0 &&
                         ggml_moe_cache.route_mapped_default && ggml_moe_cache.route_mapped_default(1)) {
-                    LOG_INF("%s: the EXL3 experts stay mapped; each device routes its range of every bank through the RAM tier\n", __func__);
+                    cparams->moe_cache_expert_parallel = 0;
+                    moe_cache->expert_parallel = 0;
+                    LOG_INF("%s: the experts stay mapped; each device routes its range of every bank through the RAM tier\n", __func__);
                 } else {
                     LOG_WRN("%s: -sm tensor with offloaded experts serves cache misses on the CPU%s; omit -sm (or use -sm layer) for the MoE cache route\n",
                             __func__, exl3_experts ? ", which is very slow for EXL3" : "");
@@ -1987,11 +1995,10 @@ static void common_params_fit_impl(
         ggml_moe_cache_config cache_config = {};
         bool route_mapped = ggml_moe_cache.query_config &&
             ggml_moe_cache.query_config(1, 0, &cache_config) && cache_config.route_mapped;
-        const char * route_env = getenv("GGML_CUDA_MOE_ROUTE");
         // EXL3 experts have no expert-parallel kernel: the automatic setting resolves to none.
         const bool expert_parallel = cparams->moe_cache_expert_parallel > 0 ||
             (cparams->moe_cache_expert_parallel < 0 && !exl3_experts);
-        const bool route_enabled = (!route_env || atoi(route_env) != 0) && !mparams->no_host &&
+        const bool route_enabled = common_fit_env_on("GGML_CUDA_MOE_ROUTE") && !mparams->no_host &&
             !expert_parallel;
         // The CPU-side path decodes mapped EXL3 banks several times slower than the route, so the
         // default load mode keeps EXL3 experts on the route: unmapped where host memory holds

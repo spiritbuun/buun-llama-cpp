@@ -25,8 +25,8 @@ Source map (all under `ggml/src/ggml-cuda/` unless noted):
 | `moe-tier.cu` / `.cuh` | RAM tier: pinned host arenas in front of file-mapped expert banks (Linux + CUDA) |
 | `ggml/src/ggml-moe-store.cpp` | expert store: direct-I/O readers that fill the RAM tier, cgroup-aware host room |
 | `moe-zc-share.cu` | page-cache registration so fills are direct DMA (`REGISTER_FILL`); split copies at registration edges |
-| `moe-cpu-share.cu`, `moe-weighted-reduction.cu` | host computes a share of a routed layer's misses (non-EXL3 types) |
-| `exl3.cu` | EXL3 routed launch: tier resolve, stage plan, stage copy, grouped/fused gemv |
+| `moe-cpu-share.cu`, `moe-weighted-reduction.cu` | host computes a share of a routed layer's misses |
+| `exl3.cu` | EXL3 routed launch: tier resolve, stage plan, stage copy, grouped gemv |
 | `ggml-cuda.cu` | registration, routed `MUL_MAT_ID` call sites, trim on allocation pressure |
 | `ggml/src/ggml-backend.cpp`, `ggml-backend-meta.cpp` | scheduler session binding, route claim, tensor-split expert ranges |
 | `common/fit.cpp` | cache-aware placement, load-mode choice, `-ub auto` |
@@ -159,7 +159,7 @@ The policy is the same for both paths: one host-side lookup per routed probe
   `REGISTER_FILL` is on.
   - The reasoning: a fill sourced from registered memory is a direct DMA, cheap enough that
     immediate admission measured better than the hot-set policy on DeepSeek V4 GGUF.
-  - Under LRU the counts are still maintained but never compared.
+  - The landing gate still uses these counts; worker fills do not run an LFU contest.
 - **LFU hot-set policy.** This applies on HIP or non-Linux, when any of the three knobs is
   explicit, or as a fallback when mmap-backed routed experts exceed host room (then with margin 4).
   - Counts age by halving every `LFU_WINDOW` × pool-slot probes and are capped at `LFU_CAP`.
@@ -167,7 +167,8 @@ The policy is the same for both paths: one host-side lookup per routed probe
   - The first admission waits for `ADMIT_AFTER` misses (1 for a pool that covers every entry).
 - **Expert-parallel sessions** use 16 inserts per node and a replace threshold of 40, unless the
   LRU default overrides the threshold.
-- **Victim choice** is always LRU order. The walk starts at the least-recently-used end and skips
+- **Victim choice** samples evictable slots in LRU order and takes the least frequently used
+  of the sample. The walk starts at the least-recently-used end and skips
   three kinds of slot:
   - slots with readers;
   - routed slots while a graph is capturing;
@@ -179,7 +180,8 @@ The policy is the same for both paths: one host-side lookup per routed probe
   (`COOL`, default 0), eviction.
 - **Eviction drops the VRAM copy.** The table entry reverts to the host or RAM-tier address
   (null for a tiered expert not in RAM). The RAM tier is a separate cache with its own CLOCK
-  eviction; VRAM eviction never writes into it.
+  eviction. When too many VRAM slots lack a RAM copy, tier save can copy cold candidates to RAM
+  before eviction so they need not be fetched from disk again.
 
 ### Fill worker
 
@@ -197,14 +199,13 @@ The policy is the same for both paths: one host-side lookup per routed probe
 
 ### Landing slots (routed, tiered)
 
-- A pool offers landing slots: 64 by default when the device has a RAM-tiered route, otherwise 0,
-  with a maximum of 256 (`GGML_CUDA_MOE_LAND`).
+- A tiered pool starts with 8 landing slots and adjusts up to 64 with demand. The default is
+  zero without a tiered route. `GGML_CUDA_MOE_LAND` sets a fixed reserve (0–256).
 - The routed stage copy writes a missed expert straight into an offered slot, so the
   current-token transfer *is* the fill.
 - At the next session enter, landed experts become residents at the LRU tail with count 1.
-- The list is then refilled from free slots, and after that by LRU eviction. **Landing bypasses
-  admission counts, insert limits, the queue and the worker.** Every staged tiered miss that gets
-  a slot becomes resident.
+- A miss lands when its next demand count beats the victim floor, or a peer projection of the
+  same expert passes its floor. Landing bypasses the fill queue, not the admission decision.
 
 ## RAM tier
 
@@ -212,13 +213,13 @@ Linux + CUDA only.
 
 - **When it is on.** For file-mapped banks, the RAM tier is a per-device pinned arena between the
   file and VRAM. It is on when `GGML_CUDA_MOE_TIER` is set, or when fit enables it. Fit enables
-  it for EXL3 experts that do not fit in host RAM, and for EXL3 under `-sm tensor`.
+  it for EXL3 experts that do not fit in host RAM, and for offloaded experts under `-sm tensor`.
 - **Filling.** A GPU resolve kernel posts the routed ids it cannot find to a mapped mailbox and
   spin-waits. A host thread assigns arena slots and queues direct-I/O reads in 1 MiB pieces
   (`TIER_READERS`, default 16), with priority demand < prefill < hint.
 - **Eviction** is CLOCK and prefers experts already resident in VRAM.
 - **Sizing.**
-  - Headroom is host room minus `GGML_CUDA_MOE_TIER_MARGIN_MB` (16384). Host room is the
+  - Headroom is host room minus `GGML_CUDA_MOE_TIER_MARGIN_MB` (10240 MiB). Host room is the
     tightest cgroup v2 limit less used memory, capped by MemAvailable.
   - The per-device budget is min(headroom, pool / devices).
   - The first chunk is pinned synchronously; a grower thread then pins 1 GiB chunks while
@@ -240,9 +241,8 @@ Linux + CUDA only.
 - Setting `GGML_CUDA_MOE_CPU_SHARE` pins the fraction; a value of 1 or more disables the share.
 - The misses the GPU keeps are staged by the launch's stage copy, whose measured speed is the
   bus ns/byte the balance uses.
-- EXL3 layers share the same doorbell, balance and merge (EXP, `GGML_CUDA_MOE_CPU_SHARE_EXL3=1`).
-  Their host reads the experts through the route tables, so it takes only experts with all three
-  matrices in RAM, and under `TIER_NUMA=3` the far-node ones.
+- EXL3 layers use the same doorbell, measured bus rate and merge. The share defaults on with one
+  routing device and off with two or more. The host only takes experts with all three matrices in RAM.
 
 ## Multi-GPU
 
@@ -253,12 +253,15 @@ Linux + CUDA only.
     bytes.
   - A row runs on the GPU only if up, gate and down all hit.
   - It disables single-device routing.
-- **Tensor split** (`-sm tensor`, EXL3, `GGML_CUDA_MOE_ROUTE_META`, default on).
+- **Tensor split** (`-sm tensor`, `GGML_CUDA_MOE_ROUTE_META`, default on).
+  - Offloaded experts stay file-mapped behind the RAM tier, and fit turns expert parallel off for
+    the session, since it would claim the pools the route needs. An explicit
+    `--moe-cache-expert-parallel N` keeps the fanout instead, and with the route off (either
+    `GGML_CUDA_MOE_ROUTE` or `GGML_CUDA_MOE_ROUTE_META` set to 0) misses run on the CPU.
   - Each device owns a contiguous range of the expert axis and runs a windowed `MUL_MAT_ID` over
     it, with its own cache pools and RAM tier.
   - Ranges are even by default, with the remainder going to the first devices.
   - With a GPU drafter, the server weights ranges by each device's free memory after the drafter.
-  - `GGML_META_EXPERT_SHARES=a,b,...` overrides the ranges.
 - **Budget coordination.** Each physical device's budget is shared by every session in the
   process, with per-session reservations. A device that a capped session does not fill can be
   claimed by its peers.
@@ -465,9 +468,11 @@ creates its session.
 | Variable | Default | Meaning |
 | --- | ---: | --- |
 | `GGML_CUDA_MOE_ROUTE` | `1` | Device-routed `MUL_MAT_ID` for pinned or tiered experts at decode sizes |
-| `GGML_CUDA_MOE_ROUTE_META` | `1` | Routed EXL3 under tensor split |
+| `GGML_CUDA_MOE_ROUTE_META` | `1` | Route offloaded experts under tensor split; 0 serves misses on the CPU |
 | `GGML_CUDA_MOE_STAGE` | `16` | Routed misses staged into VRAM per launch and matrix (0..256; 0 reads them in place) |
-| `GGML_CUDA_MOE_LAND` | auto | Landing slots per pool: 64 with a RAM-tiered route, else 0; max 256 |
+| `GGML_CUDA_MOE_LAND` | auto | Tiered reserve adjusts from 8 to 64; set a fixed size or 0 to disable |
+| `GGML_CUDA_MOE_LAND_FLOOR` | `-1` | Use the next victim's count; non-negative values set a fixed admission floor |
+| `GGML_CUDA_MOE_VICTIM_SAMPLE` | `16` | Evictable LRU candidates to compare; 0 scans all candidates |
 | `GGML_CUDA_MOE_EVICT_RAM` | `1` | Skip tiered victims that have no RAM-tier copy |
 | `GGML_CUDA_MOE_CACHE_SEED` | `1` | Warm-start seed of every free slot (pinned or registered sources) |
 | `GGML_CUDA_MOE_CACHE_FILL_BATCH` | `16` | Fills per stream sync |
@@ -497,18 +502,25 @@ creates its session.
 | `GGML_CUDA_MOE_CACHE_MIN_CC` | `700` | Minimum compute capability |
 | `GGML_CUDA_MOE_PREFETCH_MAX_MIB` | `1024` | Prompt weight-prefetch per-tensor cap |
 | `GGML_CUDA_MOE_TIER` | set by fit | RAM tier: `off`, `auto` or a MiB budget per device |
-| `GGML_CUDA_MOE_TIER_MARGIN_MB` | `16384` | Host memory left outside the RAM tier |
+| `GGML_CUDA_MOE_TIER_MARGIN_MB` | `10240` | Host memory left outside the RAM tier (MiB) |
+| `GGML_CUDA_MOE_TIER_NUMA` | auto | At arena startup, use mode 1 (local first-touch) with one RAM-tier device and mode 2 (split each slot across nodes) with two or more. Set 0, 1, or 2 to override. No effect on a single-node host. |
+| `GGML_CUDA_MOE_TIER_SAVE` / `_SAVE_FROZEN` | `256` / `60` | LRU slots inspected for VRAM-to-RAM saves; minimum percent of VRAM residents without RAM copies. SAVE=0 disables saves. |
+| `GGML_CUDA_MOE_TIER_BACKFILL` / `_PROMOTE` | on | Read missing experts into RAM while idle; prioritize demanded reads. Set either to 0 to disable its path. |
 | `GGML_CUDA_MOE_TIER_READERS` / `_RING_MB` | `16` / `1024` | Store readers; prefill ring |
 | `GGML_CUDA_MOE_TIER_HINT` / `_SIBLINGS` / `_PREFILL` | `1` | Next-layer router hint; sibling resolve; prefill ring |
-| `GGML_CUDA_MOE_CPU_SHARE` | adaptive from 0.4 | GPU fraction of routed misses (non-EXL3); a value of 1 or more disables the share |
-| `GGML_CUDA_MOE_CPU_SHARE_THREADS` | min(hw/2, clamp(hw/6, 6, 32)) | Host share workers |
+| `GGML_CUDA_MOE_CPU_SHARE` | adaptive from 0.4 | GPU fraction of routed misses; a value of 1 or more disables CPU sharing |
+| `GGML_CUDA_MOE_CPU_SHARE_EXL3` | one routing device | Enable or disable EXL3 CPU sharing explicitly with 1 or 0 |
+| `GGML_CUDA_MOE_SHARE_PIN` | `1` | Pin CPU-share workers when sharing is active; 0 leaves them unpinned |
+| `GGML_CUDA_MOE_CPU_SHARE_THREADS` | hardware | Host share workers, limited by the process CPU budget |
 | `GGML_CUDA_MOE_SHARE_HOIST` | `1` | Host share: hoist past the reduction |
 | `GGML_SCHED_OFFLOAD_LOCAL` | local for EXL3 | `MUL_MAT_ID` prefers the device that produced its input |
-| `GGML_META_EXPERT_SHARES` | unset | Tensor-split expert range weights |
+| `GGML_EXL3_PLANES` | `1` | Group eligible EXL3 planes in one launch; 0 selects per-plane launches |
+| `GGML_EXL3_MOE_FUSED` | `1` | Fuse eligible resident EXL3 expert layers. Routed experts always use separate projection launches. |
 | `ASYNC_OUT`, `DEFER_OUT`, `MULTI_ASYNC_OUT`, `ZC_OUT`, `ZC_IN`, `DISPATCH_GRAPH`, `DEVICE_CV` (each `GGML_CUDA_MOE_CACHE_*`) | on (CUDA), opt-in (HIP) | Output and dispatch fast paths; `=0` disables |
 
-**Experimental.** These are not defaults: `GGML_CUDA_MOE_TIER_NUMA` (per-node RAM arenas),
-`GGML_CUDA_MOE_SIBFETCH`, `GGML_CUDA_MOE_PREFETCH` and `GGML_EXL3_PLANES`.
+With speculative decoding, `GGML_DFLASH_DRAFT_OFFRAMP=0` keeps target-only decoding as a
+calibration arm, and `GGML_DFLASH_SPOOL=0` disables spooling. `LLAMA_PREFETCH_HINT=0`
+disables drafter-time lookup-table hints; `LLAMA_ENGRAM_FEED=0` disables the Engram host feed.
 
 **Fallback testing.** `GGML_CUDA_MOE_CACHE_FAIL=dispatch,collect,insert,slab|all` exercises the
 fallback paths (`test-moe-cache`).
@@ -520,15 +532,8 @@ Pass `-lv 4` to see every backend message.
 - **Pool log.** Each pool reports its device, type, expert size, slots, entries, coverage, bytes
   and `borrowed=`. `[moe-cache] enabled` prints after the first pool is allocated; if it is
   absent, the cache never became active.
-- **Counters.** Statistics report:
-  - hits and misses (residency probes; a half-resident gate/up pair counts one of each);
-  - fills, evictions and admission skips;
-  - `landed`, `land-dups`, `land-short`;
-  - `fetched`, `fetch-hits`;
-  - `evict-steps`, `bypass=`;
-  - CPU-overlap rows and fusion counts;
-  - a RAM-tier line per device: slots pinned, sets, loads, evictions, failures;
-  - a scratch lend line.
+- **Counters.** The per-device line reports VRAM hits and misses, fills and evictions, plus RAM-tier
+  activity when enabled. An expert first landed by the evaluation being counted is a miss, not a hit.
 - **Secondary sessions.** With MTP or a draft, that context may print `session dormant`; this does
   not disable the target session.
 
@@ -558,8 +563,8 @@ PCIe topology, CPU, memory, quantization, placement, revision and all environmen
 
 - **Platforms.** CUDA is the primary backend. HIP builds compile most paths, with the fast paths
   opt-in. The RAM tier is Linux + CUDA only. MUSA, Metal and Vulkan register no implementation.
-- **Admission.** Default admission is pure recency, so a single rare probe can displace a hot
-  expert. Landing slots admit every staged tiered miss without any count.
+- **Admission.** Sampled victim selection is approximate; a working-set change takes time to reach
+  steady state.
 - **Miss cost.** A routed miss always pays a full-expert PCIe transfer (or host compute) in the
   current token. Admission policy affects only future hits.
 - **Heat profile.** The profile is approximate and decayed. It reserves no slots.

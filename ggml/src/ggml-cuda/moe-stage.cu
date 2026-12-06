@@ -61,7 +61,6 @@ struct moe_stage_plan_mat {
     int n_expert;
     int slots;
     const void ** out; // the launch's table, then slots sources, destinations and byte counts
-    int32_t * log;
     ggml_moe_cache_land * land;
     const uint8_t * value;
     ggml_moe_cache_land_peers peers;
@@ -118,7 +117,7 @@ int ggml_moe_stage_slots(const ggml_moe_cache_route_table & route, int64_t pairs
 // Per matrix: copies the table to out, then points up to slots distinct selected experts
 // that live in host memory [lo, hi) at their destinations and lists their sources after the table
 // (null past the last), the destinations and the byte counts after those.
-// A prefetch that already landed the expert leaves no copy; an expert not wanted more than the
+// An expert landed earlier in the evaluation needs no copy; an expert not wanted more than the
 // resident its landing slot would evict goes to scratch.
 // Expert window (y set): the table holds the experts from id_lo on, and the n_out wide output rows
 // of pairs routed outside it are zeroed here, since the launch skips them.
@@ -128,15 +127,12 @@ static __device__ __forceinline__ void moe_stage_plan_one(const moe_stage_plan_a
     __shared__ int n_landed;
     __shared__ int land_floor;
     __shared__ int peer_floor[2];
-    __shared__ int n_gated;
-    __shared__ int n_pairs;
-    __shared__ int n_miss_pairs;
     const moe_stage_plan_mat & m = a.m[j];
     const int n_expert = m.n_expert, slots = m.slots, n_pair = a.n_used * a.n_rows;
     ggml_moe_cache_land * land = m.land;
     const void ** out = m.out;
     int32_t * staged = (int32_t *) (used + (n_expert + 31) / 32);
-    int32_t * fetched = staged + slots; // the landing record a prefetch left for the miss, else -1
+    int32_t * landing = staged + slots; // prior landing index, -1 for a new offer, -2 for scratch
     const auto idx = [&](int pair) { return (pair / a.n_used) * a.stride + pair % a.n_used; };
     const auto id = [&](int pair) { return a.ids[idx(pair)]; };
     if (threadIdx.x == 0) {
@@ -160,18 +156,10 @@ static __device__ __forceinline__ void moe_stage_plan_one(const moe_stage_plan_a
     }
     if (threadIdx.x == 0) {
         n_staged = 0;
-        n_pairs = 0;
-        n_miss_pairs = 0;
-        if (m.log) {
-            m.log[0] = n_pair;
-        }
     }
     __syncthreads();
     for (int i = threadIdx.x; i < n_pair; i += blockDim.x) {
         const int32_t e = id(i) - a.id_lo;
-        if (m.log) {
-            m.log[1 + i] = e;
-        }
         if (e < 0 || e >= n_expert) {
             continue;
         }
@@ -182,12 +170,6 @@ static __device__ __forceinline__ void moe_stage_plan_one(const moe_stage_plan_a
         const char * p = (const char *) m.table[e];
         const bool host = p >= m.lo && p < m.hi;
         const uint32_t bit = 1u << (e % 32);
-        if (land) {
-            atomicAdd(&n_pairs, 1);
-            if (host) {
-                atomicAdd(&n_miss_pairs, 1);
-            }
-        }
         if (host && !(atomicOr(&used[e / 32], bit) & bit)) {
             const int k = atomicAdd(&n_staged, 1);
             if (k < slots) {
@@ -200,19 +182,6 @@ static __device__ __forceinline__ void moe_stage_plan_one(const moe_stage_plan_a
     for (int k = n_staged + threadIdx.x; k < slots; k += blockDim.x) {
         out[n_expert + k] = nullptr;
     }
-    // each a write across the bus: only the changed ones
-    if (threadIdx.x == 0 && land) {
-        land->pairs += n_pairs;
-        if (n_miss_pairs) {
-            land->miss_pairs += n_miss_pairs;
-        }
-        if (n_staged) {
-            land->staged += n_staged;
-        }
-        if (n_staged > slots) {
-            land->unstaged += n_staged - slots;
-        }
-    }
     if (n_staged == 0) {
         if (threadIdx.x == 0) {
             a.clock->n_copy[j] = 0;
@@ -221,12 +190,11 @@ static __device__ __forceinline__ void moe_stage_plan_one(const moe_stage_plan_a
     }
     const int n = min(n_staged, slots);
     for (int k = threadIdx.x; k < n; k += blockDim.x) {
-        fetched[k] = -1;
+        landing[k] = -1;
     }
     if (threadIdx.x == 0) {
         n_landed = land ? land->count : 0;
         land_floor = land && m.value ? land->floor : 0;
-        n_gated = 0;
     } else if (threadIdx.x <= 2) {
         peer_floor[threadIdx.x - 1] = ggml_moe_cache_land_floor(m.peers.land[threadIdx.x - 1], m.peers.value[threadIdx.x - 1]);
     }
@@ -240,8 +208,7 @@ static __device__ __forceinline__ void moe_stage_plan_one(const moe_stage_plan_a
             wanted = v > 0 && ggml_moe_cache_land_wanted(v, peer_floor[p]);
         }
         if (!wanted) {
-            fetched[k] = -2; // scratch, no landing
-            atomicAdd(&n_gated, 1);
+            landing[k] = -2;
         }
     }
     __syncthreads();
@@ -252,7 +219,7 @@ static __device__ __forceinline__ void moe_stage_plan_one(const moe_stage_plan_a
         const int32_t e = land->expert[i];
         for (int k = 0; k < n; k++) {
             if (staged[k] == e) {
-                fetched[k] = i;
+                landing[k] = i;
             }
         }
     }
@@ -262,38 +229,26 @@ static __device__ __forceinline__ void moe_stage_plan_one(const moe_stage_plan_a
     }
     int taken = n_landed;
     const int offered = land ? land->n : 0;
-    int hits = 0;
-    int n_scratch = 0;
+    int n_copy = n;
     for (int k = 0; k < n; k++) {
         char * d = m.scratch + k * m.expert_size;
-        if (fetched[k] >= 0) {
-            d = land->slot[fetched[k]];
+        if (landing[k] >= 0) {
+            d = land->slot[landing[k]];
             out[n_expert + k] = nullptr;
-            hits++;
-        } else if (taken < offered && fetched[k] == -1) {
+            n_copy--;
+        } else if (taken < offered && landing[k] == -1) {
             d = land->slot[taken];
             land->table[taken] = m.table;
             land->expert[taken] = staged[k];
             taken++;
-        } else if (land && fetched[k] == -1) {
-            n_scratch++;
         }
         out[staged[k]] = d;
         out[n_expert + slots + k] = d;
         out[n_expert + 2 * slots + k] = (const void *) m.expert_size;
     }
-    a.clock->n_copy[j] = n - hits;
+    a.clock->n_copy[j] = n_copy;
     if (land && taken != n_landed) {
         land->count = taken;
-    }
-    if (hits) {
-        land->fetch_hits += hits;
-    }
-    if (n_gated) {
-        land->gated += n_gated;
-    }
-    if (n_scratch) {
-        land->scratch += n_scratch;
     }
 }
 
@@ -375,8 +330,7 @@ const volatile float * ggml_moe_stage_cost(int device) {
     return g_stage_cost[device].load(std::memory_order_acquire);
 }
 
-// Per device, the matrix staged ahead: its launch table and scratch live in buf, which only grows,
-// since graphs captured with a smaller one may still replay into it.
+// Per device, the matrix staged ahead: its launch table and scratch live in buf.
 struct moe_stage_ahead {
     const void * const * route = nullptr; // the matrix's route table
     const void * ids = nullptr;
@@ -384,6 +338,7 @@ struct moe_stage_ahead {
     uint64_t epoch = 0;
     char * buf = nullptr;
     size_t size = 0;
+    bool captured = false; // a captured graph may replay into buf
 };
 static moe_stage_ahead g_ahead[GGML_CUDA_MAX_DEVICES];
 
@@ -391,20 +346,45 @@ static size_t moe_stage_ahead_table_bytes(int64_t n_expert, int slots) {
     return GGML_PAD((n_expert + 3 * size_t(slots)) * sizeof(void *), 256);
 }
 
-static bool moe_stage_ahead_fit(moe_stage_ahead & a, size_t size, cudaStream_t stream) {
-    if (size <= a.size) {
-        return true;
-    }
+static size_t moe_stage_ahead_bytes(const moe_stage_plan_mat & p, int slots) {
+    return moe_stage_ahead_table_bytes(p.n_expert, slots) + size_t(slots) * p.expert_size;
+}
+
+// The buffer takes the matrix's slot cap when that fits beside the launch's own buffers, else just this launch.
+// A launch it cannot hold replaces it, unless a captured graph may replay into it: that launch stages nothing ahead.
+static bool moe_stage_ahead_fit(moe_stage_ahead & a, const moe_stage_plan_mat & p, int cap, cudaStream_t stream) {
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-    char * buf = nullptr;
-    if (cudaStreamIsCapturing(stream, &status) != cudaSuccess || status != cudaStreamCaptureStatusNone ||
-            cudaMalloc((void **) &buf, size) != cudaSuccess) {
+    if (cudaStreamIsCapturing(stream, &status) != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
-    a.buf = buf;
-    a.size = size;
-    return true;
+    const bool capturing = status != cudaStreamCaptureStatusNone;
+    const size_t size = moe_stage_ahead_bytes(p, p.slots);
+    if (size <= a.size) {
+        a.captured |= capturing;
+        return true;
+    }
+    if (capturing || a.captured) {
+        return false;
+    }
+    if (a.buf != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaFree(a.buf));
+        a = {};
+    }
+    for (const size_t n : { moe_stage_ahead_bytes(p, cap), size }) {
+        char * buf = nullptr;
+        if (cudaMalloc((void **) &buf, n) == cudaSuccess) {
+            a.buf = buf;
+            a.size = n;
+            return true;
+        }
+        (void) cudaGetLastError();
+        if (n == size) {
+            break;
+        }
+    }
+    return false;
 }
 
 const void * const * ggml_moe_stage_take(const ggml_moe_cache_route_table & route, const ggml_tensor * ids) {
@@ -427,6 +407,7 @@ void ggml_moe_stage(ggml_moe_stage_bufs & bufs, ggml_moe_stage_mat * mats, int n
     moe_stage_copy_args copy = {};
     int staged[ggml_moe_stage_max_mats];
     int j_ahead = -1;
+    int ahead_cap = 0;
     size_t n_table = moe_stage_clock_words;
     size_t n_scratch = 0;
     size_t smem = 0;
@@ -446,10 +427,10 @@ void ggml_moe_stage(ggml_moe_stage_bufs & bufs, ggml_moe_stage_mat * mats, int n
             continue;
         }
         if (m.ahead) {
-            if (j_ahead >= 0 || route.tier || !moe_stage_ahead_fit(ahead,
-                    moe_stage_ahead_table_bytes(route.n_expert, slots) + size_t(slots) * route.expert_size, stream)) {
+            if (j_ahead >= 0 || route.tier) {
                 continue;
             }
+            ahead_cap = moe_stage_slots(route, lo, route.n_expert);
             j_ahead = copy.n_mats;
         } else {
             n_table += route.n_expert + 3 * size_t(slots);
@@ -462,7 +443,6 @@ void ggml_moe_stage(ggml_moe_stage_bufs & bufs, ggml_moe_stage_mat * mats, int n
         p.expert_size = route.expert_size;
         p.n_expert = route.n_expert;
         p.slots = slots;
-        p.log = m.log ? route.log : nullptr;
         p.land = route.land;
         p.value = route.value;
         p.peers = route.peers;
@@ -478,6 +458,18 @@ void ggml_moe_stage(ggml_moe_stage_bufs & bufs, ggml_moe_stage_mat * mats, int n
     bufs.table.alloc(n_table);
     if (n_scratch) {
         bufs.scratch.alloc(n_scratch);
+    }
+    // staging ahead is optional: it gets only what the launch's own buffers left
+    if (j_ahead >= 0 && !moe_stage_ahead_fit(ahead, plan.m[j_ahead], ahead_cap, stream)) {
+        copy.n_mats--;
+        for (int j = j_ahead; j < copy.n_mats; j++) {
+            plan.m[j] = plan.m[j + 1];
+            staged[j] = staged[j + 1];
+        }
+        j_ahead = -1;
+        if (copy.n_mats == 0) {
+            return;
+        }
     }
     const void ** out = bufs.table.get() + moe_stage_clock_words;
     char * scratch = bufs.scratch.get();

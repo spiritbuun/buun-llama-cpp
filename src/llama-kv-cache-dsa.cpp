@@ -44,7 +44,21 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
     // DSA lightning indexer uses MQA with single key head
     std::fill(hparams_lid.n_head_kv_arr.begin(), hparams_lid.n_head_kv_arr.end(), 1);
     hparams_lid.n_embd_head_k_full = model.hparams.indexer_head_size;
-    hparams_lid.rope_type          = LLAMA_ROPE_TYPE_NEOX;
+    // the K-shift must rope indexer keys like the graph does (rope type, rope channel position)
+    switch (model.arch) {
+        case LLM_ARCH_DEEPSEEK32:
+        case LLM_ARCH_DOTS3NOTE:
+            hparams_lid.rope_type = LLAMA_ROPE_TYPE_NEOX;
+            hparams_lid.n_lora_kv = 0; // [rope | nope]
+            break;
+        case LLM_ARCH_GLM_DSA:
+            hparams_lid.n_lora_kv = 0; // [rope | nope]
+            break;
+        case LLM_ARCH_HY_V4:
+            break; // [nope | rope] like its MLA keys
+        default:
+            GGML_ABORT("%s: indexer rope layout unknown for this arch", __func__);
+    }
 
     LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 

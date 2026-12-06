@@ -1457,8 +1457,8 @@ struct ggml_cuda_graph {
     };
     std::vector<node_properties> node_props;
 
-    // owning backend context's fattn scratch-allocation epoch at last capture
-    unsigned long long fattn_scratch_epoch_at_capture = 0;
+    // Scratch-allocation and routed-device topology epoch at last capture.
+    uint64_t epoch_at_capture = 0;
 
     // identity of the deferred-input wait baked into the captured graph (see ggml_backend_cuda_context::deferred_input)
     int         deferred_input_at    = -1;

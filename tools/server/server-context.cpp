@@ -1442,42 +1442,61 @@ static server_shared_draft_device_config server_prepare_shared_draft_devices(con
     return result;
 }
 
-struct server_draft_bytes {
-    size_t device  = 0; // tensors whose first matching override (the loader's rule) is not the CPU buffer type
-    size_t experts = 0; // routed expert tensors
-    size_t host_experts = 0; // routed expert tensors on the CPU buffer type
+struct server_model_bytes {
+    size_t device       = 0; // tensors whose first matching override (the loader's rule) is not a host buffer type
+    size_t experts      = 0; // routed expert tensors
+    size_t host_experts = 0; // routed expert tensors whose first matching override is a host buffer type
 };
 
-// A GGUF drafter's bytes by placement; false when its tensor table cannot be read.
-static bool server_draft_tensor_bytes(const common_params_speculative_draft & draft, server_draft_bytes & bytes) {
-    std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(
-        llama_model_load_metadata(draft.mparams.path.c_str()), gguf_free);
-    const int64_t n_tensors = metadata ? gguf_get_n_tensors(metadata.get()) : 0;
-    if (n_tensors == 0) {
-        return false;
+// The files of a GGUF: all of its splits when path names the first one.
+static std::vector<std::string> server_gguf_files(const std::string & path) {
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(llama_model_load_metadata(path.c_str()), gguf_free);
+    const int64_t count_id = metadata ? gguf_find_key(metadata.get(), "split.count") : -1;
+    const int count = count_id >= 0 && gguf_get_kv_type(metadata.get(), count_id) == GGUF_TYPE_UINT16
+        ? gguf_get_val_u16(metadata.get(), count_id) : 1;
+    std::vector<char> prefix(path.size() + 1), split(path.size() + 32);
+    if (count <= 1 || llama_split_prefix(prefix.data(), prefix.size(), path.c_str(), 0, count) == 0) {
+        return { path };
     }
+    std::vector<std::string> files;
+    for (int i = 0; i < count; i++) {
+        llama_split_path(split.data(), split.size(), prefix.data(), i, count);
+        files.emplace_back(split.data());
+    }
+    return files;
+}
+
+// A GGUF model's bytes by placement under its overrides, over all of its splits; false when it has no readable
+// tensor table.
+static bool server_model_tensor_bytes(const std::string & path,
+        const std::vector<llama_model_tensor_buft_override> & tensor_overrides, server_model_bytes & bytes) {
     std::vector<std::pair<std::regex, bool>> overrides;
-    for (const auto & o : draft.tensor_buft_overrides) {
+    for (const auto & o : tensor_overrides) {
         if (o.pattern != nullptr) {
-            overrides.emplace_back(std::regex(o.pattern), o.buft == ggml_backend_cpu_buffer_type());
+            overrides.emplace_back(std::regex(o.pattern), ggml_backend_buft_is_host(o.buft));
         }
     }
     const std::regex experts(LLM_FFN_EXPS_REGEX);
     bytes = {};
-    for (int64_t i = 0; i < n_tensors; i++) {
-        const char * name = gguf_get_tensor_name(metadata.get(), i);
-        const size_t size = gguf_get_tensor_size(metadata.get(), i);
-        const auto match = std::find_if(overrides.begin(), overrides.end(),
-            [name](const auto & o) { return std::regex_search(name, o.first); });
-        if (match == overrides.end() || !match->second) {
-            bytes.device += size;
+    int64_t n_tensors = 0;
+    for (const std::string & file : server_gguf_files(path)) {
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(llama_model_load_metadata(file.c_str()), gguf_free);
+        const int64_t n = metadata ? gguf_get_n_tensors(metadata.get()) : 0;
+        for (int64_t i = 0; i < n; i++) {
+            const char * name = gguf_get_tensor_name(metadata.get(), i);
+            const size_t size = gguf_get_tensor_size(metadata.get(), i);
+            const auto match = std::find_if(overrides.begin(), overrides.end(),
+                [name](const auto & o) { return std::regex_search(name, o.first); });
+            const bool host = match != overrides.end() && match->second;
+            bytes.device += host ? 0 : size;
+            if (std::regex_search(name, experts)) {
+                bytes.experts += size;
+                bytes.host_experts += host ? size : 0;
+            }
         }
-        if (std::regex_search(name, experts)) {
-            bytes.experts += size;
-            bytes.host_experts += match != overrides.end() && match->second ? size : 0;
-        }
+        n_tensors += n;
     }
-    return true;
+    return n_tensors > 0;
 }
 
 // Bytes of a model's files: every split of a GGUF, or the files of a safetensors directory.
@@ -1492,22 +1511,24 @@ static size_t server_model_file_bytes(const std::string & path) {
         }
         return bytes;
     }
-    std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(llama_model_load_metadata(path.c_str()), gguf_free);
-    const int64_t count_id = metadata ? gguf_find_key(metadata.get(), "split.count") : -1;
-    const int count = count_id >= 0 && gguf_get_kv_type(metadata.get(), count_id) == GGUF_TYPE_UINT16
-        ? gguf_get_val_u16(metadata.get(), count_id) : 1;
-    const std::string first = string_format("-%05d-of-%05d.gguf", 1, count);
-    if (count <= 1 || path.size() <= first.size() ||
-            path.compare(path.size() - first.size(), first.size(), first) != 0) {
-        const auto size = std::filesystem::file_size(path, ec);
-        return ec ? 0 : size;
-    }
-    const std::string prefix = path.substr(0, path.size() - first.size());
-    for (int i = 1; i <= count; i++) {
-        const auto size = std::filesystem::file_size(string_format("%s-%05d-of-%05d.gguf", prefix.c_str(), i, count), ec);
+    for (const std::string & file : server_gguf_files(path)) {
+        const auto size = std::filesystem::file_size(file, ec);
         bytes += ec ? 0 : size;
     }
     return bytes;
+}
+
+// Whether a model declares routed experts (<arch>.expert_count, which the safetensors importers emit too);
+// true when its metadata cannot tell.
+static bool server_model_declares_experts(const std::string & path) {
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(llama_model_load_metadata(path.c_str()), gguf_free);
+    const int64_t arch_id = metadata ? gguf_find_key(metadata.get(), "general.architecture") : -1;
+    if (arch_id < 0 || gguf_get_kv_type(metadata.get(), arch_id) != GGUF_TYPE_STRING) {
+        return true;
+    }
+    const std::string key = std::string(gguf_get_val_str(metadata.get(), arch_id)) + ".expert_count";
+    const int64_t id = gguf_find_key(metadata.get(), key.c_str());
+    return id >= 0 && gguf_get_kv_type(metadata.get(), id) == GGUF_TYPE_UINT32 && gguf_get_val_u32(metadata.get(), id) > 0;
 }
 
 // A MoE drafter's experts take VRAM from the target's expert cache. When the target streams host experts and the
@@ -1525,16 +1546,16 @@ static void server_default_host_draft_experts(common_params & params) {
             std::any_of(draft.tensor_buft_overrides.begin(), draft.tensor_buft_overrides.end(), has_pattern)) {
         return;
     }
-    const std::vector<ggml_backend_dev_t> devices = server_configured_devices(params);
+    const std::vector<ggml_backend_dev_t> devices = server_target_fit_devices(params);
     if (devices.size() < 2) {
         return;
     }
     const auto on_target = [&devices](ggml_backend_dev_t device) {
         return std::find(devices.begin(), devices.end(), device) != devices.end();
     };
-    server_draft_bytes bytes;
+    server_model_bytes bytes;
     if ((!draft.devices.empty() && std::none_of(draft.devices.begin(), draft.devices.end(), on_target)) ||
-            !server_draft_tensor_bytes(draft, bytes) || bytes.experts == 0) {
+            !server_model_tensor_bytes(draft.mparams.path, draft.tensor_buft_overrides, bytes) || bytes.experts == 0) {
         return;
     }
     size_t free_bytes = 0;
@@ -1544,13 +1565,21 @@ static void server_default_host_draft_experts(common_params & params) {
         ggml_backend_dev_memory(device, &free, &total);
         free_bytes += free;
     }
-    const bool target_host_experts =
+    if (bytes.experts * min_free_share < free_bytes) {
+        return;
+    }
+    // without a GGUF tensor table (safetensors), the metadata tells whether it has experts and any host override counts
+    server_model_bytes target;
+    const bool table = server_model_tensor_bytes(params.model.path, params.tensor_buft_overrides, target);
+    if (table ? target.experts == 0 : !server_model_declares_experts(params.model.path)) {
+        return;
+    }
+    const bool host_override = table ? target.host_experts > 0 :
         std::any_of(params.tensor_buft_overrides.begin(), params.tensor_buft_overrides.end(),
             [](const llama_model_tensor_buft_override & o) {
-                return o.pattern != nullptr && o.buft == ggml_backend_cpu_buffer_type();
-            }) ||
-        server_model_file_bytes(params.model.path) > free_bytes;
-    if (!target_host_experts || bytes.experts * min_free_share < free_bytes) {
+                return o.pattern != nullptr && ggml_backend_buft_is_host(o.buft);
+            });
+    if (!host_override && server_model_file_bytes(params.model.path) <= free_bytes) {
         return;
     }
     server_append_tensor_override(draft.tensor_buft_overrides, llm_ffn_exps_cpu_override());
@@ -1567,16 +1596,17 @@ static void server_set_host_expert_shares(const common_params & params, const se
             params.speculative.draft.n_gpu_layers == 0) {
         return;
     }
-    server_draft_bytes bytes;
+    server_model_bytes bytes;
     std::error_code ec;
-    const size_t draft_bytes = server_draft_tensor_bytes(params.speculative.draft, bytes)
+    const size_t draft_bytes = server_model_tensor_bytes(params.speculative.draft.mparams.path,
+            params.speculative.draft.tensor_buft_overrides, bytes)
         ? bytes.device : std::filesystem::file_size(params.speculative.draft.mparams.path, ec);
     const std::vector<ggml_backend_dev_t> devices = server_configured_devices(params);
     if (ec || devices.size() < 2) {
         return;
     }
     const float draft_split_sum = std::accumulate(draft.tensor_split.begin(), draft.tensor_split.end(), 0.0f);
-    std::vector<double> rooms;
+    std::vector<float> shares;
     for (ggml_backend_dev_t device : devices) {
         size_t free = 0;
         size_t total = 0;
@@ -1587,20 +1617,6 @@ static void server_set_host_expert_shares(const common_params & params, const se
                 room -= (double) draft_bytes * draft.tensor_split[i] / draft_split_sum;
             }
         }
-        rooms.push_back(room);
-    }
-    // EXP: a drafter expert cache capped by LLAMA_DRAFT_MOE_CACHE_MIB claims the device running the drafter's
-    // first layers after these ranges are set, so its cap comes out of that device's room
-    const char * cap_env = getenv("LLAMA_DRAFT_MOE_CACHE_MIB");
-    const long cap_mib = cap_env ? atol(cap_env) : 0;
-    const auto cap_device = std::find(devices.begin(), devices.end(), draft.devices[0]);
-    if (cap_mib > 0 && bytes.host_experts > 0 && params.moe_cache.mode != COMMON_MOE_CACHE_MODE_OFF &&
-            cap_device != devices.end()) {
-        rooms[cap_device - devices.begin()] -= (double) std::min(((size_t) cap_mib) << 20, bytes.host_experts);
-        SRV_INF("[spec] drafter expert cache cap taken from %s's host expert range\n", ggml_backend_dev_name(*cap_device));
-    }
-    std::vector<float> shares;
-    for (double room : rooms) {
         shares.push_back(room > 0.0 ? (float) (room / (1024.0 * 1024.0)) : 0.0f);
     }
     ggml_backend_meta_set_host_expert_shares(shares.data(), shares.size());
@@ -20666,8 +20682,11 @@ private:
 
                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
 
+                                // a request-level n_cache_reuse bypasses the startup gate; the splice shifts the draft too
                                 const bool can_cache_reuse =
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
+                                    (!ctx_dft || llama_memory_can_shift(llama_get_memory(ctx_dft.get()))) &&
+                                    !llama_model_is_recurrent(model_tgt) && !llama_model_is_hybrid(model_tgt) &&
                                     !slot.prompt.tokens.has_mtmd;
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {

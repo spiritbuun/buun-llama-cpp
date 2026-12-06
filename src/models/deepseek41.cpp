@@ -383,7 +383,7 @@ void llama_model_deepseek41::prefetch_tokens(const llama_ubatch & ubatch, const 
     engram_prefetch(ubatch, prev, ids, true);
 }
 
-// EXP Engram host feed: a worker thread reads and dequantizes the Engram rows while the graph runs, and each
+// A worker thread reads and dequantizes the Engram rows while the graph runs, and each
 // Engram layer takes them through GGML_OP_HOST_FEED right where it needs them, instead of every gather running
 // in a CPU split at the start of the graph (the overlap follows Maya's eg_issue/eg_finish).
 // Ubatches up to DSV41_FEED_MAX_TOKENS use it; LLAMA_ENGRAM_FEED=0 disables it.
@@ -441,27 +441,28 @@ dsv41_engram_feed::dsv41_engram_feed(const llama_model_deepseek41 & model) : mod
 
     const int64_t ne0  = (int64_t) hp.ple_head_dim*hp.ple_n_heads;
     const size_t  slot = (size_t) ne0*DSV41_FEED_MAX_TOKENS*sizeof(float);
+    const size_t  size = ggml_host_feed_size(slot, DSV41_FEED_SLOTS);
+    ggml_backend_buffer_ptr host { ggml_backend_buft_alloc_buffer(buft, size*layers.size()) };
+    if (layers.empty() || !host || !ggml_backend_buffer_is_host(host.get())) {
+        return;
+    }
+    char * base = (char *) ggml_backend_buffer_get_base(host.get());
+    std::vector<ggml_host_feed_ring *> rings;
+    for (size_t e = 0; e < layers.size(); ++e) {
+        rings.push_back(ggml_host_feed_init(base + e*size, slot, DSV41_FEED_SLOTS));
+    }
     {
-        // the feed op must run on the device, or the graph would split around it
-        ggml_host_feed_ring probe = {};
-        probe.n_slot    = DSV41_FEED_SLOTS;
-        probe.slot_size = slot;
+        // the feed op must run on the device, or the graph would split around it; the device checks that it can
+        // map the ring (a host buffer type may fall back to unpinned memory)
         ggml_init_params params = { ggml_tensor_overhead()*2, nullptr, true };
         ggml_context_ptr ctx { ggml_init(params) };
-        ggml_tensor * op = ggml_host_feed(ctx.get(), &probe, ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1), ne0, 1);
+        ggml_tensor * op = ggml_host_feed(ctx.get(), rings[0], ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1), ne0, 1);
         if (!ggml_backend_dev_supports_op(dev, op)) {
             return;
         }
     }
-    const size_t size = ggml_host_feed_size(slot, DSV41_FEED_SLOTS);
-    buf.reset(ggml_backend_buft_alloc_buffer(buft, size*layers.size()));
-    if (!buf || !ggml_backend_buffer_is_host(buf.get())) {
-        return;
-    }
-    char * base = (char *) ggml_backend_buffer_get_base(buf.get());
-    for (size_t e = 0; e < layers.size(); ++e) {
-        feeds.push_back(ggml_host_feed_init(base + e*size, slot, DSV41_FEED_SLOTS));
-    }
+    buf   = std::move(host);
+    feeds = std::move(rings);
     LLAMA_LOG_INFO("%s: Engram rows of ubatches up to %u tokens are read on a host thread (%.1f MiB %s)\n",
             __func__, DSV41_FEED_MAX_TOKENS, size*layers.size()/1048576.0, ggml_backend_buft_name(buft));
     worker = std::thread([this] { run(); });

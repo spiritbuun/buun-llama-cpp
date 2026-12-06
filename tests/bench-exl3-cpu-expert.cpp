@@ -124,7 +124,7 @@ int main(int argc, char ** argv) {
     const std::vector<int> per_list = parse_list(argc > 6 ? argv[6] : "1,4");
     const std::vector<int> thread_list = parse_list(argc > 7 ? argv[7] : "1,6,8,12,16,23");
     const ggml_type type = ggml_exl3_type(bits, 2);
-    GGML_ASSERT(ggml_cpu_exl3_int8_supports(type));
+    GGML_ASSERT(ggml_cpu_exl3_int8_supports(type, E) && ggml_cpu_exl3_int8_supports(type, FF));
     ggml_cpu_init();
 
     const int GB = (int) (FF/128), DB = (int) (E/128);

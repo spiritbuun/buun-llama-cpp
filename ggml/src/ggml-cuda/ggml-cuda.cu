@@ -2733,10 +2733,15 @@ static bool ggml_backend_cuda_step_capturable(ggml_backend_t backend, ggml_cgrap
 #endif
 }
 
+// Scratch relocations and changes to which devices route experts both invalidate recorded launches.
+static uint64_t ggml_cuda_capture_epoch(const ggml_backend_cuda_context * ctx) {
+    return ctx->fattn_scratch.epoch + ggml_moe_cache_topology_epoch(ggml_cuda_get_physical_device(ctx->device));
+}
+
 static uint64_t ggml_backend_cuda_step_epoch(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     // buffers a replay could reference that move without a graph change
-    uint64_t e = (uint64_t) cuda_ctx->fattn_scratch.epoch;
+    uint64_t e = ggml_cuda_capture_epoch(cuda_ctx);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     e ^= ggml_cuda_weight_buffer_epoch().load(std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL;
 #endif
@@ -4064,6 +4069,11 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, cons
     }
     //we only support fusion for ncols_dst = 1
     if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
+        return false;
+    }
+
+    if (tensor->op == GGML_OP_MUL_MAT_ID && gate != nullptr &&
+            ggml_cuda_mmid_host_routed(src0) != ggml_cuda_mmid_host_routed(gate)) {
         return false;
     }
 
@@ -5987,47 +5997,41 @@ static constexpr uint64_t ggml_cuda_graph_uncapturable_key = 0;
 // prefill (optional): set when the graph is wider than ggml_cuda_graph_max_tokens
 static uint64_t ggml_cuda_graph_get_key(ggml_cgraph * cgraph, int device, bool * prefill = nullptr) {
     // Reused cgraphs keep an immutable topology and uid (same contract as ggml_cuda_graph_update_required).
-    // Caching by (uid, device, n_nodes, pipelined) avoids walking all ~7,000 nodes of looped models on every token
-    // while keeping device-dependent compatibility decisions isolated per device.
+    // Caching the key per (device, uid) avoids walking all ~7,000 nodes of looped models on every token
+    // while keeping device-dependent compatibility decisions isolated per device. A pipelined split
+    // has one uid per input copy.
+    struct key_cache_entry {
+        int      n_nodes;
+        bool     pipelined;
+        bool     wide;
+        uint64_t key;
+    };
+    static thread_local std::unordered_map<uint64_t, key_cache_entry> cache[GGML_CUDA_MAX_DEVICES];
+    auto & device_cache = cache[device];
     if (cgraph->uid != 0) {
-        struct key_cache_entry {
-            uint64_t uid       = 0;
-            int      device    = -1;
-            int      n_nodes   = 0;
-            bool     pipelined = false;
-            bool     wide      = false;
-            uint64_t key       = 0;
-        };
-        static thread_local key_cache_entry cache[4] = {};
-        static thread_local uint32_t next_slot = 0;
-        for (int k = 0; k < 4; ++k) {
-            if (cache[k].uid == cgraph->uid && cache[k].device == device &&
-                    cache[k].n_nodes == cgraph->n_nodes && cache[k].pipelined == cgraph->pipelined) {
-                if (prefill) {
-                    *prefill = cache[k].wide;
-                }
-                return cache[k].key;
+        const auto it = device_cache.find(cgraph->uid);
+        if (it != device_cache.end() && it->second.n_nodes == cgraph->n_nodes && it->second.pipelined == cgraph->pipelined) {
+            if (prefill) {
+                *prefill = it->second.wide;
             }
+            return it->second.key;
         }
-        int64_t n_tokens = 0;
-        const bool compatible = ggml_cuda_graph_check_compability(cgraph, device, &n_tokens);
-        const bool wide = n_tokens > ggml_cuda_graph_max_tokens;
-        const uint64_t key = compatible && (!wide || cgraph->pipelined) ? ggml_cuda_graph_shape_key(cgraph) : ggml_cuda_graph_uncapturable_key;
-        cache[next_slot & 3] = { cgraph->uid, device, cgraph->n_nodes, cgraph->pipelined, wide, key };
-        next_slot++;
-        if (prefill) {
-            *prefill = wide;
-        }
-        return key;
     }
 
     int64_t n_tokens = 0;
     const bool compatible = ggml_cuda_graph_check_compability(cgraph, device, &n_tokens);
     const bool wide = n_tokens > ggml_cuda_graph_max_tokens;
+    const uint64_t key = compatible && (!wide || cgraph->pipelined) ? ggml_cuda_graph_shape_key(cgraph) : ggml_cuda_graph_uncapturable_key;
+    if (cgraph->uid != 0) {
+        if (device_cache.size() >= 4096) {
+            device_cache.clear(); // uids of graphs that were split again are never seen anymore
+        }
+        device_cache[cgraph->uid] = { cgraph->n_nodes, cgraph->pipelined, wide, key };
+    }
     if (prefill) {
         *prefill = wide;
     }
-    return compatible && (!wide || cgraph->pipelined) ? ggml_cuda_graph_shape_key(cgraph) : ggml_cuda_graph_uncapturable_key;
+    return key;
 }
 
 static bool ggml_cuda_graph_update_required(
@@ -6036,13 +6040,10 @@ static bool ggml_cuda_graph_update_required(
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
-    // This context's fattn scratch buffers can move without touching any node's src[]. Check the
-    // context-local epoch FIRST and unconditionally — the
-    // cgraph->uid fast path right below returns early without walking nodes, and a stale-address
-    // graph replayed through it is exactly the hazard this fences.
-    const unsigned long long scratch_epoch_now = cuda_ctx->fattn_scratch.epoch;
-    if (scratch_epoch_now != graph->fattn_scratch_epoch_at_capture) {
-        graph->fattn_scratch_epoch_at_capture = scratch_epoch_now;
+    // Scratch pointers and the CPU-share policy can change without touching any node's src[].
+    const uint64_t epoch = ggml_cuda_capture_epoch(cuda_ctx);
+    if (epoch != graph->epoch_at_capture) {
+        graph->epoch_at_capture = epoch;
         res = true;
     }
 
@@ -6053,8 +6054,7 @@ static bool ggml_cuda_graph_update_required(
             GGML_ASSERT((int)graph->node_props.size() == cgraph->n_nodes);
             return false;
         }
-        // fattn scratch moved since this uid was captured — fall through and recapture even
-        // though the ggml-level graph itself is being reused verbatim.
+        // Fall through and recapture even though the ggml graph itself is unchanged.
     }
 
     graph->uid = cgraph->uid;
@@ -9388,7 +9388,7 @@ static int ggml_cuda_try_fuse_nvfp4_swiglu_moe_prefill(
             down_mm->src[0]->type != GGML_TYPE_NVFP4 || down_mm->type != GGML_TYPE_F32 ||
             down_mm->ne[3] != 1 || ggml_mmid_window_n_local(down_mm) != 0 ||
             ggml_cuda_mmid_host_routed(down_mm->src[0]) ||
-            ggml_moe_cpu_share_merges(down_mm) ||
+            ggml_moe_cpu_share_merge_pending(down_mm) ||
             down_mm->src[0]->ne[0] != gate_mm->src[0]->ne[1] ||
             down_mm->src[0]->ne[2] != E) {
         return 0;
@@ -11108,7 +11108,7 @@ static int ggml_cuda_try_fuse_moe_reduce_short_conv(
     if (scale_get && match.expert_scale != scale_get) {
         return 0;
     }
-    if (ggml_moe_cpu_share_merges(match.experts)) {
+    if (ggml_moe_cpu_share_merge_pending(match.experts)) {
         return 0;
     }
     if (match.experts->ne[3] != 1) {
@@ -14279,7 +14279,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
-    // EXP moe-cpu-share for unfused routed EXL3 layers: up, gate, GLU and down, then (past any
+    // CPU share for unfused routed EXL3 layers: up, gate, GLU and down, then (past any
     // hoisted shared-expert nodes) the weighted reduction that merges the host's rows
     if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_is_exl3(node->src[0]->type) && i + 4 < cgraph->n_nodes &&
             node->src[2]->ne[1] <= 8 && cuda_ctx->stream_context().concurrent_events.empty()) {
@@ -17825,6 +17825,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
 
         if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node) &&
+                !ggml_moe_cpu_share_merge_pending(mm_node) &&
                 !(src0->type == GGML_TYPE_NVFP4 && ggml_cuda_mm_requires_f32_act(mm_node))) {
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
             fused_mul_mat_vec = true;
@@ -18759,7 +18760,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         }
 
         ggml_cuda_gdn_state_read_finish(cuda_ctx);
-        ggml_moe_tier_join(cuda_ctx->device, cuda_ctx->stream());
 
 #ifdef USE_CUDA_GRAPH
         ggml_cuda_graph * graph = active_graph;

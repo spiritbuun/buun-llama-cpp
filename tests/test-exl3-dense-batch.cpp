@@ -92,6 +92,66 @@ static bool check_batch(ggml_backend_t backend, int bits, int k, int n, bool hea
     return ok;
 }
 
+// A single row from each weight plane, with independent inputs and scales.
+static bool check_planes(ggml_backend_t backend, bool unaligned) {
+    constexpr int k = 1024, n = 384, planes = 3;
+    auto * ctx = ggml_init({1024*1024, nullptr, true});
+    auto * w = ggml_new_tensor_3d(ctx, ggml_exl3_type(4, 2), k, n, planes);
+    auto * storage = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k*planes + 1);
+    auto * x = ggml_view_3d(ctx, storage, k, 1, planes, k*sizeof(float), k*sizeof(float), unaligned ? sizeof(float) : 0);
+    auto * suh = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, k, planes);
+    auto * svh = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n, planes);
+    auto project = [&](ggml_tensor * weight, ggml_tensor * input, ggml_tensor * out_scale, ggml_tensor * in_scale) {
+        auto * y = ggml_mul_mat(ctx, weight, input);
+        y->src[2] = out_scale;
+        y->src[3] = in_scale;
+        return y;
+    };
+    auto graph = [&](ggml_tensor * y) {
+        auto * g = ggml_new_graph_custom(ctx, 16, false);
+        ggml_build_forward_expand(g, y);
+        return g;
+    };
+    auto * y = project(w, x, svh, suh);
+    auto * batch = graph(y);
+    ggml_tensor * ref[planes];
+    ggml_cgraph * single[planes];
+    for (int p = 0; p < planes; ++p) {
+        ref[p] = project(ggml_view_2d(ctx, w, k, n, w->nb[1], p*w->nb[2]),
+                ggml_view_2d(ctx, x, k, 1, x->nb[1], p*x->nb[2]),
+                ggml_view_1d(ctx, svh, n, p*svh->nb[1]), ggml_view_1d(ctx, suh, k, p*suh->nb[1]));
+        single[p] = graph(ref[p]);
+    }
+    auto * buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    GGML_ASSERT(buffer);
+    unsigned rng = 17;
+    auto next = [&] { return rng = 1664525u*rng + 1013904223u; };
+    std::vector<unsigned char> weights(ggml_nbytes(w));
+    for (auto & v : weights) v = next() >> 24;
+    ggml_backend_tensor_set(w, weights.data(), 0, weights.size());
+    std::vector<float> input(k*planes);
+    for (auto & v : input) v = float(int(next() >> 16) - 32768) / 32768.f;
+    ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+    for (auto * scale : {svh, suh}) {
+        std::vector<ggml_fp16_t> signs(ggml_nelements(scale));
+        for (auto & v : signs) v = ggml_fp32_to_fp16(next() >> 31 ? 1.f : -1.f);
+        ggml_backend_tensor_set(scale, signs.data(), 0, ggml_nbytes(scale));
+    }
+    GGML_ASSERT(ggml_backend_graph_compute(backend, batch) == GGML_STATUS_SUCCESS);
+    std::vector<float> expected(n), actual(n);
+    bool ok = true;
+    for (int p = 0; p < planes; ++p) {
+        GGML_ASSERT(ggml_backend_graph_compute(backend, single[p]) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(ref[p], expected.data(), 0, n*sizeof(float));
+        ggml_backend_tensor_get(y, actual.data(), p*y->nb[2], n*sizeof(float));
+        ok &= memcmp(expected.data(), actual.data(), n*sizeof(float)) == 0;
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    printf("dense planes unaligned=%d: %s\n", unaligned, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 // The joint graph may bundle projections, while each one-node graph cannot.
 // Independent signs and unequal output widths catch accidental row concatenation.
 static bool check_pair(ggml_backend_t backend, int n0, int n1, int m, bool shared_input, int k = 5120) {
@@ -177,7 +237,8 @@ int main() {
     sm86 = props.major == 8 && props.minor == 6 && test_cuda_exl3_sm86_image();
     sm75 = props.major == 7 && props.minor == 5;
 #endif
-    bool ok = true;
+    bool ok = check_planes(backend, false);
+    ok &= check_planes(backend, true);
     for (int bits = 1; bits <= 8; ++bits) {
         const int max_m = sm86 && bits >= 2 ? (bits <= 4 ? 16 : 13) : 8;
         ok &= check_batch(backend, bits, 128, 128, false, max_m);  // single K split, half a column block

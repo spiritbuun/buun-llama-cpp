@@ -34,15 +34,18 @@ ggml_moe_cpu_share_args ggml_moe_cpu_share_down(const ggml_tensor * down, const 
 // Whether graph optimization should run the nodes after a weighted reduction of n_tok tokens before it.
 bool ggml_moe_cpu_share_hoist(int64_t n_tok);
 
-// Weighted reduction over experts: the merge view when experts is a shared down's output.
+// Weighted reduction over experts: the merge view when experts is a shared down's output. Consumes the merge.
 ggml_moe_cpu_share_args ggml_moe_cpu_share_merge(const ggml_tensor * experts);
 
 // Whether a weighted reduction over experts must merge the host's rows, without consuming the merge.
-bool ggml_moe_cpu_share_merges(const ggml_tensor * experts);
+bool ggml_moe_cpu_share_merge_pending(const ggml_tensor * experts);
 
 struct ggml_moe_cache_route_table;
 
-// EXP GGML_CUDA_MOE_CPU_SHARE_EXL3=1: routed EXL3 layers launched as separate up, gate and down.
+// A graph captured on its first evaluation needs its host-share buffers before capture.
+void ggml_moe_cpu_share_exl3_prepare_capture(const ggml_cgraph * cgraph);
+
+// Routed EXL3 layers launched as separate up, gate and down share by default on a single routing device.
 // Graph evaluation arms the layer at its up node once it matched up, gate, GLU, down and the weighted
 // reduction. Each of the layer's launches then calls launch after resolving its own route: up rings the
 // doorbell (resolving gate and down first); all three get the per-route host list (null = not shared),

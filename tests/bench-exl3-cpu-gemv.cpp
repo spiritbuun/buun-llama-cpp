@@ -140,7 +140,7 @@ static void bench(ggml_backend_t backend, int bits, int cb, int k, int n, int ex
                    threads, m, total/iters, best, total/iters/m);
         }
     }
-    if (ggml_cpu_exl3_int8_supports(w->type)) {
+    if (ggml_cpu_exl3_int8_supports(w->type, k)) {
         std::vector<float> work(k), out(n), in(k);
         std::vector<int32_t> splat(2*k);
         ggml_backend_tensor_get(x, in.data(), 0, ggml_nbytes(x));

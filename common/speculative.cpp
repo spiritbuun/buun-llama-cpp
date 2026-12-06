@@ -1213,6 +1213,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     void *       carry_handle       = nullptr;
     int32_t      oneg_n_inject      = 0;  // fixed inject rows per fused decode (n_max + 2)
     int32_t      carry_rows_per_seq = 0;  // carry capacity per seq (>= n_max + 1, spooled target-only rows)
+    bool         spool_on           = false;
     llama_seq_id oneg_scratch_seq   = -1;
 
     bool oneg() const { return carry_handle != nullptr && oneg_n_inject > 0 && oneg_scratch_seq >= 0; }
@@ -1444,7 +1445,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     // DSpark also uses per-seq carry rows to own standalone partial-accept
                     // rollback snapshots independent of target stage reuse.
                     carry_rows_per_seq = std::max(this->params.n_max + 1, is_dspark ? block_size : 0);
-                    if (want_oneg && env_on("GGML_DFLASH_SPOOL")) {
+                    spool_on = want_oneg && env_on("GGML_DFLASH_SPOOL");
+                    if (spool_on) {
                         carry_rows_per_seq = std::max(carry_rows_per_seq,
                                 std::min(32, (int32_t) llama_n_ubatch(ctx_dft)));
                     }
@@ -2375,7 +2377,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     n_draft = std::min(adpt[seq_id].cap, n_max_eff);
                 }
             }
-            spool[seq_id] = n_draft <= 0;
+            spool[seq_id] = spool_on && n_draft <= 0;
             if (n_draft <= 0) {
                 continue;
             }

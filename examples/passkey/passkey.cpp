@@ -118,6 +118,11 @@ int main(int argc, char ** argv) {
 
     LOG_INF("\n%s: n_len = %d, n_ctx = %d, n_kv_req = %d, n_grp = %d, n_batch = %d, n_junk = %d, i_pos = %d\n", __func__, n_len, n_ctx, n_kv_req, n_grp, n_batch, n_junk, i_pos);
 
+    if ((n_grp > 1 || n_len > n_ctx) && !llama_memory_can_shift(llama_get_memory(ctx))) {
+        LOG_ERR("%s: Self-Extend and the KV shift are not supported by this KV cache configuration\n", __func__);
+        return 1;
+    }
+
     // print the prompt token-by-token
 
     LOG_INF("\n");

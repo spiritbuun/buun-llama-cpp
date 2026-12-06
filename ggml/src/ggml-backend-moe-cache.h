@@ -220,7 +220,7 @@ GGML_API void (*ggml_moe_cache_cpu_rows)(enum ggml_type type, int n, float * con
         const void * w, size_t stride, int64_t rows, const void * const * act, int nr);
 // The CPU's int8 kernel for EXL3 mul1 matrices (ggml-cpu/exl3.h), null where it is not built.
 struct ggml_moe_cache_exl3_int8_api {
-    bool (*supports)(enum ggml_type type);
+    bool (*supports)(enum ggml_type type, int64_t k);
     int  (*prepare)(const float * x, const ggml_fp16_t * suh, int64_t k, float * work, int32_t * splat, float * q, int32_t * sum);
     void (*dot)(enum ggml_type type, const void * w, int64_t k, int rows, const int32_t * splat,
             int64_t block, int64_t kt0, int64_t kt1, int32_t * raw);

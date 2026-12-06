@@ -1387,6 +1387,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_calculate_split_st
             case GGML_OP_DSV4_HC_PRE:
             case GGML_OP_DSV4_HC_POST:
             case GGML_OP_DSV4_HC_MIX:
+            case GGML_OP_KQ_MASK_POS:
             case GGML_OP_HOST_FEED: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
@@ -1475,30 +1476,13 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_calculate_split_st
 
 // Host expert banks that every device routes in place (moe-cache) never enter a meta buffer. Each
 // device gets a contiguous range of the expert axis, [lo, lo + n), the same split everywhere.
-// Relative weights of the devices' ranges, empty for the even split. GGML_META_EXPERT_SHARES=a,b,c,... overrides.
+// Empty weights give each device an even share.
 static std::vector<double> & ggml_backend_meta_host_expert_shares() {
-    static std::vector<double> shares = [] {
-        std::vector<double> v;
-        const char * env = getenv("GGML_META_EXPERT_SHARES");
-        for (const char * p = env; p != nullptr && *p != '\0';) {
-            char * end = nullptr;
-            const double x = strtod(p, &end);
-            if (end == p || !(x > 0.0)) {
-                v.clear();
-                break;
-            }
-            v.push_back(x);
-            p = *end == ',' ? end + 1 : end;
-        }
-        return v;
-    }();
+    static std::vector<double> shares;
     return shares;
 }
 
 void ggml_backend_meta_set_host_expert_shares(const float * shares, size_t n_devs) {
-    if (getenv("GGML_META_EXPERT_SHARES") != nullptr) {
-        return;
-    }
     std::vector<double> v;
     for (size_t j = 0; j < n_devs; j++) {
         if (!(shares[j] > 0.0f)) {
@@ -1518,10 +1502,10 @@ static int64_t ggml_backend_meta_host_expert_share(int64_t n_expert, size_t n_de
             total += shares[i];
             before += i < j ? shares[i] : 0.0;
         }
-        // every device keeps at least one expert
+        // every device takes one expert, the rest split by weight: rounding each edge alone could
+        // give a light device none
         const auto edge = [&](double w, size_t k) {
-            const int64_t e = (int64_t) std::llround((double) n_expert * w / total);
-            return std::clamp<int64_t>(e, (int64_t) k, n_expert - (int64_t) (n_devs - k));
+            return (int64_t) k + (int64_t) std::llround((double) (n_expert - (int64_t) n_devs) * w / total);
         };
         const int64_t first = edge(before, j);
         const int64_t last  = j + 1 == n_devs ? n_expert : edge(before + shares[j], j + 1);
@@ -1538,86 +1522,41 @@ static int64_t ggml_backend_meta_host_expert_share(int64_t n_expert, size_t n_de
     return base + ((int64_t) j < rem ? 1 : 0);
 }
 
-// GGML_META_HOST_EXPERTS=slice: each device routes its tensor-split slice of every expert, as the model
-// splits device-resident experts, instead of a range of whole experts. (Caching expert shards per device
-// follows maya-ds4's tensor-parallel expert cache.)
-static bool ggml_backend_meta_host_expert_slices() {
-    static const bool slices = [] {
-        const char * env = getenv("GGML_META_HOST_EXPERTS");
-        return env != nullptr && strcmp(env, "slice") == 0;
-    }();
-    return slices;
-}
-
-// How a host expert bank's work divides among the meta device dev's n_devs devices.
-static ggml_backend_meta_split_state ggml_backend_meta_host_expert_split_state(
-        ggml_backend_dev_t dev, const ggml_tensor * bank, size_t n_devs) {
-    if (ggml_backend_meta_host_expert_slices()) {
-        const ggml_backend_meta_split_state ss = ggml_backend_meta_user_split_state(dev, bank);
-        if ((ss.axis != GGML_BACKEND_SPLIT_AXIS_0 && ss.axis != GGML_BACKEND_SPLIT_AXIS_1) || ss.n_segments != 1 || ss.nr[0] != 1) {
-            GGML_ABORT("%s: GGML_META_HOST_EXPERTS=slice needs one slice of %s per device", __func__, bank->name);
-        }
-        return ss;
-    }
-    ggml_backend_meta_split_state ss = {GGML_BACKEND_SPLIT_AXIS_2, {0}, {1}, 1};
-    for (size_t j = 0; j < n_devs; j++) {
-        ss.ne[j] = ggml_backend_meta_host_expert_share(bank->ne[2], n_devs, j, nullptr);
-    }
-    return ss;
-}
-
-// Device j's part of a host tensor under ss: a view that keeps the tensor's strides, at an address that
-// stays put while the tensor does, since device graphs hold it.
-static ggml_tensor * ggml_backend_meta_host_part(const ggml_tensor * tensor, const ggml_backend_meta_split_state & ss,
-        size_t n_devs, size_t j) {
+static ggml_tensor * ggml_backend_meta_host_expert_shard(
+        const struct ggml_tensor * tensor, int axis, size_t n_devs, size_t j, int32_t * lo_out) {
     static std::mutex mu;
-    static std::map<std::tuple<const ggml_tensor *, size_t, size_t>, std::unique_ptr<ggml_tensor>> parts;
-    if (ss.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
-        return const_cast<ggml_tensor *>(tensor);
+    // keyed by the range: a graph holding a shard keeps its window if the shares change
+    static std::map<std::tuple<const ggml_tensor *, int64_t, int64_t>, std::unique_ptr<ggml_tensor>> shards;
+    GGML_ASSERT(axis >= 0 && axis < GGML_MAX_DIMS && j < n_devs);
+    int64_t lo;
+    const int64_t n = ggml_backend_meta_host_expert_share(tensor->ne[axis], n_devs, j, &lo);
+    if (lo_out != nullptr) {
+        *lo_out = (int32_t) lo;
     }
-    const int axis = int(ss.axis);
-    GGML_ASSERT(axis >= 0 && axis < GGML_MAX_DIMS && ss.n_segments == 1 && j < n_devs);
-    int64_t lo = 0;
-    for (size_t i = 0; i < j; i++) {
-        lo += ss.ne[i];
-    }
-    // an EXL3 row of blocks is 16 rows deep, so a slice of its input axis starts 16 block rows in
-    const size_t offset = axis > 0 ? size_t(lo) * tensor->nb[axis] :
-        ggml_row_size(tensor->type, lo) * (ggml_type_is_exl3(tensor->type) ? 16 : 1);
-    void * data = (char *) tensor->data + offset;
     std::lock_guard<std::mutex> lock(mu);
-    auto & part = parts[{tensor, n_devs, j}];
-    if (!part || part->data != data || part->buffer != tensor->buffer) {
-        if (!part) {
-            part = std::make_unique<ggml_tensor>();
+    auto & shard = shards[{tensor, lo, n}];
+    void * data = (char *) tensor->data + lo * tensor->nb[axis];
+    // the shard's address is what device graphs hold; rewrite it only if the host tensor was reloaded
+    if (!shard || shard->data != data || shard->buffer != tensor->buffer) {
+        if (!shard) {
+            shard = std::make_unique<ggml_tensor>();
         }
-        *part = *tensor;
-        part->ne[axis] = ss.ne[j];
-        part->data = data;
+        *shard = *tensor;
+        shard->ne[axis] = n;
+        shard->data = data;
     }
-    return part.get();
+    return shard.get();
 }
 
-void ggml_backend_meta_host_expert_op(ggml_backend_dev_t dev, const struct ggml_tensor * op, size_t n_devs, size_t j,
-        struct ggml_tensor * op_j) {
-    const ggml_backend_meta_split_state ss = ggml_backend_meta_host_expert_split_state(dev, op->src[0], n_devs);
-    op_j->src[0] = ggml_backend_meta_host_part(op->src[0], ss, n_devs, j);
-    // per-expert scales [dim, expert] follow the bank: its expert range, or their own slice rule
-    ggml_backend_meta_split_state scale_ss = ss;
-    scale_ss.axis = GGML_BACKEND_SPLIT_AXIS_1;
-    for (int i = 3; i <= 4; i++) {
-        if (op->src[i] != nullptr && !ggml_backend_buffer_is_meta(op->src[i]->buffer)) {
-            op_j->src[i] = ggml_backend_meta_host_part(op->src[i],
-                ss.axis == GGML_BACKEND_SPLIT_AXIS_2 ? scale_ss : ggml_backend_meta_user_split_state(dev, op->src[i]), n_devs, j);
+void ggml_backend_meta_host_expert_op(const ggml_tensor * op, size_t n_devs, size_t j, ggml_tensor * op_j) {
+    int32_t lo = 0;
+    op_j->src[0] = ggml_backend_meta_host_expert_shard(op->src[0], 2, n_devs, j, &lo);
+    for (int i = 3; i <= 4; ++i) {
+        if (op->src[i] && !ggml_backend_buffer_is_meta(op->src[i]->buffer)) {
+            op_j->src[i] = ggml_backend_meta_host_expert_shard(op->src[i], 1, n_devs, j, nullptr);
         }
     }
-    if (ss.axis == GGML_BACKEND_SPLIT_AXIS_2) {
-        int32_t lo = 0;
-        for (size_t i = 0; i < j; i++) {
-            lo += (int32_t) ss.ne[i];
-        }
-        ggml_mul_mat_id_set_expert_window(op_j, lo, (int32_t) ss.ne[j]);
-    }
+    ggml_mul_mat_id_set_expert_window(op_j, lo, (int32_t) op_j->src[0]->ne[2]);
 }
 
 // Keep whole-cache invalidation: cached dependents may also be stale. A miss
@@ -1672,9 +1611,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
                 auto & ss = current.src_ss[current.next_src];
                 ss = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
                 if (current.tensor->op == GGML_OP_MUL_MAT_ID && current.next_src == 0) {
-                    // routed host experts: each device computes its own part of the bank
-                    ss = ggml_backend_meta_host_expert_split_state(ggml_backend_meta_buffer_device(current.tensor->buffer),
-                        src, ggml_backend_meta_buffer_n_bufs(current.tensor->buffer));
+                    // routed host experts: each device computes its own range of the expert axis
+                    const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(current.tensor->buffer);
+                    ss.axis = GGML_BACKEND_SPLIT_AXIS_2;
+                    for (size_t j = 0; j < n_bufs; j++) {
+                        ss.ne[j] = ggml_backend_meta_host_expert_share(src->ne[2], n_bufs, j, nullptr);
+                    }
                 }
                 ++current.next_src;
             } else if (const auto * cached = ggml_backend_meta_find_split_state(src, true)) {
@@ -1852,8 +1794,7 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
             }
         }
         if (host_experts) {
-            // routed host experts: this device reads its own part of the bank and of the expert scales
-            ggml_backend_meta_host_expert_op(ggml_backend_meta_buffer_device(tensor->buffer), tensor, n_simple_bufs, j, t_ij);
+            ggml_backend_meta_host_expert_op(tensor, n_simple_bufs, j, t_ij);
         }
 
         simple_tensors.push_back(t_ij);
@@ -2108,6 +2049,22 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
             // TODO other simple backend may be better
             const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
             ggml_backend_tensor_get(simple_tensor, data, offset, size);
+        } break;
+        case GGML_BACKEND_SPLIT_AXIS_DISJOINT: {
+            // every row is non-zero on one device and never all-reduced in place: the value is the sum of the devices
+            GGML_ASSERT(tensor->type == GGML_TYPE_F32);
+            GGML_ASSERT(offset % sizeof(float) == 0);
+            GGML_ASSERT(size   % sizeof(float) == 0);
+            const size_t n_values = size / sizeof(float);
+            ggml_backend_tensor_get(ggml_backend_meta_buffer_simple_tensor(tensor, 0), data, offset, size);
+            float * sum = (float *) data;
+            std::vector<float> tmp(n_values);
+            for (size_t j = 1; j < n_bufs; j++) {
+                ggml_backend_tensor_get(ggml_backend_meta_buffer_simple_tensor(tensor, j), tmp.data(), offset, size);
+                for (size_t i = 0; i < n_values; i++) {
+                    sum[i] += tmp[i];
+                }
+            }
         } break;
         default: {
             GGML_ABORT("fatal error");
@@ -2597,6 +2554,11 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
             ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, 0);
             const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
             ggml_backend_tensor_get_async(simple_backend, simple_tensor, data, offset, size);
+        } break;
+        case GGML_BACKEND_SPLIT_AXIS_DISJOINT: {
+            // e.g. routed host experts feeding a bias add on the CPU: reduced on the host
+            ggml_backend_synchronize(backend);
+            ggml_backend_tensor_get(tensor, data, offset, size);
         } break;
         default: {
             GGML_ABORT("fatal error");

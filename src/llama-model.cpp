@@ -1075,14 +1075,19 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             // the V head size can differ from the K head size (e.g. MiMo d_k=192 d_v=128):
             // align V tensors to whole V heads at the same head-index scale as Q and K so all
             // three stay in lockstep per device
-            const int64_t granularity_v  = (granularity_kv / hparams.n_embd_head_k(il)) * hparams.n_embd_head_v(il);
+            const int64_t heads_kv       = granularity_kv / hparams.n_embd_head_k(il);
+            const int64_t granularity_v  = heads_kv * hparams.n_embd_head_v(il);
+            if (std::regex_match(tensor_name, pattern_kv_cache)) {
+                GGML_ASSERT(segments.size() == 1);
+                // whole heads at the cache's stored head width, which a turbo cache pads to a multiple of 128
+                return {heads_kv * (tensor->ne[0] / hparams.n_head_kv(il))};
+            }
             if (std::regex_match(tensor_name, pattern_kv_weight) ||
                 std::regex_match(tensor_name, pattern_kv_scale) ||
                 std::regex_match(tensor_name, pattern_v_exps_weight) ||
-                std::regex_match(tensor_name, pattern_kv_bias) ||
-                std::regex_match(tensor_name, pattern_kv_cache)) {
+                std::regex_match(tensor_name, pattern_kv_bias)) {
                 GGML_ASSERT(segments.size() == 1);
-                const bool is_v = tensor_name.find("attn_v") != std::string::npos || tensor_name.find("cache_v") != std::string::npos;
+                const bool is_v = tensor_name.find("attn_v") != std::string::npos;
                 return {is_v ? granularity_v : granularity_kv};
             }
             if (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_qkv_scale) ||
@@ -1171,9 +1176,17 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 std::lcm(granularity[is], int64_t(128)) : granularity[is];
             int64_t low = 0;
             size_t j = 0;
+            const float scan_n = tensor_split_scan.back();
             for (; j < ud->n_devices - 1; j++) {
-                int64_t high = tensor_split_scan.back() == 0.0f ?
-                    ne_s * (j+1)/ud->n_devices : ne_s * tensor_split_scan[j]/tensor_split_scan.back();
+                int64_t high;
+                if (scan_n == 0.0f) {
+                    high = ne_s * (j+1)/ud->n_devices;
+                } else if (ne_s % g_s == 0) {
+                    // whole granules round alike across tensors that split in lockstep (a projection and its padded cache)
+                    high = int64_t(ne_s/g_s * tensor_split_scan[j]/scan_n) * g_s;
+                } else {
+                    high = int64_t(ne_s * tensor_split_scan[j]/scan_n);
+                }
                 if (high % g_s != 0) {
                     high -= high % g_s;
                 }

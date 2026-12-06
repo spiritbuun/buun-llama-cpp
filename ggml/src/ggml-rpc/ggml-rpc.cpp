@@ -1553,7 +1553,8 @@ bool rpc_server::memset_tensor(const rpc_msg_memset_tensor_req & request) {
 
 ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor) {
     // Validate tensor type before using it
-    if (tensor->type >= GGML_TYPE_COUNT || tensor->op >= GGML_OP_COUNT) {
+    // a host feed's parameters hold a pointer into the client's process
+    if (tensor->type >= GGML_TYPE_COUNT || tensor->op >= GGML_OP_COUNT || tensor->op == GGML_OP_HOST_FEED) {
         GGML_LOG_ERROR("[%s] invalid tensor type received: %u\n", __func__, tensor->type);
         return nullptr;
     }

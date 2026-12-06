@@ -20,7 +20,8 @@ void ggml_cpu_exl3_compute(const struct ggml_compute_params * params, struct ggm
 //   dot:     integer sums for output block `block` (128 outputs) over k tiles
 //            [kt0, kt1); raw holds rows*128 entries. Slices of k add up.
 //   finish:  raw sums -> the block's 128 outputs; svh points at the block.
-GGML_BACKEND_API bool ggml_cpu_exl3_int8_supports(enum ggml_type type);
+// supports: whether a matrix of the type with rows k wide fits the kernel.
+GGML_BACKEND_API bool ggml_cpu_exl3_int8_supports(enum ggml_type type, int64_t k);
 GGML_BACKEND_API int ggml_cpu_exl3_int8_prepare(const float * x, const ggml_fp16_t * suh, int64_t k,
         float * work, int32_t * splat, float * q, int32_t * sum);
 GGML_BACKEND_API void ggml_cpu_exl3_int8_dot(enum ggml_type type, const void * w, int64_t k, int rows,

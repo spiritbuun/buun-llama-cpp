@@ -35,7 +35,7 @@ bool moe_cache_env_i64(const char * name, int64_t min_value, int64_t max_value, 
 // ggml_moe_tier_resolve runs before the launch (moe-tier.cuh).
 struct ggml_moe_tier_route;
 
-// EXP landing slots: free cache slots a routed launch stages its host-resident experts into,
+// Landing slots: free cache slots a routed launch stages its host-resident experts into,
 // so the staged copy is the cache fill. Mapped host memory: kernels take slots in stream order
 // and record what landed, the host commits and refills the list between evaluations.
 static constexpr int moe_cache_land_max = 256;
@@ -50,19 +50,8 @@ struct ggml_moe_cache_land {
     int32_t n;                                  // slots offered
     char * slot[moe_cache_land_max];
     const void * const * table[moe_cache_land_max]; // the route table the landed expert belongs to
-    int32_t expert[moe_cache_land_max];     // -1 while a prefetch has not landed
-    int32_t fetched;                            // prefetch copies started
-    int32_t fetch_hits;                         // prefetched experts a launch then read
+    int32_t expert[moe_cache_land_max];
     int32_t floor;                              // a miss lands only when its value + 1 exceeds this
-    int32_t gated;                              // staged misses the floor kept out
-    int32_t promoted;                           // EXP stat: CPU-share misses the gate sent to the bus to land
-    // EXP census, reset by each commit: routed pairs, pairs on host-resident experts, distinct host
-    // experts per launch, those past the stage slots (read in place), and copies to scratch with no offer left
-    int32_t pairs;
-    int32_t miss_pairs;
-    int32_t staged;
-    int32_t unstaged;
-    int32_t scratch;
 };
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -114,6 +103,7 @@ struct ggml_moe_cache_route_table {
     int32_t * log = nullptr;
     const void * scales[2] = {nullptr, nullptr};
     int n_expert = 0;
+    int n_devices = 0;                    // CUDA devices with registered expert routes in this session
     size_t expert_size = 0;
     ggml_moe_tier_route * tier = nullptr;
     // device view of an untiered route's host expert bytes (tiered: null, the tier arena holds them)
@@ -131,6 +121,9 @@ bool ggml_moe_cache_route_find(const void * host_base, ggml_moe_cache_route_tabl
 // Changes with each evaluation and each repoint of this device's tables: a copy of a table taken
 // before a change may hold a slot since refilled.
 uint64_t ggml_moe_cache_route_epoch(void);
+
+// A change to a device's routing topology can change the CPU-share policy baked into a graph.
+uint64_t ggml_moe_cache_topology_epoch(int physical_device);
 
 // CUDA buffers this thread allocates inside the scope are VMM mappings that the
 // cache can alias (cuMemRetainAllocationHandle). No-op without VMM.

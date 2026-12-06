@@ -1461,7 +1461,6 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "OPT_STEP_SGD",
 
     "GLU",
-
     "KQ_MASK_POS",
     "HOST_FEED",
 };
@@ -1585,7 +1584,6 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sgd(x)",
 
     "glu(x)",
-
     "kq_mask_pos(k_pos, q_pos)",
     "host_feed(seq)",
 };

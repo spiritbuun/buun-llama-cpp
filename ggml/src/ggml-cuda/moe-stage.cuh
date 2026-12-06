@@ -15,7 +15,6 @@ static constexpr int ggml_moe_stage_max_mats = 3;
 // pointers to read, null for an unrouted matrix.
 struct ggml_moe_stage_mat {
     const ggml_moe_cache_route_table * route = nullptr;
-    bool log = false;                   // the launch does not log its own pairs: the stage writes the route log
     float * y = nullptr;                // expert window: output rows of pairs routed outside it are zeroed
     int n_out = 0;                      // their width
     // staged for the next launch of the same ids, which takes it with ggml_moe_stage_take: one copy
