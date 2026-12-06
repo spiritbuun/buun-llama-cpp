@@ -1487,8 +1487,8 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
     llm_graph_input_attn_k_iswa * inp_attn = build_attn_inp_k_iswa();
 
     // ratio-0 layers: plain rope at rope_theta, no YaRN (original_seq_len 0)
-    const auto rope = [&](ggml_tensor * t) {
-        t = ggml_rope_ext(ctx0, t, inp_pos, nullptr, n_embd_head_rope, rope_type, 0,
+    const auto rope = [&](ggml_tensor * t, ggml_tensor * pos) {
+        t = ggml_rope_ext(ctx0, t, pos, nullptr, n_embd_head_rope, rope_type, 0,
                 freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
         return ggml_rope_set_offset(t, n_embd_head_nope);
     };
@@ -1505,7 +1505,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
             ggml_tensor * kv = build_lora_mm(layer.wkv, inp_g);
             kv = build_norm(kv, layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
             kv = ggml_reshape_3d(ctx0, kv, n_embd_head, 1, n_tokens);
-            kv = rope(kv);
+            kv = rope(kv, inp_pos);
             cb(kv, "kv_injected", il);
 
             if (inp_attn->self_k_rot_swa) {
@@ -1521,9 +1521,17 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
     }
 
     // single-graph fused cycle: rows [0, n_inj) are staged injections from the carry tensor,
-    // spliced in after attn_norm so their KV takes the inject-graph math (see graph_dsv4)
+    // spliced in after attn_norm so their KV takes the inject-graph math (see graph_dsv4).
+    // Nothing reads their queries or outputs, so with a sliceable (single-stream) mask they
+    // only write KV and the layer stack runs rows [q0, n_tokens)
     const int64_t n_inj = cparams.dflash_oneg_stage ? cparams.dflash_oneg_n_inject : 0;
     GGML_ASSERT(n_inj < n_tokens);
+
+    ggml_tensor * m = inp_attn->self_kq_mask_swa_cnv;
+    const bool    kv_inj = n_inj > 0 && m && m->ne[2] == 1 && m->ne[3] == 1 && ggml_is_contiguous(m);
+    const int64_t q0     = kv_inj ? n_inj : 0;
+    const int64_t n_q    = n_tokens - q0;
+    ggml_tensor * pos_q  = dflash_noise_tokens(ctx0, inp_pos, q0);
 
     auto * tok_embd = model.tok_embd;
     if (tok_embd == nullptr) {
@@ -1540,7 +1548,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
 
     ggml_tensor * inp_tokens = inp->tokens;
 
-    ggml_tensor * inpL = build_get_rows_embd(tok_embd, inp->tokens);
+    ggml_tensor * inpL = build_get_rows_embd(tok_embd, dflash_noise_tokens(ctx0, inp->tokens, q0));
     cb(inpL, "inp_noise_embd", -1);
     // the target's token embedding lives on the host: gather first, so its split precedes the
     // device work instead of cutting the graph after the staged encoder (the upload of its rows
@@ -1564,28 +1572,32 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
     GGML_ASSERT(n_embd_head == n_embd_head_v);
     GGML_ASSERT(n_head % n_groups == 0);
 
-    inpL = ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens);
-    inpL = ggml_repeat_4d(ctx0, inpL, n_embd, hc, n_tokens, 1);
+    inpL = ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_q);
+    inpL = ggml_repeat_4d(ctx0, inpL, n_embd, hc, n_q, 1);
     cb(inpL, "hc_init", -1);
 
     // window of a block = window of its first query, see n_swa. A fused cycle rewrites only the
-    // noise rows: the injection prefix (its scratch seq) keeps its own rows.
-    {
-        ggml_tensor * m = inp_attn->self_kq_mask_swa_cnv;
+    // noise rows: the injection prefix (its scratch seq) keeps its own rows, or has none when KV-only.
+    if (m) {
         const int64_t n_blocks = (int64_t) ubatch.n_seqs_unq - (n_inj > 0 ? 1 : 0);
         const int64_t n_noise  = n_tokens - n_inj;
         const int64_t bd       = n_blocks > 0 ? n_noise / n_blocks : 0;
+        const size_t  off      = (size_t) n_inj * m->nb[1];
+        ggml_tensor * mn = nullptr;
         // blocks may not straddle the per-stream planes of a non-unified mask
-        if (m && bd > 1 && n_noise % n_blocks == 0 && m->ne[2] == 1 && ggml_is_contiguous(m) &&
+        if (bd > 1 && n_noise % n_blocks == 0 && m->ne[2] == 1 && ggml_is_contiguous(m) &&
                 (m->ne[3] == 1 || (n_inj == 0 && m->ne[1] % bd == 0))) {
-            const size_t off = (size_t) n_inj * m->nb[1];
-            ggml_tensor * mn = ggml_view_3d(ctx0, m, m->ne[0], bd, n_blocks, m->nb[1], bd*m->nb[1], off);
+            mn = ggml_view_3d(ctx0, m, m->ne[0], bd, n_blocks, m->nb[1], bd*m->nb[1], off);
             ggml_tensor * r0 = ggml_view_3d(ctx0, m, m->ne[0], 1,  n_blocks, m->nb[1], bd*m->nb[1], off);
             mn = ggml_reshape_2d(ctx0, ggml_repeat(ctx0, r0, mn), m->ne[0], n_noise);
-            if (n_inj > 0) {
+            if (n_inj > 0 && !kv_inj) {
                 mn = ggml_concat(ctx0, ggml_view_2d(ctx0, m, m->ne[0], n_inj, m->nb[1], 0), mn, 1);
             }
-            inp_attn->self_kq_mask_swa_cnv = ggml_reshape_4d(ctx0, mn, m->ne[0], m->ne[1], 1, m->ne[3]);
+        } else if (kv_inj) {
+            mn = ggml_view_2d(ctx0, m, m->ne[0], n_q, m->nb[1], off);
+        }
+        if (mn) {
+            inp_attn->self_kq_mask_swa_cnv = ggml_reshape_4d(ctx0, mn, m->ne[0], n_q / m->ne[3], 1, m->ne[3]);
             cb(inp_attn->self_kq_mask_swa_cnv, "dspark_block_mask", -1);
         }
     }
@@ -1604,7 +1616,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
         ggml_tensor * cur;
         if (pre_prev == nullptr) {
             // identity pre-mix of the first stage: copy 0
-            cur = ggml_cont(ctx0, ggml_view_2d(ctx0, inpL, n_embd, n_tokens, inpL->nb[2], 0));
+            cur = ggml_cont(ctx0, ggml_view_2d(ctx0, inpL, n_embd, n_q, inpL->nb[2], 0));
         } else {
             cur = build_hc_pre(inpL, pre_prev, il);
         }
@@ -1613,8 +1625,12 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
         cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
+        ggml_tensor * kv_in = cur;
         if (inp_g) {
-            cur = ggml_concat(ctx0, inp_g, dflash_noise_rows(ctx0, cur, n_inj), 1);
+            kv_in = ggml_concat(ctx0, inp_g, dflash_noise_rows(ctx0, cur, n_inj - q0), 1);
+            if (!kv_inj) {
+                cur = kv_in;
+            }
         }
 
         // non-causal draft context: block queries see the main-KV ring plus every block key
@@ -1624,14 +1640,14 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
             cb(qr, "qr_norm", il);
 
             ggml_tensor * q = build_lora_mm(layer.wq_b, qr);
-            q = ggml_reshape_3d(ctx0, q, n_embd_head, n_head, n_tokens);
-            q = rope(q);
+            q = ggml_reshape_3d(ctx0, q, n_embd_head, n_head, n_q);
+            q = rope(q, pos_q);
             cb(q, "q", il);
 
-            ggml_tensor * kv = build_lora_mm(layer.wkv, cur);
+            ggml_tensor * kv = build_lora_mm(layer.wkv, kv_in);
             kv = build_norm(kv, layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
             kv = ggml_reshape_3d(ctx0, kv, n_embd_head, 1, n_tokens);
-            kv = rope(kv);
+            kv = rope(kv, inp_pos);
             cb(kv, "kv", il);
 
             ggml_tensor * out = build_attn(inp_attn,
@@ -1641,18 +1657,18 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
                     kq_scale, il);
             cb(out, "attn_raw", il);
 
-            out = ggml_reshape_3d(ctx0, out, n_embd_head, n_head, n_tokens);
-            out = ggml_rope_ext_back(ctx0, out, inp_pos, nullptr, n_embd_head_rope, rope_type, 0,
+            out = ggml_reshape_3d(ctx0, out, n_embd_head, n_head, n_q);
+            out = ggml_rope_ext_back(ctx0, out, pos_q, nullptr, n_embd_head_rope, rope_type, 0,
                     freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
             out = ggml_rope_set_offset(out, n_embd_head_nope);
             cb(out, "attn_derope", il);
 
-            out = ggml_reshape_3d(ctx0, out, o_group_dim, n_groups, n_tokens);
+            out = ggml_reshape_3d(ctx0, out, o_group_dim, n_groups, n_q);
             out = ggml_permute(ctx0, out, 0, 2, 1, 3);
             ggml_tensor * oa = ggml_mul_mat(ctx0, layer.wo_a, out);
             cb(oa, "attn_wo_a", il);
             oa = ggml_permute(ctx0, oa, 0, 2, 1, 3);
-            oa = ggml_cont_2d(ctx0, oa, o_lora_rank*n_groups, n_tokens);
+            oa = ggml_cont_2d(ctx0, oa, o_lora_rank*n_groups, n_q);
 
             cur = build_lora_mm(layer.wo_b, oa);
             cb(cur, "attn_out", il);
@@ -1695,7 +1711,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
 
         inpL = build_hc_post(cur, residual, post, comb, il);
 
-        ggml_tensor * l_out = ggml_reshape_2d(ctx0, inpL, n_embd*hc, n_tokens);
+        ggml_tensor * l_out = ggml_reshape_2d(ctx0, inpL, n_embd*hc, n_q);
         cb(l_out, "l_out", il);
         ggml_build_forward_expand(gf, l_out);
 
@@ -1707,7 +1723,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
     cb(cur, "hc_out", -1);
 
     // only the noise rows produce outputs
-    cur = dflash_noise_rows(ctx0, cur, n_inj);
+    cur = dflash_noise_rows(ctx0, cur, n_inj - q0);
 
     // confidence head takes the un-normed collapsed state
     res->t_embd = cur;
