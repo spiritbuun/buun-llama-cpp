@@ -197,7 +197,7 @@ static const std::vector<float> * turbo_vmean_table(
 
 // turbo KV pads every head to a multiple of 128: crop the attention output back to the model's V head width
 static ggml_tensor * crop_padded_attn_heads(ggml_context * ctx, ggml_tensor * cur, int64_t n_head, int64_t head_v) {
-    const int64_t head_out = n_head > 0 ? cur->ne[0] / n_head : head_v;
+    const int64_t head_out = cur->ne[0] / n_head;
     if (head_out <= head_v) {
         return cur;
     }

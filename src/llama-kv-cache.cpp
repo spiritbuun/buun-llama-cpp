@@ -1216,34 +1216,21 @@ llama_kv_cache::llama_kv_cache(
             }
         }
 
-        // Turbo head padding: FWHT requires head_dim % 128 == 0
-        // Pad per-head to nearest 128 with zeros (contribute nothing via Parseval's theorem).
-        // Flash attention needs equal K and V head widths, so a turbo side pads the other side too.
+        // Turbo head padding: the FWHT needs heads that are a multiple of 128, so a turbo side zero-pads the
+        // heads of both sides (zeros contribute nothing via Parseval; flash attention needs equal K and V widths).
         uint32_t n_embd_k_alloc = n_embd_k_gqa;
         uint32_t n_embd_v_alloc = n_embd_v_gqa;
-        {
-            const bool turbo_pad = ggml_type_is_turbo(layer_type_k) || ggml_type_is_turbo(layer_type_v) || dynamic_turbo_layout;
-            if (turbo_pad) {
-                uint32_t head_k = hparams.n_embd_head_k(il);
-                uint32_t padded = ((head_k + 127) / 128) * 128;
-                if (padded > head_k) {
-                    n_embd_k_alloc = padded * hparams.n_head_kv(il);
-                }
+        if (ggml_type_is_turbo(layer_type_k) || ggml_type_is_turbo(layer_type_v) || dynamic_turbo_layout) {
+            const uint32_t n_head_kv = hparams.n_head_kv(il);
+            n_embd_k_alloc = GGML_PAD(hparams.n_embd_head_k(il), 128) * n_head_kv;
+            if (!v_trans) {
+                n_embd_v_alloc = GGML_PAD(hparams.n_embd_head_v(il), 128) * n_head_kv;
             }
-            if (turbo_pad && !v_trans) {
-                uint32_t head_v = hparams.n_embd_head_v(il);
-                uint32_t padded = ((head_v + 127) / 128) * 128;
-                if (padded > head_v) {
-                    n_embd_v_alloc = padded * hparams.n_head_kv(il);
-                }
-            }
-            if (n_embd_k_alloc != n_embd_k_gqa || n_embd_v_alloc != n_embd_v_gqa) {
-                static bool logged = false;
-                if (!logged) {
-                    LLAMA_LOG_INFO("llama_kv_cache: turbo head padding: %u -> %u per head\n",
-                        hparams.n_embd_head_k(il), ((hparams.n_embd_head_k(il) + 127) / 128) * 128);
-                    logged = true;
-                }
+            static bool logged = false;
+            if (!logged && (n_embd_k_alloc != n_embd_k_gqa || n_embd_v_alloc != n_embd_v_gqa)) {
+                LLAMA_LOG_INFO("llama_kv_cache: turbo head padding: K %u -> %u, V %u -> %u per head\n",
+                    hparams.n_embd_head_k(il), n_embd_k_alloc / n_head_kv, hparams.n_embd_head_v(il), n_embd_v_alloc / n_head_kv);
+                logged = true;
             }
         }
 

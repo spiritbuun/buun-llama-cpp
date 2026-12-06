@@ -2039,32 +2039,17 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
             const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
             ggml_backend_tensor_get(simple_tensor, data, offset, size);
         } break;
-        case GGML_BACKEND_SPLIT_AXIS_PARTIAL:
         case GGML_BACKEND_SPLIT_AXIS_DISJOINT: {
-            // the inverse of set_tensor: the value is the sum of the device partials
+            // every row is non-zero on one device and never all-reduced in place: the value is the sum of the devices
             GGML_ASSERT(tensor->type == GGML_TYPE_F32);
             GGML_ASSERT(offset % sizeof(float) == 0);
             GGML_ASSERT(size   % sizeof(float) == 0);
             const size_t n_values = size / sizeof(float);
-            bool has_contributor_mask = false;
-            for (size_t j = 0; j < n_bufs; j++) {
-                has_contributor_mask |= split_state.ne[j] != 0;
-            }
+            ggml_backend_tensor_get(ggml_backend_meta_buffer_simple_tensor(tensor, 0), data, offset, size);
             float * sum = (float *) data;
-            std::vector<float> tmp;
-            bool first = true;
-            for (size_t j = 0; j < n_bufs; j++) {
-                if (has_contributor_mask && split_state.ne[j] == 0) {
-                    continue;
-                }
-                const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                if (first) {
-                    ggml_backend_tensor_get(simple_tensor, data, offset, size);
-                    first = false;
-                    continue;
-                }
-                tmp.resize(n_values);
-                ggml_backend_tensor_get(simple_tensor, tmp.data(), offset, size);
+            std::vector<float> tmp(n_values);
+            for (size_t j = 1; j < n_bufs; j++) {
+                ggml_backend_tensor_get(ggml_backend_meta_buffer_simple_tensor(tensor, j), tmp.data(), offset, size);
                 for (size_t i = 0; i < n_values; i++) {
                     sum[i] += tmp[i];
                 }
@@ -2556,7 +2541,6 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
             const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
             ggml_backend_tensor_get_async(simple_backend, simple_tensor, data, offset, size);
         } break;
-        case GGML_BACKEND_SPLIT_AXIS_PARTIAL:
         case GGML_BACKEND_SPLIT_AXIS_DISJOINT: {
             // e.g. routed host experts feeding a bias add on the CPU: reduced on the host
             ggml_backend_synchronize(backend);
