@@ -1872,7 +1872,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     // Baked means describe the target trunk, not appended MTP blocks. Resolve
     // before load_arch_hparams() repurposes n_embd for the qwen35 hybrid.
-    hparams.turbo_meansub_id = ggml_turbo_meansub_model_id(
+    // A tensor split shards the KV cache by head while the encoders index the mean row from the
+    // shard's first channel, so the tap stays off there.
+    hparams.turbo_meansub_id = split_mode() == LLAMA_SPLIT_MODE_TENSOR ? 0 : ggml_turbo_meansub_model_id(
             arch_name().c_str(), (int) hparams.n_layer(), (int) hparams.n_embd);
 
     ml.get_key(LLM_KV_EXPERT_COUNT,            hparams.n_expert,        false);
