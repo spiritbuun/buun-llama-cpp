@@ -1204,27 +1204,22 @@ llama_kv_cache::llama_kv_cache(
             }
         }
 
-        // Turbo FA vec kernel supports head_dim <= 512.
-        // Fall back to f16 for layers with larger head dimensions, and for a K-only MLA head that would need
-        // padding (its V is a prefix view of K).
-        {
-            const uint32_t head_k = hparams.n_embd_head_k(il);
-            const uint32_t head_v = hparams.n_embd_head_v(il);
-            if (ggml_type_is_turbo(layer_type_k) && (head_k > 512 || (!has_v && head_k % 128 != 0))) {
+        // Turbo pads K and V to one common head width (below), and FA needs a kernel for that width:
+        // fall back to f16 on both sides when it has none.
+        const bool turbo_k = ggml_type_is_turbo(layer_type_k);
+        const bool turbo_v = has_v && ggml_type_is_turbo(layer_type_v);
+        if ((turbo_k || turbo_v) && !hparams.turbo_head_supported(il)) {
+            if (turbo_k) {
                 layer_type_k = GGML_TYPE_F16;
-                static bool logged_k = false;
-                if (!logged_k) {
-                    LLAMA_LOG_WARN("llama_kv_cache: layer %d head_dim_k=%u unsupported by turbo FA, falling back to f16 K\n", il, head_k);
-                    logged_k = true;
-                }
             }
-            if (ggml_type_is_turbo(layer_type_v) && head_v > 512) {
+            if (turbo_v) {
                 layer_type_v = GGML_TYPE_F16;
-                static bool logged_v = false;
-                if (!logged_v) {
-                    LLAMA_LOG_WARN("llama_kv_cache: layer %d head_dim_v=%u > 512, falling back to f16 V (turbo FA limit)\n", il, head_v);
-                    logged_v = true;
-                }
+            }
+            static bool logged = false;
+            if (!logged) {
+                LLAMA_LOG_WARN("llama_kv_cache: layer %d head_dim K=%u V=%u (turbo width %u) unsupported by turbo FA, falling back to f16\n",
+                    il, hparams.n_embd_head_k(il), hparams.n_embd_head_v(il), hparams.turbo_head_pad(il));
+                logged = true;
             }
         }
 
@@ -1235,8 +1230,7 @@ llama_kv_cache::llama_kv_cache(
         uint32_t n_embd_v_alloc = n_embd_v_gqa;
         if (ggml_type_is_turbo(layer_type_k) || (has_v && ggml_type_is_turbo(layer_type_v)) || dynamic_turbo_layout) {
             const uint32_t n_head_kv = hparams.n_head_kv(il);
-            const uint32_t head_pad  = GGML_PAD(has_v ? std::max(hparams.n_embd_head_k(il), hparams.n_embd_head_v(il))
-                                                      : hparams.n_embd_head_k(il), 128);
+            const uint32_t head_pad  = hparams.turbo_head_pad(il);
             n_embd_k_alloc = head_pad * n_head_kv;
             if (!v_trans) {
                 n_embd_v_alloc = head_pad * n_head_kv;
@@ -1265,8 +1259,8 @@ llama_kv_cache::llama_kv_cache(
 
         map_layer_ids[il] = layers.size();
 
-        layers.push_back({ il, k, v, k_stream, v_stream,
-                { hparams.turbo_meansub_id, (int) il } });
+        const int v_head_stride = has_v && hparams.n_head_kv(il) > 0 ? (int) (n_embd_v_alloc / hparams.n_head_kv(il)) : 0;
+        layers.push_back({ il, k, v, k_stream, v_stream, { hparams.turbo_meansub_id, (int) il, v_head_stride } });
         layer_is_shared.push_back(false);
 
         // TurboQuant: create rotation matrix tensors (once, shared across layers)

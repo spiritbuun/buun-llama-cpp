@@ -1413,6 +1413,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     __func__, block_size);
         }
         this->n_max = this->params.n_max;
+        if (is_dspark) {
+            // the draft loop never reads past n_max proposals: the drafter heads skip those rows
+            llama_set_dflash_n_emit(ctx_dft, (sample_from_anchor ? 0 : 1) + this->params.n_max);
+        }
 
         // fused encoder+injection: the inject decode carries raw concatenated target
         // features and applies fc + enc-norm in-graph, replacing the per-chunk
@@ -1527,16 +1531,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
-        // adaptive draft length controller. Kill switch: GGML_DFLASH_DRAFT_ADAPTIVE=0.
-        // Inkling-2 DSpark (RNN Markov head) has no confidence head and uses a fixed CUDA-graphed
-        // k-token block; disable adaptive shrinking by default unless explicitly opted in.
+        // adaptive draft length controller, GGML_DFLASH_DRAFT_ADAPTIVE=0/1 overrides. Off by default for
+        // DSpark: its short and target-only probe cycles cost more than the depth choice recovers.
         {
-            const char * adpt_env = std::getenv("GGML_DFLASH_DRAFT_ADAPTIVE");
-            if (adpt_env != nullptr) {
-                adaptive = env_on("GGML_DFLASH_DRAFT_ADAPTIVE");
-            } else {
-                adaptive = !llama_model_dspark_has_rnn_markov(model_dft);
-            }
+            const char * v = getenv("GGML_DFLASH_DRAFT_ADAPTIVE");
+            adaptive = v ? atoi(v) != 0 : !is_dspark;
         }
         adpt.resize(n_seq);
         dspark_inj.resize(n_seq);

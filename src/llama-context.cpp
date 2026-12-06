@@ -2414,17 +2414,11 @@ void llama_context::set_dflash_argmax(bool enable) {
 }
 
 void llama_context::set_dflash_target_argmax(int32_t k) {
-    if (cparams.dflash_target_argmax_k == k) {
-        return;
-    }
     cparams.dflash_target_argmax_k = k;
 }
 
 void llama_context::set_dflash_target_mmq_batch(int32_t n_tokens) {
     GGML_ASSERT(n_tokens >= 0);
-    if (cparams.dflash_target_mmq_batch == n_tokens) {
-        return;
-    }
     cparams.dflash_target_mmq_batch = n_tokens;
 }
 
@@ -2841,8 +2835,6 @@ void llama_context::dspark_f_rnn_seq_cp(llama_seq_id seq_id_src, llama_seq_id se
 
 void llama_context::set_dflash_topk(int k) {
     cparams.dflash_topk = (k >= 1) ? k : 1;
-    // invalidate graph cache since output tensor shape changes with K
-    invalidate_graph_results();
 }
 
 void llama_context::set_dflash_block_size(int n) {
@@ -2851,6 +2843,10 @@ void llama_context::set_dflash_block_size(int n) {
         cparams.dflash_block_size = n;
         invalidate_graph_results();
     }
+}
+
+void llama_context::set_dflash_n_emit(int n) {
+    cparams.dflash_n_emit = std::max(0, n);
 }
 
 void llama_context::set_dflash_n_slots(int n) {
@@ -5987,9 +5983,7 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
             }
 
             // GPU capture staging covers this ubatch iff it is the whole batch (single
-            // ubatch), single-slot single-seq, and fits the staging capacity. Toggling
-            // changes graph topology (embedded copies), so invalidate the graph cache
-            // on a switch.
+            // ubatch), single-slot single-seq, and fits the staging capacity.
             {
                 const bool stage_ok = dflash_capture->stage_enabled
                     && !dflash_capture->stage_tensors.empty()
@@ -5999,10 +5993,7 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
                     && (int64_t) ubatch.n_tokens == n_tokens_all
                     && (int) ubatch.n_tokens <= dflash_capture->stage_max_tokens;
                 dflash_capture->stage_active = stage_ok;
-                ggml_tensor ** stage_want = stage_ok ? dflash_capture->stage_tensors.data() : nullptr;
-                if (stage_want != cparams.capture_stage) {
-                    cparams.capture_stage = stage_want;
-                }
+                cparams.capture_stage = stage_ok ? dflash_capture->stage_tensors.data() : nullptr;
                 if (stage_ok) {
                     dflash_capture->stage_n_tokens = (int) ubatch.n_tokens;
                 }
@@ -9105,16 +9096,16 @@ llama_context * llama_init_from_model(
         }
     }
 
-    // a turbo side zero-pads the heads of both sides to a multiple of 128, so the block must divide the padded width
+    // a turbo side zero-pads the heads of both sides to one common width, so the block must divide that width
     const bool turbo_pad = ggml_is_turbo_kv_type(params.type_k) || ggml_is_turbo_kv_type(params.type_v);
-    const auto kv_head_width = [turbo_pad](uint32_t head) {
-        return turbo_pad ? GGML_PAD(head, 128) : head;
+    const auto kv_head_width = [&](uint32_t il, uint32_t head) {
+        return turbo_pad ? model->hparams.turbo_head_pad(il) : head;
     };
 
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {
         const uint32_t blck_size = ggml_blck_size(params.type_k);
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
-            if (kv_head_width(model->hparams.n_embd_head_k(il)) % blck_size != 0) {
+            if (kv_head_width(il, model->hparams.n_embd_head_k(il)) % blck_size != 0) {
                 LLAMA_LOG_ERROR("%s: K cache type %s with block size %u does not divide n_embd_head_k=%u\n",
                     __func__, ggml_type_name(params.type_k), blck_size, model->hparams.n_embd_head_k(il));
                 return nullptr;
@@ -9125,7 +9116,7 @@ llama_context * llama_init_from_model(
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_v)) {
         const uint32_t blck_size = ggml_blck_size(params.type_v);
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
-            if (kv_head_width(model->hparams.n_embd_head_v(il)) % blck_size != 0) {
+            if (kv_head_width(il, model->hparams.n_embd_head_v(il)) % blck_size != 0) {
                 LLAMA_LOG_ERROR("%s: V cache type %s with block size %u does not divide n_embd_head_v=%u\n",
                     __func__, ggml_type_name(params.type_v), blck_size, model->hparams.n_embd_head_v(il));
                 return nullptr;
@@ -9530,6 +9521,10 @@ void llama_set_dflash_n_slots(llama_context * ctx, int n) {
 
 void llama_set_dflash_block_size(llama_context * ctx, int n) {
     ctx->set_dflash_block_size(n);
+}
+
+void llama_set_dflash_n_emit(llama_context * ctx, int n) {
+    ctx->set_dflash_n_emit(n);
 }
 
 void llama_set_tape_recording(llama_context * ctx, bool enable) {

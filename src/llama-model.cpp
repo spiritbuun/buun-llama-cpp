@@ -1878,7 +1878,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     // Baked means describe the target trunk, not appended MTP blocks. Resolve
     // before load_arch_hparams() repurposes n_embd for the qwen35 hybrid.
-    hparams.turbo_meansub_id = ggml_turbo_meansub_model_id(
+    // A tensor split shards the KV cache by head while the encoders index the mean row from the
+    // shard's first channel, so the tap stays off there.
+    hparams.turbo_meansub_id = split_mode() == LLAMA_SPLIT_MODE_TENSOR ? 0 : ggml_turbo_meansub_model_id(
             arch_name().c_str(), (int) hparams.n_layer(), (int) hparams.n_embd);
 
     ml.get_key(LLM_KV_EXPERT_COUNT,            hparams.n_expert,        false);
@@ -3602,22 +3604,15 @@ bool llama_model::supports_turbo_vbr() const {
         }
         has_kv = true;
 
-        // Dynamic Turbo stores the cache in independently 128-padded K/V rows.
-        // Its native FA path supports the resulting matched 128/256/512 geometries.
-        const uint32_t head_k = hparams.n_embd_head_k(il);
-        const uint32_t head_v = hparams.n_embd_head_v(il);
-        const uint32_t padded_k = ((head_k + 127u) / 128u) * 128u;
-        const uint32_t padded_v = ((head_v + 127u) / 128u) * 128u;
-        if (padded_k != padded_v) {
+        // Dynamic Turbo pads K and V to one common head width, like static Turbo.
+        if (!hparams.turbo_head_supported(il)) {
             return false;
         }
         if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
             // Indexed FA on CUDA currently supports head width 128 only under Turbo padding.
-            if (padded_k != 128u) {
+            if (hparams.turbo_head_pad(il) != 128u) {
                 return false;
             }
-        } else if (padded_k != 128u && padded_k != 256u && padded_k != 512u) {
-            return false;
         }
     }
     return has_kv;

@@ -1936,7 +1936,14 @@ static __global__ void mul_mat_vec_q(
     float tmp_gate[ncols_dst][rows_per_cuda_block] = {{0.0f}};
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
-    const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
+
+    // Tail rows re-read the last valid row and are dropped at write-out. A bound check in the dot loop would make
+    // every dot conditional and re-issue its loads per destination column.
+    int kbx_offset[rows_per_cuda_block];
+#pragma unroll
+    for (int i = 0; i < rows_per_cuda_block; ++i) {
+        kbx_offset[i] = sample_x*stride_sample_x + channel_x*stride_channel_x + (row0 + min(i, int(nrows_x) - 1 - row0))*stride_row_x;
+    }
 
     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
@@ -1952,7 +1959,7 @@ static __global__ void mul_mat_vec_q(
             if (kbx_pf < blocks_per_row_x) {
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
-                    const size_t off = (size_t)(kbx_offset + i*stride_row_x + kbx_pf) * ggml_cuda_type_traits<type>::bs;
+                    const size_t off = (size_t)(kbx_offset[i] + kbx_pf) * ggml_cuda_type_traits<type>::bs;
                     mmvq_prefetch_l2((const char *) vx + off);
                     if constexpr (has_fusion) {
                         if (use_gate) {
@@ -1971,18 +1978,13 @@ static __global__ void mul_mat_vec_q(
             // single-column path (same accumulation order, scale multiply and FP32 ops).
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                if constexpr (rows_per_cuda_block > 1) {
-                    if (uint32_t(row0 + i) >= nrows_x) {
-                        continue;
-                    }
-                }
                 float dots[ncols_dst];
                 if constexpr (type == GGML_TYPE_IQ4_XS) {
                     vec_dot_iq4_xs_q8_1_multi<ncols_dst>(
-                        vx, y, stride_col_y, kby, kbx_offset + i*stride_row_x + kbx, kqs, dots);
+                        vx, y, stride_col_y, kby, kbx_offset[i] + kbx, kqs, dots);
                 } else {
                     vec_dot_q5_0_q8_1_multi<ncols_dst>(
-                        vx, y, stride_col_y, kby, kbx_offset + i*stride_row_x + kbx, kqs, dots);
+                        vx, y, stride_col_y, kby, kbx_offset[i] + kbx, kqs, dots);
                 }
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
@@ -1994,26 +1996,21 @@ static __global__ void mul_mat_vec_q(
             for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
-                    if constexpr (rows_per_cuda_block > 1) {
-                        if (uint32_t(row0 + i) >= nrows_x) {
-                            continue;
-                        }
-                    }
                     if constexpr (type == GGML_TYPE_F8_E4M3) {
                         tmp[j][i] += vec_dot_f8_e4m3_q8_1_lut(
-                            vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs, f8_lut);
+                            vx, &y[j*stride_col_y + kby], kbx_offset[i] + kbx, kqs, f8_lut);
                     } else {
                         tmp[j][i] += vec_dot_q_cuda(
-                            vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                            vx, &y[j*stride_col_y + kby], kbx_offset[i] + kbx, kqs);
                     }
                     if constexpr (has_fusion) {
                         if (use_gate) {
                             if constexpr (type == GGML_TYPE_F8_E4M3) {
                                 tmp_gate[j][i] += vec_dot_f8_e4m3_q8_1_lut(
-                                    vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs, f8_lut);
+                                    vgate, &y[j*stride_col_y + kby], kbx_offset[i] + kbx, kqs, f8_lut);
                             } else {
                                 tmp_gate[j][i] += vec_dot_q_cuda(
-                                    vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                                    vgate, &y[j*stride_col_y + kby], kbx_offset[i] + kbx, kqs);
                             }
                         }
                     }

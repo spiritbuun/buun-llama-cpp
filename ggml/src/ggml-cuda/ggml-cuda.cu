@@ -3962,6 +3962,15 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_backend_cuda_context 
         return false;
     }
 
+    // a fused launch takes its precision from the fused output node, so an F16 GEMV that asks for F32 stays unfused
+    const auto wants_f32 = [](const ggml_tensor * node) {
+        return node && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
+               node->src[0]->type == GGML_TYPE_F16 && ggml_prec(node->op_params[0]) == GGML_PREC_F32;
+    };
+    if (wants_f32(tensor) || wants_f32(gate_node)) {
+        return false;
+    }
+
     if (!ggml_cuda_mmvf_layout_supported(src0, src1, is_mul_mat_id ? tensor->src[2] : nullptr, dst, gate)) {
         return false;
     }

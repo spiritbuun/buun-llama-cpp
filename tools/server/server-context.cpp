@@ -1006,6 +1006,16 @@ static bool server_mmproj_defer_restore(
         tokens.find_next_media_chunk(processed - 1).first != nullptr;
 }
 
+// cache_reuse shifts the attention KV of the target and the draft; a recurrent state cannot follow the splice
+static bool server_can_splice_cache(llama_context * ctx_tgt, llama_context * ctx_dft) {
+    const auto can_splice = [](llama_context * ctx) {
+        const llama_model * model = llama_get_model(ctx);
+        return llama_memory_can_shift(llama_get_memory(ctx)) &&
+               !llama_model_is_recurrent(model) && !llama_model_is_hybrid(model);
+    };
+    return can_splice(ctx_tgt) && (!ctx_dft || can_splice(ctx_dft));
+}
+
 // The dynamic VBR runtime controller flips KV tensor types in place as the context fills; state
 // save/restore, context checkpoints and cache reuse all assume a fixed cache layout and would
 // restore/reuse bytes under the wrong tier. Gate them off whenever the controller can arm.
@@ -10831,19 +10841,6 @@ private:
             }
         }
 
-        // cache_reuse splices the ATTENTION KV to close the gap left by a mid-prompt edit, but the
-        // recurrent state is a running frontier the splice does not correct: afterwards it still
-        // encodes the pre-splice token sequence, and the position-only checkpoint selector would
-        // pair that stale recurrent state with the spliced attention timeline and silently install
-        // wrong state. llama_memory_can_shift() above reports only the attention child's capability for
-        // hybrid models (recurrent get_can_shift() returns true unconditionally), so the gate does
-        // not catch this. Disable cache_reuse for any recurrent/hybrid model.
-        if (params_base.n_cache_reuse &&
-            (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt))) {
-            params_base.n_cache_reuse = 0;
-            SRV_WRN("%s\n", "cache_reuse is not supported by recurrent/hybrid models (the recurrent state cannot be spliced), it will be disabled");
-        }
-
         if (llama_model_n_swa(model_tgt) == 0) {
             if (params_base.swa_full) {
                 params_base.swa_full = false;
@@ -10980,6 +10977,18 @@ private:
         // seq_add(). Admit the feature only after the final startup draft owner
         // is known; replacement owners are checked again at recreation time.
         (void) recheck_context_shift_capability(ctx_dft.get(), "startup");
+
+        // cache_reuse splices the ATTENTION KV to close the gap left by a mid-prompt edit, but the
+        // recurrent state is a running frontier the splice does not correct: afterwards it still
+        // encodes the pre-splice token sequence, and the position-only checkpoint selector would
+        // pair that stale recurrent state with the spliced attention timeline and silently install
+        // wrong state. llama_memory_can_shift() reports only the attention child's capability for
+        // hybrid models (recurrent get_can_shift() returns true unconditionally), so it does not
+        // catch this. The splice also shifts the draft, so check it once its startup owner is final.
+        if (params_base.n_cache_reuse && !server_can_splice_cache(ctx_tgt, ctx_dft.get())) {
+            params_base.n_cache_reuse = 0;
+            SRV_WRN("%s\n", "cache_reuse is not supported by recurrent/hybrid models or a draft cache that cannot shift, it will be disabled");
+        }
 
         if (!spec && params_base.speculative.has_synth()) {
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
@@ -20683,10 +20692,7 @@ private:
                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
 
                                 // a request-level n_cache_reuse bypasses the startup gate; the splice shifts the draft too
-                                const bool can_cache_reuse =
-                                    llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
-                                    (!ctx_dft || llama_memory_can_shift(llama_get_memory(ctx_dft.get()))) &&
-                                    !llama_model_is_recurrent(model_tgt) && !llama_model_is_hybrid(model_tgt) &&
+                                const bool can_cache_reuse = server_can_splice_cache(ctx_tgt, ctx_dft.get()) &&
                                     !slot.prompt.tokens.has_mtmd;
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {

@@ -13426,9 +13426,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
     }
-    // 4096 = GLM-5 decode shape; 64 runs the minimum grid; 5 tokens exceeds the fused path
+    // 4096 = GLM-5 decode shape; 64 runs the minimum grid; 5 and 8 tokens run two launches, 9 exceeds the fused path
     for (int64_t n_embd : {64, 1024, 4096}) {
-        for (int64_t n_tokens : {1, 2, 4, 5}) {
+        for (int64_t n_tokens : {1, 2, 4, 5, 8, 9}) {
             test_cases.emplace_back(new test_dsv4_hc_pre_chain(n_embd, n_tokens, 20));
             test_cases.emplace_back(new test_dsv4_hc_pre_chain(n_embd, n_tokens, 20, true));
             test_cases.emplace_back(new test_dsv4_hc_pre_chain(n_embd, n_tokens, 20, true, true));
@@ -13982,6 +13982,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 12, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {2000, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}));
+    // wide rows: up to 16 rows of 32768+ columns take the two-stage CUDA path
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32768,  1, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {129280, 3, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {200000, 16, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {129280, 17, 1, 1}));
 
     for (int ne3 : {1, 3}) { // CUDA backward pass only supports ne3 == 1
         test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {10, 5, 4, ne3}, {1, 1, 1, 1}));
@@ -14666,10 +14671,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(type_a,    GGML_TYPE_F32, 16,  8, 16*256, { 1,  1}, {1, 1}));
     }
 
-    // Multi-column MMVQ coverage for the Q4_K weight-reuse path and a Q5_K control.
-    for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+    // Multi-column MMVQ, incl. the Q4_K and IQ4_XS/Q5_0 weight-reuse paths. The odd row count ends in a partial block
+    // of several rows (2..8 columns, short-K single columns).
+    for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                              GGML_TYPE_IQ4_XS }) {
         for (int n = 1; n <= 8; ++n) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, n, 1024, { 1, 1 }, { 1, 1 }));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1023, n, 256,  { 1, 1 }, { 1, 1 }));
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1023, n, 4096, { 1, 1 }, { 1, 1 }));
         }
     }
@@ -15941,6 +15949,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // MUL_MAT + ADD on the vectorized BF16 path (>= 512 rows): DSpark Markov head shape, plus a shape the
+    // bias-less 4-row kernel would take.
+    for (const auto & [n, k] : std::initializer_list<std::pair<int64_t, int64_t>>{ { 4096, 256 }, { 129280, 256 }, { 16384, 1024 } }) {
+        test_cases.emplace_back(new test_mul_mat_vec_fusion(
+            GGML_TYPE_BF16, GGML_GLU_OP_SWIGLU, 1, n, k, false, 1, 1, false, false, false, false, {1, 1}));
+    }
+
     // Dense gate/up graph with a mandatory BF16 scale per F8 output channel.
     test_cases.emplace_back(new test_mul_mat_vec_fusion(
         GGML_TYPE_F8_E4M3, GGML_GLU_OP_SWIGLU, 1, 32, 256,
@@ -15981,6 +15996,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, 2, rows, 256,
             false, 16, 8, false, false, true, false, { 1, 1 }));
     }
+
+    // Fused gate + bias on a short-K single column: several rows per block with a partial last block.
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K }) {
+        test_cases.emplace_back(new test_mul_mat_vec_fusion(type, GGML_GLU_OP_SWIGLU, 1, 1023, 256,
+            false, 1, 1, false, true, true, false, { 1, 1 }));
+    }
+    test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_F8_E4M3, GGML_GLU_OP_SWIGLU, 1, 1023, 256,
+        false, 1, 1, false, false, true, true, { 1, 1 }));
 
     for (auto gate : {GATING_FUNC_SOFTMAX, GATING_FUNC_SIGMOID, GATING_FUNC_SOFTMAX_WEIGHT, GATING_FUNC_SQRT_SOFTPLUS}) {
         for (bool with_norm : {false, true}) {
@@ -16282,10 +16305,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t nt : {1, 4}) {
         test_cases.emplace_back(new test_dsv4_hc_pre_chain(4096, nt, 20, true, true));
     }
-    // DeepSeek-V4.1-Flash decode (n_embd 5120): every fold/norm variant the graph fuses
-    for (bool post_in : {false, true}) {
-        for (bool norm_out : {false, true}) {
-            test_cases.emplace_back(new test_dsv4_hc_pre_chain(5120, 1, 20, post_in, norm_out));
+    // DeepSeek-V4.1-Flash decode (n_embd 5120): every fold/norm variant the graph fuses; 5 = a DSpark drafter block
+    for (int64_t nt : {1, 5}) {
+        for (bool post_in : {false, true}) {
+            for (bool norm_out : {false, true}) {
+                test_cases.emplace_back(new test_dsv4_hc_pre_chain(5120, nt, 20, post_in, norm_out));
+            }
         }
     }
 
@@ -16493,6 +16518,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             }
         }
     }
+
+    // DSpark drafter: Q8_0 projections over a 5-row block, and the BF16 Markov head GEMV + bias
+    for (const auto & [m, k] : std::initializer_list<std::pair<int64_t, int64_t>>{
+            { 32768, 1280 }, { 8192, 4096 }, { 5120, 8192 }, { 2304, 5120 }, { 1280, 5120 }, { 5120, 15360 }, { 5120, 2304 }, { 512, 5120 } }) {
+        for (int bs : {3, 4, 5}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, bs, k, {1, 1}, {1, 1}));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_vec_fusion(
+        GGML_TYPE_BF16, GGML_GLU_OP_SWIGLU, 1, 129280, 256, false, 1, 1, false, false, false, false, {1, 1}));
 
     // Q4_K multi-column mat-vec
     for (int64_t m : {4096, 6144, 6272, 14336}) {

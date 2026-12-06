@@ -1506,6 +1506,9 @@ extern "C" {
     // to restore the model default. Does not change the model or reserved
     // maximum capacity. Call between decodes.
     LLAMA_API void llama_set_dflash_block_size(struct llama_context * ctx, int n);
+    // DSpark: proposal rows the caller reads per block (the drafter heads skip the
+    // rest, which stay zero), zero = every row. Call between decodes.
+    LLAMA_API void llama_set_dflash_n_emit(struct llama_context * ctx, int n);
 
     // Upstream block-diffusion drafter (arch "dflash"): build the in-graph top-K/argmax
     // tail on the drafter's decode graph. When enabled, the full-vocab logits transfer

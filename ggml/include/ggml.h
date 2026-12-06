@@ -2928,7 +2928,8 @@ extern "C" {
     // every consuming device maps at the same address (pinned memory under unified addressing).
     // A consumer is a device index, the CPU backend is GGML_HOST_FEED_CPU; a slot is reused only once
     // every consumer that ever ran an op on the feed has acknowledged it. A consumer that leaves a slot
-    // unacknowledged for ~30 s is dropped from that rule until its next launch registers it again.
+    // unacknowledged for ~30 s is dropped from that rule until its next eager launch registers it again
+    // (CUDA graph replay does not run the host-side registration).
 #define GGML_HOST_FEED_MAX_SLOTS     8
 #define GGML_HOST_FEED_MAX_CONSUMERS 32
 #define GGML_HOST_FEED_CPU           (GGML_HOST_FEED_MAX_CONSUMERS - 1)
