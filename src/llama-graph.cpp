@@ -61,12 +61,13 @@ static const std::vector<float> * turbo_vmean_table(
         int state = 0; // 0 = uninit, 1 = loaded, -1 = absent/failed
     };
     cache_key key;
-    key.fields.reserve((size_t) hparams.n_layer_all * 5);
+    key.fields.reserve((size_t) hparams.n_layer_all * 6);
     for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
         const llama_turbo_meansub_ref ref = il < refs.size() ? refs[il] : llama_turbo_meansub_ref{};
         key.fields.push_back(ref.model_id);
         key.fields.push_back(ref.layer);
         key.fields.push_back(hparams.n_embd_head_v(il));
+        key.fields.push_back(ref.v_head_stride);
         key.fields.push_back(hparams.n_head(il));
         key.fields.push_back(hparams.n_head_kv(il));
     }
@@ -130,12 +131,8 @@ static const std::vector<float> * turbo_vmean_table(
         }
 
         int64_t w = 0;
-        for (uint32_t il = 0; il < hparams.n_layer_all; il++) {
-            const int64_t hd = hparams.n_embd_head_v(il);
-            const int64_t nh = hparams.n_head(il);
-            if (hd <= 0 || nh <= 0) continue;
-            const int64_t cand = GGML_PAD(hd, 128) * nh;
-            if (cand > w) w = cand;
+        for (uint32_t il = 0; il < hparams.n_layer_all && il < refs.size(); il++) {
+            w = std::max(w, (int64_t) refs[il].v_head_stride * hparams.n_head(il));
         }
         int live = 0;
         if (w > 0) {
@@ -165,19 +162,20 @@ static const std::vector<float> * turbo_vmean_table(
                 const int64_t nkv = hparams.n_head_kv(il);
                 if (hd <= 0 || nh <= 0 || nkv <= 0 || nh % nkv != 0) continue;
                 // Narrower layers (e.g. SWA vs global widths) occupy a prefix of the pdim-wide row.
-                if ((int64_t) max_c < nkv * hd || GGML_PAD(hd, 128) * nh > w) continue;
+                // The encoder's mean rows use the cache's V head stride, as do the rows here.
+                const int64_t phd = ref.v_head_stride;
+                if (phd < hd || (int64_t) max_c < nkv * phd) continue;
                 const float * src = mu + (size_t) ref.layer * max_c;
                 bool any = false;
-                for (int64_t j = 0; j < nkv * hd && !any; j++) {
+                for (int64_t j = 0; j < nkv * phd && !any; j++) {
                     if (src[j] != 0.0f) any = true;
                 }
                 if (!any) continue;
-                const int64_t phd = GGML_PAD(hd, 128);
                 live++;
                 for (int64_t qh = 0; qh < nh; qh++) {
                     const int64_t kvh = qh / (nh / nkv);
                     for (int64_t d = 0; d < hd; d++) {
-                        entry.tab[(size_t) il * w + qh * phd + d] = src[kvh * hd + d];
+                        entry.tab[(size_t) il * w + qh * phd + d] = src[kvh * phd + d];
                     }
                 }
             }

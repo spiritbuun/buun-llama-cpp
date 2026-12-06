@@ -39,11 +39,13 @@ enum llama_non_causal_type {
 // forward declaration; full definition in llama-graph.h
 enum llm_ffn_op_type : int;
 
-// Identifies the calibrated V-mean row that corresponds to one logical model layer. Shared-KV
-// drafters can map a draft layer to a differently numbered layer owned by the target model.
+// Identifies the calibrated V-mean row that corresponds to one logical model layer, and the V head
+// stride of the cache rows it is subtracted from. Shared-KV drafters can map a draft layer to a
+// differently numbered layer owned by the target model.
 struct llama_turbo_meansub_ref {
-    int model_id = 0;
-    int layer    = -1;
+    int model_id      = 0;
+    int layer         = -1;
+    int v_head_stride = 0;
 };
 
 struct llama_hparams_posnet {
@@ -515,6 +517,12 @@ struct llama_hparams {
 
     // note: currently only support if either all or none of the layers are MLA
     bool is_mla() const;
+
+    // common 128-padded K/V head width of a turbo KV cache (K only for MLA, whose V is a prefix view of K)
+    uint32_t turbo_head_pad(uint32_t il = 0) const;
+
+    // true if the turbo FA kernels cover that padded width; an MLA head must need no padding
+    bool turbo_head_supported(uint32_t il = 0) const;
 
     uint32_t n_embd_head_k_mla() const;
     uint32_t n_embd_head_v_mla() const;

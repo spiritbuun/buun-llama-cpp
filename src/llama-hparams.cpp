@@ -307,6 +307,16 @@ bool llama_hparams::is_mla() const {
     return n_embd_head_k_mla_impl != 0 && n_embd_head_v_mla_impl != 0;
 }
 
+uint32_t llama_hparams::turbo_head_pad(uint32_t il) const {
+    const uint32_t head_k = n_embd_head_k(il);
+    return GGML_PAD(is_mla() ? head_k : std::max(head_k, n_embd_head_v(il)), 128);
+}
+
+bool llama_hparams::turbo_head_supported(uint32_t il) const {
+    const uint32_t pad = turbo_head_pad(il);
+    return (pad == 128 || pad == 256 || pad == 512) && (!is_mla() || n_embd_head_k(il) == pad);
+}
+
 bool llama_hparams::is_indexer_full(uint32_t il) const {
     if (il < n_layer()) {
         return is_indexer_full_impl[il];

@@ -7972,16 +7972,16 @@ llama_context * llama_init_from_model(
         }
     }
 
-    // a turbo side zero-pads the heads of both sides to a multiple of 128, so the block must divide the padded width
+    // a turbo side zero-pads the heads of both sides to one common width, so the block must divide that width
     const bool turbo_pad = ggml_is_turbo_kv_type(params.type_k) || ggml_is_turbo_kv_type(params.type_v);
-    const auto kv_head_width = [turbo_pad](uint32_t head) {
-        return turbo_pad ? GGML_PAD(head, 128) : head;
+    const auto kv_head_width = [&](uint32_t il, uint32_t head) {
+        return turbo_pad ? model->hparams.turbo_head_pad(il) : head;
     };
 
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {
         const uint32_t blck_size = ggml_blck_size(params.type_k);
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
-            if (kv_head_width(model->hparams.n_embd_head_k(il)) % blck_size != 0) {
+            if (kv_head_width(il, model->hparams.n_embd_head_k(il)) % blck_size != 0) {
                 LLAMA_LOG_ERROR("%s: K cache type %s with block size %u does not divide n_embd_head_k=%u\n",
                     __func__, ggml_type_name(params.type_k), blck_size, model->hparams.n_embd_head_k(il));
                 return nullptr;
@@ -7992,7 +7992,7 @@ llama_context * llama_init_from_model(
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_v)) {
         const uint32_t blck_size = ggml_blck_size(params.type_v);
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
-            if (kv_head_width(model->hparams.n_embd_head_v(il)) % blck_size != 0) {
+            if (kv_head_width(il, model->hparams.n_embd_head_v(il)) % blck_size != 0) {
                 LLAMA_LOG_ERROR("%s: V cache type %s with block size %u does not divide n_embd_head_v=%u\n",
                     __func__, ggml_type_name(params.type_v), blck_size, model->hparams.n_embd_head_v(il));
                 return nullptr;
