@@ -215,6 +215,11 @@ int llama_completion(int argc, char ** argv) {
         return 1;
     }
 
+    if (params.grp_attn_n != 1 && !llama_memory_can_shift(llama_get_memory(ctx))) {
+        LOG_ERR("%s: Self-Extend is not supported by this KV cache configuration (it shifts positions)\n", __func__);
+        return 1;
+    }
+
     std::string path_session = params.path_prompt_cache;
     std::vector<llama_token> session_tokens;
 

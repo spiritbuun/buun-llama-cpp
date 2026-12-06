@@ -20656,8 +20656,11 @@ private:
 
                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
 
+                                // a request-level n_cache_reuse bypasses the startup gate; the splice shifts the draft too
                                 const bool can_cache_reuse =
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
+                                    (!ctx_dft || llama_memory_can_shift(llama_get_memory(ctx_dft.get()))) &&
+                                    !llama_model_is_recurrent(model_tgt) && !llama_model_is_hybrid(model_tgt) &&
                                     !slot.prompt.tokens.has_mtmd;
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {

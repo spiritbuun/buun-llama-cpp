@@ -6457,6 +6457,12 @@ private:
     std::vector<uint8_t> temp_buffer;
 };
 
+// element count of a byte span of a (possibly block-quantized) tensor type
+static int64_t llama_io_span_nelements(ggml_type type, size_t nbytes) {
+    GGML_ASSERT(nbytes % ggml_type_size(type) == 0);
+    return (int64_t) (nbytes / ggml_type_size(type)) * ggml_blck_size(type);
+}
+
 class llama_io_write_device : public llama_io_write_i {
 public:
     llama_io_write_device(uint8_t * p, size_t len, llama_memory_buffers & mbufs) : ptr(p), buf_size(len), mbufs(mbufs)  {
@@ -6488,7 +6494,7 @@ public:
         for (const auto & winfo : winfos) {
             auto * buft = ggml_backend_buffer_get_type(winfo.tensor->buffer);
 
-            const int64_t n = winfo.size/ggml_element_size(winfo.tensor);
+            const int64_t n = llama_io_span_nelements(winfo.tensor->type, winfo.size);
 
             auto & mbuf = mbufs_new[buft];
 
@@ -6619,7 +6625,7 @@ public:
         for (const auto & rinfo : rinfos) {
             auto * buft = ggml_backend_buffer_get_type(rinfo.tensor->buffer);
 
-            const int64_t n = rinfo.size/ggml_element_size(rinfo.tensor);
+            const int64_t n = llama_io_span_nelements(rinfo.tensor->type, rinfo.size);
 
             auto & mbuf = mbufs_new[buft];
 
@@ -6686,8 +6692,7 @@ public:
 
                 const size_t n_copy = std::min(src_size - src_off, dst_size - dst_off);
 
-                const size_t   el   = ggml_element_size(src_t);
-                const int64_t n_el = (int64_t) (n_copy / el);
+                const int64_t n_el = llama_io_span_nelements(src_t->type, n_copy);
 
                 auto * src_v = ggml_view_1d(ctx_scratch, src_t, n_el, src_off);
                 ggml_backend_view_init(src_v);

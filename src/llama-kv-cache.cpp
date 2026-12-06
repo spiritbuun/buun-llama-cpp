@@ -30,6 +30,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1180,7 +1181,8 @@ llama_kv_cache::llama_kv_cache(
                     return dynamic_turbo_layout || head % ggml_blck_size(t) == 0 ? t : GGML_TYPE_F16;
                 };
                 const ggml_type cpu_type_k = cpu_type(layer_type_k, vbr_params_.pin_k, hparams.n_embd_head_k(il));
-                const ggml_type cpu_type_v = cpu_type(layer_type_v, vbr_params_.pin_v, hparams.n_embd_head_v(il));
+                // a transposed V is written one element per row, which no quantized type can hold
+                const ggml_type cpu_type_v = cpu_type(layer_type_v, vbr_params_.pin_v || v_trans, hparams.n_embd_head_v(il));
                 const bool cpu_retyped = cpu_type_k != layer_type_k || cpu_type_v != layer_type_v;
                 layer_type_k = cpu_type_k;
                 layer_type_v = cpu_type_v;
@@ -1196,15 +1198,16 @@ llama_kv_cache::llama_kv_cache(
         }
 
         // Turbo FA vec kernel supports head_dim <= 512.
-        // Fall back to f16 for layers with larger head dimensions.
+        // Fall back to f16 for layers with larger head dimensions, and for a K-only MLA head that would need
+        // padding (its V is a prefix view of K).
         {
             const uint32_t head_k = hparams.n_embd_head_k(il);
             const uint32_t head_v = hparams.n_embd_head_v(il);
-            if (ggml_type_is_turbo(layer_type_k) && head_k > 512) {
+            if (ggml_type_is_turbo(layer_type_k) && (head_k > 512 || (!has_v && head_k % 128 != 0))) {
                 layer_type_k = GGML_TYPE_F16;
                 static bool logged_k = false;
                 if (!logged_k) {
-                    LLAMA_LOG_WARN("llama_kv_cache: layer %d head_dim_k=%u > 512, falling back to f16 K (turbo FA limit)\n", il, head_k);
+                    LLAMA_LOG_WARN("llama_kv_cache: layer %d head_dim_k=%u unsupported by turbo FA, falling back to f16 K\n", il, head_k);
                     logged_k = true;
                 }
             }
@@ -11943,10 +11946,21 @@ bool llama_kv_cache::get_can_shift() const {
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
     }
-    // turbo K is stored WHT-rotated in 128-wide blocks: the n_rot RoPE view cannot slice it and
-    // no backend copies turbo <-> f32 for the dequant/requant round trip
+    // the K-shift ropes an n_rot slice of each stored head: turbo K (no turbo <-> f32 copy) cannot take it, and on
+    // a quantized K the slice must not cut a quant block or the Hadamard group build_rope_shift undoes
     for (const auto & layer : layers) {
-        if (hparams.has_rope(layer.il) && ggml_type_is_turbo(layer.k->type)) {
+        const uint32_t il = layer.il;
+        if (hparams.rope_type == LLAMA_ROPE_TYPE_NONE || !hparams.has_rope(il)) {
+            continue;
+        }
+        const ggml_type type = layer.k->type;
+        if (ggml_type_is_turbo(type)) {
+            return false;
+        }
+        const uint32_t g      = ggml_is_quantized(type) ? std::lcm(std::max(n_rot_k, 1u), (uint32_t) ggml_blck_size(type)) : 1;
+        const uint32_t n_rot  = hparams.n_rot(il);
+        const uint32_t n_nope = hparams.n_lora_kv > 0 ? hparams.n_embd_head_k(il) - n_rot : 0;
+        if (n_rot % g != 0 || n_nope % g != 0) {
             return false;
         }
     }
@@ -12636,15 +12650,19 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
         // dequantize to f32 -> RoPE -> quantize back
         tmp = ggml_cast(ctx, cur, GGML_TYPE_F32);
 
-        // rotate back
-        tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
+        // rotate back (no rotation tensor when this quantized K was written unrotated)
+        if (rot) {
+            tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
+        }
 
         tmp = ggml_rope_ext(ctx, tmp,
                 shift, factors, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
                 yarn_ext_factor, yarn_attn_factor, yarn_beta_fast, yarn_beta_slow);
 
         // rotate fwd
-        tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
+        if (rot) {
+            tmp = llama_mul_mat_hadamard(ctx, tmp, rot);
+        }
 
         tmp = ggml_cpy(ctx, tmp, cur);
     } else {

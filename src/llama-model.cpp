@@ -1170,9 +1170,17 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 std::lcm(granularity[is], int64_t(128)) : granularity[is];
             int64_t low = 0;
             size_t j = 0;
+            const float scan_n = tensor_split_scan.back();
             for (; j < ud->n_devices - 1; j++) {
-                int64_t high = tensor_split_scan.back() == 0.0f ?
-                    ne_s * (j+1)/ud->n_devices : ne_s * tensor_split_scan[j]/tensor_split_scan.back();
+                int64_t high;
+                if (scan_n == 0.0f) {
+                    high = ne_s * (j+1)/ud->n_devices;
+                } else if (ne_s % g_s == 0) {
+                    // whole granules round alike across tensors that split in lockstep (a projection and its padded cache)
+                    high = int64_t(ne_s/g_s * tensor_split_scan[j]/scan_n) * g_s;
+                } else {
+                    high = int64_t(ne_s * tensor_split_scan[j]/scan_n);
+                }
                 if (high % g_s != 0) {
                     high -= high % g_s;
                 }
