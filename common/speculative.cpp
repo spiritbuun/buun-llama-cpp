@@ -1501,9 +1501,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
-        // adaptive draft length controller. Kill switch: GGML_DFLASH_DRAFT_ADAPTIVE=0.
+        // adaptive draft length controller, GGML_DFLASH_DRAFT_ADAPTIVE=0/1 overrides. Off by default for
+        // DSpark: its short and target-only probe cycles cost more than the depth choice recovers.
         {
-            adaptive = env_on("GGML_DFLASH_DRAFT_ADAPTIVE");
+            const char * v = getenv("GGML_DFLASH_DRAFT_ADAPTIVE");
+            adaptive = v ? atoi(v) != 0 : !is_dspark;
         }
         adpt.resize(n_seq);
         dflash2_timings.resize(n_seq);

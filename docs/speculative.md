@@ -207,7 +207,8 @@ The shared driver keeps independent adaptive-depth and proposal state for every
 server slot, and batches armed slots into one drafter decode. The legacy
 `--dflash-max-slots` cap does not apply to it. Tensor-sharded targets are
 supported; the sidecar itself falls back to layer placement and can be pinned
-with `--spec-draft-device`. Adaptive depth is enabled by default; set
+with `--spec-draft-device`. Adaptive depth is enabled by default (DSpark
+drafters excepted, where `GGML_DFLASH_DRAFT_ADAPTIVE=1` enables it); set
 `GGML_DFLASH_DRAFT_ADAPTIVE=0` to hold every cycle at the configured maximum.
 The adaptive controller measures intermediate verification depths, including
 seven and two proposals when the configured limits permit them. With one slot,
