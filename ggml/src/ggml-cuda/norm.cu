@@ -381,22 +381,27 @@ static __global__ void rms_norm_mul_bcast_vec4(
 
     constexpr int nwarps = block_size / WARP_SIZE;
     ss = warp_reduce_sum<WARP_SIZE>(ss);
-    __shared__ float s_sum[nwarps];
-    const int warp = tid / WARP_SIZE;
-    const int lane = tid % WARP_SIZE;
-    if (lane == 0) {
-        s_sum[warp] = ss;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        float tot = lane < nwarps ? s_sum[lane] : 0.0f;
-        tot = warp_reduce_sum<WARP_SIZE>(tot);
+    float scale;
+    if constexpr (nwarps == 1) {
+        scale = rsqrtf(ss / float(ncols) + eps);
+    } else {
+        __shared__ float s_sum[nwarps];
+        const int warp = tid / WARP_SIZE;
+        const int lane = tid % WARP_SIZE;
         if (lane == 0) {
-            s_sum[0] = rsqrtf(tot / float(ncols) + eps);
+            s_sum[warp] = ss;
         }
+        __syncthreads();
+        if (warp == 0) {
+            float tot = lane < nwarps ? s_sum[lane] : 0.0f;
+            tot = warp_reduce_sum<WARP_SIZE>(tot);
+            if (lane == 0) {
+                s_sum[0] = rsqrtf(tot / float(ncols) + eps);
+            }
+        }
+        __syncthreads();
+        scale = s_sum[0];
     }
-    __syncthreads();
-    const float scale = s_sum[0];
 
 #pragma unroll
     for (int k = 0; k < MAX_V4; ++k) {
@@ -911,9 +916,15 @@ static void rms_norm_mul_f32_cuda(const float *  x,
             (eff_mul_stride_row % 4) == 0 &&
             (((uintptr_t(x) | uintptr_t(mul) | uintptr_t(dst)) & 15) == 0);
         if (vec4_ok) {
-            const ggml_cuda_kernel_launch_params lp{blocks_num, dim3(192, 1, 1), 0, stream};
-            ggml_cuda_kernel_launch(rms_norm_mul_bcast_vec4<192, float, 3>, lp,
-                x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps, eff_mul_stride_row);
+            if (ncols <= 128) {
+                const ggml_cuda_kernel_launch_params lp{blocks_num, dim3(32, 1, 1), 0, stream};
+                ggml_cuda_kernel_launch(rms_norm_mul_bcast_vec4<32, float, 1>, lp,
+                    x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps, eff_mul_stride_row);
+            } else {
+                const ggml_cuda_kernel_launch_params lp{blocks_num, dim3(192, 1, 1), 0, stream};
+                ggml_cuda_kernel_launch(rms_norm_mul_bcast_vec4<192, float, 3>, lp,
+                    x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps, eff_mul_stride_row);
+            }
             return;
         }
 #endif

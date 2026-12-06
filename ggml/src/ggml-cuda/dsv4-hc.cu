@@ -3196,9 +3196,7 @@ static __global__ void dsv4_hc_mix_down_reduce_fp8_kernel(
 
 template <int KW, int M_TILE, int N_TILES = 1>
 static __global__ __launch_bounds__(DSV4_HC * KW * 32, N_TILES == 1 ? 4 : 2) void dsv4_hc_mix_up_mma_fp8_kernel(
-        const float * x_ptr,
-        const float * gamma_ptr,
-        const float * rs_ptr,
+        const __half * xn_f16_ptr,
         const __half * lo_f16_ptr,
         const uint8_t * w_up_ptr,
         const float * w_up_s_ptr,
@@ -3344,8 +3342,6 @@ static __global__ __launch_bounds__(DSV4_HC * KW * 32, N_TILES == 1 ? 4 : 2) voi
     }
 
     if (kw == 0) {
-        const float g0 = gamma_ptr[ih0];
-        const float g1 = (M_TILE == 16) ? gamma_ptr[ih1] : 0.0f;
         const float s0 = w_up_s_ptr[ih0];
         const float s1 = (M_TILE == 16) ? w_up_s_ptr[ih1] : 0.0f;
 
@@ -3355,17 +3351,15 @@ static __global__ __launch_bounds__(DSV4_HC * KW * 32, N_TILES == 1 ? 4 : 2) voi
             const int t1 = it * 8 + 2 * gth + 1;
             float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
             if (t0 < nt) {
-                const float rs0 = rs_ptr[t0 * DSV4_HC + h];
-                p0 = __fmul_rn(rs0 * x_ptr[(int64_t) t0 * hc_dim + ih0] * g0, 1.0f / (1.0f + expf(-(c[it][0] * s0))));
+                p0 = __fmul_rn(__half2float(xn_f16_ptr[(int64_t) t0 * hc_dim + ih0]), 1.0f / (1.0f + expf(-(c[it][0] * s0))));
                 if constexpr (M_TILE == 16) {
-                    p2 = __fmul_rn(rs0 * x_ptr[(int64_t) t0 * hc_dim + ih1] * g1, 1.0f / (1.0f + expf(-(c[it][2] * s1))));
+                    p2 = __fmul_rn(__half2float(xn_f16_ptr[(int64_t) t0 * hc_dim + ih1]), 1.0f / (1.0f + expf(-(c[it][2] * s1))));
                 }
             }
             if (t1 < nt) {
-                const float rs1 = rs_ptr[t1 * DSV4_HC + h];
-                p1 = __fmul_rn(rs1 * x_ptr[(int64_t) t1 * hc_dim + ih0] * g0, 1.0f / (1.0f + expf(-(c[it][1] * s0))));
+                p1 = __fmul_rn(__half2float(xn_f16_ptr[(int64_t) t1 * hc_dim + ih0]), 1.0f / (1.0f + expf(-(c[it][1] * s0))));
                 if constexpr (M_TILE == 16) {
-                    p3 = __fmul_rn(rs1 * x_ptr[(int64_t) t1 * hc_dim + ih1] * g1, 1.0f / (1.0f + expf(-(c[it][3] * s1))));
+                    p3 = __fmul_rn(__half2float(xn_f16_ptr[(int64_t) t1 * hc_dim + ih1]), 1.0f / (1.0f + expf(-(c[it][3] * s1))));
                 }
             }
             s_g[0][h][gid][t0] = p0;
@@ -3387,7 +3381,7 @@ static __global__ __launch_bounds__(DSV4_HC * KW * 32, N_TILES == 1 ? 4 : 2) voi
         }
     }
 #else
-    GGML_UNUSED_VARS(x_ptr, gamma_ptr, rs_ptr, lo_f16_ptr, w_up_ptr, w_up_s_ptr, mixed_ptr, n_embd, r, nt, sw_up, scale, w_immutable);
+    GGML_UNUSED_VARS(xn_f16_ptr, lo_f16_ptr, w_up_ptr, w_up_s_ptr, mixed_ptr, n_embd, r, nt, sw_up, scale, w_immutable);
     NO_DEVICE_CODE;
 #endif
 }
@@ -3858,26 +3852,37 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_kernel_launch(dsv4_hc_mix_down_reduce_fp8_kernel, p_red,
                 partials.get(), s_down, s_inj, lo_f16.get(), inject, r, M, nt, ks_count, scale);
 
-            if ((r % 128) == 0 && r >= 128) {
+            if (n_embd <= 2048 && (n_embd % 8) == 0) {
+                const ggml_cuda_kernel_launch_params p_up(dim3(n_embd / 8), dim3(32, DSV4_HC), 0, stream);
+                if (nt2) {
+                    ggml_cuda_kernel_launch((dsv4_hc_mix_up_mma_fp8_kernel<1, 8, 2>), p_up,
+                        xn_f16.get(), lo_f16.get(),
+                        (const uint8_t *) w_up->data, s_up, mixed, n_embd, r, nt, sw_up, scale, w_up_imm);
+                } else {
+                    ggml_cuda_kernel_launch((dsv4_hc_mix_up_mma_fp8_kernel<1, 8, 1>), p_up,
+                        xn_f16.get(), lo_f16.get(),
+                        (const uint8_t *) w_up->data, s_up, mixed, n_embd, r, nt, sw_up, scale, w_up_imm);
+                }
+            } else if ((r % 128) == 0 && r >= 128) {
                 const ggml_cuda_kernel_launch_params p_up(dim3(n_embd / 16), dim3(32, DSV4_HC * 2), 0, stream);
                 if (nt2) {
                     ggml_cuda_kernel_launch((dsv4_hc_mix_up_mma_fp8_kernel<2, 16, 2>), p_up,
-                        (const float *) x->data, (const float *) w_norm->data, rs.get(), lo_f16.get(),
+                        xn_f16.get(), lo_f16.get(),
                         (const uint8_t *) w_up->data, s_up, mixed, n_embd, r, nt, sw_up, scale, w_up_imm);
                 } else {
                     ggml_cuda_kernel_launch((dsv4_hc_mix_up_mma_fp8_kernel<2, 16, 1>), p_up,
-                        (const float *) x->data, (const float *) w_norm->data, rs.get(), lo_f16.get(),
+                        xn_f16.get(), lo_f16.get(),
                         (const uint8_t *) w_up->data, s_up, mixed, n_embd, r, nt, sw_up, scale, w_up_imm);
                 }
             } else {
                 const ggml_cuda_kernel_launch_params p_up(dim3(n_embd / 16), dim3(32, DSV4_HC), 0, stream);
                 if (nt2) {
                     ggml_cuda_kernel_launch((dsv4_hc_mix_up_mma_fp8_kernel<1, 16, 2>), p_up,
-                        (const float *) x->data, (const float *) w_norm->data, rs.get(), lo_f16.get(),
+                        xn_f16.get(), lo_f16.get(),
                         (const uint8_t *) w_up->data, s_up, mixed, n_embd, r, nt, sw_up, scale, w_up_imm);
                 } else {
                     ggml_cuda_kernel_launch((dsv4_hc_mix_up_mma_fp8_kernel<1, 16, 1>), p_up,
-                        (const float *) x->data, (const float *) w_norm->data, rs.get(), lo_f16.get(),
+                        xn_f16.get(), lo_f16.get(),
                         (const uint8_t *) w_up->data, s_up, mixed, n_embd, r, nt, sw_up, scale, w_up_imm);
                 }
             }

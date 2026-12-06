@@ -262,9 +262,10 @@ static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_fp8_row_
         const int64_t hc_inj_sp1,
         const float   hc_inj_scale) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    static_assert(M_TILE == 8 || M_TILE == 16, "M_TILE must be 8 or 16");
+    static_assert(M_TILE == 8 || M_TILE == 16 || M_TILE == 32, "M_TILE must be 8, 16, or 32");
     constexpr int K_STEP = 64; // 16 bytes (uint4) per lane x 4 lanes = 64B coalesced!
     constexpr int T_MAX  = 8 * N_TILES;
+    constexpr int M_SUB  = (M_TILE == 32) ? 2 : 1;
 
     const int lane = threadIdx.x; // 0..31
     const int warp = threadIdx.y; // 0..NWARPS-1
@@ -301,19 +302,34 @@ static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_fp8_row_
     const bool valid0  = (row0 < M);
     const uint8_t * w0_row = valid0 ? (W + row0 * K + gth * 16) : nullptr;
     const int64_t row1 = m0 + gid + 8;
-    const bool valid1  = (M_TILE == 16) && (row1 < M);
+    const bool valid1  = (M_TILE >= 16) && (row1 < M);
     const uint8_t * w1_row = valid1 ? (W + row1 * K + gth * 16) : nullptr;
+    const int64_t row2 = m0 + gid + 16;
+    const bool valid2  = (M_TILE == 32) && (row2 < M);
+    const uint8_t * w2_row = valid2 ? (W + row2 * K + gth * 16) : nullptr;
+    const int64_t row3 = m0 + gid + 24;
+    const bool valid3  = (M_TILE == 32) && (row3 < M);
+    const uint8_t * w3_row = valid3 ? (W + row3 * K + gth * 16) : nullptr;
 
-    float c[N_TILES][4];
+    float c[M_SUB][N_TILES][4];
 #pragma unroll
-    for (int nt = 0; nt < N_TILES; ++nt) {
-        c[nt][0] = 0.0f; c[nt][1] = 0.0f; c[nt][2] = 0.0f; c[nt][3] = 0.0f;
+    for (int ms = 0; ms < M_SUB; ++ms) {
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            c[ms][nt][0] = 0.0f; c[ms][nt][1] = 0.0f; c[ms][nt][2] = 0.0f; c[ms][nt][3] = 0.0f;
+        }
     }
 
     const int64_t k_stride = (int64_t) NWARPS * K_STEP;
     const int64_t k_init   = (int64_t) warp * K_STEP;
 
-    auto mma_half = [&](const uint4 w0, const uint4 w1, int64_t k_off) {
+    auto mma_half = [&](const uint4 w0_f8, const uint4 w1_f8, const uint4 w2_f8, const uint4 w3_f8, bool hi, int64_t k_off) {
+        const uint4 w0 = hi ? fp8_u2_to_f16_u4(make_uint2(w0_f8.z, w0_f8.w))
+                            : fp8_u2_to_f16_u4(make_uint2(w0_f8.x, w0_f8.y));
+        const uint4 w1 = (M_TILE >= 16)
+            ? (hi ? fp8_u2_to_f16_u4(make_uint2(w1_f8.z, w1_f8.w))
+                  : fp8_u2_to_f16_u4(make_uint2(w1_f8.x, w1_f8.y)))
+            : make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
         for (int nt = 0; nt < N_TILES; ++nt) {
             const int t_idx = nt * 8 + gid;
@@ -331,30 +347,42 @@ static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_fp8_row_
                 bx2 = *reinterpret_cast<const uint32_t *>(&h2);
                 bx3 = *reinterpret_cast<const uint32_t *>(&h3);
             }
-            const uint32_t a1_0 = (M_TILE == 16) ? w1.x : 0u;
-            const uint32_t a3_0 = (M_TILE == 16) ? w1.y : 0u;
+            const uint32_t a1_0 = (M_TILE >= 16) ? w1.x : 0u;
+            const uint32_t a3_0 = (M_TILE >= 16) ? w1.y : 0u;
             asm volatile(
                 "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                : "+f"(c[nt][0]), "+f"(c[nt][1]), "+f"(c[nt][2]), "+f"(c[nt][3])
+                : "+f"(c[0][nt][0]), "+f"(c[0][nt][1]), "+f"(c[0][nt][2]), "+f"(c[0][nt][3])
                 : "r"(w0.x), "r"(a1_0), "r"(w0.y), "r"(a3_0), "r"(bx0), "r"(bx1));
-            const uint32_t a1_1 = (M_TILE == 16) ? w1.z : 0u;
-            const uint32_t a3_1 = (M_TILE == 16) ? w1.w : 0u;
+            const uint32_t a1_1 = (M_TILE >= 16) ? w1.z : 0u;
+            const uint32_t a3_1 = (M_TILE >= 16) ? w1.w : 0u;
             asm volatile(
                 "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                : "+f"(c[nt][0]), "+f"(c[nt][1]), "+f"(c[nt][2]), "+f"(c[nt][3])
+                : "+f"(c[0][nt][0]), "+f"(c[0][nt][1]), "+f"(c[0][nt][2]), "+f"(c[0][nt][3])
                 : "r"(w0.z), "r"(a1_1), "r"(w0.w), "r"(a3_1), "r"(bx2), "r"(bx3));
+            if constexpr (M_TILE == 32) {
+                const uint4 w2 = hi ? fp8_u2_to_f16_u4(make_uint2(w2_f8.z, w2_f8.w))
+                                    : fp8_u2_to_f16_u4(make_uint2(w2_f8.x, w2_f8.y));
+                const uint4 w3 = hi ? fp8_u2_to_f16_u4(make_uint2(w3_f8.z, w3_f8.w))
+                                    : fp8_u2_to_f16_u4(make_uint2(w3_f8.x, w3_f8.y));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+f"(c[1][nt][0]), "+f"(c[1][nt][1]), "+f"(c[1][nt][2]), "+f"(c[1][nt][3])
+                    : "r"(w2.x), "r"(w3.x), "r"(w2.y), "r"(w3.y), "r"(bx0), "r"(bx1));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+f"(c[1][nt][0]), "+f"(c[1][nt][1]), "+f"(c[1][nt][2]), "+f"(c[1][nt][3])
+                    : "r"(w2.z), "r"(w3.z), "r"(w2.w), "r"(w3.w), "r"(bx2), "r"(bx3));
+            }
         }
     };
 
-    auto mma_step = [&](const uint4 w0_f8, const uint4 w1_f8, int64_t k) {
-        const uint4 w0_lo = fp8_u2_to_f16_u4(make_uint2(w0_f8.x, w0_f8.y));
-        const uint4 w1_lo = (M_TILE == 16) ? fp8_u2_to_f16_u4(make_uint2(w1_f8.x, w1_f8.y)) : make_uint4(0u, 0u, 0u, 0u);
-        mma_half(w0_lo, w1_lo, k + gth * 16);
-        const uint4 w0_hi = fp8_u2_to_f16_u4(make_uint2(w0_f8.z, w0_f8.w));
-        const uint4 w1_hi = (M_TILE == 16) ? fp8_u2_to_f16_u4(make_uint2(w1_f8.z, w1_f8.w)) : make_uint4(0u, 0u, 0u, 0u);
-        mma_half(w0_hi, w1_hi, k + gth * 16 + 8);
+    auto mma_step = [&](const uint4 w0_f8, const uint4 w1_f8, const uint4 w2_f8, const uint4 w3_f8, int64_t k) {
+        mma_half(w0_f8, w1_f8, w2_f8, w3_f8, false, k + gth * 16);
+        mma_half(w0_f8, w1_f8, w2_f8, w3_f8, true,  k + gth * 16 + 8);
     };
 
     if (!w_immutable) {
@@ -362,14 +390,16 @@ static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_fp8_row_
     }
     uint4 w0_nxt = make_uint4(0u, 0u, 0u, 0u);
     uint4 w1_nxt = make_uint4(0u, 0u, 0u, 0u);
+    uint4 w2_nxt = make_uint4(0u, 0u, 0u, 0u);
+    uint4 w3_nxt = make_uint4(0u, 0u, 0u, 0u);
     if (k_init < K) {
-        if (valid0) {
-            w0_nxt = fp8_t8_ld_w_u4(w0_row + k_init, l2_mode, l2_pol);
+        if (valid0) { w0_nxt = fp8_t8_ld_w_u4(w0_row + k_init, l2_mode, l2_pol); }
+        if constexpr (M_TILE >= 16) {
+            if (valid1) { w1_nxt = fp8_t8_ld_w_u4(w1_row + k_init, l2_mode, l2_pol); }
         }
-        if constexpr (M_TILE == 16) {
-            if (valid1) {
-                w1_nxt = fp8_t8_ld_w_u4(w1_row + k_init, l2_mode, l2_pol);
-            }
+        if constexpr (M_TILE == 32) {
+            if (valid2) { w2_nxt = fp8_t8_ld_w_u4(w2_row + k_init, l2_mode, l2_pol); }
+            if (valid3) { w3_nxt = fp8_t8_ld_w_u4(w3_row + k_init, l2_mode, l2_pol); }
         }
     }
     if (w_immutable) {
@@ -381,18 +411,20 @@ static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_fp8_row_
         for (int64_t k = k_init; k < K; k += k_stride) {
             const uint4 w0_cur = w0_nxt;
             const uint4 w1_cur = w1_nxt;
+            const uint4 w2_cur = w2_nxt;
+            const uint4 w3_cur = w3_nxt;
             const int64_t kn = k + k_stride;
             if (kn < K) {
-                if (valid0) {
-                    w0_nxt = fp8_t8_ld_w_u4(w0_row + kn, l2_mode, l2_pol);
+                if (valid0) { w0_nxt = fp8_t8_ld_w_u4(w0_row + kn, l2_mode, l2_pol); }
+                if constexpr (M_TILE >= 16) {
+                    if (valid1) { w1_nxt = fp8_t8_ld_w_u4(w1_row + kn, l2_mode, l2_pol); }
                 }
-                if constexpr (M_TILE == 16) {
-                    if (valid1) {
-                        w1_nxt = fp8_t8_ld_w_u4(w1_row + kn, l2_mode, l2_pol);
-                    }
+                if constexpr (M_TILE == 32) {
+                    if (valid2) { w2_nxt = fp8_t8_ld_w_u4(w2_row + kn, l2_mode, l2_pol); }
+                    if (valid3) { w3_nxt = fp8_t8_ld_w_u4(w3_row + kn, l2_mode, l2_pol); }
                 }
             }
-            mma_step(w0_cur, w1_cur, k);
+            mma_step(w0_cur, w1_cur, w2_cur, w3_cur, k);
         }
     }
 
@@ -407,11 +439,17 @@ static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_fp8_row_
     }
 #pragma unroll
     for (int nt = 0; nt < N_TILES; ++nt) {
-        s_C[warp][gid][nt * 8 + 2 * gth + 0] = c[nt][0];
-        s_C[warp][gid][nt * 8 + 2 * gth + 1] = c[nt][1];
-        if constexpr (M_TILE == 16) {
-            s_C[warp][gid + 8][nt * 8 + 2 * gth + 0] = c[nt][2];
-            s_C[warp][gid + 8][nt * 8 + 2 * gth + 1] = c[nt][3];
+        s_C[warp][gid][nt * 8 + 2 * gth + 0] = c[0][nt][0];
+        s_C[warp][gid][nt * 8 + 2 * gth + 1] = c[0][nt][1];
+        if constexpr (M_TILE >= 16) {
+            s_C[warp][gid + 8][nt * 8 + 2 * gth + 0] = c[0][nt][2];
+            s_C[warp][gid + 8][nt * 8 + 2 * gth + 1] = c[0][nt][3];
+        }
+        if constexpr (M_TILE == 32) {
+            s_C[warp][gid + 16][nt * 8 + 2 * gth + 0] = c[1][nt][0];
+            s_C[warp][gid + 16][nt * 8 + 2 * gth + 1] = c[1][nt][1];
+            s_C[warp][gid + 24][nt * 8 + 2 * gth + 0] = c[1][nt][2];
+            s_C[warp][gid + 24][nt * 8 + 2 * gth + 1] = c[1][nt][3];
         }
     }
     __syncthreads();
@@ -448,7 +486,7 @@ static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_fp8_row_
 #endif
 }
 
-template <int NWARPS, bool SCALE_BF16, int N_TILES = 1, int MIN_BLKS = 2>
+template <int NWARPS, int M_TILE, bool SCALE_BF16, int N_TILES = 1, int MIN_BLKS = 2>
 static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_fp8_row_t8_mma_swiglu_kernel(
         const uint8_t * W_up,
         const void    * S_up,
@@ -462,8 +500,8 @@ static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_fp8_row_
         const int64_t stride_x,
         const int     w_immutable) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    static_assert(M_TILE == 4 || M_TILE == 8, "M_TILE must be 4 or 8");
     constexpr int K_STEP = 64; // 16 bytes (uint4) per lane x 4 lanes = 64B coalesced!
-    constexpr int M_TILE = 8; // 8 up rows (0..7) + 8 gate rows (8..15) in ONE m16n8k16 MMA!
     constexpr int T_MAX  = 8 * N_TILES;
 
     const int lane = threadIdx.x;
@@ -477,7 +515,7 @@ static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_fp8_row_
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(l2_pol));
 
     const int64_t row = m0 + gid;
-    const bool valid  = (row < M);
+    const bool valid  = (gid < M_TILE) && (row < M);
     const uint8_t * wu_row = valid ? (W_up   + row * K + gth * 16) : nullptr;
     const uint8_t * wg_row = valid ? (W_gate + row * K + gth * 16) : nullptr;
 
@@ -553,12 +591,14 @@ static __global__ __launch_bounds__(NWARPS * 32, MIN_BLKS) void mul_mat_fp8_row_
 
     __shared__ float s_U[NWARPS][M_TILE][T_MAX];
     __shared__ float s_G[NWARPS][M_TILE][T_MAX];
+    if (gid < M_TILE) {
 #pragma unroll
-    for (int nt = 0; nt < N_TILES; ++nt) {
-        s_U[warp][gid][nt * 8 + 2 * gth + 0] = c[nt][0];
-        s_U[warp][gid][nt * 8 + 2 * gth + 1] = c[nt][1];
-        s_G[warp][gid][nt * 8 + 2 * gth + 0] = c[nt][2];
-        s_G[warp][gid][nt * 8 + 2 * gth + 1] = c[nt][3];
+        for (int nt = 0; nt < N_TILES; ++nt) {
+            s_U[warp][gid][nt * 8 + 2 * gth + 0] = c[nt][0];
+            s_U[warp][gid][nt * 8 + 2 * gth + 1] = c[nt][1];
+            s_G[warp][gid][nt * 8 + 2 * gth + 0] = c[nt][2];
+            s_G[warp][gid][nt * 8 + 2 * gth + 1] = c[nt][3];
+        }
     }
     __syncthreads();
 
@@ -765,8 +805,8 @@ bool ggml_cuda_op_mul_mat_fp8_row_t8_mma(
         if (use_nt2) { dispatch_sb(nw_tag, mt_tag, std::integral_constant<int, 2>{}, mb2_tag); }
         else         { dispatch_sb(nw_tag, mt_tag, std::integral_constant<int, 1>{}, mb1_tag); }
     };
-    if (M >= 32768) {
-        dispatch_nt(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{},
+    if (M >= 8192) {
+        dispatch_nt(std::integral_constant<int, 4>{}, std::integral_constant<int, 32>{},
                     std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
     } else if (M >= 4096) {
         dispatch_nt(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{},
@@ -868,7 +908,16 @@ bool ggml_cuda_op_mul_mat_fp8_row_t8_mma_multi(
         if (use_nt2) { dispatch_sb(nw_tag, mt_tag, std::integral_constant<int, 2>{}, mb2_tag); }
         else         { dispatch_sb(nw_tag, mt_tag, std::integral_constant<int, 1>{}, mb1_tag); }
     };
-    if (M_total >= 4096) {
+    bool all_mod32 = true;
+    for (int k = 0; k < n_mats; ++k) {
+        if (k + 1 < n_mats && (mms[k]->src[0]->ne[1] % 32) != 0) {
+            all_mod32 = false;
+        }
+    }
+    if (M_total >= 8192 && all_mod32) {
+        dispatch_nt(std::integral_constant<int, 4>{}, std::integral_constant<int, 32>{},
+                    std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+    } else if (M_total >= 4096) {
         dispatch_nt(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{},
                     std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
     } else if (M_total >= 1024 && K >= 3072) {
@@ -920,32 +969,35 @@ bool ggml_cuda_op_mul_mat_fp8_row_t8_mma_swiglu(
     }
     const int w_imm = (wu->buffer && ggml_backend_buffer_get_usage(wu->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                        wg->buffer && ggml_backend_buffer_get_usage(wg->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) ? 1 : 0;
-    const dim3 grid((unsigned) ((M + 7) / 8), 1, 1);
-    auto launch = [&](auto nw_tag, auto sb_tag, auto nt_tag, auto mb_tag) {
+    auto launch = [&](auto nw_tag, auto mt_tag, auto sb_tag, auto nt_tag, auto mb_tag) {
         constexpr int  NW = decltype(nw_tag)::value;
+        constexpr int  MT = decltype(mt_tag)::value;
         constexpr bool SB = decltype(sb_tag)::value;
         constexpr int  NT = decltype(nt_tag)::value;
         constexpr int  MB = decltype(mb_tag)::value;
+        const dim3 grid((unsigned) ((M + MT - 1) / MT), 1, 1);
         const dim3 block(32, NW, 1);
         const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
-        ggml_cuda_kernel_launch((mul_mat_fp8_row_t8_mma_swiglu_kernel<NW, SB, NT, MB>), lp,
+        ggml_cuda_kernel_launch((mul_mat_fp8_row_t8_mma_swiglu_kernel<NW, MT, SB, NT, MB>), lp,
             (const uint8_t *) wu->data, su->data, (const uint8_t *) wg->data, sg->data,
             (const float *) src1->data, (float *) dst->data, M, K, T, K, w_imm);
     };
     const bool scale_bf16 = (su->type == GGML_TYPE_BF16);
     const bool use_nt2    = (T > 8);
-    auto dispatch_sb = [&](auto nw_tag, auto nt_tag, auto mb_tag) {
-        if (scale_bf16) { launch(nw_tag, std::true_type{},  nt_tag, mb_tag); }
-        else            { launch(nw_tag, std::false_type{}, nt_tag, mb_tag); }
+    auto dispatch_sb = [&](auto nw_tag, auto mt_tag, auto nt_tag, auto mb_tag) {
+        if (scale_bf16) { launch(nw_tag, mt_tag, std::true_type{},  nt_tag, mb_tag); }
+        else            { launch(nw_tag, mt_tag, std::false_type{}, nt_tag, mb_tag); }
     };
-    auto dispatch_nt = [&](auto nw_tag, auto mb1_tag, auto mb2_tag) {
-        if (use_nt2) { dispatch_sb(nw_tag, std::integral_constant<int, 2>{}, mb2_tag); }
-        else         { dispatch_sb(nw_tag, std::integral_constant<int, 1>{}, mb1_tag); }
+    auto dispatch_nt = [&](auto nw_tag, auto mt_tag, auto mb1_tag, auto mb2_tag) {
+        if (use_nt2) { dispatch_sb(nw_tag, mt_tag, std::integral_constant<int, 2>{}, mb2_tag); }
+        else         { dispatch_sb(nw_tag, mt_tag, std::integral_constant<int, 1>{}, mb1_tag); }
     };
     if (M <= 1024 && K >= 1024) {
-        dispatch_nt(std::integral_constant<int, 16>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
+        dispatch_nt(std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{},
+                    std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
     } else {
-        dispatch_nt(std::integral_constant<int, 8>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+        dispatch_nt(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{},
+                    std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
     }
     return true;
 }
