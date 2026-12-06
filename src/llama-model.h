@@ -9,6 +9,7 @@
 
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -846,10 +847,24 @@ struct llama_model {
     struct ggml_tensor * dflash2_selector_hidden = nullptr;
     struct ggml_tensor * dflash2_selector_pred   = nullptr;
     struct ggml_tensor * dflash2_selector_succ   = nullptr;
-    // Target-lossless narrowed DFlash2 draft LM head (frequent BPE + special rows).
+    // Target-lossless narrowed DFlash2 draft LM head (frequent BPE + special + dynamic OOV supplement).
     struct ggml_tensor * dflash2_draft_head      = nullptr; // [n_embd, n_draft_vocab] BF16 or F8_E4M3
-    struct ggml_tensor * dflash2_draft_head_s    = nullptr; // [n_draft_vocab] BF16 row scales (if F8_E4M3)
+    struct ggml_tensor * dflash2_draft_head_s    = nullptr; // [n_draft_vocab] F32 row scales (if F8_E4M3)
     struct ggml_tensor * dflash2_draft_vocab     = nullptr; // [n_draft_vocab] I32 -> target token IDs
+    struct dflash2_draft_supp_state {
+        const struct ggml_tensor * src_output    = nullptr; // target full lm_head [n_embd, n_vocab]
+        const struct ggml_tensor * src_output_s  = nullptr; // target full lm_head F32 row scales (if FP8)
+        struct ggml_tensor       * scratch_ids   = nullptr; // [2 * supp_cap] I32 device scratch (src_rows | dst_slots)
+        int64_t base_bpe_n    = 0;
+        int64_t special_base  = 0;
+        int64_t special_count = 0;
+        int64_t supp_offset   = 0;
+        int64_t supp_cap      = 0;
+        int64_t ring_pos      = 0;
+        std::vector<int32_t> slot_tok;
+        std::unordered_map<int32_t, int32_t> tok_to_slot;
+        std::mutex mtx;
+    } dflash2_supp;
 
     // Upstream DFlash compatibility schema.
     struct ggml_tensor * dflash_selector_prev   = nullptr;

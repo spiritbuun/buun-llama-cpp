@@ -50,3 +50,22 @@ extern "C" bool ggml_cuda_quantize_bf16_rows_to_fp8_row(
         void * dst_scale_f32,
         int64_t n_rows,
         int64_t n_cols);
+
+extern "C" bool ggml_cuda_quantize_bf16_rows_scatter_to_fp8_row(
+        const void * src_bf16,
+        const int32_t * src_rows_dev,
+        const int32_t * dst_slots_dev,
+        void * dst_fp8,
+        void * dst_scale_f32,
+        int64_t n_updates,
+        int64_t n_cols);
+
+extern "C" bool ggml_cuda_copy_fp8_rows_scatter(
+        const void * src_fp8,
+        const void * src_scale_f32,
+        const int32_t * src_rows_dev,
+        const int32_t * dst_slots_dev,
+        void * dst_fp8,
+        void * dst_scale_f32,
+        int64_t n_updates,
+        int64_t n_cols);

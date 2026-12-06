@@ -591,6 +591,7 @@ static __global__ void f32_to_bf16_kernel(const float * src, nv_bfloat16 * dst, 
 static __global__ void quantize_bf16_to_fp8_row_kernel(
         const nv_bfloat16 * src,
         const int32_t     * row_ids,
+        const int32_t     * dst_slots,
         uint8_t           * dst_fp8,
         float             * dst_scale,
         int64_t             n_rows,
@@ -600,7 +601,8 @@ static __global__ void quantize_bf16_to_fp8_row_kernel(
     if (row >= n_rows) {
         return;
     }
-    const int64_t src_row = row_ids ? (int64_t) row_ids[row] : row;
+    const int64_t src_row = row_ids   ? (int64_t) row_ids[row]   : row;
+    const int64_t dst_row = dst_slots ? (int64_t) dst_slots[row] : row;
     const nv_bfloat16 * in = src + src_row * n_cols;
     float amax = 0.0f;
     for (int64_t c = lane; c < n_cols; c += 32) {
@@ -613,12 +615,48 @@ static __global__ void quantize_bf16_to_fp8_row_kernel(
     const float scale = amax > 0.0f ? (amax / 448.0f) : 0.0f;
     const float inv_s = scale > 0.0f ? (1.0f / scale) : 0.0f;
     if (lane == 0) {
-        dst_scale[row] = scale;
+        dst_scale[dst_row] = scale;
     }
-    uint8_t * out = dst_fp8 + row * n_cols;
+    uint8_t * out = dst_fp8 + dst_row * n_cols;
     for (int64_t c = lane; c < n_cols; c += 32) {
         const __nv_fp8_e4m3 q(__bfloat162float(in[c]) * inv_s);
         out[c] = q.__x;
+    }
+}
+
+// 1 warp per row: gather/scatter already-quantized FP8 rows + F32 scales on GPU.
+static __global__ void copy_fp8_rows_kernel(
+        const uint8_t * src_fp8,
+        const float   * src_scale,
+        const int32_t * row_ids,
+        const int32_t * dst_slots,
+        uint8_t       * dst_fp8,
+        float         * dst_scale,
+        int64_t         n_rows,
+        int64_t         n_cols) {
+    const int64_t row = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane    = threadIdx.x & 31;
+    if (row >= n_rows) {
+        return;
+    }
+    const int64_t src_row = row_ids   ? (int64_t) row_ids[row]   : row;
+    const int64_t dst_row = dst_slots ? (int64_t) dst_slots[row] : row;
+    if (lane == 0) {
+        dst_scale[dst_row] = src_scale[src_row];
+    }
+    if ((n_cols & 15) == 0) {
+        const uint4 * in4  = reinterpret_cast<const uint4 *>(src_fp8 + src_row * n_cols);
+        uint4       * out4 = reinterpret_cast<uint4 *>(dst_fp8 + dst_row * n_cols);
+        const int64_t n4   = n_cols >> 4;
+        for (int64_t c = lane; c < n4; c += 32) {
+            out4[c] = in4[c];
+        }
+    } else {
+        const uint8_t * in  = src_fp8 + src_row * n_cols;
+        uint8_t       * out = dst_fp8 + dst_row * n_cols;
+        for (int64_t c = lane; c < n_cols; c += 32) {
+            out[c] = in[c];
+        }
     }
 }
 
@@ -851,7 +889,7 @@ extern "C" bool ggml_cuda_quantize_bf16_to_fp8_row(
     const int threads = 256; // 8 warps = 8 rows per CTA
     const int blocks  = (int) ((n_rows + 7) / 8);
     quantize_bf16_to_fp8_row_kernel<<<blocks, threads>>>(
-        static_cast<const nv_bfloat16 *>(src_bf16), nullptr,
+        static_cast<const nv_bfloat16 *>(src_bf16), nullptr, nullptr,
         static_cast<uint8_t *>(dst_fp8), static_cast<float *>(dst_scale_f32),
         n_rows, n_cols);
     return cudaDeviceSynchronize() == cudaSuccess;
@@ -878,12 +916,56 @@ extern "C" bool ggml_cuda_quantize_bf16_rows_to_fp8_row(
     const int threads = 256;
     const int blocks  = (int) ((n_rows + 7) / 8);
     quantize_bf16_to_fp8_row_kernel<<<blocks, threads>>>(
-        static_cast<const nv_bfloat16 *>(src_bf16), d_ids,
+        static_cast<const nv_bfloat16 *>(src_bf16), d_ids, nullptr,
         static_cast<uint8_t *>(dst_fp8), static_cast<float *>(dst_scale_f32),
         n_rows, n_cols);
     const cudaError_t err = cudaDeviceSynchronize();
     cudaFree(d_ids);
     return err == cudaSuccess;
+}
+
+extern "C" bool ggml_cuda_quantize_bf16_rows_scatter_to_fp8_row(
+        const void * src_bf16,
+        const int32_t * src_rows_dev,
+        const int32_t * dst_slots_dev,
+        void * dst_fp8,
+        void * dst_scale_f32,
+        int64_t n_updates,
+        int64_t n_cols) {
+    if (!src_bf16 || !src_rows_dev || !dst_fp8 || !dst_scale_f32 || n_updates <= 0 || n_cols <= 0) {
+        return false;
+    }
+    const int threads = n_updates < 8 ? 32 : 256;
+    const int warps   = threads >> 5;
+    const int blocks  = (int) ((n_updates + warps - 1) / warps);
+    quantize_bf16_to_fp8_row_kernel<<<blocks, threads>>>(
+        static_cast<const nv_bfloat16 *>(src_bf16), src_rows_dev, dst_slots_dev,
+        static_cast<uint8_t *>(dst_fp8), static_cast<float *>(dst_scale_f32),
+        n_updates, n_cols);
+    return cudaStreamSynchronize(0) == cudaSuccess;
+}
+
+extern "C" bool ggml_cuda_copy_fp8_rows_scatter(
+        const void * src_fp8,
+        const void * src_scale_f32,
+        const int32_t * src_rows_dev,
+        const int32_t * dst_slots_dev,
+        void * dst_fp8,
+        void * dst_scale_f32,
+        int64_t n_updates,
+        int64_t n_cols) {
+    if (!src_fp8 || !src_scale_f32 || !src_rows_dev || !dst_fp8 || !dst_scale_f32 || n_updates <= 0 || n_cols <= 0) {
+        return false;
+    }
+    const int threads = n_updates < 8 ? 32 : 256;
+    const int warps   = threads >> 5;
+    const int blocks  = (int) ((n_updates + warps - 1) / warps);
+    copy_fp8_rows_kernel<<<blocks, threads>>>(
+        static_cast<const uint8_t *>(src_fp8), static_cast<const float *>(src_scale_f32),
+        src_rows_dev, dst_slots_dev,
+        static_cast<uint8_t *>(dst_fp8), static_cast<float *>(dst_scale_f32),
+        n_updates, n_cols);
+    return cudaStreamSynchronize(0) == cudaSuccess;
 }
 
 #else
@@ -907,6 +989,12 @@ extern "C" bool ggml_cuda_quantize_bf16_to_fp8_row(const void *, void *, void *,
     return false;
 }
 extern "C" bool ggml_cuda_quantize_bf16_rows_to_fp8_row(const void *, const int32_t *, void *, void *, int64_t, int64_t) {
+    return false;
+}
+extern "C" bool ggml_cuda_quantize_bf16_rows_scatter_to_fp8_row(const void *, const int32_t *, const int32_t *, void *, void *, int64_t, int64_t) {
+    return false;
+}
+extern "C" bool ggml_cuda_copy_fp8_rows_scatter(const void *, const void *, const int32_t *, const int32_t *, void *, void *, int64_t, int64_t) {
     return false;
 }
 #endif

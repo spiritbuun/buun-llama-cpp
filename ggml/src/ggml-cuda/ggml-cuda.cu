@@ -21078,6 +21078,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_cuda_quantize_bf16_rows_to_fp8_row") == 0) {
         return (void *)ggml_cuda_quantize_bf16_rows_to_fp8_row;
     }
+    if (strcmp(name, "ggml_cuda_quantize_bf16_rows_scatter_to_fp8_row") == 0) {
+        return (void *)ggml_cuda_quantize_bf16_rows_scatter_to_fp8_row;
+    }
+    if (strcmp(name, "ggml_cuda_copy_fp8_rows_scatter") == 0) {
+        return (void *)ggml_cuda_copy_fp8_rows_scatter;
+    }
     return nullptr;
 }
 

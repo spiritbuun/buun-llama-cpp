@@ -1706,6 +1706,13 @@ extern "C" {
     // Distinct tensors owned by a self-contained drafter are left unchanged.
     LLAMA_API void llama_model_share_tensors(struct llama_model * dst, const struct llama_model * src);
 
+    // Ingest prompt/generated tokens into the narrowed DFlash2 draft LM head's
+    // dynamic OOV supplement (no-op when full head is active). Target-lossless.
+    LLAMA_API void llama_model_dflash2_draft_vocab_ingest(
+            struct llama_model * model,
+            const llama_token  * tokens,
+            int32_t              n_tokens);
+
     //
     // backend sampling API [EXPERIMENTAL]
     // note: use only if the llama_context was created with at least one llama_sampler_seq_config

@@ -1959,6 +1959,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (N <= 0) {
             return;
         }
+        llama_model_dflash2_draft_vocab_ingest(
+                const_cast<llama_model *>(llama_get_model(params.ctx_dft)),
+                prompt.data(), N);
 
         llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id);
         if (stash[seq_id].pending) {
@@ -1975,6 +1978,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool process(const llama_batch & batch_in) override {
         if (batch_in.n_tokens <= 0) {
             return true;
+        }
+        if (batch_in.token != nullptr) {
+            llama_model_dflash2_draft_vocab_ingest(
+                    const_cast<llama_model *>(llama_get_model(params.ctx_dft)),
+                    batch_in.token, batch_in.n_tokens);
         }
 
         // Target processing supplies either token IDs or multimodal embeddings.
@@ -2498,6 +2506,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, trim_pos, -1);
 
             i_block_beg[seq_id] = batch.n_tokens;
+            llama_model_dflash2_draft_vocab_ingest(
+                    const_cast<llama_model *>(llama_get_model(ctx_dft)),
+                    &dp.id_last, 1);
             prepare_proposal_uniforms(seq_id);
             for (int32_t i = 0; i < n_block_tokens; ++i) {
                 // The fork DFlash2 path consumes the in-graph argmax rows below
@@ -4962,7 +4973,11 @@ struct common_speculative_impl_dflash : public common_speculative_impl {
 
     // called after initial prefill — extract hidden states from target
     void begin(llama_seq_id /*seq_id*/, const llama_tokens & prompt) override {
-        GGML_UNUSED(prompt);
+        if (!prompt.empty() && ctx_dft) {
+            llama_model_dflash2_draft_vocab_ingest(
+                    const_cast<llama_model *>(llama_get_model(ctx_dft)),
+                    prompt.data(), (int32_t) prompt.size());
+        }
         if (prefill_flushed) {
             // ring was already populated incrementally by flush_prefill() calls
             // during checkpoint-split prefill — nothing to do
@@ -5713,7 +5728,11 @@ struct common_speculative_impl_dflash : public common_speculative_impl {
     // called after target verification decode — capture and append new hidden states
     void update_logits(llama_context * ctx, const llama_tokens & batch_tokens, int n_accepted) {
         GGML_UNUSED(ctx);
-        GGML_UNUSED(batch_tokens);
+        if (ctx_dft && n_accepted > 0 && !batch_tokens.empty()) {
+            llama_model_dflash2_draft_vocab_ingest(
+                    const_cast<llama_model *>(llama_get_model(ctx_dft)),
+                    batch_tokens.data(), std::min<int32_t>(n_accepted, (int32_t) batch_tokens.size()));
+        }
         // n_accepted includes the bonus token: [id_last, draft0, ..., draftN-1] → accepted count
         // the verification batch had (1 + n_draft) tokens
         // only the first n_accepted tokens' hidden states should be kept

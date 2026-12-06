@@ -4631,22 +4631,31 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
             }
         }
         // Build a target-lossless narrowed DFlash2 draft LM head for Qwen4-style BPE-ordered
-        // vocabularies (default 32,768 rows: 0..32735 top BPE merges + 248044..248075 core
-        // special tokens) and optionally quantize DFlash2 draft-only weights to row-scaled FP8
-        // on GPU (target verification always uses full 248,320-row BF16 lm_head).
+        // vocabularies (default 32,768 base + 512 dynamic OOV supplement = 33,280 rows:
+        // 0..32735 top BPE merges + 248044..248075 core special tokens + 512 dynamic OOV slots
+        // initialized to 32736..33247) and optionally quantize DFlash2 draft-only weights to
+        // row-scaled FP8 on GPU (target verification always uses full 248,320-row lm_head).
+        const bool out_is_bf16 = dst->output != nullptr &&
+            dst->output->type == GGML_TYPE_BF16 && dst->output_s == nullptr;
+        const bool out_is_fp8  = dst->output != nullptr &&
+            dst->output->type == GGML_TYPE_F8_E4M3 && dst->output_s != nullptr &&
+            dst->output_s->type == GGML_TYPE_F32;
         if (share_out && dst->output != nullptr && dst->dflash2_selector_hidden != nullptr &&
                 dst->dflash2_draft_head == nullptr && !dst->hparams.no_alloc &&
-                dst->output->type == GGML_TYPE_BF16 && dst->output_s == nullptr &&
+                (out_is_bf16 || out_is_fp8) &&
                 dst->output_in_s == nullptr && dst->hadamard_rotations.count(dst->output) == 0 &&
                 dst->output->ne[1] == 248320) {
             using quant_fn_t = bool (*)(const void *, void *, void *, int64_t, int64_t);
             using quant_rows_fn_t = bool (*)(const void *, const int32_t *, void *, void *, int64_t, int64_t);
+            using copy_fp8_scatter_fn_t = bool (*)(const void *, const void *, const int32_t *, const int32_t *, void *, void *, int64_t, int64_t);
             quant_fn_t quant_fn = nullptr;
             quant_rows_fn_t quant_rows_fn = nullptr;
+            copy_fp8_scatter_fn_t copy_fp8_scatter_fn = nullptr;
             if (!dst->devices.empty() && dst->devices[0].dev) {
                 if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dst->devices[0].dev)) {
                     quant_fn = (quant_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_quantize_bf16_to_fp8_row");
                     quant_rows_fn = (quant_rows_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_quantize_bf16_rows_to_fp8_row");
+                    copy_fp8_scatter_fn = (copy_fp8_scatter_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_copy_fp8_rows_scatter");
                 }
             }
             const char * fp8_dft_env = std::getenv("GGML_DFLASH_FP8");
@@ -4655,17 +4664,34 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
             const char * full_env = std::getenv("GGML_DFLASH_FULL_HEAD");
             const bool use_full = full_env && std::strcmp(full_env, "1") == 0;
             if (!use_full) {
-                int64_t draft_vocab_n = 32768;
+                int64_t base_vocab_n = 32768;
                 if (const char * v_env = std::getenv("GGML_DFLASH_DRAFT_VOCAB")) {
                     const int64_t v = std::atoll(v_env);
-                    if (v >= 4096 && v < 248044 && (v % 256) == 0) {
-                        draft_vocab_n = v;
+                    if (v >= 4096 && v < 247500 && (v % 256) == 0) {
+                        base_vocab_n = v;
                     }
                 }
                 constexpr int64_t kSpecialBase  = 248044;
                 constexpr int64_t kSpecialCount = 32;
-                const int64_t bpe_count = draft_vocab_n - kSpecialCount;
+                const char * supp_env = std::getenv("GGML_DFLASH_DRAFT_SUPP");
+                int64_t supp_cap = 512;
+                if (supp_env) {
+                    const int64_t s = std::atoll(supp_env);
+                    if (s == 0 || (s >= 64 && s <= 4096 && (s % 64) == 0)) {
+                        supp_cap = s;
+                    }
+                }
                 const int64_t n_embd = dst->output->ne[0];
+                const bool out_on_gpu = dst->output->buffer && !ggml_backend_buffer_is_host(dst->output->buffer);
+                const bool head_fp8 = out_on_gpu && (n_embd % 64) == 0 && !dst->devices.empty() &&
+                    ((out_is_bf16 && allow_dft_fp8 && quant_rows_fn) ||
+                     (out_is_fp8 && copy_fp8_scatter_fn));
+                if (!head_fp8) {
+                    supp_cap = 0; // dynamic GPU scatter requires FP8 head on GPU
+                }
+
+                const int64_t bpe_count     = base_vocab_n - kSpecialCount;
+                const int64_t draft_vocab_n = base_vocab_n + supp_cap;
 
                 ggml_backend_buffer_type_t head_buft = dst->devices.empty()
                     ? ggml_backend_cpu_buffer_type()
@@ -4678,12 +4704,12 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
                 for (int64_t i = 0; i < kSpecialCount; ++i) {
                     vocab_host[(size_t) (bpe_count + i)] = (int32_t) (kSpecialBase + i);
                 }
+                // Initialize supplement slots with the next distinct BPE tokens (zero duplicate IDs).
+                for (int64_t i = 0; i < supp_cap; ++i) {
+                    vocab_host[(size_t) (base_vocab_n + i)] = (int32_t) (bpe_count + i);
+                }
 
-                const bool out_on_gpu = dst->output->buffer && !ggml_backend_buffer_is_host(dst->output->buffer);
-                const bool head_fp8 = allow_dft_fp8 && quant_rows_fn && out_on_gpu &&
-                    (n_embd % 64) == 0 && !dst->devices.empty();
-
-                ggml_init_params dip = { 6 * ggml_tensor_overhead(), nullptr, true };
+                ggml_init_params dip = { 8 * ggml_tensor_overhead(), nullptr, true };
                 ggml_context_ptr dctx_ptr { ggml_init(dip) };
                 ggml_context * dctx = dctx_ptr.get();
 
@@ -4698,15 +4724,26 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
                 }
                 ggml_tensor * draft_vocab = ggml_new_tensor_1d(dctx, GGML_TYPE_I32, draft_vocab_n);
                 ggml_set_name(draft_vocab, "dflash2.draft_vocab");
+                ggml_tensor * scratch_ids = supp_cap > 0
+                    ? ggml_new_tensor_1d(dctx, GGML_TYPE_I32, 2 * supp_cap)
+                    : nullptr;
+                if (scratch_ids) {
+                    ggml_set_name(scratch_ids, "dflash2.draft_supp_scratch");
+                }
 
                 ggml_backend_buffer_t dbuf = ggml_backend_alloc_ctx_tensors_from_buft(dctx, head_buft);
                 if (dbuf) {
+                    ggml_backend_buffer_set_usage(dbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
                     ggml_backend_tensor_set(draft_vocab, vocab_host.data(), 0, vocab_host.size() * sizeof(int32_t));
                     bool ok = false;
-                    if (head_fp8) {
+                    if (head_fp8 && out_is_bf16) {
                         ok = quant_rows_fn(dst->output->data, vocab_host.data(),
                                 draft_head->data, draft_head_s->data, draft_vocab_n, n_embd);
-                    } else {
+                    } else if (head_fp8 && out_is_fp8) {
+                        ok = copy_fp8_scatter_fn(dst->output->data, dst->output_s->data,
+                                (const int32_t *) draft_vocab->data, nullptr,
+                                draft_head->data, draft_head_s->data, draft_vocab_n, n_embd);
+                    } else if (out_is_bf16) {
                         std::vector<ggml_backend_ptr> copy_backends;
                         std::vector<ggml_backend_t>   sched_backends;
                         std::vector<ggml_backend_buffer_type_t> sched_bufts;
@@ -4752,9 +4789,30 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
                         dst->dflash2_draft_head   = draft_head;
                         dst->dflash2_draft_head_s = draft_head_s;
                         dst->dflash2_draft_vocab  = draft_vocab;
+                        if (supp_cap > 0) {
+                            auto & sp = dst->dflash2_supp;
+                            sp.src_output    = dst->output;
+                            sp.src_output_s  = dst->output_s;
+                            sp.scratch_ids   = scratch_ids;
+                            sp.base_bpe_n    = bpe_count;
+                            sp.special_base  = kSpecialBase;
+                            sp.special_count = kSpecialCount;
+                            sp.supp_offset   = base_vocab_n;
+                            sp.supp_cap      = supp_cap;
+                            sp.ring_pos      = 0;
+                            sp.slot_tok.resize((size_t) supp_cap);
+                            sp.tok_to_slot.clear();
+                            sp.tok_to_slot.reserve((size_t) supp_cap * 2);
+                            for (int64_t i = 0; i < supp_cap; ++i) {
+                                const int32_t tid = (int32_t) (bpe_count + i);
+                                sp.slot_tok[(size_t) i] = tid;
+                                sp.tok_to_slot[tid] = (int32_t) i;
+                            }
+                        }
                         dst->adopt_buffer(std::move(dctx_ptr), ggml_backend_buffer_ptr(dbuf));
-                        LLAMA_LOG_INFO("%s: DFlash2 narrowed draft head [%" PRId64 ", %" PRId64 "] %s (%.1f MiB on %s; target uses full 248320)\n",
+                        LLAMA_LOG_INFO("%s: DFlash2 narrowed draft head [%" PRId64 ", %" PRId64 "] %s (base=%" PRId64 "+supp=%" PRId64 ", %.1f MiB on %s; target uses full 248320)\n",
                                 __func__, n_embd, draft_vocab_n, head_fp8 ? "F8_E4M3" : "BF16",
+                                base_vocab_n, supp_cap,
                                 ggml_backend_buffer_get_size(dbuf) / (1024.0 * 1024.0),
                                 ggml_backend_buft_name(head_buft));
                     } else {
@@ -4808,6 +4866,7 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
                     }
                     ggml_backend_buffer_t qbuf = ggml_backend_alloc_ctx_tensors_from_buft(qctx, q_buft);
                     if (qbuf) {
+                        ggml_backend_buffer_set_usage(qbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
                         bool all_ok = true;
                         for (size_t si = 0; si < slots.size(); ++si) {
                             const ggml_tensor * src_w = *slots[si].w;
@@ -5502,6 +5561,113 @@ bool llama_model_has_decoder(const llama_model * model) {
 
 llama_token llama_model_decoder_start_token(const llama_model * model) {
     return model->hparams.dec_start_token_id;
+}
+
+void llama_model_dflash2_draft_vocab_ingest(
+        struct llama_model * model,
+        const llama_token  * tokens,
+        int32_t              n_tokens) {
+    if (!model || !tokens || n_tokens <= 0) {
+        return;
+    }
+    auto & sp = model->dflash2_supp;
+    if (sp.supp_cap <= 0 || !sp.src_output || !sp.scratch_ids ||
+            !model->dflash2_draft_head || !model->dflash2_draft_head_s || !model->dflash2_draft_vocab) {
+        return;
+    }
+    const int64_t n_vocab = sp.src_output->ne[1];
+    // Lock-free fast filter: skip immediately if every token is already in the fixed base vocab.
+    bool any_oov = false;
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const int64_t t = (int64_t) tokens[i];
+        if (t >= sp.base_bpe_n && t < n_vocab &&
+                !(t >= sp.special_base && t < sp.special_base + sp.special_count)) {
+            any_oov = true;
+            break;
+        }
+    }
+    if (!any_oov) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(sp.mtx);
+    std::vector<int32_t> src_rows;
+    std::vector<int32_t> dst_slots;
+    // Scan in reverse if n_tokens > supp_cap so the most recent OOV tokens win,
+    // or forward when small (deduped via tok_to_slot).
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const int64_t t64 = (int64_t) tokens[i];
+        if (t64 < sp.base_bpe_n || t64 >= n_vocab ||
+                (t64 >= sp.special_base && t64 < sp.special_base + sp.special_count)) {
+            continue;
+        }
+        const int32_t tid = (int32_t) t64;
+        if (sp.tok_to_slot.find(tid) != sp.tok_to_slot.end()) {
+            continue;
+        }
+        const int32_t slot = (int32_t) sp.ring_pos;
+        sp.ring_pos = (sp.ring_pos + 1) % sp.supp_cap;
+        const int32_t old_tid = sp.slot_tok[(size_t) slot];
+        auto it_old = sp.tok_to_slot.find(old_tid);
+        if (it_old != sp.tok_to_slot.end() && it_old->second == slot) {
+            sp.tok_to_slot.erase(it_old);
+        }
+        sp.slot_tok[(size_t) slot] = tid;
+        sp.tok_to_slot[tid] = slot;
+        src_rows.push_back(tid);
+        dst_slots.push_back((int32_t) (sp.supp_offset + slot));
+    }
+    if (src_rows.empty()) {
+        return;
+    }
+    // If more than supp_cap unique OOV tokens arrived in one call, keep only the final supp_cap writes
+    // (latest slot assignment wins).
+    if ((int64_t) src_rows.size() > sp.supp_cap) {
+        const size_t drop = src_rows.size() - (size_t) sp.supp_cap;
+        src_rows.erase(src_rows.begin(), src_rows.begin() + drop);
+        dst_slots.erase(dst_slots.begin(), dst_slots.begin() + drop);
+    }
+    const int64_t n_upd  = (int64_t) src_rows.size();
+    const int64_t n_embd = sp.src_output->ne[0];
+
+    // Upload the updated supplement vocab slice (2 KB) or single slot.
+    ggml_backend_tensor_set(
+            model->dflash2_draft_vocab,
+            sp.slot_tok.data(),
+            (size_t) sp.supp_offset * sizeof(int32_t),
+            (size_t) sp.supp_cap * sizeof(int32_t));
+    ggml_backend_tensor_set(
+            sp.scratch_ids,
+            src_rows.data(),
+            0,
+            (size_t) n_upd * sizeof(int32_t));
+    ggml_backend_tensor_set(
+            sp.scratch_ids,
+            dst_slots.data(),
+            (size_t) sp.supp_cap * sizeof(int32_t),
+            (size_t) n_upd * sizeof(int32_t));
+
+    if (!model->devices.empty() && model->devices[0].dev) {
+        if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(model->devices[0].dev)) {
+            const int32_t * d_src = (const int32_t *) sp.scratch_ids->data;
+            const int32_t * d_dst = d_src + sp.supp_cap;
+            if (sp.src_output->type == GGML_TYPE_BF16) {
+                using q_scatter_t = bool (*)(const void *, const int32_t *, const int32_t *, void *, void *, int64_t, int64_t);
+                auto fn = (q_scatter_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_quantize_bf16_rows_scatter_to_fp8_row");
+                if (fn) {
+                    fn(sp.src_output->data, d_src, d_dst,
+                       model->dflash2_draft_head->data, model->dflash2_draft_head_s->data, n_upd, n_embd);
+                }
+            } else if (sp.src_output->type == GGML_TYPE_F8_E4M3 && sp.src_output_s != nullptr) {
+                using c_scatter_t = bool (*)(const void *, const void *, const int32_t *, const int32_t *, void *, void *, int64_t, int64_t);
+                auto fn = (c_scatter_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_copy_fp8_rows_scatter");
+                if (fn) {
+                    fn(sp.src_output->data, sp.src_output_s->data, d_src, d_dst,
+                       model->dflash2_draft_head->data, model->dflash2_draft_head_s->data, n_upd, n_embd);
+                }
+            }
+        }
+    }
 }
 
 bool llama_model_is_recurrent(const llama_model * model) {
