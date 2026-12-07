@@ -1659,7 +1659,7 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
             const int cc = ggml_cuda_info().devices[ctx.device].cc;
             if (cc >= GGML_CUDA_CC_AMPERE && cc < 890 && ctx.curr_stream_no == 0 &&
                     !qwen35_gate && ggml_is_contiguous(mul_node) && k > 0 && k <= 16LL * 6144LL) {
-                dst_f16 = static_cast<half *>(ggml_cuda_hc_mix_f16_acquire(ctx.device, k, stream));
+                dst_f16 = static_cast<half *>(ggml_cuda_hc_mix_f16_acquire(ctx, k, stream));
             }
 #endif
             if (simple_rows) {
@@ -1682,7 +1682,7 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
             }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             if (dst_f16 != nullptr) {
-                ggml_cuda_hc_mix_f16_publish(ctx.device, mul_node, ctx.curr_stream_no, dst_f16, k);
+                ggml_cuda_hc_mix_f16_publish(ctx, mul_node, ctx.curr_stream_no, dst_f16, k);
             }
 #endif
         }

@@ -723,6 +723,7 @@ struct gdn_deferred_device_state {
 
 static gdn_deferred_device_state g_gdn_deferred[GGML_CUDA_MAX_DEVICES];
 static std::atomic<bool>         g_gdn_deferred_any[GGML_CUDA_MAX_DEVICES];
+static std::atomic<uint64_t>     g_gdn_deferred_reg_epoch[GGML_CUDA_MAX_DEVICES];
 
 static bool gdn_deferred_fold_enabled() {
     static const bool on = [] {
@@ -873,7 +874,7 @@ gated_delta_net_cuda_ilp_deferred(
         const float * __restrict__ v,
         const float * __restrict__ g,
         const float * __restrict__ beta,
-        const float * __restrict__ s_base,
+        float * __restrict__       s_base,
         float * __restrict__       dst,
         float * __restrict__       state_d,
         int64_t                    H,
@@ -888,7 +889,9 @@ gated_delta_net_cuda_ilp_deferred(
         const uint3                neqk1_magic,
         float                      scale,
         int64_t                    state_row_stride,
+        int64_t                    state_slot_stride,
         int                        n_cells,
+        int                        K,
         int                        cell_id_out,
         ggml_cuda_gdn_norm         l2_norm,
         const int32_t * __restrict__ input_rows,
@@ -919,17 +922,81 @@ gated_delta_net_cuda_ilp_deferred(
     const int  row_in          = input_rows[0];
     const int  cell_id_in      = row_in % n_cells;
     const int  rollback        = row_in / n_cells;
-    const bool use_deferred_in = (was_valid != 0 && prev_base == cell_id_in);
+    const bool use_deferred_in = (was_valid != 0 && prev_base == cell_id_in && prev_base == cell_id_out);
+    const bool need_mat_prev   = (was_valid != 0 && !use_deferred_in);
+
+    const int64_t v_off = (int64_t) GDN_DEFERRED_MAX_T * neqk1 * S_v;
+    const int64_t g_off = v_off + (int64_t) GDN_DEFERRED_MAX_T * H * S_v;
+    const int64_t b_off = g_off + (int64_t) GDN_DEFERRED_MAX_T * H;
+    const int owned_c   = lane >> 3;
+
+    // 0) Cold multi-cell switch path: if another cell (prev_base) has unmaterialized deferred
+    //    tokens, materialize all of its rollback snapshots into s_base before overwriting hdr/buf.
+    if (need_mat_prev) {
+        float * prev_state = s_base + (int64_t) prev_base * state_row_stride +
+            (int64_t) h_idx * S_v * S_v + (int64_t) col0 * S_v;
+        const float4 * prev_state4 = reinterpret_cast<const float4 *>(prev_state);
+        float4 p_shard[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            p_shard[c] = prev_state4[c * 32 + lane];
+        }
+        const float * prev_buf = cur_phase ? buf1 : buf0;
+        const float * pk_base  = prev_buf;
+        const float * pv_base  = prev_buf + v_off;
+        const float * pg_base  = prev_buf + g_off;
+        const float * pb_base  = prev_buf + b_off;
+        for (int t = warp; t < prev_nt; t += 4) {
+            const float4 * pk4 = reinterpret_cast<const float4 *>(pk_base + ((int64_t) t * neqk1 + iq1) * S_v);
+            reinterpret_cast<float4 *>(s_k[t])[lane] = pk4[lane];
+            if (lane < 16) {
+                s_v[t][lane] = pv_base[((int64_t) t * H + h_idx) * S_v + tile_col0 + lane];
+            }
+            if (lane == 0) {
+                s_g[t] = pg_base[t * H + h_idx];
+                s_b[t] = pb_base[t * H + h_idx];
+            }
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int t = 0; t < prev_nt; ++t) {
+            const float  g_val    = s_g[t];
+            const float  beta_val = s_b[t];
+            const float  v_owned  = s_v[t][warp * NC + owned_c];
+            const float4 kr       = reinterpret_cast<const float4 *>(s_k[t])[lane];
+            float kv_shard[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                kv_shard[c] = p_shard[c].x * kr.x + p_shard[c].y * kr.y +
+                              p_shard[c].z * kr.z + p_shard[c].w * kr.w;
+            }
+            const float kv_owned    = gdn_warp_sum4_packed(kv_shard, lane);
+            const float delta_owned = (v_owned - g_val * kv_owned) * beta_val;
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const float delta_col = __shfl_sync(0xffffffffU, delta_owned, c * 8);
+                p_shard[c].x = fmaf(kr.x, delta_col, g_val * p_shard[c].x);
+                p_shard[c].y = fmaf(kr.y, delta_col, g_val * p_shard[c].y);
+                p_shard[c].z = fmaf(kr.z, delta_col, g_val * p_shard[c].z);
+                p_shard[c].w = fmaf(kr.w, delta_col, g_val * p_shard[c].w);
+            }
+            const int target_slot = prev_nt - 1 - t;
+            if (target_slot >= 0 && target_slot < K) {
+                float4 * snap4 = reinterpret_cast<float4 *>(prev_state + (int64_t) target_slot * state_slot_stride);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    snap4[c * 32 + lane] = p_shard[c];
+                }
+            }
+        }
+        __syncthreads();
+    }
 
     const float * curr_state = s_base +
         (int64_t) (use_deferred_in ? cell_id_in : row_in) * state_row_stride +
         (int64_t) h_idx * S_v * S_v + (int64_t) col0 * S_v;
     float * dst_base_state = state_d + (int64_t) h_idx * S_v * S_v + (int64_t) col0 * S_v;
     float * attn_data      = dst + (int64_t) h_idx * S_v;
-
-    const int64_t v_off = (int64_t) GDN_DEFERRED_MAX_T * neqk1 * S_v;
-    const int64_t g_off = v_off + (int64_t) GDN_DEFERRED_MAX_T * H * S_v;
-    const int64_t b_off = g_off + (int64_t) GDN_DEFERRED_MAX_T * H;
 
     // Lane owns contiguous float4 [4*lane .. 4*lane+3] so state/q/k global & SMEM traffic uses 128-bit LDG/STG.
     const float4 * curr_state4 = reinterpret_cast<const float4 *>(curr_state);
@@ -938,8 +1005,6 @@ gated_delta_net_cuda_ilp_deferred(
     for (int c = 0; c < NC; ++c) {
         s_shard[c] = curr_state4[c * 32 + lane];
     }
-
-    const int owned_c = lane >> 3;
 
     // 1) Cooperatively preload previous round's accepted tokens into SMEM and fold in registers
     if (use_deferred_in) {
@@ -1143,6 +1208,7 @@ static bool try_launch_gated_delta_net_deferred(
         (out_off / state_row_stride) >= n_cells) {
         return false;
     }
+    float * s_mut = state_d - out_off;
     const int cell_id_out = (int) (out_off / state_row_stride);
     const int dev = ctx.device;
     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
@@ -1199,6 +1265,9 @@ static bool try_launch_gated_delta_net_deferred(
             rec.buf1              = buf1;
             ds.recs.push_back(rec);
             g_gdn_deferred_any[dev].store(true, std::memory_order_release);
+            // Bump capture epoch so any T=1 graph previously captured without a deferred
+            // materialization check recaptures with the device-side check embedded.
+            g_gdn_deferred_reg_epoch[dev].fetch_add(1, std::memory_order_release);
         }
     }
 
@@ -1209,15 +1278,15 @@ static bool try_launch_gated_delta_net_deferred(
     const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
     if (l2_norm.sum_eps) {
         ggml_cuda_kernel_launch((gated_delta_net_cuda_ilp_deferred<128, NC, true>), lp,
-            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+            q_d, k_d, v_d, g_d, b_d, s_mut, dst_d, state_d,
             H, neqk1, n_tokens, sq1, sq2, sv1, sv2, sb1, sb2,
-            neqk1_magic, scale, state_row_stride, (int) n_cells, cell_id_out,
+            neqk1_magic, scale, state_row_stride, state_slot_stride, (int) n_cells, K, cell_id_out,
             l2_norm, input_rows, rec.hdr, rec.buf0, rec.buf1);
     } else {
         ggml_cuda_kernel_launch((gated_delta_net_cuda_ilp_deferred<128, NC, false>), lp,
-            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+            q_d, k_d, v_d, g_d, b_d, s_mut, dst_d, state_d,
             H, neqk1, n_tokens, sq1, sq2, sv1, sv2, sb1, sb2,
-            neqk1_magic, scale, state_row_stride, (int) n_cells, cell_id_out,
+            neqk1_magic, scale, state_row_stride, state_slot_stride, (int) n_cells, K, cell_id_out,
             l2_norm, input_rows, rec.hdr, rec.buf0, rec.buf1);
     }
     return true;
@@ -1319,6 +1388,9 @@ void ggml_cuda_gdn_deferred_free_range(int device, const void * ptr, size_t nbyt
         if (ds.recs.empty()) {
             g_gdn_deferred_any[device].store(false, std::memory_order_release);
         }
+        if (!to_free.empty()) {
+            g_gdn_deferred_reg_epoch[device].fetch_add(1, std::memory_order_release);
+        }
     }
     if (!to_free.empty()) {
         ggml_cuda_set_device(device);
@@ -1330,6 +1402,18 @@ void ggml_cuda_gdn_deferred_free_range(int device, const void * ptr, size_t nbyt
     }
 #else
     GGML_UNUSED_VARS(device, ptr, nbytes);
+#endif
+}
+
+uint64_t ggml_cuda_gdn_deferred_epoch(int device) {
+#if !defined(GGML_USE_HIP)
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return 0;
+    }
+    return g_gdn_deferred_reg_epoch[device].load(std::memory_order_acquire);
+#else
+    GGML_UNUSED(device);
+    return 0;
 #endif
 }
 

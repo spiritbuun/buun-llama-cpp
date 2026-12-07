@@ -19955,7 +19955,9 @@ private:
     // pure-TG batch → multi-seq ubatch allowed (force_split_seq restored in post_cycle())
     bool can_batch_multiseq = false;
     bool last_lora_active = true;
+    const llama_context * last_lora_ctx = nullptr;
     int  last_embeddings_active = -1;
+    const llama_context * last_embeddings_ctx = nullptr;
     std::vector<llama_tokens> batched_drafts;
     std::vector<uint8_t>      batched_draft_attempted;
     std::vector<uint8_t>      batched_draft_decode_succeeded;
@@ -20065,10 +20067,11 @@ private:
             auto & alora_scale       = batch.alora_scale;
             auto & alora_disabled_id = batch.alora_disabled_id;
 
-            // apply lora, only need to do it once per batch (skip when empty and already clear)
-            if (!slot_batched->lora.empty() || last_lora_active) {
+            // apply lora, only need to do it once per batch (skip when empty and already clear on this ctx)
+            if (ctx_tgt != last_lora_ctx || !slot_batched->lora.empty() || last_lora_active) {
                 common_set_adapter_lora(ctx_tgt, slot_batched->lora);
                 last_lora_active = !slot_batched->lora.empty();
+                last_lora_ctx = ctx_tgt;
             }
 
             // if the lora is temporarily disabled for an alora, re-enable it
@@ -20079,9 +20082,10 @@ private:
             }
 
             const int want_embd = slot_batched->need_embd() ? 1 : 0;
-            if (want_embd != last_embeddings_active) {
+            if (ctx_tgt != last_embeddings_ctx || want_embd != last_embeddings_active) {
                 llama_set_embeddings(ctx_tgt, want_embd != 0);
                 last_embeddings_active = want_embd;
+                last_embeddings_ctx = ctx_tgt;
             }
         }
 

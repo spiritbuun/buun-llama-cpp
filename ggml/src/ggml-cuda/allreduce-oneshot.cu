@@ -1533,6 +1533,9 @@ k_ar1_ll_p2p_2rank_topk_merge(
         const int32_t g = cands[idx] + rank_offset;
         ar1_st_line(peer_lines + idx, make_float4(v, __int_as_float(g), 0.0f, tag));
     }
+    // Barrier before any warp merges and overwrites unary/cands in-place so warps still
+    // publishing rows via the flat-thread loop never read merged values or double-add rank_offset.
+    __syncthreads();
 
 #pragma unroll
     for (int j = 0; j < AR1_PF_MAX; j++) {

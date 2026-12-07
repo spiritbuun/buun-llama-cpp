@@ -3940,13 +3940,13 @@ static __global__ __launch_bounds__(4 * 32, 8) void dsv4_hc_mix_up_fp8_t1_fast(
 #endif
 }
 
-static unsigned int * dsv4_hc_get_splitk_done_buf(int device, int stream_no, cudaStream_t stream) {
+static unsigned int * dsv4_hc_get_splitk_done_buf(ggml_backend_cuda_context & ctx, cudaStream_t stream) {
     static constexpr int MAX_TILES = 256;
-    static unsigned int * bufs[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || stream_no < 0 || stream_no >= GGML_CUDA_MAX_STREAMS) {
+    const int stream_no = ctx.curr_stream_no;
+    if (stream_no < 0 || stream_no >= GGML_CUDA_MAX_STREAMS) {
         return nullptr;
     }
-    unsigned int * ptr = bufs[device][stream_no];
+    unsigned int * ptr = ctx.nvfp4_ctx.hc_done_buf[stream_no];
     if (ptr != nullptr) {
         return ptr;
     }
@@ -3962,7 +3962,7 @@ static unsigned int * dsv4_hc_get_splitk_done_buf(int device, int stream_no, cud
         cudaFree(new_buf);
         return nullptr;
     }
-    bufs[device][stream_no] = new_buf;
+    ctx.nvfp4_ctx.hc_done_buf[stream_no] = new_buf;
     return new_buf;
 }
 #endif
@@ -5049,7 +5049,7 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 (n_embd % 2048) == 0 && (r % 256) == 0 && (n_embd % 8) == 0) {
             const int t1_tiles = (M + DSV4_HC_FP8_T1_RPB - 1) / DSV4_HC_FP8_T1_RPB;
             unsigned int * t1_done = (t1_tiles <= 256)
-                ? dsv4_hc_get_splitk_done_buf(ctx.device, ctx.curr_stream_no, stream) : nullptr;
+                ? dsv4_hc_get_splitk_done_buf(ctx, stream) : nullptr;
             ggml_cuda_pool_alloc<float> t1_partials;
             ggml_cuda_pool_alloc<float> t1_ss;
             ggml_cuda_pool_alloc<float> t1_lo;
@@ -5099,7 +5099,7 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         const int  fp8_k_per_cta = hc_dim / fp8_ks_count;
         const int  m_tiles = (M + 15) / 16;
         unsigned int * done_buf = (!blackwell_mma_available(cc) && cc < 890 && m_tiles <= 256)
-            ? dsv4_hc_get_splitk_done_buf(ctx.device, ctx.curr_stream_no, stream) : nullptr;
+            ? dsv4_hc_get_splitk_done_buf(ctx, stream) : nullptr;
 
         auto * ar1_hc = ggml_cuda_ar1_fused_hc_get(ctx.device);
         const bool use_ar1_norm_f16 = (hc_post == nullptr && ctx.curr_stream_no == 0 &&
@@ -5181,7 +5181,7 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             const bool is_ampere_only_hc = !blackwell_mma_available(cc) && cc < 890;
             const int64_t mixed_elems = (int64_t) nt * n_embd;
             __half * mixed_f16 = (is_ampere_only_hc && ctx.curr_stream_no == 0 && nt >= 2 && nt <= 16)
-                ? static_cast<__half *>(ggml_cuda_hc_mix_f16_acquire(ctx.device, mixed_elems, stream))
+                ? static_cast<__half *>(ggml_cuda_hc_mix_f16_acquire(ctx, mixed_elems, stream))
                 : nullptr;
             if ((r % 128) == 0 && r >= 128 && (n_embd % 16) == 0) {
                 const ggml_cuda_kernel_launch_params p_up(dim3(n_embd / 16), dim3(32, DSV4_HC * 2), 0, stream);
@@ -5207,7 +5207,7 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 }
             }
             if (mixed_f16 != nullptr) {
-                ggml_cuda_hc_mix_f16_publish(ctx.device, dst, ctx.curr_stream_no, mixed_f16, mixed_elems);
+                ggml_cuda_hc_mix_f16_publish(ctx, dst, ctx.curr_stream_no, mixed_f16, mixed_elems);
             }
 
             CUDA_CHECK(cudaGetLastError());

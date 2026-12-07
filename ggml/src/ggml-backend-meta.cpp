@@ -22,6 +22,20 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+#include <immintrin.h>
+#endif
+
+static inline void ggml_meta_cpu_pause() {
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+    _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield");
+#endif
+}
 #include <thread>
 #include <functional>
 #include <unordered_map>
@@ -2476,11 +2490,7 @@ struct ggml_backend_meta_thread_pool {
                         }
                         if (ggml_time_us() - last_active < 15000) {
                             for (int p = 0; p < 32; ++p) {
-#if defined(__x86_64__) || defined(_M_X64)
-                                __builtin_ia32_pause();
-#elif defined(__aarch64__)
-                                asm volatile("yield");
-#endif
+                                ggml_meta_cpu_pause();
                             }
                             g = generation.load(std::memory_order_acquire);
                             continue;
@@ -2515,11 +2525,7 @@ struct ggml_backend_meta_thread_pool {
         }
         fn(0);
         while (done.load(std::memory_order_acquire) != n - 1) {
-#if defined(__x86_64__) || defined(_M_X64)
-            __builtin_ia32_pause();
-#elif defined(__aarch64__)
-            asm volatile("yield");
-#endif
+            ggml_meta_cpu_pause();
         }
     }
 };

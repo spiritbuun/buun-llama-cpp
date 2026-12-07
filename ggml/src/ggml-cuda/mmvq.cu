@@ -3592,7 +3592,9 @@ static __global__ void nvfp4_moe_gemv_f32(
             }
             goto nvfp4_moe_gemv_reduce;
         }
-        if ((ncols_x & 127) == 0 && !cache_w) {
+        if ((ncols_x & 127) == 0 && !cache_w &&
+                ((uintptr_t) vx_ptr & 7) == 0 && (!has_gate || ((uintptr_t) vgate_ptr & 7) == 0) &&
+                (stride_row_x & 1) == 0 && (stride_channel_x & 1) == 0) {
             const int n_pairs = ncols_x >> 7;
             const int n_quads = SUBWARP >> 2;
             const int quad    = lane >> 2;
@@ -6531,6 +6533,8 @@ static __global__ void nvfp4_moe_down_reduce_f32(
             if constexpr (!PRELOAD_W && RPB == 4) {
                 const bool aligned_4blk = ((uintptr_t) vx_p & 15) == 0 &&
                     (stride_row_x & 3) == 0 && (stride_channel_x & 3) == 0;
+                const bool aligned_2blk = ((uintptr_t) vx_p & 7) == 0 &&
+                    (stride_row_x & 1) == 0 && (stride_channel_x & 1) == 0;
                 if (!cache_w && ncols_x == 512 && aligned_4blk) {
                     // 4 rows in parallel per warp: 8 lanes/row (2 quads x 4 lanes = 2 x 4 block_nvfp4 = 288B = exact 9 sectors)
                     const int r_loc = lane >> 3;
@@ -6560,7 +6564,7 @@ static __global__ void nvfp4_moe_down_reduce_f32(
                         s_exp[e][r_loc] = __fmul_rn(__fmul_rn(a, es), ew);
                     }
                     goto nvfp4_down_reduce_f32_done;
-                } else if (!cache_w && ncols_x == 256) {
+                } else if (!cache_w && ncols_x == 256 && aligned_2blk) {
                     // 4 rows in parallel per warp: 8 lanes/row (2 quads x 4 lanes = 2 block_nvfp4 pairs = 256 elems)
                     const int r_loc = lane >> 3;
                     const int pair  = (lane >> 2) & 1;
@@ -6585,7 +6589,7 @@ static __global__ void nvfp4_moe_down_reduce_f32(
                         s_exp[e][r_loc] = __fmul_rn(__fmul_rn(a, es), ew);
                     }
                     goto nvfp4_down_reduce_f32_done;
-                } else if (!cache_w && ncols_x == 512) {
+                } else if (!cache_w && ncols_x == 512 && aligned_2blk) {
                     // 2 rows in parallel per warp: 16 lanes/row (4 quads x 4 lanes = 4 block_nvfp4 pairs = 512 elems)
                     const int half_w = lane >> 4;
                     const int pair   = (lane >> 2) & 3;
@@ -6723,29 +6727,32 @@ nvfp4_down_reduce_f32_done:
 #endif
 }
 
-static unsigned int * nvfp4_down_get_splitu_done_buf(int device, int stream_no, cudaStream_t stream) {
+static unsigned int * nvfp4_down_get_splitu_done_buf(ggml_backend_cuda_context & ctx) {
     static constexpr int MAX_TILES = 256;
-    static unsigned int * bufs[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || stream_no < 0 || stream_no >= GGML_CUDA_MAX_STREAMS) {
+    const int stream_no = ctx.curr_stream_no;
+    if (stream_no < 0 || stream_no >= GGML_CUDA_MAX_STREAMS) {
         return nullptr;
     }
-    unsigned int * ptr = bufs[device][stream_no];
-    if (ptr != nullptr) {
-        return ptr;
+    unsigned int * & slot = ctx.nvfp4_ctx.down_done_buf[stream_no];
+    if (slot != nullptr) {
+        return slot;
     }
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
+    if (cudaStreamIsCapturing(ctx.stream(), &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
         return nullptr;
     }
+    ggml_cuda_set_device(ctx.device);
     unsigned int * new_buf = nullptr;
     if (cudaMalloc(&new_buf, MAX_TILES * sizeof(unsigned int)) != cudaSuccess) {
+        (void) cudaGetLastError();
         return nullptr;
     }
     if (cudaMemset(new_buf, 0, MAX_TILES * sizeof(unsigned int)) != cudaSuccess) {
+        (void) cudaGetLastError();
         cudaFree(new_buf);
         return nullptr;
     }
-    bufs[device][stream_no] = new_buf;
+    slot = new_buf;
     return new_buf;
 }
 
@@ -8227,7 +8234,7 @@ bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
         !preload_before_sync && split_u > 0 && aligned_4blk_top &&
         n_tokens <= 8 && (ne00 == 256 || ne00 == 512) && n_tiles_top <= 256;
     unsigned int * splitu_done = (use_4blk_down && split_u > 1)
-        ? nvfp4_down_get_splitu_done_buf(ctx.device, ctx.curr_stream_no, ctx.stream()) : nullptr;
+        ? nvfp4_down_get_splitu_done_buf(ctx) : nullptr;
     ggml_cuda_pool_alloc<float> splitu_partials;
     if (use_4blk_down && split_u > 1) {
         if (splitu_done != nullptr) {

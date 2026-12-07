@@ -48,7 +48,7 @@ static void rms_norm_silu_cuda(ggml_backend_cuda_context & ctx, const ggml_tenso
                 dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
                 x->ne[2] >= 1 && x->ne[2] <= 16 && x->ne[3] == 1) {
             dst_elems = ggml_nelements(dst);
-            dst_f16 = static_cast<half *>(ggml_cuda_hc_mix_f16_acquire(ctx.device, dst_elems, ctx.stream()));
+            dst_f16 = static_cast<half *>(ggml_cuda_hc_mix_f16_acquire(ctx, dst_elems, ctx.stream()));
         }
     }
 #endif
@@ -67,7 +67,7 @@ static void rms_norm_silu_cuda(ggml_backend_cuda_context & ctx, const ggml_tenso
     }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (dst_f16 != nullptr) {
-        ggml_cuda_hc_mix_f16_publish(ctx.device, dst, ctx.curr_stream_no, dst_f16, dst_elems);
+        ggml_cuda_hc_mix_f16_publish(ctx, dst, ctx.curr_stream_no, dst_f16, dst_elems);
     }
 #endif
 }

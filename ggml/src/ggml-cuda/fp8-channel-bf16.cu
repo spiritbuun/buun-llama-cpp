@@ -1450,7 +1450,7 @@ bool ggml_cuda_op_mul_mat_fp8_row_t8_mma(
         // (and lm_head) to avoid register bloat and preserve bit-exact T=1/DF2 parity.
         const bool want_t1_xf = M < 16384 && (K % 1024) != 0;
         const void * cached_x_f16_t1 = want_t1_xf
-            ? ggml_cuda_hc_mix_f16_lookup(ctx.device, src1, ctx.curr_stream_no)
+            ? ggml_cuda_hc_mix_f16_lookup(ctx, src1, ctx.curr_stream_no)
             : nullptr;
         const void * t1_x_ptr = cached_x_f16_t1 ? cached_x_f16_t1 : src1->data;
         const bool t1_use_xf  = (cached_x_f16_t1 != nullptr);
@@ -1507,7 +1507,7 @@ bool ggml_cuda_op_mul_mat_fp8_row_t8_mma(
 
     constexpr int64_t xf16_min_m = 16384LL;
     const void * cached_x_f16 = (is_ampere_only && T >= 2)
-        ? ggml_cuda_hc_mix_f16_lookup(ctx.device, src1, ctx.curr_stream_no)
+        ? ggml_cuda_hc_mix_f16_lookup(ctx, src1, ctx.curr_stream_no)
         : nullptr;
     const bool use_x_f16 = (cached_x_f16 != nullptr) || (is_ampere_only && T >= 2 && M >= xf16_min_m);
     ggml_cuda_pool_alloc<__half> x_f16_buf;
@@ -1688,7 +1688,7 @@ bool ggml_cuda_op_mul_mat_fp8_row_t8_mma_multi(
 
     constexpr int64_t xf16_min_m = 16384LL;
     const void * cached_x_f16 = (is_ampere_only && T >= 2)
-        ? ggml_cuda_hc_mix_f16_lookup(ctx.device, ref_x, ctx.curr_stream_no)
+        ? ggml_cuda_hc_mix_f16_lookup(ctx, ref_x, ctx.curr_stream_no)
         : nullptr;
     const bool use_x_f16 = (cached_x_f16 != nullptr) || (is_ampere_only && T >= 2 && M_total >= xf16_min_m);
     ggml_cuda_pool_alloc<__half> x_f16_buf;
@@ -1809,11 +1809,11 @@ bool ggml_cuda_op_mul_mat_fp8_row_t8_mma_swiglu(
     const bool use_nt2    = (T > 8);
     const bool is_ampere_only = !blackwell_mma_available(cc) && cc < 890;
     const void * cached_x_f16 = (is_ampere_only && T >= 1)
-        ? ggml_cuda_hc_mix_f16_lookup(ctx.device, src1, ctx.curr_stream_no)
+        ? ggml_cuda_hc_mix_f16_lookup(ctx, src1, ctx.curr_stream_no)
         : nullptr;
     const void * x_launch_ptr = cached_x_f16 ? cached_x_f16 : src1->data;
     __half * dst_f16 = (is_ampere_only && T >= 1)
-        ? static_cast<__half *>(ggml_cuda_hc_mix_f16_acquire(ctx.device, M * T, ctx.stream()))
+        ? static_cast<__half *>(ggml_cuda_hc_mix_f16_acquire(ctx, M * T, ctx.stream(), cached_x_f16))
         : nullptr;
     auto launch = [&](auto nw_tag, auto mt_tag, auto sb_tag, auto nt_tag, auto mb_tag, auto xf_tag) {
         constexpr int  NW = decltype(nw_tag)::value;
@@ -1851,7 +1851,7 @@ bool ggml_cuda_op_mul_mat_fp8_row_t8_mma_swiglu(
         if (scale_bf16) { launch_t1(std::true_type{}); }
         else            { launch_t1(std::false_type{}); }
         if (dst_f16 != nullptr) {
-            ggml_cuda_hc_mix_f16_publish(ctx.device, dst, ctx.curr_stream_no, dst_f16, M);
+            ggml_cuda_hc_mix_f16_publish(ctx, dst, ctx.curr_stream_no, dst_f16, M);
         }
         return true;
     }
@@ -1881,7 +1881,7 @@ bool ggml_cuda_op_mul_mat_fp8_row_t8_mma_swiglu(
                            std::integral_constant<int, 6>{}, std::integral_constant<int, 3>{}, use_xf);
         }
         if (dst_f16 != nullptr) {
-            ggml_cuda_hc_mix_f16_publish(ctx.device, dst, ctx.curr_stream_no, dst_f16, M * T);
+            ggml_cuda_hc_mix_f16_publish(ctx, dst, ctx.curr_stream_no, dst_f16, M * T);
         }
         return true;
     }
@@ -2068,42 +2068,41 @@ extern "C" bool ggml_cuda_copy_fp8_rows_scatter(
     return ok;
 }
 
-namespace {
-constexpr int HC_MIX_F16_SLOTS = 2;
-struct hc_mix_f16_slot {
-    void              * dev_buf            = nullptr;
-    int64_t             cap_elems          = 0;
-    const ggml_tensor * src_tensor         = nullptr;
-    const void        * src_data           = nullptr;
-    int64_t             src_elems          = 0;
-    int                 stream_no          = -1;
-    bool                awaiting_self_inval = false;
-};
-struct hc_mix_f16_ring {
-    hc_mix_f16_slot slots[HC_MIX_F16_SLOTS] = {};
-    int             next_slot               = 0;
-};
-hc_mix_f16_ring g_hc_mix_f16[GGML_CUDA_MAX_DEVICES] = {};
-} // namespace
-
-void * ggml_cuda_hc_mix_f16_acquire(int device, int64_t n_elems, cudaStream_t stream) {
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || n_elems <= 0) {
+void * ggml_cuda_hc_mix_f16_acquire(
+        ggml_backend_cuda_context & ctx, int64_t n_elems, cudaStream_t stream, const void * exclude_ptr) {
+    if (n_elems <= 0) {
         return nullptr;
     }
-    auto & ring = g_hc_mix_f16[device];
-    const int slot_idx = ring.next_slot;
+    constexpr int N_SLOTS = ggml_backend_cuda_context::HC_MIX_F16_SLOTS;
+    auto & ring = ctx.hc_mix_f16_ring;
+    int slot_idx = ring.next_slot;
+    if (exclude_ptr != nullptr && ring.slots[slot_idx].dev_buf == exclude_ptr) {
+        slot_idx = (slot_idx + 1) % N_SLOTS;
+        if (ring.slots[slot_idx].dev_buf == exclude_ptr) {
+            return nullptr;
+        }
+    }
     auto & s = ring.slots[slot_idx];
     if (s.dev_buf != nullptr && s.cap_elems >= n_elems) {
-        ring.next_slot = (slot_idx + 1) % HC_MIX_F16_SLOTS;
+        s.src_tensor          = nullptr;
+        s.src_data            = nullptr;
+        s.src_elems           = 0;
+        s.stream_no           = -1;
+        s.awaiting_self_inval = false;
+        ring.next_slot = (slot_idx + 1) % N_SLOTS;
         return s.dev_buf;
     }
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
         return nullptr;
     }
+    ggml_cuda_set_device(ctx.device);
     const int64_t alloc_elems = std::max<int64_t>(n_elems, 16LL * 6144LL);
-    for (int i = 0; i < HC_MIX_F16_SLOTS; ++i) {
+    for (int i = 0; i < N_SLOTS; ++i) {
         auto & si = ring.slots[i];
+        if (exclude_ptr != nullptr && si.dev_buf == exclude_ptr) {
+            continue;
+        }
         if (si.dev_buf != nullptr && si.cap_elems >= alloc_elems) {
             continue;
         }
@@ -2115,8 +2114,10 @@ void * ggml_cuda_hc_mix_f16_acquire(int device, int64_t n_elems, cudaStream_t st
             }
             continue;
         }
+        // Retain prior allocations until context destruction so previously captured CUDA graphs
+        // that baked the old device pointer never dereference freed memory.
         if (si.dev_buf != nullptr) {
-            (void) cudaFree(si.dev_buf);
+            ring.retired.push_back(si.dev_buf);
         }
         si.dev_buf            = new_buf;
         si.cap_elems          = alloc_elems;
@@ -2126,19 +2127,26 @@ void * ggml_cuda_hc_mix_f16_acquire(int device, int64_t n_elems, cudaStream_t st
         si.stream_no          = -1;
         si.awaiting_self_inval = false;
     }
-    if (s.dev_buf == nullptr || s.cap_elems < n_elems) {
+    if (s.dev_buf == nullptr || s.cap_elems < n_elems || (exclude_ptr != nullptr && s.dev_buf == exclude_ptr)) {
         return nullptr;
     }
-    ring.next_slot = (slot_idx + 1) % HC_MIX_F16_SLOTS;
+    s.src_tensor          = nullptr;
+    s.src_data            = nullptr;
+    s.src_elems           = 0;
+    s.stream_no           = -1;
+    s.awaiting_self_inval = false;
+    ring.next_slot = (slot_idx + 1) % N_SLOTS;
     return s.dev_buf;
 }
 
-void ggml_cuda_hc_mix_f16_publish(int device, const ggml_tensor * dst, int stream_no, void * ptr, int64_t n_elems) {
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || !dst || !ptr || n_elems <= 0) {
+void ggml_cuda_hc_mix_f16_publish(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * dst, int stream_no, void * ptr, int64_t n_elems) {
+    if (!dst || !ptr || n_elems <= 0) {
         return;
     }
-    auto & ring = g_hc_mix_f16[device];
-    for (int i = 0; i < HC_MIX_F16_SLOTS; ++i) {
+    constexpr int N_SLOTS = ggml_backend_cuda_context::HC_MIX_F16_SLOTS;
+    auto & ring = ctx.hc_mix_f16_ring;
+    for (int i = 0; i < N_SLOTS; ++i) {
         auto & s = ring.slots[i];
         if (s.dev_buf == ptr) {
             s.src_tensor          = dst;
@@ -2155,12 +2163,14 @@ void ggml_cuda_hc_mix_f16_publish(int device, const ggml_tensor * dst, int strea
     }
 }
 
-const void * ggml_cuda_hc_mix_f16_lookup(int device, const ggml_tensor * src, int stream_no) {
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || !src) {
+const void * ggml_cuda_hc_mix_f16_lookup(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src, int stream_no) {
+    if (!src) {
         return nullptr;
     }
-    const auto & ring = g_hc_mix_f16[device];
-    for (int i = 0; i < HC_MIX_F16_SLOTS; ++i) {
+    constexpr int N_SLOTS = ggml_backend_cuda_context::HC_MIX_F16_SLOTS;
+    const auto & ring = ctx.hc_mix_f16_ring;
+    for (int i = 0; i < N_SLOTS; ++i) {
         const auto & s = ring.slots[i];
         if (s.dev_buf == nullptr || s.src_data == nullptr || s.stream_no != stream_no) {
             continue;
@@ -2173,12 +2183,11 @@ const void * ggml_cuda_hc_mix_f16_lookup(int device, const ggml_tensor * src, in
     return nullptr;
 }
 
-void ggml_cuda_hc_mix_f16_invalidate(int device, const ggml_tensor * written_dst, bool broad_write) {
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
-        return;
-    }
-    auto & ring = g_hc_mix_f16[device];
-    for (int i = 0; i < HC_MIX_F16_SLOTS; ++i) {
+void ggml_cuda_hc_mix_f16_invalidate(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * written_dst, bool broad_write) {
+    constexpr int N_SLOTS = ggml_backend_cuda_context::HC_MIX_F16_SLOTS;
+    auto & ring = ctx.hc_mix_f16_ring;
+    for (int i = 0; i < N_SLOTS; ++i) {
         auto & s = ring.slots[i];
         if (s.src_data == nullptr) {
             continue;
@@ -2210,12 +2219,10 @@ void ggml_cuda_hc_mix_f16_invalidate(int device, const ggml_tensor * written_dst
     }
 }
 
-void ggml_cuda_hc_mix_f16_clear(int device) {
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
-        return;
-    }
-    auto & ring = g_hc_mix_f16[device];
-    for (int i = 0; i < HC_MIX_F16_SLOTS; ++i) {
+void ggml_cuda_hc_mix_f16_clear(ggml_backend_cuda_context & ctx) {
+    constexpr int N_SLOTS = ggml_backend_cuda_context::HC_MIX_F16_SLOTS;
+    auto & ring = ctx.hc_mix_f16_ring;
+    for (int i = 0; i < N_SLOTS; ++i) {
         auto & s = ring.slots[i];
         s.src_tensor          = nullptr;
         s.src_data            = nullptr;
@@ -2227,11 +2234,11 @@ void ggml_cuda_hc_mix_f16_clear(int device) {
 }
 
 #else
-void *       ggml_cuda_hc_mix_f16_acquire(int, int64_t, cudaStream_t) { return nullptr; }
-void         ggml_cuda_hc_mix_f16_publish(int, const ggml_tensor *, int, void *, int64_t) {}
-const void * ggml_cuda_hc_mix_f16_lookup(int, const ggml_tensor *, int) { return nullptr; }
-void         ggml_cuda_hc_mix_f16_invalidate(int, const ggml_tensor *, bool) {}
-void         ggml_cuda_hc_mix_f16_clear(int) {}
+void *       ggml_cuda_hc_mix_f16_acquire(ggml_backend_cuda_context &, int64_t, cudaStream_t, const void *) { return nullptr; }
+void         ggml_cuda_hc_mix_f16_publish(ggml_backend_cuda_context &, const ggml_tensor *, int, void *, int64_t) {}
+const void * ggml_cuda_hc_mix_f16_lookup(ggml_backend_cuda_context &, const ggml_tensor *, int) { return nullptr; }
+void         ggml_cuda_hc_mix_f16_invalidate(ggml_backend_cuda_context &, const ggml_tensor *, bool) {}
+void         ggml_cuda_hc_mix_f16_clear(ggml_backend_cuda_context &) {}
 bool ggml_cuda_mul_mat_fp8_channel_bf16(ggml_backend_cuda_context &, ggml_tensor *, bool) {
     return false;
 }

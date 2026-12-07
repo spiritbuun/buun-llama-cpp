@@ -1645,11 +1645,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     ~common_speculative_impl_draft_dflash() override {
+        if (params.ctx_tgt != nullptr) {
+            (void) llama_dflash_draft_stage_consume_deferred(params.ctx_tgt);
+        }
         llama_batch_free(batch);
         llama_batch_free(batch_inject);
     }
 
     void discard_branch_state(llama_seq_id seq_id) {
+        if (stash[seq_id].deferred && params.ctx_tgt != nullptr) {
+            (void) llama_dflash_draft_stage_consume_deferred(params.ctx_tgt);
+        }
         stash[seq_id] = {};
         dspark_inj[seq_id] = {};
         seq_in_gen[seq_id] = false;

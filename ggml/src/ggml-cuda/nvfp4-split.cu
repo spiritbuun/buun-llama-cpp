@@ -62,6 +62,9 @@ static __device__ __forceinline__ __half2 nvfp4_split_fp8_scales_x128_half2(uint
 }
 
 static __device__ __forceinline__ float nvfp4_split_dot32_hfma2(uint4 q, uint16_t s, const __half2 * __restrict__ xh) {
+    // Callers guarantee |xh[k]| <= 1024.0h (via per-vector amax_x pre-scaling when amax_x > 1024),
+    // so every 8-pair sum is bounded by 8 * 6.0 * 1024.0 = 49,152 < 65,504 (FP16 max) and can
+    // never overflow FP16 for any finite FP32 activation vector.
     constexpr uint32_t k16384_raw = 0x74007400U;
     const __half2 k16384 = *reinterpret_cast<const __half2 *>(&k16384_raw);
     const __half2 sc = nvfp4_split_fp8_scales_x128_half2((uint8_t) (s & 0xFFU), (uint8_t) (s >> 8));
@@ -272,7 +275,8 @@ static __global__ void nvfp4_split_f32_to_f16_kernel(
     const int warp = tid >> 5;
     const float * x_row = src + (int64_t) tok * (s12_4 << 2);
     float sum = 0.0f;
-    if ((K & 3) == 0 && (((uintptr_t) shgate_w_ptr & 7U) == 0U)) {
+    if ((K & 3) == 0 && (((uintptr_t) x_row & 15U) == 0U) &&
+            (((uintptr_t) shgate_w_ptr & (shexp_bf16 ? 7U : 15U)) == 0U)) {
         const int n4_k = K >> 2;
         const float4 * x4 = reinterpret_cast<const float4 *>(x_row);
         if (shexp_bf16) {
@@ -417,7 +421,8 @@ static __global__ __launch_bounds__(128, SBUF ? 6 : 4) void nvfp4_split_moe_gemv
         const int lane = tid & 31;
         const int warp = tid >> 5;
         float sum = 0.0f;
-        if ((ncols_x & 3) == 0 && (((uintptr_t) shgate_w_ptr & 7U) == 0U)) {
+        if ((ncols_x & 3) == 0 && (((uintptr_t) x_ptr & 15U) == 0U) &&
+                (((uintptr_t) shgate_w_ptr & (shexp_bf16 ? 7U : 15U)) == 0U)) {
             const int n4_k = ncols_x >> 2;
             const float4 * x4 = reinterpret_cast<const float4 *>(x_ptr);
             if (shexp_bf16) {
@@ -485,15 +490,39 @@ static __global__ __launch_bounds__(128, SBUF ? 6 : 4) void nvfp4_split_moe_gemv
     const float * x = x_ptr + (int64_t) col * stride_col_y + (int64_t) ch_y * stride_channel_y;
 
     // Cache x[0..ncols_x-1] in shared memory as __half2 (4 KB for K=2048).
+    // Track amax(x) in parallel: if amax > 1024 (cold overflow-risk path), rescale s_x into
+    // [-1024, 1024] so 8-pair __hfma2 accumulation (<= 49,152) can never overflow FP16.
     extern __shared__ __half2 s_x[];
+    __shared__ float s_amax[4];
     const float4 * x4 = reinterpret_cast<const float4 *>(x);
     const int n4 = ncols_x >> 2;
+    float local_max = 0.0f;
     for (int i = tid; i < n4; i += 128) {
         const float4 v = x4[i];
+        local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
         s_x[2 * i + 0] = __float22half2_rn(make_float2(v.x, v.y));
         s_x[2 * i + 1] = __float22half2_rn(make_float2(v.z, v.w));
     }
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffU, local_max, off));
+    }
+    if ((tid & 31) == 0) {
+        s_amax[tid >> 5] = local_max;
+    }
     __syncthreads();
+    const float amax_x = fmaxf(fmaxf(s_amax[0], s_amax[1]), fmaxf(s_amax[2], s_amax[3]));
+    float x_restore = 1.0f;
+    if (amax_x > 1024.0f) {
+        const float inv_s = 1024.0f / amax_x;
+        x_restore = amax_x * (1.0f / 1024.0f);
+        for (int i = tid; i < n4; i += 128) {
+            const float4 v = x4[i];
+            s_x[2 * i + 0] = __float22half2_rn(make_float2(v.x * inv_s, v.y * inv_s));
+            s_x[2 * i + 1] = __float22half2_rn(make_float2(v.z * inv_s, v.w * inv_s));
+        }
+        __syncthreads();
+    }
 
     if (row >= nrows_x) {
         return;
@@ -572,10 +601,10 @@ static __global__ __launch_bounds__(128, SBUF ? 6 : 4) void nvfp4_split_moe_gemv
     }
 
     if (lane == 0) {
-        const float xsc = (up_scale_ptr ? up_scale_ptr[expert] : 1.0f) * (1.0f / 128.0f);
+        const float xsc = (up_scale_ptr ? up_scale_ptr[expert] : 1.0f) * (1.0f / 128.0f) * x_restore;
         float res = acc_up * xsc;
         if constexpr (HAS_GATE) {
-            const float gsc = (gate_scale_ptr ? gate_scale_ptr[expert] : 1.0f) * (1.0f / 128.0f);
+            const float gsc = (gate_scale_ptr ? gate_scale_ptr[expert] : 1.0f) * (1.0f / 128.0f) * x_restore;
             res *= ggml_cuda_op_silu_single(acc_gate * gsc);
         }
         dst_ptr[(int64_t) col * stride_col_dst + (int64_t) ch * stride_channel_dst + row] = res;
@@ -604,7 +633,8 @@ static __global__ void nvfp4_split_shgate_kernel(
     const int lane = tid & 31;
     const float * x_row = shgate_x_ptr + (int64_t) tok * stride_shgate_x;
     float sum = 0.0f;
-    if ((nrows_x & 3) == 0 && (((uintptr_t) x_row & 15) == 0)) {
+    if ((nrows_x & 3) == 0 && (((uintptr_t) x_row & 15U) == 0U) &&
+            (((uintptr_t) shgate_w_ptr & (shexp_bf16 ? 7U : 15U)) == 0U)) {
         const int n4 = nrows_x >> 2;
         const float4 * x4 = reinterpret_cast<const float4 *>(x_row);
         if (shexp_bf16) {
@@ -707,6 +737,7 @@ static __global__ __launch_bounds__(256, SBUF ? 4 : 3) void nvfp4_split_moe_down
     uint16_t sa_nxt = 0U, sb_nxt = 0U;
 
     // Issue the very first GDDR6X weight loads BEFORE s_x setup to hide memory latency!
+    float x_restore = 1.0f;
     if (valid_exp) {
         const uint8_t * exp_base   = vx_ptr + (int64_t) expert * expert_bytes;
         const uint8_t * exp_scales = exp_base + (int64_t) nrows_x * cb;
@@ -727,13 +758,29 @@ static __global__ __launch_bounds__(256, SBUF ? 4 : 3) void nvfp4_split_moe_down
             }
         }
         // Cache this expert's activation vector into s_x[e] (warp-private, no barrier needed!).
+        // If amax(x) > 1024, rescale s_x[e] into [-1024, 1024] so 8-pair __hfma2 never overflows FP16.
         const int ch_y = (nchannels_y == 1) ? 0 : (e % nchannels_y);
         const float4 * x4 = reinterpret_cast<const float4 *>(x_ptr + (int64_t) tok * stride_col_y + (int64_t) ch_y * stride_channel_y);
         const int n4 = ncols_x >> 2;
+        float local_max = 0.0f;
         for (int i = lane; i < n4; i += 32) {
             const float4 v = x4[i];
+            local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
             s_x[e][2 * i + 0] = __float22half2_rn(make_float2(v.x, v.y));
             s_x[e][2 * i + 1] = __float22half2_rn(make_float2(v.z, v.w));
+        }
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffU, local_max, off));
+        }
+        if (local_max > 1024.0f) {
+            const float inv_s = 1024.0f / local_max;
+            x_restore = local_max * (1.0f / 1024.0f);
+            for (int i = lane; i < n4; i += 32) {
+                const float4 v = x4[i];
+                s_x[e][2 * i + 0] = __float22half2_rn(make_float2(v.x * inv_s, v.y * inv_s));
+                s_x[e][2 * i + 1] = __float22half2_rn(make_float2(v.z * inv_s, v.w * inv_s));
+            }
         }
         __syncwarp();
     }
@@ -752,7 +799,7 @@ static __global__ __launch_bounds__(256, SBUF ? 4 : 3) void nvfp4_split_moe_down
             }
         }
     } else {
-        const float es = (x_scale_ptr ? x_scale_ptr[expert] : 1.0f) * (1.0f / 128.0f);
+        const float es = (x_scale_ptr ? x_scale_ptr[expert] : 1.0f) * (1.0f / 128.0f) * x_restore;
         float acc_a = 0.0f;
         float acc_b = 0.0f;
         if constexpr (SBUF) {
@@ -1427,6 +1474,9 @@ bool ggml_cuda_nvfp4_split_repack_inplace(ggml_backend_cuda_context & ctx, const
     const int64_t E = t->ne[2];
     const int64_t nblk_row = K / QK_NVFP4;
     const size_t  expert_bytes = (size_t) M * (size_t) nblk_row * sizeof(block_nvfp4);
+    if (E > 1 && (expert_bytes & 15U) != 0U) {
+        return false;
+    }
     const size_t  codes_bytes  = (size_t) M * (size_t) (K / 2);
 
     ggml_cuda_set_device(ctx.device);
@@ -1461,6 +1511,9 @@ bool ggml_cuda_nvfp4_split_unpack_inplace_stream(int device, const ggml_tensor *
     const int64_t E = t->ne[2];
     const int64_t nblk_row = K / QK_NVFP4;
     const size_t  expert_bytes = (size_t) M * (size_t) nblk_row * sizeof(block_nvfp4);
+    if (E > 1 && (expert_bytes & 15U) != 0U) {
+        return false;
+    }
     const size_t  codes_bytes  = (size_t) M * (size_t) (K / 2);
 
     ggml_cuda_set_device(device);
@@ -1490,82 +1543,73 @@ bool ggml_cuda_nvfp4_split_unpack_inplace(ggml_backend_cuda_context & ctx, const
 
 static constexpr size_t NVFP4_SPLIT_FP16_SCRATCH_ELEMS = 512 * 8 * 16;
 
-static __half * nvfp4_split_get_fp16_scratch(int device, int stream_no, cudaStream_t stream) {
-    static __half * bufs[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || stream_no < 0 || stream_no >= GGML_CUDA_MAX_STREAMS) {
+static __half * nvfp4_split_get_fp16_scratch(ggml_backend_cuda_context & ctx) {
+    const int stream_no = ctx.curr_stream_no;
+    if (stream_no < 0 || stream_no >= GGML_CUDA_MAX_STREAMS) {
         return nullptr;
     }
-    __half * ptr = bufs[device][stream_no];
-    if (ptr != nullptr) {
-        return ptr;
+    void * & slot = ctx.nvfp4_ctx.fp16_scratch[stream_no];
+    if (slot != nullptr) {
+        return static_cast<__half *>(slot);
     }
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+    if (cudaStreamIsCapturing(ctx.stream(), &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
         return nullptr;
     }
+    ggml_cuda_set_device(ctx.device);
+    __half * ptr = nullptr;
     if (cudaMalloc(&ptr, NVFP4_SPLIT_FP16_SCRATCH_ELEMS * sizeof(__half)) != cudaSuccess) {
+        (void) cudaGetLastError();
         return nullptr;
     }
-    bufs[device][stream_no] = ptr;
+    slot = ptr;
     return ptr;
 }
 
-static __half * nvfp4_split_get_x_fp16_scratch(int device, int stream_no, cudaStream_t stream) {
+static __half * nvfp4_split_get_x_fp16_scratch(ggml_backend_cuda_context & ctx) {
     static constexpr size_t X_FP16_SCRATCH_ELEMS = 4096 * 8; // 64 KB
-    static __half * bufs[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || stream_no < 0 || stream_no >= GGML_CUDA_MAX_STREAMS) {
+    const int stream_no = ctx.curr_stream_no;
+    if (stream_no < 0 || stream_no >= GGML_CUDA_MAX_STREAMS) {
         return nullptr;
     }
-    __half * ptr = bufs[device][stream_no];
-    if (ptr != nullptr) {
-        return ptr;
+    void * & slot = ctx.nvfp4_ctx.x_fp16_scratch[stream_no];
+    if (slot != nullptr) {
+        return static_cast<__half *>(slot);
     }
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+    if (cudaStreamIsCapturing(ctx.stream(), &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
         return nullptr;
     }
+    ggml_cuda_set_device(ctx.device);
+    __half * ptr = nullptr;
     if (cudaMalloc(&ptr, X_FP16_SCRATCH_ELEMS * sizeof(__half)) != cudaSuccess) {
+        (void) cudaGetLastError();
         return nullptr;
     }
-    bufs[device][stream_no] = ptr;
+    slot = ptr;
     return ptr;
 }
 
-struct nvfp4_split_shgate_cache_entry {
-    const void * w_data   = nullptr;
-    const void * x_data   = nullptr;
-    int64_t      n_tokens = 0;
-    float      * buf      = nullptr;
-};
-
-struct nvfp4_split_xf16_cache_entry {
-    const void * x_data   = nullptr;
-    int64_t      K        = 0;
-    int64_t      n_tokens = 0;
-    int64_t      s_x      = 0;
-    __half     * buf      = nullptr;
-};
-
-static nvfp4_split_shgate_cache_entry g_nvfp4_split_shgate_cache[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
-static nvfp4_split_xf16_cache_entry   g_nvfp4_split_xf16_cache[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
-
-static float * nvfp4_split_get_shgate_scratch(int device, int stream_no, cudaStream_t stream) {
-    static float * bufs[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || stream_no < 0 || stream_no >= GGML_CUDA_MAX_STREAMS) {
+static float * nvfp4_split_get_shgate_scratch(ggml_backend_cuda_context & ctx) {
+    const int stream_no = ctx.curr_stream_no;
+    if (stream_no < 0 || stream_no >= GGML_CUDA_MAX_STREAMS) {
         return nullptr;
     }
-    float * ptr = bufs[device][stream_no];
-    if (ptr != nullptr) {
-        return ptr;
+    float * & slot = ctx.nvfp4_ctx.shgate_scratch[stream_no];
+    if (slot != nullptr) {
+        return slot;
     }
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+    if (cudaStreamIsCapturing(ctx.stream(), &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
         return nullptr;
     }
+    ggml_cuda_set_device(ctx.device);
+    float * ptr = nullptr;
     if (cudaMalloc(&ptr, 16 * sizeof(float)) != cudaSuccess) {
+        (void) cudaGetLastError();
         return nullptr;
     }
-    bufs[device][stream_no] = ptr;
+    slot = ptr;
     return ptr;
 }
 
@@ -1573,17 +1617,17 @@ bool ggml_cuda_nvfp4_split_has_fp16_scratch(ggml_backend_cuda_context & ctx, int
     if (nelems <= 0 || (size_t) nelems > NVFP4_SPLIT_FP16_SCRATCH_ELEMS) {
         return false;
     }
-    (void) nvfp4_split_get_x_fp16_scratch(ctx.device, ctx.curr_stream_no, ctx.stream());
-    (void) nvfp4_split_get_shgate_scratch(ctx.device, ctx.curr_stream_no, ctx.stream());
-    return nvfp4_split_get_fp16_scratch(ctx.device, ctx.curr_stream_no, ctx.stream()) != nullptr;
+    (void) nvfp4_split_get_x_fp16_scratch(ctx);
+    (void) nvfp4_split_get_shgate_scratch(ctx);
+    return nvfp4_split_get_fp16_scratch(ctx) != nullptr;
 }
 
 void ggml_cuda_nvfp4_split_get_router_piggyback(ggml_backend_cuda_context & ctx, half ** out_x_f16, float ** out_shgate) {
     if (out_x_f16) {
-        *out_x_f16 = nvfp4_split_get_x_fp16_scratch(ctx.device, ctx.curr_stream_no, ctx.stream());
+        *out_x_f16 = nvfp4_split_get_x_fp16_scratch(ctx);
     }
     if (out_shgate) {
-        *out_shgate = nvfp4_split_get_shgate_scratch(ctx.device, ctx.curr_stream_no, ctx.stream());
+        *out_shgate = nvfp4_split_get_shgate_scratch(ctx);
     }
 }
 
@@ -1591,14 +1635,14 @@ void ggml_cuda_nvfp4_split_set_router_piggyback(
         ggml_backend_cuda_context & ctx,
         const void * x_data, int64_t K, int64_t n_tokens, int64_t s_x,
         const void * shgate_w_data) {
-    __half * xbuf = nvfp4_split_get_x_fp16_scratch(ctx.device, ctx.curr_stream_no, ctx.stream());
+    __half * xbuf = nvfp4_split_get_x_fp16_scratch(ctx);
     if (xbuf != nullptr) {
-        g_nvfp4_split_xf16_cache[ctx.device][ctx.curr_stream_no] = { x_data, K, n_tokens, s_x, xbuf };
+        ctx.nvfp4_ctx.xf16_cache[ctx.curr_stream_no] = { x_data, K, n_tokens, s_x, xbuf };
     }
     if (shgate_w_data != nullptr) {
-        float * sbuf = nvfp4_split_get_shgate_scratch(ctx.device, ctx.curr_stream_no, ctx.stream());
+        float * sbuf = nvfp4_split_get_shgate_scratch(ctx);
         if (sbuf != nullptr) {
-            g_nvfp4_split_shgate_cache[ctx.device][ctx.curr_stream_no] = { shgate_w_data, x_data, n_tokens, sbuf };
+            ctx.nvfp4_ctx.shgate_cache[ctx.curr_stream_no] = { shgate_w_data, x_data, n_tokens, sbuf };
         }
     }
 }
@@ -1654,7 +1698,7 @@ bool ggml_cuda_nvfp4_split_moe_gate_up(
         const bool fuse_shgate = has_gate && x->ne[1] == 1 && shexp_gate_w != nullptr &&
             shexp_gate_w->ne[0] == K && shexp_gate_w->ne[1] == 1 &&
             (shexp_gate_w->type == GGML_TYPE_BF16 || shexp_gate_w->type == GGML_TYPE_F32) &&
-            (shgate_sc = nvfp4_split_get_shgate_scratch(ctx.device, ctx.curr_stream_no, ctx.stream())) != nullptr;
+            (shgate_sc = nvfp4_split_get_shgate_scratch(ctx)) != nullptr;
         const dim3 grid((unsigned) (gx_moe + (fuse_shgate ? 1 : 0)), (unsigned) n_used, 1);
         const dim3 block(128, 1, 1);
         const size_t smem = (size_t) K * sizeof(__half);
@@ -1668,7 +1712,7 @@ bool ggml_cuda_nvfp4_split_moe_gate_up(
                 gx_moe, fuse_shgate ? shexp_gate_w->data : nullptr, shgate_sc,
                 fuse_shgate && shexp_gate_w->type == GGML_TYPE_BF16);
             if (fuse_shgate) {
-                g_nvfp4_split_shgate_cache[ctx.device][ctx.curr_stream_no] = {
+                ctx.nvfp4_ctx.shgate_cache[ctx.curr_stream_no] = {
                     shexp_gate_w->data, x->data, 1, shgate_sc
                 };
             }
@@ -1686,11 +1730,11 @@ bool ggml_cuda_nvfp4_split_moe_gate_up(
 
     __half * fp16_scratch = nullptr;
     if (out_fp16_compact && (size_t) M * (size_t) n_used * (size_t) n_tokens <= NVFP4_SPLIT_FP16_SCRATCH_ELEMS) {
-        fp16_scratch = nvfp4_split_get_fp16_scratch(ctx.device, ctx.curr_stream_no, ctx.stream());
+        fp16_scratch = nvfp4_split_get_fp16_scratch(ctx);
     }
     __half * x_fp16_buf = nullptr;
     if (has_gate && x->ne[1] == 1 && n_tokens >= 2 && n_tokens <= 8 && K <= 4096) {
-        x_fp16_buf = nvfp4_split_get_x_fp16_scratch(ctx.device, ctx.curr_stream_no, ctx.stream());
+        x_fp16_buf = nvfp4_split_get_x_fp16_scratch(ctx);
     }
     const int rows_cta = has_gate ? 8 : 16;
     const int gx = (int) ((M + rows_cta - 1) / rows_cta);
@@ -1711,9 +1755,9 @@ bool ggml_cuda_nvfp4_split_moe_gate_up(
                 const bool fuse_shgate = (t0 == 0 && n_tokens <= 8 && shexp_gate_w != nullptr &&
                     shexp_gate_w->ne[0] == K && shexp_gate_w->ne[1] == 1 &&
                     (shexp_gate_w->type == GGML_TYPE_BF16 || shexp_gate_w->type == GGML_TYPE_F32) &&
-                    (shgate_sc = nvfp4_split_get_shgate_scratch(ctx.device, ctx.curr_stream_no, ctx.stream())) != nullptr);
-                auto & xf_entry = g_nvfp4_split_xf16_cache[ctx.device][ctx.curr_stream_no];
-                auto & sg_entry = g_nvfp4_split_shgate_cache[ctx.device][ctx.curr_stream_no];
+                    (shgate_sc = nvfp4_split_get_shgate_scratch(ctx)) != nullptr);
+                auto & xf_entry = ctx.nvfp4_ctx.xf16_cache[ctx.curr_stream_no];
+                auto & sg_entry = ctx.nvfp4_ctx.shgate_cache[ctx.curr_stream_no];
                 const bool xf_hit = (t0 == 0 && xf_entry.buf == x_fp16_buf &&
                     xf_entry.x_data == x->data && xf_entry.K == K &&
                     xf_entry.n_tokens == n_tokens && xf_entry.s_x == s12);
@@ -1874,7 +1918,7 @@ bool ggml_cuda_nvfp4_split_moe_down_reduce(
 
     const float * down_x_d = (const float *) down_x->data;
     if (x_is_fp16_compact && (size_t) K * (size_t) down_x->ne[1] * (size_t) n_tokens <= NVFP4_SPLIT_FP16_SCRATCH_ELEMS) {
-        if (__half * sc = nvfp4_split_get_fp16_scratch(ctx.device, ctx.curr_stream_no, ctx.stream())) {
+        if (__half * sc = nvfp4_split_get_fp16_scratch(ctx)) {
             down_x_d = reinterpret_cast<const float *>(sc);
         }
     }
@@ -1882,7 +1926,7 @@ bool ggml_cuda_nvfp4_split_moe_down_reduce(
     ggml_cuda_pool_alloc<float> shgate_buf;
     const float * d_shgate_ptr = nullptr;
     if (has_shexp) {
-        auto & sc_entry = g_nvfp4_split_shgate_cache[ctx.device][ctx.curr_stream_no];
+        auto & sc_entry = ctx.nvfp4_ctx.shgate_cache[ctx.curr_stream_no];
         if (sc_entry.buf != nullptr && sc_entry.w_data == shexp_gate_w->data &&
                 sc_entry.x_data == shexp_gate_x->data && sc_entry.n_tokens == n_tokens) {
             d_shgate_ptr = sc_entry.buf;
@@ -1976,6 +2020,12 @@ bool ggml_cuda_nvfp4_split_moe_down_reduce(
 #else
 
 bool ggml_cuda_nvfp4_split_has_fp16_scratch(ggml_backend_cuda_context &, int64_t) { return false; }
+void ggml_cuda_nvfp4_split_get_router_piggyback(ggml_backend_cuda_context &, half ** out_x_f16, float ** out_shgate) {
+    if (out_x_f16) { *out_x_f16 = nullptr; }
+    if (out_shgate) { *out_shgate = nullptr; }
+}
+void ggml_cuda_nvfp4_split_set_router_piggyback(
+        ggml_backend_cuda_context &, const void *, int64_t, int64_t, int64_t, const void *) {}
 bool ggml_cuda_nvfp4_split_repack_inplace(ggml_backend_cuda_context &, const ggml_tensor *) { return false; }
 bool ggml_cuda_nvfp4_split_unpack_inplace(ggml_backend_cuda_context &, const ggml_tensor *) { return false; }
 bool ggml_cuda_nvfp4_split_unpack_inplace_stream(int, const ggml_tensor *, cudaStream_t) { return false; }

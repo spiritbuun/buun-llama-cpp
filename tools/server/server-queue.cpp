@@ -556,6 +556,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         return (now - time_last_task) >= idle_sleep_ms;
     };
 
+    bool was_active = false;
     while (true) {
         if (!running_atomic.load(std::memory_order_acquire)) {
             break;
@@ -577,6 +578,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         if (continue_processing) {
             // Fast path: slots are still actively generating. Avoid locking mutex_tasks or
             // sleeping while no external tasks have arrived.
+            was_active = true;
             if (!running_atomic.load(std::memory_order_acquire)) {
                 break;
             }
@@ -584,10 +586,15 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         }
         {
             // update_slots() may take a while to finish, we need to make sure it's not counted as idle
-            // shift instead of reset, so that non-task_resets_idle_timer tasks do not delay the sleep
+            // shift instead of reset, so that non-task_resets_idle_timer tasks do not delay the sleep;
+            // on exit from an active inline-decode burst, refresh time_last_task to now so active
+            // decoding never eats into the configured idle timeout.
             std::unique_lock<std::mutex> lock(mutex_tasks);
             const int64_t now = ggml_time_ms();
-            if (idle_sleep_ms >= 0) {
+            if (was_active) {
+                time_last_task = now;
+                was_active = false;
+            } else if (idle_sleep_ms >= 0) {
                 time_last_task = std::min(now, time_last_task + (now - t_update_slots));
             } else {
                 time_last_task = now;

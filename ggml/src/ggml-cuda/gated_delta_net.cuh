@@ -35,3 +35,4 @@ void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, g
 void ggml_cuda_gdn_deferred_materialize_ptr(int device, const void * ptr, size_t nbytes, cudaStream_t stream, bool sync);
 void ggml_cuda_gdn_deferred_invalidate_ptr(int device, const void * ptr, size_t nbytes, cudaStream_t stream, bool sync);
 void ggml_cuda_gdn_deferred_free_range(int device, const void * ptr, size_t nbytes);
+uint64_t ggml_cuda_gdn_deferred_epoch(int device);

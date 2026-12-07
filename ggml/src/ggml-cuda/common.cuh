@@ -2184,6 +2184,53 @@ struct ggml_backend_cuda_context {
         CUDA_CHECK(cudaStreamWaitEvent(consumer_stream, ready_event, capturing ? cudaEventWaitExternal : 0));
     }
 #endif
+
+    // Per-context pending step upload prepared on caller thread and launched in step_launch
+    struct pending_step_upload_t {
+        unsigned     n_blocks     = 0;
+        const char * dev_host     = nullptr;
+        const void * chunks       = nullptr;
+        cudaEvent_t  direct_event = nullptr;
+    } pending_step_upload;
+
+    // Per-context 2-slot FP16 activation handoff ring (zero cross-context sharing; retired on growth)
+    static constexpr int HC_MIX_F16_SLOTS = 2;
+    struct hc_mix_f16_slot {
+        void *              dev_buf             = nullptr;
+        int64_t             cap_elems           = 0;
+        const ggml_tensor * src_tensor          = nullptr;
+        const void *        src_data            = nullptr;
+        int64_t             src_elems           = 0;
+        int                 stream_no           = -1;
+        bool                awaiting_self_inval = false;
+    };
+    struct hc_mix_f16_ring_t {
+        hc_mix_f16_slot     slots[HC_MIX_F16_SLOTS] = {};
+        int                 next_slot               = 0;
+        std::vector<void *> retired;
+    } hc_mix_f16_ring;
+
+    // Per-context NVFP4 split & split-K/split-U scratch/counters (zero cross-context sharing)
+    struct nvfp4_split_ctx_state_t {
+        void *         fp16_scratch[GGML_CUDA_MAX_STREAMS]   = {};
+        void *         x_fp16_scratch[GGML_CUDA_MAX_STREAMS] = {};
+        float *        shgate_scratch[GGML_CUDA_MAX_STREAMS] = {};
+        unsigned int * down_done_buf[GGML_CUDA_MAX_STREAMS]  = {};
+        unsigned int * hc_done_buf[GGML_CUDA_MAX_STREAMS]    = {};
+        struct shgate_entry {
+            const void * w_data   = nullptr;
+            const void * x_data   = nullptr;
+            int64_t      n_tokens = 0;
+            float *      buf      = nullptr;
+        } shgate_cache[GGML_CUDA_MAX_STREAMS];
+        struct xf16_entry {
+            const void * x_data   = nullptr;
+            int64_t      K        = 0;
+            int64_t      n_tokens = 0;
+            int64_t      s_x      = 0;
+            void *       buf      = nullptr;
+        } xf16_cache[GGML_CUDA_MAX_STREAMS];
+    } nvfp4_ctx;
 };
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

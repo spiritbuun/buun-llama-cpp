@@ -43,13 +43,13 @@ bool ggml_cuda_op_mul_mat_fp8_row_prefill(
         const ggml_tensor * scale,
         ggml_tensor * dst);
 
-// Per-device zero-launch FP16 shadow of the latest dsv4_hc_mix_up F32 output on stream 0,
+// Per-context zero-launch FP16 shadow of the latest dsv4_hc_mix_up F32 output on stream 0,
 // consumed directly by downstream Ampere T=2..16 FP8 MMA matmuls (attn_qkv, shexp, lm_head).
-void *       ggml_cuda_hc_mix_f16_acquire(int device, int64_t n_elems, cudaStream_t stream);
-void         ggml_cuda_hc_mix_f16_publish(int device, const ggml_tensor * dst, int stream_no, void * ptr, int64_t n_elems);
-const void * ggml_cuda_hc_mix_f16_lookup(int device, const ggml_tensor * src, int stream_no);
-void         ggml_cuda_hc_mix_f16_invalidate(int device, const ggml_tensor * written_dst, bool broad_write);
-void         ggml_cuda_hc_mix_f16_clear(int device);
+void *       ggml_cuda_hc_mix_f16_acquire(ggml_backend_cuda_context & ctx, int64_t n_elems, cudaStream_t stream, const void * exclude_ptr = nullptr);
+void         ggml_cuda_hc_mix_f16_publish(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, int stream_no, void * ptr, int64_t n_elems);
+const void * ggml_cuda_hc_mix_f16_lookup(ggml_backend_cuda_context & ctx, const ggml_tensor * src, int stream_no);
+void         ggml_cuda_hc_mix_f16_invalidate(ggml_backend_cuda_context & ctx, const ggml_tensor * written_dst, bool broad_write);
+void         ggml_cuda_hc_mix_f16_clear(ggml_backend_cuda_context & ctx);
 
 extern "C" bool ggml_cuda_quantize_bf16_to_fp8_row(
         const void * src_bf16,

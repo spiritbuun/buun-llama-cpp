@@ -2787,7 +2787,8 @@ bool llama_context::dflash_draft_stage_consume_deferred() {
     if (!dflash_deferred_carry.armed) {
         return false;
     }
-    dflash_deferred_carry.armed = false;
+    dflash_deferred_carry.armed   = false;
+    dflash_deferred_carry.ctx_dft = nullptr;
     return true;
 }
 
@@ -6217,10 +6218,28 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
                 }
             }
             const size_t dst_offset = (size_t) n_outputs_prev * K;
-            const bool disjoint_meta_argmax =
-                ggml_backend_is_meta(backend_argmax) &&
-                t_argmax->op == GGML_OP_ARGMAX &&
-                t_argmax->op_params[3] < 0;
+            bool disjoint_meta_argmax = false;
+            if (ggml_backend_is_meta(backend_argmax) &&
+                    t_argmax->op == GGML_OP_ARGMAX &&
+                    t_argmax->op_params[3] < 0 &&
+                    t_argmax->src[0] != nullptr &&
+                    t_argmax->src[0]->buffer != nullptr &&
+                    ggml_backend_buffer_is_meta(t_argmax->src[0]->buffer)) {
+                // Only vocab-sharded (axis-0) logits produce GGML_BACKEND_SPLIT_AXIS_DISJOINT
+                // synchronous readbacks; replicated (MIRRORED) logits run async rank-0 copies.
+                const ggml_tensor * src0 = t_argmax->src[0];
+                const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(src0->buffer);
+                int64_t ne0_sum = 0;
+                bool any_sharded = false;
+                for (size_t r = 0; r < n_bufs; ++r) {
+                    const int64_t r_ne0 = ggml_backend_meta_buffer_simple_tensor(src0, r)->ne[0];
+                    ne0_sum += r_ne0;
+                    if (r_ne0 < src0->ne[0]) {
+                        any_sharded = true;
+                    }
+                }
+                disjoint_meta_argmax = (n_bufs > 1 && any_sharded && ne0_sum == src0->ne[0]);
+            }
             if (ids_only) {
                 ggml_backend_tensor_get_async(backend_argmax, t_argmax,
                         logits_argmax_buf.data() + dst_offset,
