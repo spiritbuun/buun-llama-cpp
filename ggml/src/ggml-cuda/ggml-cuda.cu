@@ -4841,7 +4841,7 @@ static inline void ggml_cuda_launch_zero_foreign_rows(
     CUDA_CHECK(cudaGetLastError());
 }
 
-static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool zero_foreign = true) {
+static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
@@ -4870,13 +4870,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return;
         case ggml_cuda_mmid_dispatch::MMQ:
             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
-            if (zero_foreign) {
-                ggml_cuda_launch_zero_foreign_rows(ids, dst, 0, (int32_t) ne02, ctx.stream());
-            }
+            ggml_cuda_launch_zero_foreign_rows(ids, dst, 0, (int32_t) ne02, ctx.stream());
             return;
         case ggml_cuda_mmid_dispatch::MMF:
             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
-            if (zero_foreign && dst->ne[2] > 1) {
+            if (dst->ne[2] > 1) {
                 ggml_cuda_launch_zero_foreign_rows(ids, dst, 0, (int32_t) ne02, ctx.stream());
             }
             return;
@@ -5127,10 +5125,8 @@ static void ggml_cuda_mul_mat_id_windowed(ggml_backend_cuda_context & ctx, ggml_
     ggml_tensor shadow = *dst;
     shadow.src[2] = &ids_local;
     ggml_mul_mat_id_set_expert_window(&shadow, 0, 0);
-    // Windowed wrapper owns the foreign-row zeroing pass below; skip duplicate inner cleanup on MMQ/MMF.
-    ggml_cuda_mul_mat_id(ctx, &shadow, /*zero_foreign=*/false);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
-    ggml_cuda_launch_zero_foreign_rows(ids, dst, ggml_mmid_window_lo(dst), ggml_mmid_window_n_local(dst), ctx.stream());
+    // foreign ids are now -1, which every executor (or its MMQ/MMF cleanup) already writes as 0
+    ggml_cuda_mul_mat_id(ctx, &shadow);
 }
 
 struct ggml_cuda_deferred_rel_bias_staging {
