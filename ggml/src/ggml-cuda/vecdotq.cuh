@@ -1563,9 +1563,14 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
 // Interleaved IQ4_XS nibble lookup: q4 holds 8 nibbles (bytes b0..b3, low nibble = element e,
 // high nibble = element e+16). Returns .x = {lo(b0), hi(b0), lo(b1), hi(b1)} and
 // .y = {lo(b2), hi(b2), lo(b3), hi(b3)} as table bytes, i.e. the order in which quantize_q8_1
-// stores the IQ4_XS activations (element k at byte 2*(k%16) + k/16). Four PRMT per int2 instead
-// of the 32 needed by get_int_from_table_16 for the same eight values.
+// stores the IQ4_XS activations (element k at byte 2*(k%16) + k/16).
 static __device__ __forceinline__ int2 get_int_from_table_16_interleaved(const int & q4, const int8_t * table) {
+#if defined(GGML_USE_HIP)
+    // HIP's __byte_perm emulation is expensive. Zip the native lookup's even/odd bytes instead.
+    const int2 v = get_int_from_table_16(q4, table);
+    return make_int2(__builtin_amdgcn_perm(v.y, v.x, 0x05010400u),
+                     __builtin_amdgcn_perm(v.y, v.x, 0x07030602u));
+#else
     const uint32_t * values = (const uint32_t *) table;
     const uint32_t q = (uint32_t) q4;
     const uint32_t selectors = 0x32103210u | ((q & 0x88888888u) >> 1);
@@ -1574,6 +1579,7 @@ static __device__ __forceinline__ int2 get_int_from_table_16_interleaved(const i
     const uint32_t lo1 = __byte_perm(values[0], values[1], q >> 16);
     const uint32_t hi1 = __byte_perm(values[2], values[3], q >> 16);
     return make_int2(__byte_perm(lo0, hi0, selectors), __byte_perm(lo1, hi1, selectors >> 16));
+#endif
 }
 
 // Integer part of the IQ4_XS x q8_1 dot for one 32-element sub-block: the same eight
