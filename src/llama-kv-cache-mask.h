@@ -44,20 +44,25 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
     const T mask_keep = llama_cast<T>(0.0f);
     const T mask_drop = llama_cast<T>(-INFINITY);
 
-    // the min position in the batch for each sequence
+    // the min/max position in the batch for each sequence
     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+    llama_pos seq_pos_max[LLAMA_MAX_SEQ];
     std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+    std::fill(seq_pos_max, seq_pos_max + LLAMA_MAX_SEQ, INT32_MIN);
 
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
         const llama_seq_id seq_id = ubatch->seq_id[i][0];
 
         seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+        seq_pos_max[seq_id] = std::max(seq_pos_max[seq_id], ubatch->pos[i]);
     }
+
+    thread_local std::vector<uint32_t> seq_idxs_tls[LLAMA_MAX_SEQ];
 
     for (uint32_t s = 0; s < n_stream; ++s) {
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
-        std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
-        std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
+        int32_t seq_srct[LLAMA_MAX_SEQ];
+        std::fill(seq_srct, seq_srct + LLAMA_MAX_SEQ, -1);
 
         for (uint32_t ii = 0; ii < n_tps; ++ii) {
             const uint32_t i = s*n_tps + ii;
@@ -83,11 +88,11 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
             // ref:  https://github.com/ggml-org/llama.cpp/pull/18842
             bool prev = false;
 
-            auto & idxs = seq_idxs[seq_id];
+            auto & idxs = seq_idxs_tls[seq_id];
 
             if (!alibi) {
-                if (seq_srct.find(seq_id) != seq_srct.end()) {
-                    const uint32_t srct = seq_srct[seq_id];
+                if (seq_srct[seq_id] >= 0) {
+                    const uint32_t srct = (uint32_t) seq_srct[seq_id];
 
                     const uint64_t idst_prev = n_kv*srct;
 
@@ -96,25 +101,21 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
                     prev = true;
                 } else {
                     idxs.clear();
-                    idxs.reserve(ubatch->n_tokens + n_swa + 32);
+                    const size_t want_cap = (size_t) ubatch->n_tokens + n_swa + 32;
+                    if (idxs.capacity() < want_cap) {
+                        idxs.reserve(want_cap);
+                    }
 
-                    seq_srct[seq_id] = i;
+                    seq_srct[seq_id] = (int32_t) i;
                 }
             }
 
-            for (uint32_t jj = 0; jj < n_kv; ++jj) {
-                uint32_t j = jj;
+            const uint32_t jj_end = (!alibi && prev)
+                ? (uint32_t) idxs.size()
+                : std::min<uint32_t>((uint32_t) n_kv, cells.used_max_p1());
 
-                // we have an exiting mask for this sequence -> update just seq_idxs
-                if (!alibi) {
-                    if (prev) {
-                        if (jj >= idxs.size()) {
-                            break;
-                        }
-
-                        j = idxs[jj];
-                    }
-                }
+            for (uint32_t jj = 0; jj < jj_end; ++jj) {
+                uint32_t j = (!alibi && prev) ? idxs[jj] : jj;
 
                 if (cells.is_empty(j)) {
                     goto skip;
@@ -129,8 +130,21 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
 
                 if (!alibi) {
                     if (!prev) {
-                        // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
-                        if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                        // Record only cells whose mask value can differ between tokens of seq_id:
+                        // - causal boundary: p0 >= seq_pos_min[seq_id]
+                        // - standard SWA boundary: p0 + n_swa in (seq_pos_min, seq_pos_max]
+                        // - other SWA types: conservative p0 + n_swa + 32 >= seq_pos_min
+                        bool may_vary = causal && p0 >= seq_pos_min[seq_id];
+                        if (!may_vary && swa) {
+                            if (swa_type == LLAMA_SWA_TYPE_STANDARD) {
+                                const int64_t p0_end = (int64_t) p0 + (int64_t) n_swa;
+                                may_vary = p0_end >= (int64_t) seq_pos_min[seq_id] &&
+                                           p0_end <= (int64_t) seq_pos_max[seq_id] + 1;
+                            } else {
+                                may_vary = (int64_t) p0 + (int64_t) n_swa + 32 >= (int64_t) seq_pos_min[seq_id];
+                            }
+                        }
+                        if (may_vary) {
                             idxs.push_back(j);
                         }
                     }
@@ -172,6 +186,9 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
                 continue;
 skip:
                 data[idst + j] = mask_drop;
+            }
+            if ((alibi || !prev) && jj_end < (uint32_t) n_kv) {
+                std::fill(data + idst + jj_end, data + idst + n_kv, mask_drop);
             }
         }
     }

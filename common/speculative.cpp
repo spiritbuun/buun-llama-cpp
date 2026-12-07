@@ -1218,9 +1218,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     bool oneg() const { return carry_handle != nullptr && oneg_n_inject > 0 && oneg_scratch_seq >= 0; }
     struct oneg_stash {
-        bool      pending = false;
-        llama_pos pos0    = 0;
-        int32_t   n_rows  = 0;
+        bool      pending    = false;
+        llama_pos pos0       = 0;
+        int32_t   n_rows     = 0;
+        bool      deferred   = false;
+        int32_t   stage_row0 = 0;
     };
     struct dspark_standalone_hist {
         llama_pos          pos0       = -1;
@@ -1617,9 +1619,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         for (int32_t i = 0; i < n_wtok; ++i) {
                             common_batch_add(batch, mask_token_id, i + 1, { 0 }, true);
                         }
+                        void * warm_src = (n_seq == 1 && !is_dspark && !spool_on && stage_handle != nullptr)
+                            ? stage_handle : carry_handle;
                         stage_rows.assign(oneg_n_inject, 0);
                         llama_set_dflash_inject_rows(ctx_dft, stage_rows.data(), oneg_n_inject);
-                        llama_set_dflash_oneg_inject(ctx_dft, carry_handle, oneg_n_inject);
+                        llama_set_dflash_oneg_inject(ctx_dft, warm_src, oneg_n_inject);
                         if (llama_decode(ctx_dft, batch) != 0) {
                             LOG_WRN("%s: drafter fused warmup decode failed (non-fatal)\n", __func__);
                         }
@@ -1720,6 +1724,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool flush_stash(llama_seq_id seq_id, int32_t max_rows = -1) {
         auto & st = stash[seq_id];
         st.pending = false;
+        const bool use_stage_direct = st.deferred && llama_dflash_draft_stage_consume_deferred(params.ctx_tgt);
+        st.deferred = false;
 
         const int32_t n_rows = (max_rows >= 0) ? std::min(st.n_rows, max_rows) : st.n_rows;
         if (n_rows <= 0) {
@@ -1751,11 +1757,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         llama_memory_seq_rm(mem, seq_id, st.pos0, -1);
 
+        const int32_t base_row = use_stage_direct ? st.stage_row0 : seq_id * carry_rows_per_seq;
         stage_rows.resize(n_rows);
         for (int32_t i = 0; i < n_rows; ++i) {
-            stage_rows[i] = seq_id * carry_rows_per_seq + i;
+            stage_rows[i] = base_row + i;
         }
-        llama_set_dflash_inject_stage(ctx_dft, carry_handle);
+        llama_set_dflash_inject_stage(ctx_dft, use_stage_direct ? stage_handle : carry_handle);
         llama_set_dflash_inject_rows(ctx_dft, stage_rows.data(), n_rows);
 
         batch_inject.n_tokens = n_rows;
@@ -2133,10 +2140,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // a pending stash here is spooling (others were flushed above)
                 auto & st = stash[seq_id];
                 const int32_t row0 = st.pending ? st.n_rows : 0;
+                // Steady-state single-sequence zero-copy: defer the D2D carry so the immediately
+                // following draft() reads directly from stage_handle. If another target decode
+                // arrives before draft() (e.g. adaptive depth=0 probe), ctx_tgt->decode() flushes
+                // stage -> carry automatically before overwriting stage_handle.
+                if (n_seq == 1 && !st.pending && !is_dspark && !spool[seq_id] &&
+                        n_rows <= carry_rows_per_seq && stage_handle != nullptr) {
+                    llama_dflash_draft_stage_defer_carry(ctx_tgt, ctx_dft, i_batch_beg[seq_id], n_rows,
+                            (int32_t) seq_id * carry_rows_per_seq);
+                    st = { true, dft_pos0, n_rows, true, i_batch_beg[seq_id] };
+                    continue;
+                }
                 if (row0 + n_rows <= carry_rows_per_seq &&
                     llama_dflash_draft_stage_carry_on(ctx_tgt, ctx_dft, i_batch_beg[seq_id], n_rows,
                             (int32_t) seq_id * carry_rows_per_seq + row0)) {
-                    st = { true, st.pending ? st.pos0 : dft_pos0, row0 + n_rows };
+                    st = { true, st.pending ? st.pos0 : dft_pos0, row0 + n_rows, false, 0 };
                     continue;
                 }
                 if (st.pending && !flush_stash(seq_id)) {
@@ -2456,6 +2474,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         common_batch_clear(batch);
         std::vector<int32_t> i_block_beg(n_seq, -1);
         int32_t out_off = 0; // output rows start after the fused inject rows
+        void *  oneg_src_handle = carry_handle;
 
         for (const llama_seq_id seq_id : grp_seqs) {
             auto & dp = dparams[seq_id];
@@ -2472,12 +2491,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id) < st.pos0 - 1) {
                     // rollback or frontier drift — not the steady-state shape
                     if (n_acc <= 0) {
+                        if (st.deferred) {
+                            (void) llama_dflash_draft_stage_consume_deferred(params.ctx_tgt);
+                            st.deferred = false;
+                        }
                         st.pending = false; // every deferred row was rejected: drop
                     } else if (!flush_stash(seq_id, n_acc)) {
                         return;
                     }
                     seq_fused = -1;
                 } else {
+                    const bool use_stage_direct = st.deferred && llama_dflash_draft_stage_consume_deferred(params.ctx_tgt);
+                    st.deferred = false;
+                    oneg_src_handle = use_stage_direct ? stage_handle : carry_handle;
+                    const int32_t base_row = use_stage_direct ? st.stage_row0 : (int32_t) seq_id * carry_rows_per_seq;
                     // committed rows at [pos0, n_past), padded to the fixed row count by
                     // repeating the last row into the scratch seq (the KV mask hides it
                     // from real attention; its cells are dropped right after the decode)
@@ -2490,7 +2517,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     stage_rows.resize(n_inject);
                     for (int32_t i = 0; i < n_inject; ++i) {
                         const int32_t k = std::min(i, n_acc - 1);
-                        stage_rows[i] = (int32_t) seq_id * carry_rows_per_seq + k;
+                        stage_rows[i] = base_row + k;
                         common_batch_add(batch, mask_token_id, st.pos0 + k,
                                 { i < n_acc ? seq_id : oneg_scratch_seq }, false);
                     }
@@ -2526,7 +2553,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         if (out_off > 0) {
             llama_set_dflash_inject_rows(ctx_dft, stage_rows.data(), out_off);
-            llama_set_dflash_oneg_inject(ctx_dft, carry_handle, out_off);
+            llama_set_dflash_oneg_inject(ctx_dft, oneg_src_handle, out_off);
         }
 
         // decode all sequence's noise block in a single batch
@@ -2536,7 +2563,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         const int64_t t_dec0 = ggml_time_us();
         int ret = llama_decode(ctx_dft, batch);
         if (out_off > 0) {
-            llama_set_dflash_oneg_inject(ctx_dft, carry_handle, 0);
+            llama_set_dflash_oneg_inject(ctx_dft, oneg_src_handle, 0);
             llama_memory_seq_rm(llama_get_memory(ctx_dft), oneg_scratch_seq, -1, -1);
         }
         if (ret != 0) {

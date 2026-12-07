@@ -40,7 +40,8 @@ static __global__ void argmax_f32(
         const int64_t nrows,
         const float inv_temp,
         const uint64_t seed,
-        const bool output_logprob) {
+        const bool output_logprob,
+        const bool output_raw_val) {
 
     const int64_t row = blockIdx.x;
 
@@ -172,6 +173,10 @@ static __global__ void argmax_f32(
             int32_t prob_bits;
             memcpy(&prob_bits, &log_prob, sizeof(float));
             dst[nrows + row] = prob_bits;
+        } else if (output_raw_val) {
+            int32_t val_bits;
+            memcpy(&val_bits, &maxval, sizeof(float));
+            dst[nrows + row] = val_bits;
         }
         // NOTE: no else-branch store. Plain ggml_argmax allocates dst with exactly nrows
         // elements, so writing dst[nrows + row] there is out of bounds.
@@ -192,7 +197,8 @@ static __global__ void topk_f32(
         const int K,
         const float inv_temp,
         const uint64_t seed,
-        const bool output_logprob) {
+        const bool output_logprob,
+        const bool output_raw_val) {
 
     const int64_t row = blockIdx.x;
     const float * rowx = x + row * ncols;
@@ -394,7 +400,7 @@ static __global__ void topk_f32(
             dst[row * K + i] = heap_idx[i];
         }
 
-        // Write log-probs: dst[K*nrows + row * K + 0..K-1]
+        // Write log-probs (or raw max logits for distributed TP merge): dst[K*nrows + row * K + 0..K-1]
         if (output_logprob) {
             float log_norm = logit_max + logf(sum_exp);
             for (int i = 0; i < K; i++) {
@@ -402,6 +408,12 @@ static __global__ void topk_f32(
                 int32_t prob_bits;
                 memcpy(&prob_bits, &log_prob, sizeof(float));
                 dst[K * nrows + row * K + i] = prob_bits;
+            }
+        } else if (output_raw_val) {
+            for (int i = 0; i < K; i++) {
+                int32_t val_bits;
+                memcpy(&val_bits, &heap_val[i], sizeof(float));
+                dst[K * nrows + row * K + i] = val_bits;
             }
         } else {
             for (int i = 0; i < K; i++) {
@@ -478,7 +490,9 @@ static __global__ void argmax_f32_stage2(
         const float * __restrict__ part_val,
         const int32_t * __restrict__ part_idx,
         int32_t * __restrict__ dst,
-        const int n_parts) {
+        const int n_parts,
+        const int64_t nrows,
+        const bool output_raw_val) {
     const int64_t row = blockIdx.x;
     float maxval = -FLT_MAX;
     int   argmax = -1;
@@ -489,6 +503,11 @@ static __global__ void argmax_f32_stage2(
 
     if (threadIdx.x == 0) {
         dst[row] = argmax;
+        if (output_raw_val) {
+            int32_t val_bits;
+            memcpy(&val_bits, &maxval, sizeof(float));
+            dst[nrows + row] = val_bits;
+        }
     }
 }
 
@@ -517,16 +536,17 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     memcpy(&seed_hi, &dst->op_params[2], sizeof(uint32_t));
     seed = ((uint64_t)seed_hi << 32) | seed_lo;
 
-    // read K from op_params[3] (0 means K=1 for backward compat)
-    int32_t K = 0;
-    memcpy(&K, &dst->op_params[3], sizeof(int32_t));
-    if (K <= 0) K = 1;
+    // read K from op_params[3] (0 means K=1; negative means raw-value top-K for distributed TP merge)
+    int32_t K_param = 0;
+    memcpy(&K_param, &dst->op_params[3], sizeof(int32_t));
+    const bool output_raw_val = (K_param < 0);
+    const int32_t K = output_raw_val ? -K_param : (K_param > 0 ? K_param : 1);
 
     const float inv_temp = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
     // ggml_argmax_ext() allocates 2*nrows (argmax row + packed log-prob row); plain
     // ggml_argmax() allocates only nrows. Deriving the flag from the real dst extent keeps
     // the log-prob store (needed for p_min early stopping + DDTree) in bounds for both.
-    const bool output_logprob = ggml_nelements(dst) >= 2*nrows;
+    const bool output_logprob = !output_raw_val && ggml_nelements(dst) >= 2*nrows;
 
     const int64_t num_blocks = nrows;
     const int64_t num_threads = std::min<int64_t>(1024, (ne00 + WARP_SIZE - 1) / WARP_SIZE * WARP_SIZE);
@@ -540,9 +560,9 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             argmax_f32_stage1<<<dim3(ARGMAX_PART_BLOCKS, (unsigned) nrows, 1), dim3(ARGMAX_PART_THREADS, 1, 1), 0, stream>>>(
                 src0_d, part_val.get(), part_idx.get(), ne00, inv_temp);
             argmax_f32_stage2<<<dim3((unsigned) nrows, 1, 1), dim3(WARP_SIZE, 1, 1), 0, stream>>>(
-                part_val.get(), part_idx.get(), dst_d, ARGMAX_PART_BLOCKS);
+                part_val.get(), part_idx.get(), dst_d, ARGMAX_PART_BLOCKS, nrows, output_raw_val);
         } else {
-            argmax_f32<<<blocks_num, blocks_dim, 0, stream>>>(src0_d, dst_d, ne00, nrows, inv_temp, seed, output_logprob);
+            argmax_f32<<<blocks_num, blocks_dim, 0, stream>>>(src0_d, dst_d, ne00, nrows, inv_temp, seed, output_logprob, output_raw_val);
         }
     } else {
         // ggml_topk_ext() admits K in [1, 64]; the heap capacity is a template
@@ -552,9 +572,9 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         const int n_warps = (int)(num_threads / WARP_SIZE);
         const size_t smem_size = K * n_warps * (sizeof(float) + sizeof(int32_t)) + 2 * n_warps * sizeof(float);
         if (K <= 32) {
-            topk_f32<32><<<blocks_num, blocks_dim, smem_size, stream>>>(src0_d, dst_d, ne00, nrows, K, inv_temp, seed, output_logprob);
+            topk_f32<32><<<blocks_num, blocks_dim, smem_size, stream>>>(src0_d, dst_d, ne00, nrows, K, inv_temp, seed, output_logprob, output_raw_val);
         } else {
-            topk_f32<64><<<blocks_num, blocks_dim, smem_size, stream>>>(src0_d, dst_d, ne00, nrows, K, inv_temp, seed, output_logprob);
+            topk_f32<64><<<blocks_num, blocks_dim, smem_size, stream>>>(src0_d, dst_d, ne00, nrows, K, inv_temp, seed, output_logprob, output_raw_val);
         }
     }
 }

@@ -10407,20 +10407,31 @@ private:
             params_dft.n_ctx        = params_spec.n_ctx == 0 ? llama_n_ctx_seq(ctx_tgt) : params_spec.n_ctx;
             params_dft.n_batch      = params_dft.n_ctx;
 
-            // SPLIT_MODE_TENSOR is target-only: drafter archs have no meta split rules.
-            // Pin DFlash/DSpark drafters (which require single-GPU staging) to main_gpu
-            // when the user did not explicitly specify draft devices; keep layer split
-            // for arbitrary external drafters that may span multiple GPUs.
-            if (params_dft.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
-                const bool needs_single_gpu_stage =
-                    params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) ||
-                    params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
-                const bool pin_main = needs_single_gpu_stage && params_spec.devices.empty();
-                params_dft.split_mode = pin_main ? LLAMA_SPLIT_MODE_NONE : LLAMA_SPLIT_MODE_LAYER;
-                SRV_INF("%s", pin_main
-                        ? "tensor-split target: DFlash/DSpark draft model pinned to main GPU (SPLIT_MODE_NONE)\n"
-                        : "tensor-split target: draft model falls back to layer split "
-                          "(use --spec-draft-device to pin it to one GPU)\n");
+            // SPLIT_MODE_TENSOR: DFlash drafters support tensor-parallel across the exact same
+            // device order as the target (cutting draft latency ~1.7x on 2x GPU while sharing
+            // mirrored capture staging + tok_embd with zero cross-GPU copies). Keep DSpark
+            // single-GPU (custom recurrent Markov head) and honor --spec-draft-device overrides.
+            if (params_base.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+                const bool is_dflash = params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH);
+                const bool is_dspark = params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK);
+                const char * no_tp_env = std::getenv("GGML_DFLASH_NO_TENSOR_SPLIT");
+                const bool allow_dflash_tp = is_dflash && !is_dspark && params_spec.devices.empty() &&
+                    !(no_tp_env && std::strcmp(no_tp_env, "1") == 0);
+                if (allow_dflash_tp) {
+                    params_dft.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+                    params_dft.devices    = params_base.devices;
+                    params_dft.main_gpu   = params_base.main_gpu;
+                    std::copy(std::begin(params_base.tensor_split), std::end(params_base.tensor_split),
+                              std::begin(params_dft.tensor_split));
+                    SRV_INF("%s", "tensor-split target: enabling tensor-parallel DFlash draft model across target devices\n");
+                } else if (params_dft.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+                    const bool pin_main = (is_dflash || is_dspark) && params_spec.devices.empty();
+                    params_dft.split_mode = pin_main ? LLAMA_SPLIT_MODE_NONE : LLAMA_SPLIT_MODE_LAYER;
+                    SRV_INF("%s", pin_main
+                            ? "tensor-split target: DFlash/DSpark draft model pinned to main GPU (SPLIT_MODE_NONE)\n"
+                            : "tensor-split target: draft model falls back to layer split "
+                              "(use --spec-draft-device to pin it to one GPU)\n");
+                }
             }
 
             auto mparams_dft = common_model_params_to_llama(params_dft);
@@ -14525,25 +14536,31 @@ private:
         }
         slot.has_next_token = true;
 
-        // check if there is incomplete UTF-8 character at the end
-        bool incomplete = validate_utf8(slot.generated_text) < slot.generated_text.size();
+        // check if there is incomplete UTF-8 character at the end (only scan the unsent suffix:
+        // everything before slot.n_sent_text was already validated on a UTF-8 boundary)
+        const size_t utf8_pos = std::min(slot.n_sent_text, slot.generated_text.size());
+        const std::string unsent_tail = slot.generated_text.substr(utf8_pos);
+        bool incomplete = validate_utf8(unsent_tail) < unsent_tail.size();
 
         // search stop word and delete it
         if (!incomplete) {
-            size_t pos = std::min(slot.n_sent_text, slot.generated_text.size());
+            size_t pos = utf8_pos;
 
-            const std::string str_test = slot.generated_text.substr(pos);
+            const std::string & str_test = unsent_tail;
             bool send_text = true;
 
-            size_t stop_pos = slot.find_stopping_strings(str_test, token_str.size(), true);
-            if (stop_pos != std::string::npos) {
-                slot.generated_text.erase(
-                    slot.generated_text.begin() + pos + stop_pos,
-                    slot.generated_text.end());
-                pos = std::min(slot.n_sent_text, slot.generated_text.size());
-            } else if (slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok) ) {
-                stop_pos = slot.find_stopping_strings(str_test, token_str.size(), false);
-                send_text = stop_pos == std::string::npos;
+            size_t stop_pos = std::string::npos;
+            if (!slot.task->params.antiprompt.empty()) {
+                stop_pos = slot.find_stopping_strings(str_test, token_str.size(), true);
+                if (stop_pos != std::string::npos) {
+                    slot.generated_text.erase(
+                        slot.generated_text.begin() + pos + stop_pos,
+                        slot.generated_text.end());
+                    pos = std::min(slot.n_sent_text, slot.generated_text.size());
+                } else if (slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok) ) {
+                    stop_pos = slot.find_stopping_strings(str_test, token_str.size(), false);
+                    send_text = stop_pos == std::string::npos;
+                }
             }
 
             // check if there is any token to predict
@@ -19937,6 +19954,11 @@ private:
     bool dflash_tape_ok = false;
     // pure-TG batch → multi-seq ubatch allowed (force_split_seq restored in post_cycle())
     bool can_batch_multiseq = false;
+    bool last_lora_active = true;
+    int  last_embeddings_active = -1;
+    std::vector<llama_tokens> batched_drafts;
+    std::vector<uint8_t>      batched_draft_attempted;
+    std::vector<uint8_t>      batched_draft_decode_succeeded;
 // #define DEBUG_TIMINGS
 #ifdef DEBUG_TIMINGS
     struct scoped_timer {
@@ -19998,11 +20020,7 @@ private:
                 return; // skip further processing
 
             } else {
-                SRV_DBG("%s", "posting NEXT_RESPONSE\n");
-
-                server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
-                task.id = queue_tasks.get_new_id();
-                queue_tasks.post(std::move(task));
+                queue_tasks.request_continue();
             }
         }
 
@@ -20047,9 +20065,11 @@ private:
             auto & alora_scale       = batch.alora_scale;
             auto & alora_disabled_id = batch.alora_disabled_id;
 
-            // TODO @ngxson : alora handling is too messy, need to refactor it to be more clear and maintainable
-            // apply lora, only need to do it once per batch
-            common_set_adapter_lora(ctx_tgt, slot_batched->lora);
+            // apply lora, only need to do it once per batch (skip when empty and already clear)
+            if (!slot_batched->lora.empty() || last_lora_active) {
+                common_set_adapter_lora(ctx_tgt, slot_batched->lora);
+                last_lora_active = !slot_batched->lora.empty();
+            }
 
             // if the lora is temporarily disabled for an alora, re-enable it
             // for next time
@@ -20058,7 +20078,11 @@ private:
                 slot_batched->lora[alora_disabled_id].scale = alora_scale;
             }
 
-            llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
+            const int want_embd = slot_batched->need_embd() ? 1 : 0;
+            if (want_embd != last_embeddings_active) {
+                llama_set_embeddings(ctx_tgt, want_embd != 0);
+                last_embeddings_active = want_embd;
+            }
         }
 
         llama_batch batch_view;
@@ -20218,9 +20242,15 @@ private:
         cycle_has_output = false;
         cycle_failed = false;
 
-        std::vector<llama_tokens> batched_drafts(slots.size());
-        std::vector<bool> batched_draft_attempted(slots.size(), false);
-        std::vector<bool> batched_draft_decode_succeeded(slots.size(), false);
+        if (batched_drafts.size() != slots.size()) {
+            batched_drafts.resize(slots.size());
+        } else {
+            for (auto & d : batched_drafts) {
+                d.clear();
+            }
+        }
+        batched_draft_attempted.assign(slots.size(), 0);
+        batched_draft_decode_succeeded.assign(slots.size(), 0);
         // A projector swap replaces the shared speculative owner later in
         // pre_decode. Do not queue proposals against that owner first: their
         // acceptance would otherwise run on the newly-created implementation.
@@ -22713,37 +22743,60 @@ private:
             is_shared_block_diffusion_type(spec_type) ||
             spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
             spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
-        // Tensor split shards result_output across the vocabulary axis. Its Meta
-        // backend cannot reduce GGML_OP_ARGMAX across that axis, so keep the ordinary
-        // host-logits verifier there; this tail is only an optional transfer shortcut.
+        // Enable GPU-side top-K/argmax shortcut for:
+        //  (1) speculative verify batches (including TP=N vocab-sharded logits via distributed raw-value top-K), and
+        //  (2) single-slot plain greedy decode (eliminates full-vocab D2H memcpy + CPU argmax scan).
         if (params_base.n_parallel == 1 &&
-            params_base.split_mode != LLAMA_SPLIT_MODE_TENSOR &&
-            spec_type_target_argmax &&
             params_base.slot_save_path.empty() &&
             (!params_base.vbr_prompt_cache || batch.size() <= (int32_t) llama_n_ubatch(ctx_tgt)) &&
             !params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_RECYCLE)) {
-            server_slot * verify_slot = nullptr;
-            for (auto & slot : slots) {
-                if (slot.state != SLOT_STATE_GENERATING ||
-                    !slot.can_speculate() || slot.spec_draft.empty()) {
-                    continue;
+            if (spec_type_target_argmax) {
+                server_slot * verify_slot = nullptr;
+                for (auto & slot : slots) {
+                    if (slot.state != SLOT_STATE_GENERATING ||
+                        !slot.can_speculate() || slot.spec_draft.empty()) {
+                        continue;
+                    }
+                    if (verify_slot != nullptr) {
+                        verify_slot = nullptr;
+                        break;
+                    }
+                    verify_slot = &slot;
                 }
-                if (verify_slot != nullptr) {
-                    verify_slot = nullptr;
-                    break;
+                if (verify_slot && verify_slot->task &&
+                    verify_slot->spec_i_batch.size() == (size_t) batch.size() &&
+                    verify_slot->task->params.sampling.n_probs == 0 &&
+                    common_sampler_raw_argmax_k(verify_slot->smpl.get()) > 0) {
+                    bool covers_batch = true;
+                    for (size_t i = 0; i < verify_slot->spec_i_batch.size(); ++i) {
+                        covers_batch &= verify_slot->spec_i_batch[i] == (int32_t) i;
+                    }
+                    if (covers_batch) {
+                        dflash_target_argmax_k = common_sampler_raw_argmax_k(verify_slot->smpl.get());
+                        dflash_target_argmax_slot = verify_slot->id;
+                    }
                 }
-                verify_slot = &slot;
-            }
-            if (verify_slot && verify_slot->task &&
-                verify_slot->spec_i_batch.size() == (size_t) batch.size() &&
-                common_sampler_raw_argmax_k(verify_slot->smpl.get()) > 0) {
-                bool covers_batch = true;
-                for (size_t i = 0; i < verify_slot->spec_i_batch.size(); ++i) {
-                    covers_batch &= verify_slot->spec_i_batch[i] == (int32_t) i;
+            } else if (batch.size() == 1) {
+                server_slot * gen_slot = nullptr;
+                for (auto & slot : slots) {
+                    if (slot.state != SLOT_STATE_GENERATING || slot.i_batch < 0) {
+                        continue;
+                    }
+                    if (gen_slot != nullptr) {
+                        gen_slot = nullptr;
+                        break;
+                    }
+                    gen_slot = &slot;
                 }
-                if (covers_batch) {
-                    dflash_target_argmax_k = common_sampler_raw_argmax_k(verify_slot->smpl.get());
-                    dflash_target_argmax_slot = verify_slot->id;
+                if (gen_slot && gen_slot->task &&
+                    gen_slot->i_batch == 0 &&
+                    !gen_slot->can_speculate() &&
+                    !gen_slot->diff_self_spec &&
+                    !gen_slot->backend_sampling_attached &&
+                    gen_slot->task->params.sampling.n_probs == 0 &&
+                    common_sampler_raw_argmax_k(gen_slot->smpl.get()) > 0) {
+                    dflash_target_argmax_k = common_sampler_raw_argmax_k(gen_slot->smpl.get());
+                    dflash_target_argmax_slot = gen_slot->id;
                 }
             }
         }
@@ -22944,8 +22997,7 @@ private:
         std::exception_ptr speculative_exception;
         const int64_t t_verify_start = ggml_time_us();
         int64_t t_verify_elapsed = 0;
-        const std::exception_ptr yield_exception =
-            queue_tasks.yield_to_queue_capture_exception([&]() {
+        auto decode_work = [&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.rendered);
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
@@ -22967,7 +23019,21 @@ private:
                     speculative_exception = std::current_exception();
                 }
             }
-            }, speculative_exception);
+        };
+        std::exception_ptr yield_exception;
+        // Skip the worker-thread futex wake/wait rendezvous on short decode/verify steps
+        // when no external task is queued (~25-35 us/tok pure OS context-switch savings).
+        if (batch_view.n_tokens <= 16 && !queue_tasks.has_pending_tasks()) {
+            try {
+                decode_work();
+                yield_exception = speculative_exception;
+            } catch (...) {
+                yield_exception = std::current_exception();
+            }
+        } else {
+            yield_exception =
+                queue_tasks.yield_to_queue_capture_exception(std::move(decode_work), speculative_exception);
+        }
         t_verify_total += t_verify_elapsed;
         SRV_DBG("  verify ubatch: %d tok, %.1fms (%.2fms/tok)\n",
                 batch_view.n_tokens, t_verify_elapsed / 1e3,
@@ -23417,6 +23483,17 @@ private:
             if (slot.presampled != LLAMA_TOKEN_NULL) {
                 id = slot.presampled;
                 slot.presampled = LLAMA_TOKEN_NULL;
+            } else if (dflash_target_argmax_k > 0 && dflash_target_argmax_slot == slot.id &&
+                    slot.task && slot.task->params.sampling.n_probs == 0) {
+                scoped_timer timer(t_sampl, n_sampl);
+                const int32_t * argmax = llama_get_logits_argmax(ctx_tgt);
+                const int32_t * cand   = (argmax != nullptr &&
+                        llama_get_logits_argmax_k(ctx_tgt) == dflash_target_argmax_k)
+                    ? ctx_tgt->get_logits_argmax_ith(tok_idx)
+                    : nullptr;
+                id = (cand != nullptr)
+                    ? common_sampler_raw_argmax_pick(slot.smpl.get(), cand, dflash_target_argmax_k)
+                    : common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             } else {
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);

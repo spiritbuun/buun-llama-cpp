@@ -1097,6 +1097,7 @@ struct ggml_backend_sched_split {
 struct ggml_backend_sched {
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
+    bool is_synchronized; // true after ggml_backend_sched_synchronize until next split launch
 
     int n_backends;
 
@@ -2358,6 +2359,30 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
+    // Fast path for single-split graphs with no split inputs, no eval callback, and no MoE host cache:
+    // avoids 4 std::vector heap allocations, input staging scans, and redundant event/backend syncs.
+    if (sched->n_splits == 1 && splits[0].n_inputs == 0 &&
+            sched->callback_eval == NULL && sched->moe_cache_session == NULL) {
+        if (!sched->is_synchronized) {
+            for (int b = 0; b < sched->n_backends; b++) {
+                if (sched->events[b][sched->cur_copy] != NULL) {
+                    ggml_backend_event_synchronize(sched->events[b][sched->cur_copy]);
+                }
+            }
+        }
+        sched->fence_pending = false;
+        sched->is_synchronized = false;
+        ggml_backend_t split_backend = sched->backends[splits[0].backend_id];
+        enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &splits[0].graph);
+        if (ec != GGML_STATUS_SUCCESS) {
+            return ec;
+        }
+        if (sched->events[splits[0].backend_id][sched->cur_copy] != NULL) {
+            ggml_backend_event_record(sched->events[splits[0].backend_id][sched->cur_copy], split_backend);
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
     struct moe_cache_scope {
         void * session;
         void (*leave)(void *);
@@ -2470,9 +2495,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     // used this copy finished on every backend. waiting for that once, up front, keeps a later split's input
     // copy from waiting on an earlier split of this graph (the events are re-recorded per split), which would
     // block the host and serialize pipeline parallelism
-    for (int b = 0; b < sched->n_backends; b++) {
-        if (sched->events[b][sched->cur_copy] != NULL) {
-            ggml_backend_event_synchronize(sched->events[b][sched->cur_copy]);
+    if (!sched->is_synchronized) {
+        for (int b = 0; b < sched->n_backends; b++) {
+            if (sched->events[b][sched->cur_copy] != NULL) {
+                ggml_backend_event_synchronize(sched->events[b][sched->cur_copy]);
+            }
         }
     }
 
@@ -2482,7 +2509,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     int prev_backend_id = -1;
     const bool fence = sched->fence_pending;
+    const bool initially_synced = sched->is_synchronized;
     sched->fence_pending = false;
+    sched->is_synchronized = false;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
@@ -2507,7 +2536,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // without input copy events, the split backend has to be idle before its inputs are
         // overwritten; once is enough, the copies below do not use the previous inputs
-        bool split_backend_idle = false;
+        bool split_backend_idle = (split_id == 0 && initially_synced);
         auto sync_split_backend = [&]() {
             if (!split_backend_idle) {
                 ggml_backend_synchronize(split_backend);
@@ -3109,6 +3138,17 @@ static void ggml_backend_sched_rebind_copy(ggml_backend_sched_t sched, int copy)
     if (copy == sched->cur_copy) {
         return;
     }
+    bool has_inputs = false;
+    for (int s = 0; s < sched->n_splits; s++) {
+        if (sched->splits[s].n_inputs > 0) {
+            has_inputs = true;
+            break;
+        }
+    }
+    if (!has_inputs) {
+        sched->cur_copy = copy;
+        return;
+    }
     // a copy is listed only by the first split of its backend that needs it, later splits there use it too
     std::unordered_map<ggml_tensor *, ggml_tensor *> remap;
     for (int s = 0; s < sched->n_splits; s++) {
@@ -3194,8 +3234,11 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
             if (has_meta_split) {
                 // META binds rank-local operand descriptors once at graph allocation time, so
                 // rotating input copies would leave META reading the previous copy's descriptor.
-                for (int b = 0; b < sched->n_backends; b++) {
-                    ggml_backend_synchronize(sched->backends[b]);
+                if (!sched->is_synchronized) {
+                    for (int b = 0; b < sched->n_backends; b++) {
+                        ggml_backend_synchronize(sched->backends[b]);
+                    }
+                    sched->is_synchronized = true;
                 }
                 sched->next_copy = sched->cur_copy;
             } else {
@@ -3218,6 +3261,7 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
     }
+    sched->is_synchronized = true;
     if (!sched->is_alloc) {
         // if the graph is not already allocated, always use copy 0 after a synchronization
         // this ensures that during generation the same copy is used every time,

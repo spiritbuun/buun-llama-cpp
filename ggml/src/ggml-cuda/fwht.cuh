@@ -16,3 +16,13 @@ void ggml_cuda_fwht_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
 // Fuses ternary embedding lookup, inverse rotation, and post-transform signs.
 bool ggml_cuda_get_rows_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * rows,
                              const ggml_tensor * signs, ggml_tensor * dst);
+
+// Fuses FWHT (N in {64, 128, 256}) directly into Q8_0 KV-cache SET_ROWS (eliminates DRAM round-trip + launch).
+bool ggml_cuda_op_fwht_set_rows_q8_0(ggml_backend_cuda_context & ctx,
+                                     const ggml_tensor * src, const ggml_tensor * idx,
+                                     ggml_tensor * dst, int head_dim, int n_heads, int n_tokens);
+
+// Fuses FWHT (N in {64, 128, 256}) with post-attention sigmoid gating: dst = fwht(src) * sigmoid(gate).
+bool ggml_cuda_op_fwht_mul_sigmoid(ggml_backend_cuda_context & ctx,
+                                   const ggml_tensor * src, const ggml_tensor * gate,
+                                   ggml_tensor * dst, int head_dim);

@@ -341,11 +341,137 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
     }
 }
 
+// Specialized register/SMEM-backed depthwise conv_state_concat for Qwen3.5/Qwen4 GDN (n_prefix==3, n_t<=8):
+// 64 threads/CTA (4x more CTAs on 82-SM Ampere), bank-conflict-free s_win[11][64] (zero local-memory spill
+// from runtime-indexed window[32]), and vectorized float4 conv weight load.
+static __global__ __launch_bounds__(64, 8) void conv_state_concat_k4_t8(
+        const float * prefix,
+        const int32_t * prefix_rows,
+        const float * body_ptr,
+        const ggml_cuda_conv_state_slots slots,
+        int64_t channels,
+        int n_t,
+        int64_t prefix_seq_stride,
+        int64_t body_seq_stride,
+        int64_t body_row_stride,
+        const float * __restrict__ weight,
+        int64_t weight_stride,
+        float * silu,
+        int64_t silu_seq_stride) {
+    const int     tid     = threadIdx.x;
+    const int64_t channel = int64_t(blockIdx.x) * 64 + tid;
+    const int64_t seq     = blockIdx.y;
+
+    __shared__ float s_win[11][64];
+
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+    if (channel >= channels) {
+        return;
+    }
+
+    const int64_t p_seq      = prefix_rows ? (int64_t) prefix_rows[seq] : seq;
+    const float * prefix_row = prefix + p_seq * prefix_seq_stride + channel * 3;
+    const float * body_col   = body_ptr + seq * body_seq_stride + channel;
+
+    const float w0 = prefix_row[0];
+    const float w1 = prefix_row[1];
+    const float w2 = prefix_row[2];
+
+    float4 wv;
+    const float * wp = weight + channel * weight_stride;
+    if (weight_stride == 4 && (((uintptr_t) weight & 15) == 0)) {
+        wv = *reinterpret_cast<const float4 *>(wp);
+    } else {
+        wv = make_float4(wp[0], wp[1], wp[2], wp[3]);
+    }
+
+    float * out = silu + seq * silu_seq_stride + channel;
+    if (n_t == 1 && slots.n_slots == 1 && slots.slots[0].tail_offset == 1) {
+        const float cur = body_col[0];
+        float sum = 0.0f;
+        sum += w0 * wv.x;
+        sum += w1 * wv.y;
+        sum += w2 * wv.z;
+        sum += cur * wv.w;
+        sum += 0.0f;
+        out[0] = ggml_cuda_op_silu_single(sum);
+        float * state_row = slots.slots[0].data + seq * slots.slots[0].seq_stride + channel * 3;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+        __stcs(&state_row[0], w1);
+        __stcs(&state_row[1], w2);
+        __stcs(&state_row[2], cur);
+#else
+        state_row[0] = w1;
+        state_row[1] = w2;
+        state_row[2] = cur;
+#endif
+        return;
+    }
+
+    s_win[0][tid] = w0;
+    s_win[1][tid] = w1;
+    s_win[2][tid] = w2;
+
+    float p0 = w0, p1 = w1, p2 = w2;
+    if (n_t == 8) {
+        float xv[8];
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            xv[t] = body_col[t * body_row_stride];
+        }
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const float cur = xv[t];
+            s_win[3 + t][tid] = cur;
+            float sum = 0.0f;
+            sum += p0 * wv.x;
+            sum += p1 * wv.y;
+            sum += p2 * wv.z;
+            sum += cur * wv.w;
+            sum += 0.0f;
+            out[t * channels] = ggml_cuda_op_silu_single(sum);
+            p0 = p1; p1 = p2; p2 = cur;
+        }
+    } else {
+        for (int t = 0; t < n_t; ++t) {
+            const float cur = body_col[t * body_row_stride];
+            s_win[3 + t][tid] = cur;
+            float sum = 0.0f;
+            sum += p0 * wv.x;
+            sum += p1 * wv.y;
+            sum += p2 * wv.z;
+            sum += cur * wv.w;
+            sum += 0.0f;
+            out[t * channels] = ggml_cuda_op_silu_single(sum);
+            p0 = p1; p1 = p2; p2 = cur;
+        }
+    }
+
+    for (int s = 0; s < slots.n_slots; ++s) {
+        float * state_row = slots.slots[s].data + seq * slots.slots[s].seq_stride + channel * 3;
+        const int off = slots.slots[s].tail_offset;
+        const float v0 = s_win[off + 0][tid];
+        const float v1 = s_win[off + 1][tid];
+        const float v2 = s_win[off + 2][tid];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+        __stcs(&state_row[0], v0);
+        __stcs(&state_row[1], v1);
+        __stcs(&state_row[2], v2);
+#else
+        state_row[0] = v0;
+        state_row[1] = v1;
+        state_row[2] = v2;
+#endif
+    }
+}
+
 // Decode-width recurrent conv state update: one pass reads the saved prefix
 // and the token-major projection, writes their concatenation for SSM_CONV and
 // the new saved prefix (the last columns) into the state slot.
 static __global__ void conv_state_concat(
         const float * prefix,
+        const int32_t * prefix_rows,
         const float * body_ptr,
         float * dst_ptr,
         const ggml_cuda_conv_state_slots slots,
@@ -371,7 +497,8 @@ static __global__ void conv_state_concat(
     if (channel >= channels) {
         return;
     }
-    const float * prefix_row = prefix + seq * prefix_seq_stride + channel * n_prefix;
+    const int64_t p_seq      = prefix_rows ? (int64_t) prefix_rows[seq] : seq;
+    const float * prefix_row = prefix + p_seq * prefix_seq_stride + channel * n_prefix;
     const float * body_col   = body   + seq * body_seq_stride   + channel;
 
     // The saved prefix may be read from the very slot it is written back to,
@@ -582,14 +709,20 @@ void ggml_cuda_op_conv_state_concat(
         const ggml_tensor * conv_weight,
         ggml_tensor * silu,
         const ggml_cuda_conv_state_slots * extra_slots,
-        bool elide_dst) {
+        bool elide_dst,
+        const float * prefix_base,
+        const int32_t * prefix_rows,
+        int64_t prefix_row_stride) {
     const int64_t n_prefix = prefix->ne[0];
     const int64_t channels = prefix->ne[1];
     const int64_t n_s      = prefix->ne[2];
     const int64_t n_t      = body->ne[0];
+    const float * p_ptr    = prefix_rows ? prefix_base : static_cast<const float *>(prefix->data);
+    const int64_t p_stride = prefix_rows ? prefix_row_stride : int64_t(prefix->nb[2] / sizeof(float));
     GGML_ASSERT(n_prefix <= 16);
     GGML_ASSERT(silu == nullptr || (conv_weight != nullptr && conv_weight->ne[0] == n_prefix + 1));
     if (silu != nullptr && n_t > 16) {
+        GGML_ASSERT(prefix_rows == nullptr);
         GGML_ASSERT(extra_slots == nullptr || extra_slots->n_slots <= 1);
         GGML_ASSERT(n_prefix == 3 && n_t > 32 && ggml_is_contiguous(conv_weight));
         const int n_tiles = int((n_t + 31) / 32);
@@ -628,13 +761,24 @@ void ggml_cuda_op_conv_state_concat(
             slots.n_slots = 1;
             slots.slots[0] = { static_cast<float *>(state->data), int64_t(state->nb[1] / sizeof(float)), int(n_t) };
         }
+        if (elide_dst && silu != nullptr && n_prefix == 3 && n_t <= 8) {
+            const dim3 blocks((channels + 63) / 64, n_s);
+            const ggml_cuda_kernel_launch_params params(blocks, dim3(64), 0, ctx.stream());
+            ggml_cuda_kernel_launch(conv_state_concat_k4_t8, params,
+                p_ptr, prefix_rows, static_cast<const float *>(body->data), slots,
+                channels, int(n_t), p_stride,
+                body->nb[2] / sizeof(float), body->nb[0] / sizeof(float),
+                static_cast<const float *>(conv_weight->data), conv_weight->nb[1] / sizeof(float),
+                static_cast<float *>(silu->data), silu->nb[2] / sizeof(float));
+            return;
+        }
         const dim3 blocks((channels + 255) / 256, n_s);
         const ggml_cuda_kernel_launch_params params(blocks, dim3(256), 0, ctx.stream());
         ggml_cuda_kernel_launch(conv_state_concat, params,
-            static_cast<const float *>(prefix->data), static_cast<const float *>(body->data),
+            p_ptr, prefix_rows, static_cast<const float *>(body->data),
             elide_dst ? nullptr : static_cast<float *>(dst->data), slots,
             channels, int(n_prefix), int(n_t),
-            prefix->nb[2] / sizeof(float), body->nb[2] / sizeof(float), body->nb[0] / sizeof(float),
+            p_stride, body->nb[2] / sizeof(float), body->nb[0] / sizeof(float),
             dst->nb[2] / sizeof(float),
             silu != nullptr ? static_cast<const float *>(conv_weight->data) : nullptr,
             silu != nullptr ? conv_weight->nb[1] / sizeof(float) : 0,

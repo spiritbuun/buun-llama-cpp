@@ -3922,7 +3922,10 @@ ggml_tensor * llm_graph_context::build_attn(
     if (!kv_only) {
         ggml_build_forward_expand(gf, q_cur);
     }
-    ggml_build_forward_expand(gf, v_cur);
+    const bool keep_v_adjacent = inp->self_v_rot != nullptr && !cparams.training;
+    if (!keep_v_adjacent) {
+        ggml_build_forward_expand(gf, v_cur);
+    }
     ggml_build_forward_expand(gf, k_cur);
 
     const auto * mctx_cur = inp->mctx;
@@ -3942,6 +3945,9 @@ ggml_tensor * llm_graph_context::build_attn(
             const auto & v_idxs = inp->get_v_idxs();
 
             ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+            if (keep_v_adjacent) {
+                ggml_build_forward_expand(gf, v_cur);
+            }
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
         }
 

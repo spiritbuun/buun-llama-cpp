@@ -1129,8 +1129,10 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
     }
 }
 
-// Single-CTA fused QSA kpool update (dim=128, kpool=4, 1<=n_tokens<=8, 1<=n_new<=8, F16 cache).
-static __global__ void __launch_bounds__(128) qsa_kpool_update_f16(
+// Single-CTA 256-thread fused QSA kpool update (dim=128, kpool=4, 1<=n_tokens<=64, 1<=n_new<=16, F16 cache).
+// Phase 1 runs up to 8 tokens in parallel (1 warp/token, vectorized float4->uint2 stores);
+// Phase 2 runs 2 pools in parallel (2 x 128-thread groups) with exact left-associated mean & bit-exact RoPE.
+static __global__ void __launch_bounds__(256) qsa_kpool_update_f16(
         const float * __restrict__ k_raw,
         const int64_t * __restrict__ k_idxs,
         char * __restrict__ k_cache_bytes,
@@ -1153,40 +1155,84 @@ static __global__ void __launch_bounds__(128) qsa_kpool_update_f16(
         const mrope_sections sections,
         const bool is_mrope,
         const bool is_imrope) {
-    const int tid = threadIdx.x;
+    const int tid  = threadIdx.x; // 0..255
+    const int warp = tid >> 5;    // 0..7
+    const int lane = tid & 31;    // 0..31
     ggml_cuda_pdl_sync();
     ggml_cuda_pdl_lc();
 
-    // Phase 1: scatter raw key | 0 into k_cache[k_idxs[t]] (F16)
-    const half hzero = __float2half(0.0f);
-    for (int t = 0; t < n_tokens; ++t) {
+    // Phase 1: 8 warps scatter up to 8 tokens in parallel (32 lanes x 4 floats = 128 dims/warp)
+    const uint2 hzero2 = make_uint2(0u, 0u);
+    const bool vec_ok = (((uintptr_t) k_raw & 15u) == 0u) && ((k_raw_stride & 3) == 0) &&
+                        (((uintptr_t) k_cache_bytes & 7u) == 0u) && ((k_row_stride_bytes & 7u) == 0u);
+    for (int t = warp; t < n_tokens; t += 8) {
         const int64_t row_dst = k_idxs[t];
-        half * dst_row = reinterpret_cast<half *>(k_cache_bytes + row_dst * k_row_stride_bytes);
-        dst_row[tid]       = __float2half(k_raw[(int64_t) t * k_raw_stride + tid]);
-        dst_row[tid + 128] = hzero;
+        if (row_dst >= 0) {
+            half * dst_row = reinterpret_cast<half *>(k_cache_bytes + row_dst * k_row_stride_bytes);
+            const float * src_row = k_raw + (int64_t) t * k_raw_stride;
+            if (vec_ok) {
+                const float4 fv = reinterpret_cast<const float4 *>(src_row)[lane];
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                const __half2 h0 = __float22half2_rn(make_float2(fv.x, fv.y));
+                const __half2 h1 = __float22half2_rn(make_float2(fv.z, fv.w));
+#else
+                const __half2 h0 = make_half2(__float2half(fv.x), __float2half(fv.y));
+                const __half2 h1 = make_half2(__float2half(fv.z), __float2half(fv.w));
+#endif
+                uint2 u;
+                u.x = *reinterpret_cast<const uint32_t *>(&h0);
+                u.y = *reinterpret_cast<const uint32_t *>(&h1);
+                reinterpret_cast<uint2 *>(dst_row)[lane]      = u;
+                reinterpret_cast<uint2 *>(dst_row)[lane + 32] = hzero2;
+            } else {
+                const half hzero = __float2half(0.0f);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int d = lane + j * 32;
+                    dst_row[d]       = __float2half(src_row[d]);
+                    dst_row[d + 128] = hzero;
+                }
+            }
+        }
     }
     __syncthreads();
 
-    // Phase 2: gather 4 raw rows -> exact left-associated mean -> RMSNorm * norm_w -> M-RoPE -> scatter pooled slot
-    __shared__ float s_sum[32];
-    __shared__ float s_x[128];
+    // Phase 2: 2 groups of 128 threads pool 2 new pools in parallel per iteration
+    __shared__ float s_sum[2][4];
+    __shared__ float s_x[2][128];
+    const int grp   = tid >> 7;   // 0..1
+    const int ltid  = tid & 127;  // 0..127
+    const int lwarp = ltid >> 5;  // 0..3
 
-    for (int p = 0; p < n_new; ++p) {
-        const int32_t * pidxs = new_pool_idxs + 4 * p;
-        float val = __half2float(reinterpret_cast<const half *>(k_cache_bytes + (int64_t) pidxs[0] * k_row_stride_bytes)[tid]);
+    for (int pb = 0; pb < n_new; pb += 2) {
+        const int p = pb + grp;
+        const int64_t rep_row = (p < n_new) ? new_pool_rep[p] : -1;
+        float val = 0.0f;
+        if (rep_row >= 0) {
+            const int32_t * pidxs = new_pool_idxs + 4 * p;
+            val = __half2float(reinterpret_cast<const half *>(k_cache_bytes + (int64_t) pidxs[0] * k_row_stride_bytes)[ltid]);
 #pragma unroll
-        for (int m = 1; m < 4; ++m) {
-            val = __fadd_rn(val, __half2float(reinterpret_cast<const half *>(k_cache_bytes + (int64_t) pidxs[m] * k_row_stride_bytes)[tid]));
+            for (int m = 1; m < 4; ++m) {
+                val = __fadd_rn(val, __half2float(reinterpret_cast<const half *>(k_cache_bytes + (int64_t) pidxs[m] * k_row_stride_bytes)[ltid]));
+            }
+            val = __fmul_rn(val, 0.25f);
         }
-        val = __fmul_rn(val, 0.25f);
 
-        const float sum_sq = block_reduce<block_reduce_method::SUM, 128>(val * val, s_sum);
-        const float scale  = rsqrtf(sum_sq / 128.0f + eps);
-        s_x[tid] = scale * val * norm_w[tid];
+        const float sq = warp_reduce_sum(val * val);
+        if (lane == 0) {
+            s_sum[grp][lwarp] = sq;
+        }
         __syncthreads();
 
-        if (tid < 64) {
-            const int i0 = 2 * tid;
+        if (rep_row >= 0) {
+            const float sum_sq = (s_sum[grp][0] + s_sum[grp][1]) + (s_sum[grp][2] + s_sum[grp][3]);
+            const float scale  = rsqrtf(sum_sq / 128.0f + eps);
+            s_x[grp][ltid] = scale * val * norm_w[ltid];
+        }
+        __syncthreads();
+
+        if (rep_row >= 0 && ltid < 64) {
+            const int i0 = 2 * ltid;
             int ix0, ix1;
             if ((is_neox || is_mrope) && i0 < n_dims) {
                 ix0 = i0 / 2;
@@ -1195,9 +1241,8 @@ static __global__ void __launch_bounds__(128) qsa_kpool_update_f16(
                 ix0 = i0 + 0;
                 ix1 = i0 + 1;
             }
-            const float x0 = s_x[ix0];
-            const float x1 = s_x[ix1];
-            const int64_t rep_row = new_pool_rep[p];
+            const float x0 = s_x[grp][ix0];
+            const float x1 = s_x[grp][ix1];
             half * pooled_dst = reinterpret_cast<half *>(k_cache_bytes + rep_row * k_row_stride_bytes) + 128;
 
             if (i0 >= n_dims) {
@@ -1263,7 +1308,7 @@ bool ggml_cuda_op_qsa_kpool_update(
     }
     const int64_t n_tokens = k_raw->ne[1];
     const int64_t n_new    = new_pool_rep->ne[0];
-    if (k_raw->type != GGML_TYPE_F32 || k_raw->ne[0] != 128 || n_tokens < 1 || n_tokens > 8 ||
+    if (k_raw->type != GGML_TYPE_F32 || k_raw->ne[0] != 128 || n_tokens < 1 || n_tokens > 64 ||
             k_raw->ne[2] != 1 || k_raw->ne[3] != 1 || k_raw->nb[0] != sizeof(float) ||
             (k_raw->nb[1] % sizeof(float)) != 0 ||
             k_idxs->type != GGML_TYPE_I64 || !ggml_is_contiguous(k_idxs) || ggml_nelements(k_idxs) != n_tokens ||
@@ -1273,7 +1318,7 @@ bool ggml_cuda_op_qsa_kpool_update(
             k_cache_set2->nb[0] != sizeof(half) || k_cache_set2->nb[1] != k_cache_set1->nb[1] ||
             (const char *) k_cache_set2->data != (const char *) k_cache_set1->data + 128 * sizeof(half) ||
             new_pool_idxs->type != GGML_TYPE_I32 || !ggml_is_contiguous(new_pool_idxs) ||
-            n_new < 1 || n_new > 8 || ggml_nelements(new_pool_idxs) != 4 * n_new ||
+            n_new < 1 || n_new > 16 || ggml_nelements(new_pool_idxs) != 4 * n_new ||
             new_pool_rep->type != GGML_TYPE_I64 || !ggml_is_contiguous(new_pool_rep) ||
             ggml_nelements(new_pool_rep) != n_new ||
             norm_w->type != GGML_TYPE_F32 || !ggml_is_contiguous(norm_w) ||
@@ -1331,7 +1376,7 @@ bool ggml_cuda_op_qsa_kpool_update(
     ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims.v);
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
 
-    const ggml_cuda_kernel_launch_params params(dim3(1, 1, 1), dim3(128, 1, 1), 0, ctx.stream());
+    const ggml_cuda_kernel_launch_params params(dim3(1, 1, 1), dim3(256, 1, 1), 0, ctx.stream());
     ggml_cuda_kernel_launch(qsa_kpool_update_f16, params,
         (const float *) k_raw->data,
         (const int64_t *) k_idxs->data,

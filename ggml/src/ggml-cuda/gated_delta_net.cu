@@ -3,7 +3,10 @@
 #include "gated_delta_net_fla_ptx.cuh"
 #include "ggml-cuda/common.cuh"
 
+#include <atomic>
+#include <mutex>
 #include <type_traits>
+#include <vector>
 
 // RDNA3 wants 1 block/SM here: with 2 blocks/SM the compiler is forced under
 // ~128 VGPR/lane and spills on this kernel. 1 block/SM raises the per-lane
@@ -687,6 +690,649 @@ static bool launch_gated_delta_net_ilp(
     return true;
 }
 
+#if !defined(GGML_USE_HIP)
+namespace {
+
+constexpr int GDN_DEFERRED_MAX_T = 8;
+
+struct gdn_deferred_hdr {
+    int valid;
+    int phase;
+    int base_row;
+    int prev_n_tokens;
+    int done_ctas;
+};
+
+struct gdn_deferred_rec {
+    const float * s_base;
+    size_t        span_bytes;
+    int64_t       H;
+    int64_t       neqk1;
+    int           K;
+    int64_t       state_row_stride;
+    int64_t       state_slot_stride;
+    gdn_deferred_hdr * hdr;
+    float *       buf0;
+    float *       buf1;
+};
+
+struct gdn_deferred_device_state {
+    std::mutex                    mtx;
+    std::vector<gdn_deferred_rec> recs;
+};
+
+static gdn_deferred_device_state g_gdn_deferred[GGML_CUDA_MAX_DEVICES];
+static std::atomic<bool>         g_gdn_deferred_any[GGML_CUDA_MAX_DEVICES];
+
+static bool gdn_deferred_fold_enabled() {
+    static const bool on = [] {
+        const char * s = getenv("GGML_CUDA_GDN_DEFERRED_FOLD");
+        return s == nullptr || atoi(s) != 0;
+    }();
+    return on;
+}
+
+static bool gdn_deferred_range_overlaps(const gdn_deferred_rec & rec, const void * ptr, size_t nbytes) {
+    const uintptr_t r0 = reinterpret_cast<uintptr_t>(rec.s_base);
+    const uintptr_t r1 = r0 + rec.span_bytes;
+    const uintptr_t p0 = reinterpret_cast<uintptr_t>(ptr);
+    if (nbytes == 0) {
+        return p0 >= r0 && p0 < r1;
+    }
+    const uintptr_t p1 = p0 + nbytes;
+    return p0 < r1 && r0 < p1;
+}
+
+__global__ void gdn_deferred_invalidate_kernel(gdn_deferred_hdr * hdr) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        hdr->valid     = 0;
+        hdr->done_ctas = 0;
+    }
+}
+
+template <int S_v, int NC>
+__global__ void __launch_bounds__(128, GGML_GDN_MIN_BLOCKS_PER_SM)
+gdn_deferred_materialize_kernel(
+        float *            s_base,
+        int64_t            H,
+        int64_t            neqk1,
+        const uint3        neqk1_magic,
+        int64_t            state_row_stride,
+        int64_t            state_slot_stride,
+        int                K,
+        gdn_deferred_hdr * hdr,
+        const float *      buf0,
+        const float *      buf1) {
+    const int was_valid = hdr->valid;
+    if (was_valid == 0) {
+        return;
+    }
+    const int cur_phase = hdr->phase;
+    const int base_row  = hdr->base_row;
+    const int prev_nt   = hdr->prev_n_tokens;
+
+    const uint32_t h_idx = blockIdx.x;
+    const int      lane  = threadIdx.x;
+    const int      col0  = (blockIdx.z * blockDim.y + threadIdx.y) * NC;
+    const uint32_t iq1   = fastmodulo(h_idx, neqk1_magic);
+
+    constexpr int warp_size     = 32;
+    constexpr int rows_per_lane = S_v / warp_size;
+
+    const int64_t v_off = (int64_t) GDN_DEFERRED_MAX_T * neqk1 * S_v;
+    const int64_t g_off = v_off + (int64_t) GDN_DEFERRED_MAX_T * H * S_v;
+    const int64_t b_off = g_off + (int64_t) GDN_DEFERRED_MAX_T * H;
+
+    const float * prev_buf = cur_phase ? buf1 : buf0;
+    const float * pk_base  = prev_buf;
+    const float * pv_base  = prev_buf + v_off;
+    const float * pg_base  = prev_buf + g_off;
+    const float * pb_base  = prev_buf + b_off;
+
+    float * base_state = s_base + (int64_t) base_row * state_row_stride + (int64_t) h_idx * S_v * S_v;
+    float s_shard[NC][rows_per_lane];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; ++r) {
+            s_shard[c][r] = base_state[(col0 + c) * S_v + r * warp_size + lane];
+        }
+    }
+
+    for (int t = 0; t < prev_nt; ++t) {
+        const float * pk = pk_base + ((int64_t) t * neqk1 + iq1) * S_v;
+        const float * pv = pv_base + ((int64_t) t * H + h_idx) * S_v + col0;
+        const float g_val    = pg_base[t * H + h_idx];
+        const float beta_val = pb_base[t * H + h_idx];
+        float kr[rows_per_lane];
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; ++r) {
+            kr[r] = pk[r * warp_size + lane];
+        }
+        float kv_col[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            float kv_s = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; ++r) {
+                kv_s += s_shard[c][r] * kr[r];
+            }
+            kv_col[c] = warp_reduce_sum<warp_size>(kv_s);
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float delta_col = (pv[c] - g_val * kv_col[c]) * beta_val;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; ++r) {
+                s_shard[c][r] = g_val * s_shard[c][r] + kr[r] * delta_col;
+            }
+        }
+        const int target_slot = prev_nt - 1 - t;
+        if (target_slot >= 0 && target_slot < K) {
+            float * snap = base_state + (int64_t) target_slot * state_slot_stride;
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; ++r) {
+                    snap[(col0 + c) * S_v + r * warp_size + lane] = s_shard[c][r];
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    if (threadIdx.x == 0 && threadIdx.y == 0) {
+        __threadfence();
+        const int total_ctas = (int) (gridDim.x * gridDim.z);
+        if (atomicAdd(&hdr->done_ctas, 1) == total_ctas - 1) {
+            hdr->valid     = 0;
+            hdr->done_ctas = 0;
+        }
+    }
+}
+
+static __device__ __forceinline__ float gdn_warp_sum4_packed(const float x[4], const int lane) {
+    // IEEE-754 bit-exact parallel reduction of 4 independent per-warp sums in 6 shuffles (vs 20):
+    // lane (c*8 .. c*8+7) receives the exact warp_reduce_sum<32>(x[c]).
+    const bool u16 = (lane & 16) != 0;
+    const float p0 = (u16 ? x[2] : x[0]) + __shfl_xor_sync(0xffffffffU, u16 ? x[0] : x[2], 16);
+    const float p1 = (u16 ? x[3] : x[1]) + __shfl_xor_sync(0xffffffffU, u16 ? x[1] : x[3], 16);
+    const bool u8  = (lane & 8) != 0;
+    float s = (u8 ? p1 : p0) + __shfl_xor_sync(0xffffffffU, u8 ? p0 : p1, 8);
+    s += __shfl_xor_sync(0xffffffffU, s, 4);
+    s += __shfl_xor_sync(0xffffffffU, s, 2);
+    s += __shfl_xor_sync(0xffffffffU, s, 1);
+    return s;
+}
+
+template <int S_v, int NC, bool sum_eps_t>
+__global__ void __launch_bounds__(128, 4)
+gated_delta_net_cuda_ilp_deferred(
+        const float * __restrict__ q,
+        const float * __restrict__ k,
+        const float * __restrict__ v,
+        const float * __restrict__ g,
+        const float * __restrict__ beta,
+        const float * __restrict__ s_base,
+        float * __restrict__       dst,
+        float * __restrict__       state_d,
+        int64_t                    H,
+        int64_t                    neqk1,
+        int64_t                    n_tokens,
+        int64_t                    sq1,
+        int64_t                    sq2,
+        int64_t                    sv1,
+        int64_t                    sv2,
+        int64_t                    sb1,
+        int64_t                    sb2,
+        const uint3                neqk1_magic,
+        float                      scale,
+        int64_t                    state_row_stride,
+        int                        n_cells,
+        int                        cell_id_out,
+        ggml_cuda_gdn_norm         l2_norm,
+        const int32_t * __restrict__ input_rows,
+        gdn_deferred_hdr *         hdr,
+        float *                    buf0,
+        float *                    buf1) {
+    static_assert(S_v == 128 && NC == 4, "deferred GDN specialized for S_v=128, NC=4");
+    const uint32_t h_idx     = blockIdx.x;
+    const int      lane      = threadIdx.x;
+    const int      warp      = threadIdx.y;
+    const int      tile_col0 = (int) blockIdx.z * (4 * NC);
+    const int      col0      = tile_col0 + warp * NC;
+    const uint32_t iq1       = fastmodulo(h_idx, neqk1_magic);
+
+    constexpr int warp_size = 32;
+
+    __shared__ __align__(16) float s_q[GDN_DEFERRED_MAX_T][128];
+    __shared__ __align__(16) float s_k[GDN_DEFERRED_MAX_T][128];
+    __shared__ float s_v[GDN_DEFERRED_MAX_T][16];
+    __shared__ float s_g[GDN_DEFERRED_MAX_T];
+    __shared__ float s_b[GDN_DEFERRED_MAX_T];
+
+    const int was_valid = hdr->valid;
+    const int cur_phase = hdr->phase;
+    const int prev_base = hdr->base_row;
+    const int prev_nt   = hdr->prev_n_tokens;
+
+    const int  row_in          = input_rows[0];
+    const int  cell_id_in      = row_in % n_cells;
+    const int  rollback        = row_in / n_cells;
+    const bool use_deferred_in = (was_valid != 0 && prev_base == cell_id_in);
+
+    const float * curr_state = s_base +
+        (int64_t) (use_deferred_in ? cell_id_in : row_in) * state_row_stride +
+        (int64_t) h_idx * S_v * S_v + (int64_t) col0 * S_v;
+    float * dst_base_state = state_d + (int64_t) h_idx * S_v * S_v + (int64_t) col0 * S_v;
+    float * attn_data      = dst + (int64_t) h_idx * S_v;
+
+    const int64_t v_off = (int64_t) GDN_DEFERRED_MAX_T * neqk1 * S_v;
+    const int64_t g_off = v_off + (int64_t) GDN_DEFERRED_MAX_T * H * S_v;
+    const int64_t b_off = g_off + (int64_t) GDN_DEFERRED_MAX_T * H;
+
+    // Lane owns contiguous float4 [4*lane .. 4*lane+3] so state/q/k global & SMEM traffic uses 128-bit LDG/STG.
+    const float4 * curr_state4 = reinterpret_cast<const float4 *>(curr_state);
+    float4 s_shard[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        s_shard[c] = curr_state4[c * 32 + lane];
+    }
+
+    const int owned_c = lane >> 3;
+
+    // 1) Cooperatively preload previous round's accepted tokens into SMEM and fold in registers
+    if (use_deferred_in) {
+        const float * prev_buf = cur_phase ? buf1 : buf0;
+        const float * pk_base  = prev_buf;
+        const float * pv_base  = prev_buf + v_off;
+        const float * pg_base  = prev_buf + g_off;
+        const float * pb_base  = prev_buf + b_off;
+        const int n_replay = (rollback >= 0 && rollback < prev_nt) ? (prev_nt - rollback) : 0;
+
+        for (int t = warp; t < n_replay; t += 4) {
+            const float4 * pk4 = reinterpret_cast<const float4 *>(pk_base + ((int64_t) t * neqk1 + iq1) * S_v);
+            reinterpret_cast<float4 *>(s_k[t])[lane] = pk4[lane];
+            if (lane < 16) {
+                s_v[t][lane] = pv_base[((int64_t) t * H + h_idx) * S_v + tile_col0 + lane];
+            }
+            if (lane == 0) {
+                s_g[t] = pg_base[t * H + h_idx];
+                s_b[t] = pb_base[t * H + h_idx];
+            }
+        }
+        __syncthreads();
+
+#pragma unroll 1
+        for (int t = 0; t < n_replay; ++t) {
+            const float  g_val    = s_g[t];
+            const float  beta_val = s_b[t];
+            const float  v_owned  = s_v[t][warp * NC + owned_c];
+            const float4 kr       = reinterpret_cast<const float4 *>(s_k[t])[lane];
+            float kv_shard[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                kv_shard[c] = s_shard[c].x * kr.x + s_shard[c].y * kr.y +
+                              s_shard[c].z * kr.z + s_shard[c].w * kr.w;
+            }
+            const float kv_owned    = gdn_warp_sum4_packed(kv_shard, lane);
+            const float delta_owned = (v_owned - g_val * kv_owned) * beta_val;
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const float delta_col = __shfl_sync(0xffffffffU, delta_owned, c * 8);
+                s_shard[c].x = fmaf(kr.x, delta_col, g_val * s_shard[c].x);
+                s_shard[c].y = fmaf(kr.y, delta_col, g_val * s_shard[c].y);
+                s_shard[c].z = fmaf(kr.z, delta_col, g_val * s_shard[c].z);
+                s_shard[c].w = fmaf(kr.w, delta_col, g_val * s_shard[c].w);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Write the folded base state ONCE (128-bit streaming store avoids L2 weight eviction)
+    if (use_deferred_in || row_in != cell_id_out) {
+        float4 * dst_base_state4 = reinterpret_cast<float4 *>(dst_base_state);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            __stcs(&dst_base_state4[c * 32 + lane], s_shard[c]);
+        }
+    }
+
+    // 2) Cooperatively load, L2-normalize (4x less work!), stage to SMEM, and record current round
+    float * next_buf = cur_phase ? buf0 : buf1;
+    float * nk_base  = next_buf;
+    float * nv_base  = next_buf + v_off;
+    float * ng_base  = next_buf + g_off;
+    float * nb_base  = next_buf + b_off;
+
+    const bool write_k_cta = (blockIdx.z == 0 && h_idx < (uint32_t) neqk1);
+
+    const float * q_base = q + iq1 * sq1;
+    const float * k_base = k + iq1 * sq1;
+    const float * v_base = v + h_idx * sv1 + tile_col0;
+    const float * b_base = beta + h_idx * sb1;
+    const float * g_base = g    + h_idx * sb1;
+
+    for (int t = warp; t < (int) n_tokens; t += 4) {
+        float4 kr = reinterpret_cast<const float4 *>(k_base + t * sq2)[lane];
+        float4 qr = reinterpret_cast<const float4 *>(q_base + t * sq2)[lane];
+        if (sum_eps_t || l2_norm.eps >= 0.0f) {
+            float sum_q = qr.x * qr.x + qr.y * qr.y + qr.z * qr.z + qr.w * qr.w;
+            float sum_k = kr.x * kr.x + kr.y * kr.y + kr.z * kr.z + kr.w * kr.w;
+            sum_q = warp_reduce_sum<warp_size>(sum_q);
+            sum_k = warp_reduce_sum<warp_size>(sum_k);
+            const float scale_q = sum_eps_t ? rsqrtf(sum_q + l2_norm.eps) : l2_norm.inverse(sum_q, S_v);
+            const float scale_k = sum_eps_t ? rsqrtf(sum_k + l2_norm.eps) : l2_norm.inverse(sum_k, S_v);
+            if constexpr (sum_eps_t) {
+                qr.x *= scale_q; qr.y *= scale_q; qr.z *= scale_q; qr.w *= scale_q;
+                kr.x *= scale_k; kr.y *= scale_k; kr.z *= scale_k; kr.w *= scale_k;
+            } else {
+                qr.x = l2_norm.apply(qr.x, scale_q); qr.y = l2_norm.apply(qr.y, scale_q);
+                qr.z = l2_norm.apply(qr.z, scale_q); qr.w = l2_norm.apply(qr.w, scale_q);
+                kr.x = l2_norm.apply(kr.x, scale_k); kr.y = l2_norm.apply(kr.y, scale_k);
+                kr.z = l2_norm.apply(kr.z, scale_k); kr.w = l2_norm.apply(kr.w, scale_k);
+            }
+        }
+        reinterpret_cast<float4 *>(s_q[t])[lane] = qr;
+        reinterpret_cast<float4 *>(s_k[t])[lane] = kr;
+        if (write_k_cta) {
+            reinterpret_cast<float4 *>(nk_base + ((int64_t) t * neqk1 + h_idx) * S_v)[lane] = kr;
+        }
+        if (lane < 16) {
+            const float vv = v_base[t * sv2 + lane];
+            s_v[t][lane] = vv;
+            nv_base[((int64_t) t * H + h_idx) * S_v + tile_col0 + lane] = vv;
+        }
+        if (lane == 0) {
+            const float gv = GDN_EXPF(g_base[t * sb2]);
+            const float bv = b_base[t * sb2];
+            s_g[t] = gv;
+            s_b[t] = bv;
+            if (blockIdx.z == 0) {
+                ng_base[t * H + h_idx] = gv;
+                nb_base[t * H + h_idx] = bv;
+            }
+        }
+    }
+    __syncthreads();
+
+    // 3) Run current verify tokens from SMEM with packed warp reductions (zero snapshot writes)
+#pragma unroll 1
+    for (int t = 0; t < (int) n_tokens; ++t) {
+        const float  g_val    = s_g[t];
+        const float  beta_val = s_b[t];
+        const float  v_owned  = s_v[t][warp * NC + owned_c];
+        const float4 k_reg    = reinterpret_cast<const float4 *>(s_k[t])[lane];
+        float kv_shard[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            kv_shard[c] = s_shard[c].x * k_reg.x + s_shard[c].y * k_reg.y +
+                          s_shard[c].z * k_reg.z + s_shard[c].w * k_reg.w;
+        }
+        const float kv_owned    = gdn_warp_sum4_packed(kv_shard, lane);
+        const float delta_owned = (v_owned - g_val * kv_owned) * beta_val;
+
+        const float4 q_reg = reinterpret_cast<const float4 *>(s_q[t])[lane];
+        float attn_partial[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float delta_col = __shfl_sync(0xffffffffU, delta_owned, c * 8);
+            s_shard[c].x = fmaf(k_reg.x, delta_col, g_val * s_shard[c].x);
+            s_shard[c].y = fmaf(k_reg.y, delta_col, g_val * s_shard[c].y);
+            s_shard[c].z = fmaf(k_reg.z, delta_col, g_val * s_shard[c].z);
+            s_shard[c].w = fmaf(k_reg.w, delta_col, g_val * s_shard[c].w);
+            attn_partial[c] = s_shard[c].x * q_reg.x + s_shard[c].y * q_reg.y +
+                              s_shard[c].z * q_reg.z + s_shard[c].w * q_reg.w;
+        }
+        const float attn_owned = gdn_warp_sum4_packed(attn_partial, lane);
+        if ((lane & 7) == 0) {
+            attn_data[col0 + owned_c] = attn_owned * scale;
+        }
+        attn_data += S_v * H;
+    }
+
+    __syncthreads();
+    if (threadIdx.x == 0 && threadIdx.y == 0) {
+        __threadfence();
+        const int total_ctas = (int) (gridDim.x * gridDim.z);
+        if (atomicAdd(&hdr->done_ctas, 1) == total_ctas - 1) {
+            hdr->phase         = cur_phase ^ 1;
+            hdr->valid         = 1;
+            hdr->base_row      = cell_id_out;
+            hdr->prev_n_tokens = (int) n_tokens;
+            hdr->done_ctas     = 0;
+        }
+    }
+}
+
+static bool try_launch_gated_delta_net_deferred(
+        ggml_backend_cuda_context & ctx,
+        int cc,
+        const float * q_d, const float * k_d, const float * v_d,
+        const float * g_d, const float * b_d, const float * s_d,
+        float * dst_d, float * state_d,
+        int64_t S_v, int64_t H, int64_t n_tokens, int64_t n_seqs,
+        int64_t sq1, int64_t sq2, int64_t sv1, int64_t sv2, int64_t sb1, int64_t sb2,
+        int64_t neqk1, float scale,
+        int64_t state_slot_stride, int64_t state_row_stride, int K,
+        bool kda, bool keep_rs, bool has_deferred_conv,
+        ggml_cuda_gdn_norm l2_norm,
+        const int32_t * input_rows,
+        const ggml_cuda_gated_delta_net_fused_cache * cache,
+        cudaStream_t stream) {
+    if (!gdn_deferred_fold_enabled() || cc < GGML_CUDA_CC_AMPERE || cc >= 890) {
+        return false;
+    }
+    if (kda || !keep_rs || has_deferred_conv || S_v != 128 || n_seqs != 1 ||
+        n_tokens < 2 || n_tokens > GDN_DEFERRED_MAX_T || K < n_tokens ||
+        input_rows == nullptr || cache == nullptr || cache->data == nullptr ||
+        s_d == nullptr || state_d == nullptr || ctx.curr_stream_no != 0 ||
+        neqk1 <= 0 || H < neqk1 || (H % neqk1) != 0 ||
+        (((uintptr_t) s_d & 15U) != 0U) || (((uintptr_t) state_d & 15U) != 0U) ||
+        (((uintptr_t) q_d & 15U) != 0U) || (((uintptr_t) k_d & 15U) != 0U) ||
+        (sq1 & 3) != 0 || (sq2 & 3) != 0) {
+        return false;
+    }
+    if (state_row_stride != S_v * S_v * H || state_slot_stride < state_row_stride ||
+        (state_slot_stride % state_row_stride) != 0) {
+        return false;
+    }
+    const int64_t n_cells = state_slot_stride / state_row_stride;
+    const int64_t out_off = state_d - s_d;
+    if (n_cells <= 0 || out_off < 0 || (out_off % state_row_stride) != 0 ||
+        (out_off / state_row_stride) >= n_cells) {
+        return false;
+    }
+    const int cell_id_out = (int) (out_off / state_row_stride);
+    const int dev = ctx.device;
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+
+    gdn_deferred_rec rec{};
+    bool found = false;
+    {
+        auto & ds = g_gdn_deferred[dev];
+        std::lock_guard<std::mutex> lock(ds.mtx);
+        for (const auto & r : ds.recs) {
+            if (r.s_base == s_d) {
+                rec   = r;
+                found = true;
+                break;
+            }
+        }
+        if (found) {
+            if (rec.H != H || rec.neqk1 != neqk1 || rec.K != K ||
+                rec.state_row_stride != state_row_stride || rec.state_slot_stride != state_slot_stride) {
+                return false;
+            }
+        } else {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess ||
+                cap_status != cudaStreamCaptureStatusNone) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            const size_t buf_floats = (size_t) GDN_DEFERRED_MAX_T * ((size_t) neqk1 * 128 + (size_t) H * 128 + (size_t) H * 2);
+            gdn_deferred_hdr * hdr  = nullptr;
+            float *            buf0 = nullptr;
+            float *            buf1 = nullptr;
+            if (cudaMalloc(&hdr, sizeof(gdn_deferred_hdr)) != cudaSuccess ||
+                cudaMemset(hdr, 0, sizeof(gdn_deferred_hdr)) != cudaSuccess ||
+                cudaMalloc(&buf0, buf_floats * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&buf1, buf_floats * sizeof(float)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                if (hdr)  { (void) cudaFree(hdr); }
+                if (buf0) { (void) cudaFree(buf0); }
+                if (buf1) { (void) cudaFree(buf1); }
+                return false;
+            }
+            rec.s_base            = s_d;
+            rec.span_bytes        = (size_t) K * (size_t) state_slot_stride * sizeof(float);
+            rec.H                 = H;
+            rec.neqk1             = neqk1;
+            rec.K                 = K;
+            rec.state_row_stride  = state_row_stride;
+            rec.state_slot_stride = state_slot_stride;
+            rec.hdr               = hdr;
+            rec.buf0              = buf0;
+            rec.buf1              = buf1;
+            ds.recs.push_back(rec);
+            g_gdn_deferred_any[dev].store(true, std::memory_order_release);
+        }
+    }
+
+    constexpr int NC = 4;
+    const dim3 grid_dims((uint32_t) H, 1, 128 / (4 * NC));
+    const dim3 block_dims(32, 4, 1);
+    const uint3 neqk1_magic = init_fastdiv_values(neqk1);
+    const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
+    if (l2_norm.sum_eps) {
+        ggml_cuda_kernel_launch((gated_delta_net_cuda_ilp_deferred<128, NC, true>), lp,
+            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+            H, neqk1, n_tokens, sq1, sq2, sv1, sv2, sb1, sb2,
+            neqk1_magic, scale, state_row_stride, (int) n_cells, cell_id_out,
+            l2_norm, input_rows, rec.hdr, rec.buf0, rec.buf1);
+    } else {
+        ggml_cuda_kernel_launch((gated_delta_net_cuda_ilp_deferred<128, NC, false>), lp,
+            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+            H, neqk1, n_tokens, sq1, sq2, sv1, sv2, sb1, sb2,
+            neqk1_magic, scale, state_row_stride, (int) n_cells, cell_id_out,
+            l2_norm, input_rows, rec.hdr, rec.buf0, rec.buf1);
+    }
+    return true;
+}
+
+} // namespace
+#endif // !defined(GGML_USE_HIP)
+
+void ggml_cuda_gdn_deferred_materialize_ptr(int device, const void * ptr, size_t nbytes, cudaStream_t stream, bool sync) {
+#if !defined(GGML_USE_HIP)
+    if (ptr == nullptr || device < 0 || device >= GGML_CUDA_MAX_DEVICES ||
+        !g_gdn_deferred_any[device].load(std::memory_order_acquire)) {
+        return;
+    }
+    std::vector<gdn_deferred_rec> hits;
+    {
+        auto & ds = g_gdn_deferred[device];
+        std::lock_guard<std::mutex> lock(ds.mtx);
+        for (const auto & rec : ds.recs) {
+            if (gdn_deferred_range_overlaps(rec, ptr, nbytes)) {
+                hits.push_back(rec);
+            }
+        }
+    }
+    if (hits.empty()) {
+        return;
+    }
+    ggml_cuda_set_device(device);
+    constexpr int NC = 4;
+    for (const auto & rec : hits) {
+        const dim3 grid_dims((uint32_t) rec.H, 1, 128 / (4 * NC));
+        const dim3 block_dims(32, 4, 1);
+        const uint3 neqk1_magic = init_fastdiv_values(rec.neqk1);
+        const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
+        ggml_cuda_kernel_launch((gdn_deferred_materialize_kernel<128, NC>), lp,
+            const_cast<float *>(rec.s_base), rec.H, rec.neqk1, neqk1_magic,
+            rec.state_row_stride, rec.state_slot_stride, rec.K,
+            rec.hdr, rec.buf0, rec.buf1);
+    }
+    if (sync) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+#else
+    GGML_UNUSED_VARS(device, ptr, nbytes, stream, sync);
+#endif
+}
+
+void ggml_cuda_gdn_deferred_invalidate_ptr(int device, const void * ptr, size_t nbytes, cudaStream_t stream, bool sync) {
+#if !defined(GGML_USE_HIP)
+    if (ptr == nullptr || device < 0 || device >= GGML_CUDA_MAX_DEVICES ||
+        !g_gdn_deferred_any[device].load(std::memory_order_acquire)) {
+        return;
+    }
+    std::vector<gdn_deferred_hdr *> hdrs;
+    {
+        auto & ds = g_gdn_deferred[device];
+        std::lock_guard<std::mutex> lock(ds.mtx);
+        for (const auto & rec : ds.recs) {
+            if (gdn_deferred_range_overlaps(rec, ptr, nbytes)) {
+                hdrs.push_back(rec.hdr);
+            }
+        }
+    }
+    if (hdrs.empty()) {
+        return;
+    }
+    ggml_cuda_set_device(device);
+    for (auto * hdr : hdrs) {
+        gdn_deferred_invalidate_kernel<<<1, 1, 0, stream>>>(hdr);
+    }
+    if (sync) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+#else
+    GGML_UNUSED_VARS(device, ptr, nbytes, stream, sync);
+#endif
+}
+
+void ggml_cuda_gdn_deferred_free_range(int device, const void * ptr, size_t nbytes) {
+#if !defined(GGML_USE_HIP)
+    if (ptr == nullptr || device < 0 || device >= GGML_CUDA_MAX_DEVICES ||
+        !g_gdn_deferred_any[device].load(std::memory_order_acquire)) {
+        return;
+    }
+    std::vector<gdn_deferred_rec> to_free;
+    {
+        auto & ds = g_gdn_deferred[device];
+        std::lock_guard<std::mutex> lock(ds.mtx);
+        std::vector<gdn_deferred_rec> kept;
+        kept.reserve(ds.recs.size());
+        for (const auto & rec : ds.recs) {
+            if (gdn_deferred_range_overlaps(rec, ptr, nbytes)) {
+                to_free.push_back(rec);
+            } else {
+                kept.push_back(rec);
+            }
+        }
+        ds.recs.swap(kept);
+        if (ds.recs.empty()) {
+            g_gdn_deferred_any[device].store(false, std::memory_order_release);
+        }
+    }
+    if (!to_free.empty()) {
+        ggml_cuda_set_device(device);
+        for (const auto & rec : to_free) {
+            if (rec.hdr)  { (void) cudaFree(rec.hdr); }
+            if (rec.buf0) { (void) cudaFree(rec.buf0); }
+            if (rec.buf1) { (void) cudaFree(rec.buf1); }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(device, ptr, nbytes);
+#endif
+}
+
 static void ggml_cuda_op_gated_delta_net_impl(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
     ggml_tensor * src_q     = dst->src[0];
@@ -812,6 +1458,18 @@ static void ggml_cuda_op_gated_delta_net_impl(
     }
 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+#if !defined(GGML_USE_HIP)
+    if (try_launch_gated_delta_net_deferred(ctx, cc, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+            S_v, H, n_tokens, n_seqs, sq1, sq2, sv1, sv2, sb1, sb2, neqk1, scale,
+            state_slot_stride, state_row_stride, K, kda, keep_rs, has_deferred_conv,
+            l2_norm, input_rows, cache, stream)) {
+        return;
+    }
+    ggml_cuda_gdn_deferred_materialize_ptr(ctx.device, s_d, 0, stream, false);
+    if (state_d != s_d) {
+        ggml_cuda_gdn_deferred_materialize_ptr(ctx.device, state_d, 0, stream, false);
+    }
+#endif
     if (!input_rows && ggml_cuda_gdn_fla_ptx_supported(cc, kda, keep_rs, S_v, H, neqk1, n_tokens, n_seqs)) {
         ggml_cuda_gdn_fla_ptx(ctx, cc, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                               n_tokens, H, neqk1, sq1, sq2, sq3, sv1, sv2, sv3,

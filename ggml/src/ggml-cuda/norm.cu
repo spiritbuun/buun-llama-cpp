@@ -1,6 +1,7 @@
 #include "norm.cuh"
 #include "gdn-norm.cuh"
 #include "unary.cuh"
+#include "fp8-channel-bf16.cuh"
 #include <cstdint>
 
 // Decode-only, one complete normalization row per block. Load both inputs
@@ -8,7 +9,7 @@
 // The gate goes through SiLU, or through a sigmoid with sigmoid_gate.
 template <int block_size, typename dst_t>
 static __global__ void rms_norm_silu_f32(
-        const float * x, const float * gamma, const float * gate, dst_t * dst,
+        const float * x, const float * gamma, const float * gate, dst_t * dst, half * dst_f16,
         int ncols, int64_t gate_stride, int64_t gate_channel, int64_t gate_sample, float eps, bool sigmoid_gate) {
     const int col = threadIdx.x;
     const int row = (blockIdx.z*gridDim.y + blockIdx.y)*gridDim.x + blockIdx.x;
@@ -25,25 +26,50 @@ static __global__ void rms_norm_silu_f32(
     const float scale = rsqrtf(sum/ncols + eps);
     const float normalized = __fmul_rn(__fmul_rn(scale, value), gamma[col]);
     const float g = sigmoid_gate ? ggml_cuda_op_sigmoid_single(z) : ggml_cuda_op_silu_single(z);
-    dst[row*ncols + col] = dst_t(__fmul_rn(g, normalized));
+    const float out_f = __fmul_rn(g, normalized);
+    const int64_t out_idx = (int64_t) row * ncols + col;
+    dst[out_idx] = dst_t(out_f);
+    if constexpr (std::is_same_v<dst_t, float>) {
+        if (dst_f16 != nullptr) {
+            dst_f16[out_idx] = __float2half_rn(out_f);
+        }
+    }
 }
 
 template <typename dst_t>
 static void rms_norm_silu_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * x,
         const ggml_tensor * gamma, const ggml_tensor * gate, ggml_tensor * dst, float eps, bool sigmoid_gate) {
+    half * dst_f16 = nullptr;
+    int64_t dst_elems = 0;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (std::is_same_v<dst_t, float>) {
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (cc >= GGML_CUDA_CC_AMPERE && cc < 890 && ctx.curr_stream_no == 0 &&
+                dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
+                x->ne[2] >= 1 && x->ne[2] <= 16 && x->ne[3] == 1) {
+            dst_elems = ggml_nelements(dst);
+            dst_f16 = static_cast<half *>(ggml_cuda_hc_mix_f16_acquire(ctx.device, dst_elems, ctx.stream()));
+        }
+    }
+#endif
     if (x->ne[0] == 128) {
         const ggml_cuda_kernel_launch_params params(dim3(x->ne[1], x->ne[2], x->ne[3]), dim3(128), 0, ctx.stream());
         ggml_cuda_kernel_launch(rms_norm_silu_f32<128, dst_t>, params,
             static_cast<const float *>(x->data), static_cast<const float *>(gamma->data),
-            static_cast<const float *>(gate->data), static_cast<dst_t *>(dst->data),
+            static_cast<const float *>(gate->data), static_cast<dst_t *>(dst->data), dst_f16,
             (int) x->ne[0], gate->nb[1]/sizeof(float), gate->nb[2]/sizeof(float), gate->nb[3]/sizeof(float), eps, sigmoid_gate);
     } else {
         const ggml_cuda_kernel_launch_params params(dim3(x->ne[1], x->ne[2], x->ne[3]), dim3(256), 0, ctx.stream());
         ggml_cuda_kernel_launch(rms_norm_silu_f32<256, dst_t>, params,
             static_cast<const float *>(x->data), static_cast<const float *>(gamma->data),
-            static_cast<const float *>(gate->data), static_cast<dst_t *>(dst->data),
+            static_cast<const float *>(gate->data), static_cast<dst_t *>(dst->data), dst_f16,
             (int) x->ne[0], gate->nb[1]/sizeof(float), gate->nb[2]/sizeof(float), gate->nb[3]/sizeof(float), eps, sigmoid_gate);
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (dst_f16 != nullptr) {
+        ggml_cuda_hc_mix_f16_publish(ctx.device, dst, ctx.curr_stream_no, dst_f16, dst_elems);
+    }
+#endif
 }
 
 void ggml_cuda_op_rms_norm_silu(

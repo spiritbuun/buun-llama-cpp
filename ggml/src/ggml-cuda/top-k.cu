@@ -132,97 +132,150 @@ static __global__ void block_top_k_stage1_fast(
     const int64_t slice_end     = min(int64_t(ncols), slice_begin + chunk_per_blk);
     const bool    vec4_ok       = (((uintptr_t) row_src & 15) == 0);
 
-    uint64_t thresh    = 0ULL;
-    uint32_t thresh_hi = 0U;
-
-    auto emit_if = [&](bool in_b, float v, int idx) {
-        const uint32_t ord = in_b ? block_top_k_ordered(v) : 0U;
-        uint64_t p = 0ULL;
-        bool keep = false;
-        if (in_b && ord >= thresh_hi) {
-            p = (uint64_t(ord) << 32) | uint32_t(~idx);
-            keep = (p > thresh);
+    // Fast register-only scan: keep each thread's top-2 values (m1 >= m2) plus 3rd-largest m3
+    // with zero atomics and zero barriers across the entire slice, then select top-k from 2*256=512
+    // entries. If any thread has m3 > s_top[k - 1] (rare, <1% of CTAs), fall through to an exact
+    // thresholded rescan over the L1-hot slice.
+    uint64_t m1 = 0ULL;
+    uint64_t m2 = 0ULL;
+    uint64_t m3 = 0ULL;
+    auto push_reg = [&](bool in_b, float v, int idx) {
+        if (!in_b) {
+            return;
         }
-        const unsigned mask = __ballot_sync(0xffffffffU, keep);
-        if (mask != 0U) {
-            int w_base = 0;
-            if (lane == 0) {
-                w_base = atomicAdd(&s_cnt, __popc(mask));
-            }
-            w_base = __shfl_sync(0xffffffffU, w_base, 0);
-            if (keep) {
-                const int rank = __popc(mask & ((1U << lane) - 1U));
-                s_cand[w_base + rank] = p;
-            }
+        const uint64_t p = (uint64_t(block_top_k_ordered(v)) << 32) | uint32_t(~idx);
+        if (p > m1) {
+            m3 = m2;
+            m2 = m1;
+            m1 = p;
+        } else if (p > m2) {
+            m3 = m2;
+            m2 = p;
+        } else if (p > m3) {
+            m3 = p;
         }
     };
-
     for (int64_t base = slice_begin; base < slice_end; base += CHUNK_ELEMS) {
         const int64_t c4 = base + int64_t(tid) * 4;
-        float vals[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        bool  inb[4]  = { false, false, false, false };
         if (vec4_ok && c4 + 3 < slice_end) {
             const float4 v4 = *reinterpret_cast<const float4 *>(row_src + c4);
-            vals[0] = v4.x; vals[1] = v4.y; vals[2] = v4.z; vals[3] = v4.w;
-            inb[0] = inb[1] = inb[2] = inb[3] = true;
+            push_reg(true, v4.x, int(c4 + 0));
+            push_reg(true, v4.y, int(c4 + 1));
+            push_reg(true, v4.z, int(c4 + 2));
+            push_reg(true, v4.w, int(c4 + 3));
         } else {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int64_t c = c4 + j;
                 if (c < slice_end) {
-                    vals[j] = row_src[c];
-                    inb[j]  = true;
+                    push_reg(true, row_src[c], int(c));
                 }
             }
         }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            emit_if(inb[j], vals[j], int(c4 + j));
-        }
-        __syncthreads();
+    }
+    uint64_t reg_loc[2] = { m1, m2 };
+    block_top_k_select_max<2>(reg_loc, s_wmax, s_top, k);
+    uint64_t thresh = s_top[k - 1];
+    if (__syncthreads_or(m3 > thresh)) {
+        uint32_t thresh_hi = uint32_t(thresh >> 32);
 
-        const int cnt = s_cnt;
-        __syncthreads();
-        if (cnt > 0) {
-            if (cnt <= 32) {
-                if (tid == 0) {
-                    for (int idx = 0; idx < cnt; ++idx) {
-                        const uint64_t p = s_cand[idx];
-                        if (p > s_top[k - 1]) {
-                            int pos = k - 1;
-                            while (pos > 0 && p > s_top[pos - 1]) {
-                                s_top[pos] = s_top[pos - 1];
-                                --pos;
-                            }
-                            s_top[pos] = p;
-                        }
-                    }
-                    s_thresh = s_top[k - 1];
-                    s_cnt    = 0;
+        auto emit_if = [&](bool in_b, float v, int idx) {
+            const uint32_t ord = in_b ? block_top_k_ordered(v) : 0U;
+            uint64_t p = 0ULL;
+            bool keep = false;
+            if (in_b && m3 > thresh && ord >= thresh_hi) {
+                p = (uint64_t(ord) << 32) | uint32_t(~idx);
+                keep = (p > thresh) && (p < m2);
+            }
+            const unsigned mask = __ballot_sync(0xffffffffU, keep);
+            if (mask != 0U) {
+                int w_base = 0;
+                if (lane == 0) {
+                    w_base = atomicAdd(&s_cnt, __popc(mask));
                 }
-                __syncthreads();
-                thresh    = s_thresh;
-                thresh_hi = uint32_t(thresh >> 32);
+                w_base = __shfl_sync(0xffffffffU, w_base, 0);
+                if (keep) {
+                    const int rank = __popc(mask & ((1U << lane) - 1U));
+                    s_cand[w_base + rank] = p;
+                }
+            }
+        };
+
+        for (int64_t base = slice_begin; base < slice_end; base += CHUNK_ELEMS) {
+            const int64_t c4 = base + int64_t(tid) * 4;
+            float vals[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            bool  inb[4]  = { false, false, false, false };
+            if (vec4_ok && c4 + 3 < slice_end) {
+                const float4 v4 = *reinterpret_cast<const float4 *>(row_src + c4);
+                vals[0] = v4.x; vals[1] = v4.y; vals[2] = v4.z; vals[3] = v4.w;
+                inb[0] = inb[1] = inb[2] = inb[3] = true;
             } else {
-                if (tid < k) {
-                    s_cand[cnt + tid] = s_top[tid];
-                }
-                __syncthreads();
-                const int total = cnt + k;
-                uint64_t loc[5];
 #pragma unroll
-                for (int j = 0; j < 5; ++j) {
-                    const int pos = tid + j * BLOCK_SIZE;
-                    loc[j] = (pos < total) ? s_cand[pos] : 0ULL;
+                for (int j = 0; j < 4; ++j) {
+                    const int64_t c = c4 + j;
+                    if (c < slice_end) {
+                        vals[j] = row_src[c];
+                        inb[j]  = true;
+                    }
                 }
-                block_top_k_select_max<5>(loc, s_wmax, s_top, k);
-                if (tid == 0) {
-                    s_thresh = s_top[k - 1];
-                    s_cnt    = 0;
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                // m1 and m2 are already represented in s_top; only emit strictly smaller values > thresh
+                // (or let duplicates be deduplicated? No: reset s_top before full rescan if triggered!)
+                emit_if(inb[j], vals[j], int(c4 + j));
+            }
+            __syncthreads();
+
+            const int cnt = s_cnt;
+            __syncthreads();
+            if (cnt > 0) {
+                if (cnt <= 32) {
+                    if (tid == 0) {
+                        for (int idx = 0; idx < cnt; ++idx) {
+                            const uint64_t p = s_cand[idx];
+                            // Avoid inserting duplicates already present in s_top
+                            bool dup = false;
+                            for (int d = 0; d < k; ++d) {
+                                if (s_top[d] == p) { dup = true; break; }
+                            }
+                            if (!dup && p > s_top[k - 1]) {
+                                int pos = k - 1;
+                                while (pos > 0 && p > s_top[pos - 1]) {
+                                    s_top[pos] = s_top[pos - 1];
+                                    --pos;
+                                }
+                                s_top[pos] = p;
+                            }
+                        }
+                        s_thresh = s_top[k - 1];
+                        s_cnt    = 0;
+                    }
+                    __syncthreads();
+                    thresh    = s_thresh;
+                    thresh_hi = uint32_t(thresh >> 32);
+                } else {
+                    // Only emit values strictly below m2 into s_cand so s_top has zero duplicates!
+                    if (tid < k) {
+                        s_cand[cnt + tid] = s_top[tid];
+                    }
+                    __syncthreads();
+                    const int total = cnt + k;
+                    uint64_t loc[5];
+#pragma unroll
+                    for (int j = 0; j < 5; ++j) {
+                        const int pos = tid + j * BLOCK_SIZE;
+                        loc[j] = (pos < total) ? s_cand[pos] : 0ULL;
+                    }
+                    block_top_k_select_max<5>(loc, s_wmax, s_top, k);
+                    if (tid == 0) {
+                        s_thresh = s_top[k - 1];
+                        s_cnt    = 0;
+                    }
+                    __syncthreads();
+                    thresh    = s_thresh;
+                    thresh_hi = uint32_t(thresh >> 32);
                 }
-                __syncthreads();
-                thresh    = s_thresh;
-                thresh_hi = uint32_t(thresh >> 32);
             }
         }
     }
@@ -249,13 +302,19 @@ static __global__ void block_top_k_stage2_fast(
     const int total = bpr * k;
     const uint64_t * row_tmp = tmp_pairs + size_t(row) * total;
 
-    uint64_t loc[4];
+    if (total <= BLOCK_SIZE) {
+        uint64_t loc[1];
+        loc[0] = (tid < total) ? row_tmp[tid] : 0ULL;
+        block_top_k_select_max<1>(loc, s_wmax, s_top, k);
+    } else {
+        uint64_t loc[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int pos = tid + j * BLOCK_SIZE;
-        loc[j] = (pos < total) ? row_tmp[pos] : 0ULL;
+        for (int j = 0; j < 4; ++j) {
+            const int pos = tid + j * BLOCK_SIZE;
+            loc[j] = (pos < total) ? row_tmp[pos] : 0ULL;
+        }
+        block_top_k_select_max<4>(loc, s_wmax, s_top, k);
     }
-    block_top_k_select_max<4>(loc, s_wmax, s_top, k);
     if (tid < k) {
         dst[size_t(row) * k + tid] = int(~uint32_t(s_top[tid] & 0xffffffffULL));
     }
@@ -429,6 +488,14 @@ static void block_top_k_launch(
     if (bpr > 64) {
         bpr = 64;
     }
+    if (k <= 32 && nrows >= 4 && ncols <= 65536) {
+        // Fit Stage 1 into ~1 SM wave (instead of 5+ waves of tiny 512-elem slices)
+        // and shrink Stage 2 to <= 256 elements (single-register reduction).
+        const int wave_bpr = std::max(4, std::min(16, (82 + nrows - 1) / nrows));
+        if (bpr > wave_bpr) {
+            bpr = wave_bpr;
+        }
+    }
     const int max_bpr = std::max(1, (ncols + 511) / 512);
     if (bpr > max_bpr) {
         bpr = max_bpr;
@@ -447,14 +514,14 @@ static void block_top_k_launch(
 
 // Keep score keys in registers across radix passes, then write the k survivors unordered.
 constexpr int register_top_k_threads=1024;
-__device__ uint32_t register_top_k_ordered(uint32_t b) {
+static __device__ __forceinline__ uint32_t register_top_k_ordered(uint32_t b) {
     // CUB treats signed zeros as equivalent. Otherwise preserve radix bit order.
     if (!(b & 0x7fffffffU)) b=0;
     return b ^ ((b >> 31) ? 0xffffffffU : 0x80000000U);
 }
 
 template<int items>
-__global__ __launch_bounds__(register_top_k_threads, 1)
+static __global__ __launch_bounds__(register_top_k_threads, 1)
 void register_top_k_select(const float * values, int * dst, int n, int k) {
     using Scan=cub::BlockScan<int,register_top_k_threads>;
     __shared__ union { unsigned hist[32][256]; Scan::TempStorage scan; } scratch;
@@ -512,7 +579,7 @@ void register_top_k_select(const float * values, int * dst, int n, int k) {
         if(pos>=0 && pos<k) dst[size_t(row)*k+pos]=i;
     }
 }
-void register_top_k_launch(const float * values,int * dst,int n,int rows,int k,cudaStream_t stream) {
+static void register_top_k_launch(const float * values,int * dst,int n,int rows,int k,cudaStream_t stream) {
     if(n<=8192)register_top_k_select<8><<<rows,register_top_k_threads,0,stream>>>(values,dst,n,k);
     else if(n<=16384)register_top_k_select<16><<<rows,register_top_k_threads,0,stream>>>(values,dst,n,k);
     else if(n<=32768)register_top_k_select<32><<<rows,register_top_k_threads,0,stream>>>(values,dst,n,k);
@@ -523,7 +590,7 @@ void register_top_k_launch(const float * values,int * dst,int n,int rows,int k,c
 // One block per row: from four rows up this beats a DeviceTopK launch chain per row (25x on
 // 4352-row prefill), while a lone decode row leaves the device idle and stays on DeviceTopK.
 // Without a race-free DeviceTopK (CCCL < 3.4.3) the fallback is a full segmented argsort, which loses at any row count.
-bool register_top_k_wins(int64_t columns, int64_t rows, int64_t k) {
+static bool register_top_k_wins(int64_t columns, int64_t rows, int64_t k) {
 #ifdef CUB_TOP_K_AVAILABLE
     const int64_t min_rows = 4;
 #else

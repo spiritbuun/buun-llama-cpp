@@ -7,8 +7,10 @@
 #include <filesystem>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // Direct source adapter for Qwen3.8-Flash-Next (qwen4_exp). Runtime graph,
@@ -58,4 +60,9 @@ class llama_safetensors_qwen4exp_importer final : public llama_safetensors_impor
     uint32_t full_attention_interval_ = 4;
     uint32_t ple_layer_ = UINT32_MAX;
     uint32_t ple_shards_ = 0;
+
+    // Cache of computed per-row F32 scales for load-time GGML_QWEN4_DENSE_FP8=1
+    // so materializing <name>.scale reuses scales produced with <name>.weight.
+    mutable std::mutex dense_fp8_mu_;
+    mutable std::unordered_map<std::string, std::vector<uint8_t>> dense_fp8_scales_;
 };

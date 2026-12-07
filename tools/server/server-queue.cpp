@@ -90,6 +90,7 @@ server_queue::~server_queue() {
         idle_capture_stopped = true;
         cancel_idle_capture_locked();
         running = false;
+        running_atomic.store(false, std::memory_order_release);
     }
     condition_tasks.notify_all();
     worker_stop();
@@ -219,6 +220,7 @@ int server_queue::post(server_task && task, bool front) {
     } else {
         queue_tasks.push_back(std::move(task));
     }
+    has_queued_tasks.store(true, std::memory_order_release);
     if (diagnostics_enabled() && diagnostic_task) {
         ++diagnostic_posts_;
         QUE_INF(
@@ -268,6 +270,9 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
         } else {
             queue_tasks.push_back(std::move(task));
         }
+    }
+    if (!queue_tasks.empty()) {
+        has_queued_tasks.store(true, std::memory_order_release);
     }
     if (diagnostics_enabled() && diagnostic_task_count != 0) {
         diagnostic_posts_ += diagnostic_task_count;
@@ -322,6 +327,7 @@ void server_queue::pop_deferred_task(int id_slot) {
             queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
             queue_tasks_deferred.pop_front();
         }
+        has_queued_tasks.store(true, std::memory_order_release);
     }
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
@@ -349,6 +355,7 @@ void server_queue::terminate() {
     idle_capture_stopped = true;
     cancel_idle_capture_locked();
     running = false;
+    running_atomic.store(false, std::memory_order_release);
     condition_tasks.notify_all();
 }
 
@@ -360,10 +367,14 @@ bool server_queue::process_new_tasks(bool is_yielding) {
             return true;
         }
         if (queue_tasks.empty()) {
+            has_queued_tasks.store(false, std::memory_order_release);
             return false;
         }
         server_task task = std::move(queue_tasks.front());
         queue_tasks.pop_front();
+        if (queue_tasks.empty()) {
+            has_queued_tasks.store(false, std::memory_order_release);
+        }
         if (diagnostics_enabled() &&
             task.type != SERVER_TASK_TYPE_NEXT_RESPONSE) {
             ++diagnostic_dequeues_;
@@ -482,6 +493,9 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
             queue_tasks.push_front(std::move(queue_tasks_unhandled.back()));
             queue_tasks_unhandled.pop_back();
         }
+        if (!queue_tasks.empty()) {
+            has_queued_tasks.store(true, std::memory_order_release);
+        }
 
         // make sure to avoid idle timeout here
         time_last_task = ggml_time_ms();
@@ -521,6 +535,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             return;
         }
         running = true;
+        running_atomic.store(true, std::memory_order_release);
         time_last_task = ggml_time_ms();
     }
 
@@ -542,23 +557,41 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
     };
 
     while (true) {
-        QUE_DBG("%s", "processing new tasks\n");
-        if (process_new_tasks(false)) {
-            break; // terminate
+        if (!running_atomic.load(std::memory_order_acquire)) {
+            break;
+        }
+        if (has_queued_tasks.load(std::memory_order_acquire)) {
+            QUE_DBG("%s", "processing new tasks\n");
+            if (process_new_tasks(false)) {
+                break; // terminate
+            }
         }
 
         // all tasks in the current loop is processed, slots data is now ready
         QUE_DBG("%s", "update slots\n");
 
         // this will run the main inference process for all slots
-        const int64_t t_update_slots = ggml_time_ms();
+        continue_processing = false;
+        const int64_t t_update_slots = (idle_sleep_ms >= 0) ? ggml_time_ms() : 0;
         callback_update_slots();
+        if (continue_processing) {
+            // Fast path: slots are still actively generating. Avoid locking mutex_tasks or
+            // sleeping while no external tasks have arrived.
+            if (!running_atomic.load(std::memory_order_acquire)) {
+                break;
+            }
+            continue;
+        }
         {
             // update_slots() may take a while to finish, we need to make sure it's not counted as idle
             // shift instead of reset, so that non-task_resets_idle_timer tasks do not delay the sleep
             std::unique_lock<std::mutex> lock(mutex_tasks);
             const int64_t now = ggml_time_ms();
-            time_last_task = std::min(now, time_last_task + (now - t_update_slots));
+            if (idle_sleep_ms >= 0) {
+                time_last_task = std::min(now, time_last_task + (now - t_update_slots));
+            } else {
+                time_last_task = now;
+            }
         }
 
         QUE_DBG("%s", "waiting for new tasks\n");

@@ -155,7 +155,8 @@ static bool llm_build_dflash2_selector(
     if (!ggml_is_contiguous(hidden_steps)) {
         hidden_steps = ggml_cont(g.ctx0, hidden_steps);
     }
-    ggml_tensor * projected = g.build_lora_mm(model.dflash2_selector_hidden, hidden_steps);
+    ggml_tensor * projected = g.build_lora_mm(model.dflash2_selector_hidden, hidden_steps,
+            model.dflash2_selector_hidden_s);
     GGML_ASSERT(projected->ne[0] == rank);
 
     ggml_tensor * logits_steps = nullptr;
@@ -176,6 +177,12 @@ static bool llm_build_dflash2_selector(
     ggml_tensor * candidates_local = ggml_top_k_ext(g.ctx0, logits_steps, top_k,
             g.cparams.dflash_sample_temp > 0.0f); // [K, steps, blocks]
 
+    const bool greedy_single_block = (n_blocks == 1 && logits_skip_row0 && g.cparams.dflash_sample_temp <= 0.0f);
+    if (greedy_single_block) {
+        ggml_build_forward_expand(g.gf, projected);
+        ggml_build_forward_expand(g.gf, candidates_local);
+    }
+
     // Gather candidate unary logits in one operation by viewing each vocabulary
     // column as a scalar row (indexed in draft-head space before vocab remapping).
     ggml_tensor * scalar_logits = logits_skip_row0
@@ -184,6 +191,9 @@ static bool llm_build_dflash2_selector(
                 1, logits->ne[0], n_steps, n_blocks,
                 logits->nb[0], logits->nb[1], (size_t) block_size * logits->nb[1], logits->nb[1]);
     ggml_tensor * unary = ggml_get_rows(g.ctx0, scalar_logits, candidates_local);
+    if (greedy_single_block) {
+        ggml_build_forward_expand(g.gf, unary);
+    }
 
     ggml_tensor * candidates = candidates_local;
     if (draft_vocab != nullptr) {
@@ -957,8 +967,9 @@ static ggml_tensor * llm_build_dflash2_conv_prepare(
         ggml_tensor * hidden,
         ggml_tensor * base,
         ggml_tensor * projection,
+        ggml_tensor * projection_s,
         ggml_tensor ** coefficients) {
-    *coefficients = g.build_lora_mm(projection, hidden);
+    *coefficients = g.build_lora_mm(projection, hidden, projection_s);
     return build_dflash2_grouped_conv(g, hidden, *coefficients, base, 0);
 }
 
@@ -1546,7 +1557,8 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         ggml_tensor * attn_inp = noise_norm;
         if (layer.dflash2_attn_conv_base) {
             attn_inp = llm_build_dflash2_conv_prepare(*this, noise_norm,
-                    layer.dflash2_attn_conv_base, layer.dflash2_attn_conv_proj, &attn_coeff);
+                    layer.dflash2_attn_conv_base, layer.dflash2_attn_conv_proj,
+                    layer.dflash2_attn_conv_proj_s, &attn_coeff);
             cb(attn_inp, "attn_conv_in", il);
         }
 
@@ -1586,6 +1598,32 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             Kcur = ggml_concat(ctx0, K_ctx, K_blk, 2);
             Vcur = ggml_concat(ctx0, V_ctx, V_blk, 2);
         } else {
+            // Emit attn_inp projections (Q, K_blk, V_blk) consecutively and inp_g projections (K_inj, V_inj)
+            // consecutively so backends fuse them into packed multi-GEMMs instead of separate launches.
+            ggml_tensor * K_blk_raw = build_lora_mm(layer.wk, attn_inp, layer.wk_s, layer.wk_in_s);
+            ggml_tensor * V_blk_raw = shared_kv ? K_blk_raw : build_lora_mm(layer.wv, attn_inp, layer.wv_s, layer.wv_in_s);
+            ggml_build_forward_expand(gf, Qcur);
+            ggml_build_forward_expand(gf, K_blk_raw);
+            if (!shared_kv) {
+                ggml_build_forward_expand(gf, V_blk_raw);
+            }
+
+            if (inp_g) {
+                // K/V rows [0, n_inj) come from the encoder output (injection), the rest
+                // from the noise tokens — per-row math matches both standalone graphs
+                ggml_tensor * K_inj_raw = build_lora_mm(layer.wk, inp_g, layer.wk_s, layer.wk_in_s);
+                ggml_tensor * V_inj_raw = shared_kv ? K_inj_raw : build_lora_mm(layer.wv, inp_g, layer.wv_s, layer.wv_in_s);
+                ggml_build_forward_expand(gf, K_inj_raw);
+                if (!shared_kv) {
+                    ggml_build_forward_expand(gf, V_inj_raw);
+                }
+                Kcur = ggml_concat(ctx0, K_inj_raw, K_blk_raw, 1);
+                Vcur = shared_kv ? Kcur : ggml_concat(ctx0, V_inj_raw, V_blk_raw, 1);
+            } else {
+                Kcur = K_blk_raw;
+                Vcur = V_blk_raw;
+            }
+
             if (n_inj > 0) {
                 // Retain the existing query/mask/cache topology. Placeholder queries
                 // are discarded below; only the tail's projection is computed.
@@ -1593,20 +1631,6 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             }
             Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
             Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
-
-            if (inp_g) {
-                // K/V rows [0, n_inj) come from the encoder output (injection), the rest
-                // from the noise tokens — per-row math matches both standalone graphs
-                Kcur = ggml_concat(ctx0,
-                        build_lora_mm(layer.wk, inp_g, layer.wk_s, layer.wk_in_s),
-                        build_lora_mm(layer.wk, attn_inp, layer.wk_s, layer.wk_in_s), 1);
-                Vcur = shared_kv ? Kcur : ggml_concat(ctx0,
-                        build_lora_mm(layer.wv, inp_g, layer.wv_s, layer.wv_in_s),
-                        build_lora_mm(layer.wv, attn_inp, layer.wv_s, layer.wv_in_s), 1);
-            } else {
-                Kcur = build_lora_mm(layer.wk, attn_inp, layer.wk_s, layer.wk_in_s);
-                Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, attn_inp, layer.wv_s, layer.wv_in_s);
-            }
 
             Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
             Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
@@ -1658,7 +1682,8 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         ggml_tensor * ffn_coeff = nullptr;
         if (layer.dflash2_ffn_conv_base) {
             cur = llm_build_dflash2_conv_prepare(*this, cur,
-                    layer.dflash2_ffn_conv_base, layer.dflash2_ffn_conv_proj, &ffn_coeff);
+                    layer.dflash2_ffn_conv_base, layer.dflash2_ffn_conv_proj,
+                    layer.dflash2_ffn_conv_proj_s, &ffn_coeff);
             cb(cur, "ffn_conv_in", il);
         }
 

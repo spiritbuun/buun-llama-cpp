@@ -794,6 +794,8 @@ public:
     // this ctx's capture decode first — process() syncs before its per-seq loop)
     ggml_tensor * dflash_draft_stage_carry_tensor() const { return dflash_stage_carry; }
     bool dflash_draft_stage_carry(int32_t src_row0, int32_t n_rows, int32_t dst_row0, llama_context * ctx_dft = nullptr);
+    void dflash_draft_stage_defer_carry(llama_context * ctx_dft, int32_t src_row0, int32_t n_rows, int32_t dst_row0);
+    bool dflash_draft_stage_consume_deferred();
     // (this ctx = drafter): arm/disarm the fused decode for the next graph build
     void set_dflash_oneg_inject(ggml_tensor * carry, int32_t n_inject);
     void set_dflash_n_slots(int n);
@@ -892,8 +894,20 @@ public:
 
     // phase-C carry: deferred-inject row storage (drafter-side, like dflash_stage_dft)
     ggml_tensor *              dflash_stage_carry   = nullptr;
-    ggml_backend_t             dflash_stage_writer  = nullptr; // simple backend writing dflash_stage_dft (incl. meta replica)
+    ggml_backend_t             dflash_stage_writer  = nullptr; // simple backend (or meta backend) writing dflash_stage_dft
     ggml_backend_event_t       dflash_carry_event   = nullptr;
+    std::vector<ggml_backend_event_t> dflash_carry_events_meta;
+
+    // DFlash deferred zero-copy carry: in steady-state n_seq==1, draft() reads directly from
+    // dflash_stage_dft before the next target decode. If another target decode arrives first
+    // (e.g. adaptive depth=0 probe), decode() flushes stage->carry automatically before overwriting.
+    struct dflash_deferred_carry_state {
+        bool            armed    = false;
+        llama_context * ctx_dft  = nullptr;
+        int32_t         src_row0 = 0;
+        int32_t         n_rows   = 0;
+        int32_t         dst_row0 = 0;
+    } dflash_deferred_carry;
 
     // Inkling-2 DSpark persistent per-sequence f_rnn state (drafter ctx)
     ggml_context_ptr           dspark_f_rnn_ctx;

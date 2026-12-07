@@ -1278,9 +1278,29 @@ void llama_memory_recurrent::copy_cell(int32_t i_src, int32_t i_dst) {
             if (!t || !compatible) {
                 return;
             }
-            if (!t->buffer || ggml_backend_buffer_is_host(t->buffer) ||
-                ggml_backend_buffer_is_meta(t->buffer)) {
+            if (!t->buffer || ggml_backend_buffer_is_host(t->buffer)) {
                 compatible = false;
+                return;
+            }
+            if (ggml_backend_buffer_is_meta(t->buffer)) {
+                const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(t->buffer);
+                for (size_t j = 0; j < n_bufs; ++j) {
+                    ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(t, j);
+                    if (!st || st->ne[0] == 0) {
+                        continue;
+                    }
+                    if (!st->buffer || ggml_backend_buffer_is_host(st->buffer)) {
+                        compatible = false;
+                        return;
+                    }
+                    auto * buft = ggml_backend_buffer_get_type(st->buffer);
+                    auto * dev  = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+                    if (!dev) {
+                        compatible = false;
+                        return;
+                    }
+                    by_dev[dev].push_back(st);
+                }
                 return;
             }
             auto * buft = ggml_backend_buffer_get_type(t->buffer);

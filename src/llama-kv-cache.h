@@ -1638,8 +1638,10 @@ private:
     int32_t n_embd_head_k_all = 0;
     int32_t n_embd_head_v_all = 0;
 
-    // pre-computed hadamard martrices
+    // pre-computed hadamard matrices (host fallback + static device copies when all KV layers share one backend)
     std::unordered_map<int64_t, std::vector<float>> attn_rot_hadamard;
+    ggml_tensor * k_rot_dev = nullptr;
+    ggml_tensor * v_rot_dev = nullptr;
 
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;

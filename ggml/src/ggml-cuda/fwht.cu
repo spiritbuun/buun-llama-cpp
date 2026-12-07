@@ -175,6 +175,196 @@ bool ggml_cuda_op_fwht_signed(ggml_backend_cuda_context & ctx, const ggml_tensor
     return fwht_dispatch(ctx, src, dst, signs);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+template <int N, typename idx_t>
+__launch_bounds__(4 * WARP_SIZE, 2)
+static __global__ void fwht_set_rows_q8_0_cuda(
+        const float * __restrict__ src,
+        const idx_t * __restrict__ idxs,
+        block_q8_0 * __restrict__ dst,
+        const int n_heads,
+        const int n_tokens,
+        const int64_t s10,
+        const int64_t dst_row_blocks,
+        const float scale) {
+    static_assert(N % QK8_0 == 0 && WARP_SIZE == QK8_0);
+    const int64_t r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    const int64_t n_rows = (int64_t) n_heads * n_tokens;
+    if (r >= n_rows) {
+        return;
+    }
+    const int t = (int) (r / n_heads);
+    const int h = (int) (r - (int64_t) t * n_heads);
+    ggml_cuda_pdl_sync();
+    const int64_t dst_row = (int64_t) idxs[t * s10];
+    if (dst_row < 0) {
+        return;
+    }
+
+    constexpr int el_w = N / WARP_SIZE;
+    const int lane = threadIdx.x;
+    const float * src_row = src + r * N;
+    float reg[el_w];
+#pragma unroll
+    for (int i = 0; i < el_w; ++i) {
+        reg[i] = src_row[i * WARP_SIZE + lane] * scale;
+    }
+    fwht_registers<N>(reg, lane);
+
+    block_q8_0 * dst_blk = dst + dst_row * dst_row_blocks + (int64_t) h * el_w;
+#pragma unroll
+    for (int i = 0; i < el_w; ++i) {
+        const float v = reg[i];
+        float amax = fabsf(v);
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        }
+        const float d  = amax / 127.0f;
+        const float id = d ? (1.0f / d) : 0.0f;
+        if (lane == 0) {
+            dst_blk[i].d = d;
+        }
+        dst_blk[i].qs[lane] = (int8_t) roundf(v * id);
+    }
+}
+
+template <int N>
+__launch_bounds__(4 * WARP_SIZE, 2)
+static __global__ void fwht_mul_sigmoid_cuda(
+        const float * __restrict__ src,
+        const float * __restrict__ gate,
+        float * __restrict__ dst,
+        const int64_t n_rows,
+        const int64_t gate_n_heads,
+        const int64_t gate_s1,
+        const int64_t gate_s2,
+        const float scale) {
+    const int64_t r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (r >= n_rows) {
+        return;
+    }
+    constexpr int el_w = N / WARP_SIZE;
+    const int lane = threadIdx.x;
+    const float * src_row  = src + r * N;
+    const float * gate_row;
+    if (gate_n_heads <= 0) {
+        gate_row = gate + r * N;
+    } else {
+        const int64_t t = r / gate_n_heads;
+        const int64_t h = r - t * gate_n_heads;
+        gate_row = gate + t * gate_s2 + h * gate_s1;
+    }
+    float *       dst_row  = dst + r * N;
+    float reg[el_w];
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (int i = 0; i < el_w; ++i) {
+        reg[i] = src_row[i * WARP_SIZE + lane] * scale;
+    }
+    fwht_registers<N>(reg, lane);
+#pragma unroll
+    for (int i = 0; i < el_w; ++i) {
+        const float g = gate_row[i * WARP_SIZE + lane];
+        dst_row[i * WARP_SIZE + lane] = reg[i] * (1.0f / (1.0f + expf(-g)));
+    }
+}
+#endif
+
+bool ggml_cuda_op_fwht_set_rows_q8_0(ggml_backend_cuda_context & ctx,
+                                     const ggml_tensor * src, const ggml_tensor * idx,
+                                     ggml_tensor * dst, int head_dim, int n_heads, int n_tokens) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_Q8_0 ||
+            !ggml_is_contiguous(src) || (dst->nb[1] % sizeof(block_q8_0)) != 0 ||
+            (idx->type != GGML_TYPE_I64 && idx->type != GGML_TYPE_I32)) {
+        return false;
+    }
+    const int64_t n_rows = (int64_t) n_heads * n_tokens;
+    const int64_t num_blocks = (n_rows + 3) / 4;
+    const dim3 grid((unsigned) num_blocks, 1, 1);
+    const dim3 block(WARP_SIZE, 4, 1);
+    const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
+    const float scale = 1.0f / sqrtf((float) head_dim);
+    const int64_t dst_row_blocks = (int64_t) (dst->nb[1] / sizeof(block_q8_0));
+    auto launch_t = [&](auto idx_tag) -> bool {
+        using idx_t = decltype(idx_tag);
+        const int64_t s10 = (int64_t) (idx->nb[0] / sizeof(idx_t));
+        switch (head_dim) {
+            case 64:
+                ggml_cuda_kernel_launch((fwht_set_rows_q8_0_cuda<64, idx_t>), lp,
+                    (const float *) src->data, (const idx_t *) idx->data, (block_q8_0 *) dst->data,
+                    n_heads, n_tokens, s10, dst_row_blocks, scale);
+                return true;
+            case 128:
+                ggml_cuda_kernel_launch((fwht_set_rows_q8_0_cuda<128, idx_t>), lp,
+                    (const float *) src->data, (const idx_t *) idx->data, (block_q8_0 *) dst->data,
+                    n_heads, n_tokens, s10, dst_row_blocks, scale);
+                return true;
+            case 256:
+                ggml_cuda_kernel_launch((fwht_set_rows_q8_0_cuda<256, idx_t>), lp,
+                    (const float *) src->data, (const idx_t *) idx->data, (block_q8_0 *) dst->data,
+                    n_heads, n_tokens, s10, dst_row_blocks, scale);
+                return true;
+            default:
+                return false;
+        }
+    };
+    return (idx->type == GGML_TYPE_I64) ? launch_t(int64_t{}) : launch_t(int32_t{});
+#else
+    GGML_UNUSED_VARS(ctx, src, idx, dst, head_dim, n_heads, n_tokens);
+    return false;
+#endif
+}
+
+bool ggml_cuda_op_fwht_mul_sigmoid(ggml_backend_cuda_context & ctx,
+                                   const ggml_tensor * src, const ggml_tensor * gate,
+                                   ggml_tensor * dst, int head_dim) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const bool gate_contig = ggml_is_contiguous(gate);
+    const bool gate_3d_strided = !gate_contig && gate->nb[0] == sizeof(float) &&
+        gate->ne[0] == head_dim && gate->ne[3] == 1 &&
+        (gate->nb[1] % sizeof(float)) == 0 && (gate->nb[2] % sizeof(float)) == 0;
+    if (src->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(src) || (!gate_contig && !gate_3d_strided) || !ggml_is_contiguous(dst) ||
+            ggml_nelements(src) != ggml_nelements(gate) || ggml_nelements(src) != ggml_nelements(dst) ||
+            (ggml_nelements(src) % head_dim) != 0) {
+        return false;
+    }
+    const int64_t n_rows = ggml_nelements(dst) / head_dim;
+    const int64_t gate_n_heads = gate_contig ? 0 : gate->ne[1];
+    const int64_t gate_s1      = gate_contig ? head_dim : (int64_t) (gate->nb[1] / sizeof(float));
+    const int64_t gate_s2      = gate_contig ? head_dim : (int64_t) (gate->nb[2] / sizeof(float));
+    const int64_t num_blocks = (n_rows + 3) / 4;
+    const dim3 grid((unsigned) num_blocks, 1, 1);
+    const dim3 block(WARP_SIZE, 4, 1);
+    const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
+    const float scale = 1.0f / sqrtf((float) head_dim);
+    switch (head_dim) {
+        case 64:
+            ggml_cuda_kernel_launch(fwht_mul_sigmoid_cuda<64>, lp,
+                (const float *) src->data, (const float *) gate->data, (float *) dst->data,
+                n_rows, gate_n_heads, gate_s1, gate_s2, scale);
+            return true;
+        case 128:
+            ggml_cuda_kernel_launch(fwht_mul_sigmoid_cuda<128>, lp,
+                (const float *) src->data, (const float *) gate->data, (float *) dst->data,
+                n_rows, gate_n_heads, gate_s1, gate_s2, scale);
+            return true;
+        case 256:
+            ggml_cuda_kernel_launch(fwht_mul_sigmoid_cuda<256>, lp,
+                (const float *) src->data, (const float *) gate->data, (float *) dst->data,
+                n_rows, gate_n_heads, gate_s1, gate_s2, scale);
+            return true;
+        default:
+            return false;
+    }
+#else
+    GGML_UNUSED_VARS(ctx, src, gate, dst, head_dim);
+    return false;
+#endif
+}
+
 struct fwht_segments_args {
     const float * src[3];
     const float * signs[3];

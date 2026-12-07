@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -93,6 +94,178 @@ std::string ple_shard_name(const llama_safetensors_registry & registry, const st
 
 bool ends_with(std::string_view value, std::string_view suffix) {
     return value.size() >= suffix.size() && value.substr(value.size() - suffix.size()) == suffix;
+}
+
+bool qwen4_dense_fp8_enabled() {
+    const char * env = std::getenv("GGML_QWEN4_DENSE_FP8");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+}
+
+// Match target tensor names eligible for opt-in load-time BF16 -> row-scaled F8_E4M3 quantization
+// (GGML_QWEN4_DENSE_FP8=1). Quantizing during safetensors import avoids allocating BF16 weights in
+// VRAM at all (saving ~2.2 GiB on 1x24 GB GPUs) and lets -sm tensor shard weights + scales natively.
+bool qwen4_dense_fp8_match(
+        const std::string & target, uint32_t n_layer,
+        bool & is_scale_out, std::string & weight_target_out, int64_t & min_rows_out) {
+    if (!qwen4_dense_fp8_enabled()) {
+        return false;
+    }
+    const bool is_weight = ends_with(target, ".weight");
+    const bool is_scale  = !is_weight && ends_with(target, ".scale");
+    if (!is_weight && !is_scale) {
+        return false;
+    }
+    const std::string base = target.substr(0, target.size() - (is_weight ? 7 : 6));
+    const char * keep_head = std::getenv("GGML_QWEN4_DENSE_FP8_KEEP_HEAD");
+    const bool quant_head  = !(keep_head && std::strcmp(keep_head, "1") == 0);
+    const char * hc_env    = std::getenv("GGML_QWEN4_HC_FP8");
+    const bool quant_hc    = !(hc_env && std::strcmp(hc_env, "0") == 0);
+
+    int64_t min_rows = 16;
+    bool matched = false;
+    if (base == "output") {
+        matched = quant_head;
+    } else if (base == "output_hc_down" || base == "output_hc_up") {
+        matched = quant_hc;
+    } else if (base.rfind("blk.", 0) == 0) {
+        const size_t dot = base.find('.', 4);
+        if (dot != std::string::npos && dot > 4) {
+            uint32_t layer = 0;
+            bool digits = true;
+            for (size_t p = 4; p < dot; ++p) {
+                if (base[p] < '0' || base[p] > '9') { digits = false; break; }
+                layer = layer * 10 + uint32_t(base[p] - '0');
+            }
+            if (digits && layer < n_layer) {
+                const std::string_view suffix(base.data() + dot + 1, base.size() - (dot + 1));
+                if (suffix == "attn_q" || suffix == "attn_k" || suffix == "attn_v" || suffix == "attn_output" ||
+                    suffix == "attn_qkv" || suffix == "attn_gate" || suffix == "ssm_out" ||
+                    suffix == "indexer.q_proj" || suffix == "indexer.k_proj" ||
+                    suffix == "ffn_gate_shexp" || suffix == "ffn_up_shexp" || suffix == "ffn_down_shexp" ||
+                    suffix == "ple_key" || suffix == "ple_value") {
+                    matched = true;
+                } else if (quant_hc && (suffix == "hc_attn_down" || suffix == "hc_attn_up" ||
+                                        suffix == "hc_ffn_down" || suffix == "hc_ffn_up")) {
+                    matched = true;
+                } else if (quant_hc && (suffix == "hc_attn_inject" || suffix == "hc_ffn_inject")) {
+                    matched = true;
+                    min_rows = 4;
+                }
+            }
+        }
+    }
+    if (!matched) {
+        return false;
+    }
+    is_scale_out      = is_scale;
+    weight_target_out = base + ".weight";
+    min_rows_out      = min_rows;
+    return true;
+}
+
+source_spec map_target(
+        const llama_safetensors_registry & registry,
+        const llama_safetensors_quant_adapters & quant,
+        const qwen4_geometry & geometry,
+        const std::string & target);
+
+bool qwen4_resolve_dense_fp8(
+        const llama_safetensors_registry & registry,
+        const llama_safetensors_quant_adapters & quant,
+        const qwen4_geometry & geometry,
+        const std::string & target,
+        bool & is_scale_out,
+        std::string & weight_target_out,
+        source_spec & weight_spec_out,
+        const llama_safetensors_tensor *& source_desc_out,
+        int64_t & cols_out,
+        int64_t & rows_out) {
+    int64_t min_rows = 16;
+    if (!qwen4_dense_fp8_match(target, geometry.n_layer, is_scale_out, weight_target_out, min_rows)) {
+        return false;
+    }
+    source_spec wspec;
+    try {
+        wspec = map_target(registry, quant, geometry, weight_target_out);
+    } catch (const unsupported_target &) {
+        return false;
+    }
+    if (wspec.quant || !wspec.stack_sources.empty() || !wspec.concat_sources.empty() ||
+        !wspec.stack_quant_weights.empty() || !wspec.stack_exl3.empty() ||
+        wspec.ple_table || wspec.ple_scale || wspec.source.empty()) {
+        return false;
+    }
+    const auto * desc = registry.find(wspec.source);
+    if (!desc || desc->dtype != llama_safetensors_dtype::BF16 || desc->shape.size() != 2) {
+        return false;
+    }
+    const int64_t cols = static_cast<int64_t>(desc->shape[1]);
+    const int64_t rows = wspec.row_count != 0 ? static_cast<int64_t>(wspec.row_count)
+                                              : static_cast<int64_t>(desc->shape[0]);
+    if (cols < 128 || (cols % 64) != 0 || rows < min_rows) {
+        return false;
+    }
+    weight_spec_out = std::move(wspec);
+    source_desc_out = desc;
+    cols_out        = cols;
+    rows_out        = rows;
+    return true;
+}
+
+void quantize_bf16_matrix_to_fp8_row_cpu(
+        const uint8_t * bf16_bytes, int64_t rows, int64_t cols,
+        std::vector<uint8_t> & fp8_out, std::vector<uint8_t> & scale_out) {
+    fp8_out.resize(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+    scale_out.resize(static_cast<size_t>(rows) * sizeof(float));
+    float * scales = reinterpret_cast<float *>(scale_out.data());
+    const auto * f8_traits = ggml_get_type_traits(GGML_TYPE_F8_E4M3);
+    if (!f8_traits || !f8_traits->from_float_ref) {
+        throw std::runtime_error("GGML_TYPE_F8_E4M3 CPU quantizer unavailable");
+    }
+    const auto bf16_to_f32 = [](uint16_t u) -> float {
+        const uint32_t bits = static_cast<uint32_t>(u) << 16;
+        float f;
+        std::memcpy(&f, &bits, sizeof(f));
+        return f;
+    };
+    const size_t n_threads = std::max<size_t>(1, std::min<size_t>(
+        std::thread::hardware_concurrency(), static_cast<size_t>((rows + 63) / 64)));
+    auto worker = [&](int64_t r0, int64_t r1) {
+        std::vector<float> row_f32(static_cast<size_t>(cols));
+        for (int64_t r = r0; r < r1; ++r) {
+            const uint16_t * src = reinterpret_cast<const uint16_t *>(bf16_bytes) +
+                static_cast<size_t>(r) * static_cast<size_t>(cols);
+            float amax = 0.0f;
+            for (int64_t c = 0; c < cols; ++c) {
+                const float v = bf16_to_f32(src[c]);
+                row_f32[static_cast<size_t>(c)] = v;
+                const float av = std::fabs(v);
+                if (av > amax) amax = av;
+            }
+            const float scale = amax > 0.0f ? (amax / 448.0f) : 1.0f;
+            const float inv   = amax > 0.0f ? (448.0f / amax) : 0.0f;
+            scales[r] = scale;
+            for (int64_t c = 0; c < cols; ++c) {
+                row_f32[static_cast<size_t>(c)] *= inv;
+            }
+            f8_traits->from_float_ref(
+                row_f32.data(),
+                fp8_out.data() + static_cast<size_t>(r) * static_cast<size_t>(cols),
+                cols);
+        }
+    };
+    if (n_threads <= 1) {
+        worker(0, rows);
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(n_threads);
+        for (size_t t = 0; t < n_threads; ++t) {
+            const int64_t r0 = rows * static_cast<int64_t>(t) / static_cast<int64_t>(n_threads);
+            const int64_t r1 = rows * static_cast<int64_t>(t + 1) / static_cast<int64_t>(n_threads);
+            pool.emplace_back(worker, r0, r1);
+        }
+        for (auto & th : pool) th.join();
+    }
 }
 
 const llama_safetensors_tensor & require_tensor(
@@ -1006,6 +1179,25 @@ bool llama_safetensors_qwen4exp_importer::describe(
     const qwen4_geometry geometry { model_prefix_, n_layer_, n_mtp_, n_key_heads_, n_value_heads_, key_head_dim_, value_head_dim_,
         indexer_n_heads_, indexer_head_dim_, full_attention_interval_, text.at("num_experts").get<uint32_t>(), text.at("moe_intermediate_size").get<uint32_t>(),
         ple_layer_, ple_shards_ };
+    {
+        bool is_scale = false;
+        std::string wtarget;
+        source_spec wspec;
+        const llama_safetensors_tensor * wdesc = nullptr;
+        int64_t cols = 0, rows = 0;
+        if (qwen4_resolve_dense_fp8(registry_, *quant_, geometry, target, is_scale, wtarget, wspec, wdesc, cols, rows)) {
+            ne.fill(1);
+            if (is_scale) {
+                type  = GGML_TYPE_F32;
+                ne[0] = rows;
+            } else {
+                type  = GGML_TYPE_F8_E4M3;
+                ne[0] = cols;
+                ne[1] = rows;
+            }
+            return true;
+        }
+    }
     source_spec spec;
     try { spec = map_target(registry_, *quant_, geometry, target); }
     catch (const unsupported_target &) { return false; }
@@ -1156,6 +1348,16 @@ void llama_safetensors_qwen4exp_importer::bind(const std::string & target) const
     const auto & text = text_config(config_);
     const qwen4_geometry geometry { model_prefix_, n_layer_, n_mtp_, n_key_heads_, n_value_heads_, key_head_dim_, value_head_dim_,
         indexer_n_heads_, indexer_head_dim_, full_attention_interval_, text.at("num_experts").get<uint32_t>(), text.at("moe_intermediate_size").get<uint32_t>(), ple_layer_, ple_shards_ };
+    {
+        bool is_scale = false;
+        std::string wtarget;
+        source_spec wspec;
+        const llama_safetensors_tensor * wdesc = nullptr;
+        int64_t cols = 0, rows = 0;
+        if (qwen4_resolve_dense_fp8(registry_, *quant_, geometry, target, is_scale, wtarget, wspec, wdesc, cols, rows)) {
+            return;
+        }
+    }
     const source_spec spec = map_target(registry_, *quant_, geometry, target);
     if (spec.quant) quant_->consume(*spec.quant);
     for (const auto & binding : spec.stack_exl3)          quant_->consume(binding);
@@ -1168,6 +1370,16 @@ std::optional<llama_model_tensor_file_region> llama_safetensors_qwen4exp_importe
     const auto & text = text_config(config_);
     const qwen4_geometry geometry { model_prefix_, n_layer_, n_mtp_, n_key_heads_, n_value_heads_, key_head_dim_, value_head_dim_,
         indexer_n_heads_, indexer_head_dim_, full_attention_interval_, text.at("num_experts").get<uint32_t>(), text.at("moe_intermediate_size").get<uint32_t>(), ple_layer_, ple_shards_ };
+    {
+        bool is_scale = false;
+        std::string wtarget;
+        source_spec wspec;
+        const llama_safetensors_tensor * wdesc = nullptr;
+        int64_t cols = 0, rows = 0;
+        if (qwen4_resolve_dense_fp8(registry_, *quant_, geometry, destination->name, is_scale, wtarget, wspec, wdesc, cols, rows)) {
+            return std::nullopt;
+        }
+    }
     const auto spec = map_target(registry_, *quant_, geometry, destination->name);
     if (!spec.direct_source()) return std::nullopt;
     return llama_safetensors_tensor_file_region(registry_, {spec.source, spec.quant}, destination);
@@ -1177,6 +1389,16 @@ bool llama_safetensors_qwen4exp_importer::can_stream(const std::string & target)
     const auto & text = text_config(config_);
     const qwen4_geometry geometry { model_prefix_, n_layer_, n_mtp_, n_key_heads_, n_value_heads_, key_head_dim_, value_head_dim_,
         indexer_n_heads_, indexer_head_dim_, full_attention_interval_, text.at("num_experts").get<uint32_t>(), text.at("moe_intermediate_size").get<uint32_t>(), ple_layer_, ple_shards_ };
+    {
+        bool is_scale = false;
+        std::string wtarget;
+        source_spec wspec;
+        const llama_safetensors_tensor * wdesc = nullptr;
+        int64_t cols = 0, rows = 0;
+        if (qwen4_resolve_dense_fp8(registry_, *quant_, geometry, target, is_scale, wtarget, wspec, wdesc, cols, rows)) {
+            return false;
+        }
+    }
     const auto spec = map_target(registry_, *quant_, geometry, target);
     if (spec.ple_table) return true; // describe() verifies homogeneous, row-canonical shards
     if (spec.has_transform() ||
@@ -1218,6 +1440,16 @@ bool llama_safetensors_qwen4exp_importer::load(
     const auto & text = text_config(config_);
     const qwen4_geometry geometry { model_prefix_, n_layer_, n_mtp_, n_key_heads_, n_value_heads_, key_head_dim_, value_head_dim_,
         indexer_n_heads_, indexer_head_dim_, full_attention_interval_, text.at("num_experts").get<uint32_t>(), text.at("moe_intermediate_size").get<uint32_t>(), ple_layer_, ple_shards_ };
+    {
+        bool is_scale = false;
+        std::string wtarget;
+        source_spec wspec;
+        const llama_safetensors_tensor * wdesc = nullptr;
+        int64_t cols = 0, rows = 0;
+        if (qwen4_resolve_dense_fp8(registry_, *quant_, geometry, target, is_scale, wtarget, wspec, wdesc, cols, rows)) {
+            return false;
+        }
+    }
     const source_spec spec = map_target(registry_, *quant_, geometry, target);
     if (spec.ple_table) {
         const std::string prefix = model_prefix_ + ".layers." + std::to_string(ple_layer_) +
@@ -1286,6 +1518,51 @@ std::vector<uint8_t> llama_safetensors_qwen4exp_importer::materialize(
     const qwen4_geometry geometry { model_prefix_, n_layer_, n_mtp_, n_key_heads_, n_value_heads_, key_head_dim_, value_head_dim_,
         indexer_n_heads_, indexer_head_dim_, full_attention_interval_, text.at("num_experts").get<uint32_t>(), text.at("moe_intermediate_size").get<uint32_t>(), ple_layer_, ple_shards_ };
     try {
+        {
+            bool is_scale = false;
+            std::string wtarget;
+            source_spec wspec;
+            const llama_safetensors_tensor * wdesc = nullptr;
+            int64_t cols = 0, rows = 0;
+            if (qwen4_resolve_dense_fp8(registry_, *quant_, geometry, target, is_scale, wtarget, wspec, wdesc, cols, rows)) {
+                if (is_scale) {
+                    std::lock_guard<std::mutex> lock(dense_fp8_mu_);
+                    auto it = dense_fp8_scales_.find(wtarget);
+                    if (it != dense_fp8_scales_.end()) {
+                        std::vector<uint8_t> cached = std::move(it->second);
+                        dense_fp8_scales_.erase(it);
+                        if (cached.size() != target_size) {
+                            throw std::runtime_error("cached dense FP8 scale size mismatch");
+                        }
+                        return cached;
+                    }
+                }
+                std::vector<uint8_t> bf16_bytes = registry_.read(*wdesc);
+                if (wspec.row_count != 0) {
+                    bf16_bytes = slice_rows_2d(*wdesc, wspec.row_offset, wspec.row_count, bf16_bytes);
+                }
+                for (transform_kind transform : wspec.transforms) {
+                    bf16_bytes = transform_plain(transform, geometry, *wdesc, std::move(bf16_bytes));
+                }
+                std::vector<uint8_t> fp8_bytes;
+                std::vector<uint8_t> scale_bytes;
+                quantize_bf16_matrix_to_fp8_row_cpu(bf16_bytes.data(), rows, cols, fp8_bytes, scale_bytes);
+                if (is_scale) {
+                    if (target_type != GGML_TYPE_F32 || scale_bytes.size() != target_size) {
+                        throw std::runtime_error("dense FP8 scale size mismatch");
+                    }
+                    return scale_bytes;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(dense_fp8_mu_);
+                    dense_fp8_scales_[wtarget] = std::move(scale_bytes);
+                }
+                if (target_type != GGML_TYPE_F8_E4M3 || fp8_bytes.size() != target_size) {
+                    throw std::runtime_error("dense FP8 weight size mismatch");
+                }
+                return fp8_bytes;
+            }
+        }
         const source_spec spec = map_target(registry_, *quant_, geometry, target);
         if (spec.ple_scale) {
             const std::string name = model_prefix_ + ".layers." + std::to_string(ple_layer_) +

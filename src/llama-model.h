@@ -292,10 +292,12 @@ struct llama_layer {
     struct ggml_tensor * ssm_c_norm      = nullptr;
 
     // DFlash2 learned grouped-convolution parameters.
-    struct ggml_tensor * dflash2_attn_conv_base = nullptr;
-    struct ggml_tensor * dflash2_attn_conv_proj = nullptr;
-    struct ggml_tensor * dflash2_ffn_conv_base  = nullptr;
-    struct ggml_tensor * dflash2_ffn_conv_proj  = nullptr;
+    struct ggml_tensor * dflash2_attn_conv_base   = nullptr;
+    struct ggml_tensor * dflash2_attn_conv_proj   = nullptr;
+    struct ggml_tensor * dflash2_attn_conv_proj_s = nullptr;
+    struct ggml_tensor * dflash2_ffn_conv_base    = nullptr;
+    struct ggml_tensor * dflash2_ffn_conv_proj    = nullptr;
+    struct ggml_tensor * dflash2_ffn_conv_proj_s  = nullptr;
 
     // attention
     struct ggml_tensor * wq        = nullptr;
@@ -866,9 +868,10 @@ struct llama_model {
     int64_t              dspark_real_vocab         = 0;       // target unpadded vocab size (e.g. 200058 for Inkling-2)
 
     // DFlash2 path selector.
-    struct ggml_tensor * dflash2_selector_hidden = nullptr;
-    struct ggml_tensor * dflash2_selector_pred   = nullptr;
-    struct ggml_tensor * dflash2_selector_succ   = nullptr;
+    struct ggml_tensor * dflash2_selector_hidden   = nullptr;
+    struct ggml_tensor * dflash2_selector_hidden_s = nullptr;
+    struct ggml_tensor * dflash2_selector_pred     = nullptr;
+    struct ggml_tensor * dflash2_selector_succ     = nullptr;
     // Target-lossless narrowed DFlash2 draft LM head (frequent BPE + special + dynamic OOV supplement).
     struct ggml_tensor * dflash2_draft_head      = nullptr; // [n_embd, n_draft_vocab] BF16 or F8_E4M3
     struct ggml_tensor * dflash2_draft_head_s    = nullptr; // [n_draft_vocab] F32 row scales (if F8_E4M3)

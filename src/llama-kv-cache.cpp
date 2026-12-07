@@ -231,7 +231,7 @@ uint32_t llama_kv_cache::get_pad_floor() const {
         return (v >= 256 && (v & (v - 1)) == 0) ? v : 256;
     }();
     const uint32_t arch_default =
-        (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_DFLASH) ? 512u : 256u;
+        (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_QWEN4EXP) ? 512u : 256u;
     const uint32_t base_cells = env_raw > 0 ? (uint32_t) env_raw : arch_default;
     return std::max(base_cells, model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ? 2048u : base_cells);
 }
@@ -2098,6 +2098,57 @@ llama_kv_cache::llama_kv_cache(
 
             ggml_gen_hadamard(tmp);
         }
+
+        // Upload static Hadamard rotation matrices once to the KV cache device buffer
+        // when all KV layers live on a single non-host backend, avoiding ~278 KB/rank
+        // host->device re-uploads on every decode step.
+        ggml_backend_buffer_type_t rot_buft = nullptr;
+        bool single_buft = true;
+        for (const auto & layer : layers) {
+            for (const ggml_tensor * t : { layer.k, layer.v }) {
+                if (!t || !t->buffer) {
+                    continue;
+                }
+                ggml_backend_buffer_type_t b = ggml_backend_buffer_get_type(t->buffer);
+                if (rot_buft == nullptr) {
+                    rot_buft = b;
+                } else if (rot_buft != b) {
+                    single_buft = false;
+                    break;
+                }
+            }
+            if (!single_buft) {
+                break;
+            }
+        }
+        if (!hparams.no_alloc && single_buft && rot_buft != nullptr && !ggml_backend_buft_is_host(rot_buft)) {
+            const size_t n_rot_tensors = (n_rot_k ? 1 : 0) + (n_rot_v ? 1 : 0);
+            ggml_init_params rparams = {
+                /* .mem_size   = */ n_rot_tensors * ggml_tensor_overhead(),
+                /* .mem_buffer = */ nullptr,
+                /* .no_alloc   = */ true,
+            };
+            ggml_context_ptr rctx { ggml_init(rparams) };
+            if (rctx) {
+                ggml_tensor * tk = n_rot_k ? ggml_new_tensor_2d(rctx.get(), GGML_TYPE_F32, n_rot_k, n_rot_k) : nullptr;
+                ggml_tensor * tv = n_rot_v ? ggml_new_tensor_2d(rctx.get(), GGML_TYPE_F32, n_rot_v, n_rot_v) : nullptr;
+                if (tk) { ggml_set_name(tk, "attn_k_rot_dev"); }
+                if (tv) { ggml_set_name(tv, "attn_v_rot_dev"); }
+                ggml_backend_buffer_ptr rbuf { ggml_backend_alloc_ctx_tensors_from_buft(rctx.get(), rot_buft) };
+                if (rbuf) {
+                    ggml_backend_buffer_set_usage(rbuf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                    if (tk) {
+                        ggml_backend_tensor_set(tk, attn_rot_hadamard.at(n_rot_k).data(), 0, ggml_nbytes(tk));
+                    }
+                    if (tv) {
+                        ggml_backend_tensor_set(tv, attn_rot_hadamard.at(n_rot_v).data(), 0, ggml_nbytes(tv));
+                    }
+                    k_rot_dev = tk;
+                    v_rot_dev = tv;
+                    ctxs_bufs.emplace_back(std::move(rctx), std::move(rbuf));
+                }
+            }
+        }
     }
 
     const char * LLAMA_KV_CACHE_DEBUG = getenv("LLAMA_KV_CACHE_DEBUG");
@@ -2451,15 +2502,21 @@ bool llama_kv_cache::seq_rm_impl(
         const uint32_t stream = seq_to_stream[seq_id];
         auto & cells = v_cells[stream];
         auto & head  = v_heads[stream];
+        const llama_pos smax = cells.seq_pos_max(seq_id);
+        const llama_pos smin = smax >= 0 ? cells.seq_pos_min(seq_id) : -1;
+        if (smax < 0 || smax < p0 || smin >= p1) {
+            return true;
+        }
         auto generation_event = commit
                 ? vbr_generation_begin(
                     vbr_mutation_registrant::seq_rm, vbr_operation_class::state_api, stream,
                     vbr_generation_stamp_kind::membership)
                 : vbr_generation_event{};
 
-        uint32_t new_head = cells.size();
+        const uint32_t n_cells  = cells.used_max_p1();
+        uint32_t       new_head = cells.size();
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
+        for (uint32_t i = 0; i < n_cells; ++i) {
             if (!cells.pos_in(i, p0, p1)) {
                 continue;
             }
@@ -3452,6 +3509,17 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare_with_slots(
 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::plan_slots(const std::vector<llama_ubatch> & ubatches) {
     llama_kv_cache::slot_info_vec_t res;
+
+    // Single-ubatch fast path (100% of decode steps): there are no subsequent ubatches that need
+    // to observe speculative metadata mutations, so skip journaling, cell copying, apply, and undo.
+    if (ubatches.size() == 1) {
+        auto sinfo_new = find_slot(ubatches[0], false);
+        if (sinfo_new.empty()) {
+            return {};
+        }
+        res.push_back(std::move(sinfo_new));
+        return res;
+    }
 
     // Slot selection for later ubatches must observe the metadata changes made by
     // earlier ones (notably SWA eviction and its contiguous-prefix purge).  Apply
@@ -12354,6 +12422,10 @@ ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama
 }
 
 ggml_tensor * llama_kv_cache::build_input_k_rot(ggml_context * ctx) const {
+    if (k_rot_dev != nullptr) {
+        return k_rot_dev;
+    }
+
     ggml_tensor * res = nullptr;
 
     if (n_rot_k) {
@@ -12366,6 +12438,10 @@ ggml_tensor * llama_kv_cache::build_input_k_rot(ggml_context * ctx) const {
 }
 
 ggml_tensor * llama_kv_cache::build_input_v_rot(ggml_context * ctx) const {
+    if (v_rot_dev != nullptr) {
+        return v_rot_dev;
+    }
+
     ggml_tensor * res = nullptr;
 
     if (n_rot_v) {
@@ -12626,6 +12702,9 @@ void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch 
 }
 
 void llama_kv_cache::set_input_k_rot(ggml_tensor * dst) const {
+    if (dst == k_rot_dev) {
+        return;
+    }
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
     const auto n_rot = dst->ne[0];
@@ -12635,6 +12714,9 @@ void llama_kv_cache::set_input_k_rot(ggml_tensor * dst) const {
 }
 
 void llama_kv_cache::set_input_v_rot(ggml_tensor * dst) const {
+    if (dst == v_rot_dev) {
+        return;
+    }
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
     const auto n_rot = dst->ne[0];
@@ -12703,6 +12785,15 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
 
             if (p < 0) {
                 continue;
+            }
+
+            // O(1) in-ubatch predecessor fast path for single-seq text batches.
+            if (!by_order && ubatch.n_seq_id[i] == 1 && i >= (uint32_t) d) {
+                const uint32_t k = i - (uint32_t) d;
+                if (ubatch.n_seq_id[k] == 1 && ubatch.seq_id[k][0] == seq_id && ubatch.pos[k] == p) {
+                    res[i*n + j] = ubatch.token[k];
+                    continue;
+                }
             }
 
             GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());

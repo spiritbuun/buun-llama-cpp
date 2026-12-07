@@ -101,8 +101,23 @@ private:
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
     std::function<void(void)>                 callback_idle;
 
+    // lock-free continuation flag set on the start_loop() thread by update_slots() when
+    // slots remain active (avoids constructing/posting a dummy SERVER_TASK_TYPE_NEXT_RESPONSE
+    // and taking mutex_tasks 5x per decode token)
+    bool continue_processing = false;
+    std::atomic<bool> has_queued_tasks { false };
+    std::atomic<bool> running_atomic   { false };
+
 public:
     ~server_queue();
+
+    void request_continue() {
+        continue_processing = true;
+    }
+
+    bool has_pending_tasks() const {
+        return has_queued_tasks.load(std::memory_order_acquire);
+    }
 
     // Add a new task to the end of the queue
     int post(server_task && task, bool front = false);

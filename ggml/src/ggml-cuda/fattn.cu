@@ -7,6 +7,7 @@
 #include "fattn-vec.cuh"
 #include "fattn-wmma-f16.cuh"
 #include "fattn.cuh"
+#include "qsa-attn-q8.cuh"
 #include "ggml-backend-impl.h"
 
 #include <atomic>
@@ -2478,10 +2479,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                     if (Q->ne[1] <= 2) {
                         return BEST_FATTN_KERNEL_VEC;
                     }
-                } else {
-                    if (Q->ne[1] == 1) {
-                        return BEST_FATTN_KERNEL_VEC;
-                    }
+                } else if (Q->ne[1] == 1) {
+                    return BEST_FATTN_KERNEL_VEC;
                 }
             }
             if (!gqa_opt_applies && Q->ne[1] == 1) {
@@ -3069,6 +3068,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const bool has_bias      = ggml_flash_attn_ext_has_bias(dst);
     const bool per_head_mask = dst->src[3] != nullptr && dst->src[3]->ne[2] != 1;
     const bool turbo_kv      = ggml_is_turbo_kv_type(K->type) || ggml_is_turbo_kv_type(V->type);
+
+    if (!has_bias && !per_head_mask && ggml_cuda_qsa_attn_q8_d256(ctx, dst)) {
+        return;
+    }
 
     // Fused MMA turbo: reads raw turbo bytes directly in the MMA kernel, no intermediate fp16 buffers.
     // Phase 1: turbo4_0 matched K/V at D=128. Set GGML_TURBO_MMA_FUSED=0 to disable.

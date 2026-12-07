@@ -641,7 +641,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_2, "attn_output.weight");
             }
         }
-        if (is_dsv4 || is_glm5_next) {
+        if (is_dsv4 || is_glm5_next || ud->model->arch == LLM_ARCH_QWEN4EXP) {
             if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                     std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
@@ -653,7 +653,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down_shexp.weight");
             }
-            if (ggml_nelements(tensor) > 1 && std::regex_match(tensor_name, pattern_ffn_down_shexp_scale)) {
+            if (tensor->ne[1] > 1 && std::regex_match(tensor_name, pattern_ffn_down_shexp_scale)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
             }
         }
@@ -778,10 +778,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
         // output
         // DSv4 included: a draft model sharing this head gets its own contiguous copy (llama_model_share_tensors)
-        if (std::regex_match(tensor_name, pattern_output_weight)) {
+        if (std::regex_match(tensor_name, pattern_output_weight) || tensor_name == "dflash2.draft_head") {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
         }
-        if (tensor->ne[0] > 1 && std::regex_match(tensor_name, pattern_output_scale)) {
+        if (tensor->ne[0] > 1 && (std::regex_match(tensor_name, pattern_output_scale) || tensor_name == "dflash2.draft_head.scale")) {
             return get_tensor_config_impl(scale_rows_axis(tensor));
         }
         if (std::regex_match(tensor_name, pattern_output_bias)) {
@@ -1111,7 +1111,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 std::regex_match(tensor_name, pattern_ffn_gate_up_weight) || std::regex_match(tensor_name, pattern_ffn_gate_up_scale) ||
                 std::regex_match(tensor_name, pattern_ffn_down_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
+                std::regex_match(tensor_name, pattern_ffn_up_shexp_scale) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
+                std::regex_match(tensor_name, pattern_ffn_gate_shexp_scale) ||
                 std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
             const int64_t blck_size_perf = std::lcm(blck_size, 128);
             GGML_ASSERT(segments.size() == 1);
@@ -2495,6 +2497,30 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (!layer.nextn.shared_head_head_s && layer.nextn.shared_head_head) {
                 layer.nextn.shared_head_head_s = load_weight_scale(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "scale", i), layer.nextn.shared_head_head);
             }
+            if (!layer.hc_attn_down_s && layer.hc_attn_down && layer.hc_attn_down->type == GGML_TYPE_F8_E4M3) {
+                layer.hc_attn_down_s = load_weight_scale(tn(LLM_TENSOR_HC_ATTN_DOWN, "scale", i), layer.hc_attn_down);
+            }
+            if (!layer.hc_attn_up_s && layer.hc_attn_up && layer.hc_attn_up->type == GGML_TYPE_F8_E4M3) {
+                layer.hc_attn_up_s = load_weight_scale(tn(LLM_TENSOR_HC_ATTN_UP, "scale", i), layer.hc_attn_up);
+            }
+            if (!layer.hc_attn_inject_s && layer.hc_attn_inject && layer.hc_attn_inject->type == GGML_TYPE_F8_E4M3) {
+                layer.hc_attn_inject_s = load_weight_scale(tn(LLM_TENSOR_HC_ATTN_INJECT, "scale", i), layer.hc_attn_inject);
+            }
+            if (!layer.hc_ffn_down_s && layer.hc_ffn_down && layer.hc_ffn_down->type == GGML_TYPE_F8_E4M3) {
+                layer.hc_ffn_down_s = load_weight_scale(tn(LLM_TENSOR_HC_FFN_DOWN, "scale", i), layer.hc_ffn_down);
+            }
+            if (!layer.hc_ffn_up_s && layer.hc_ffn_up && layer.hc_ffn_up->type == GGML_TYPE_F8_E4M3) {
+                layer.hc_ffn_up_s = load_weight_scale(tn(LLM_TENSOR_HC_FFN_UP, "scale", i), layer.hc_ffn_up);
+            }
+            if (!layer.hc_ffn_inject_s && layer.hc_ffn_inject && layer.hc_ffn_inject->type == GGML_TYPE_F8_E4M3) {
+                layer.hc_ffn_inject_s = load_weight_scale(tn(LLM_TENSOR_HC_FFN_INJECT, "scale", i), layer.hc_ffn_inject);
+            }
+            if (!layer.ple_key_s && layer.ple_key && layer.ple_key->type == GGML_TYPE_F8_E4M3) {
+                layer.ple_key_s = load_weight_scale(tn(LLM_TENSOR_PLE_KEY, "scale", i), layer.ple_key);
+            }
+            if (!layer.ple_value_s && layer.ple_value && layer.ple_value->type == GGML_TYPE_F8_E4M3) {
+                layer.ple_value_s = load_weight_scale(tn(LLM_TENSOR_PLE_VALUE, "scale", i), layer.ple_value);
+            }
 
             validate_weight_scale(layer.wq, layer.wq_s);
             validate_weight_scale(layer.wk, layer.wk_s);
@@ -2636,6 +2662,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
         validate_weight_scale(output, output_s);
+        if (!hc_head_down_s && hc_head_down && hc_head_down->type == GGML_TYPE_F8_E4M3) {
+            hc_head_down_s = load_weight_scale(tn(LLM_TENSOR_HC_HEAD_DOWN, "scale"), hc_head_down);
+        }
+        if (!hc_head_up_s && hc_head_up && hc_head_up->type == GGML_TYPE_F8_E4M3) {
+            hc_head_up_s = load_weight_scale(tn(LLM_TENSOR_HC_HEAD_UP, "scale"), hc_head_up);
+        }
         post_arch_tensors(ml);
     }
 
@@ -4215,9 +4247,14 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     const int32_t target_k = llm->cparams.dflash_target_argmax_k;
     if (target_k > 0 && llm->res->t_logits) {
         GGML_ASSERT(llm->res->t_logits_argmax == nullptr);
-        llm->res->t_logits_argmax = target_k == 1 ?
-                ggml_argmax(llm->ctx0, llm->res->t_logits) :
-                ggml_topk_ext(llm->ctx0, llm->res->t_logits, target_k, 0.0f, 0);
+        if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+            llm->res->t_logits_argmax = ggml_topk_ext(llm->ctx0, llm->res->t_logits, target_k, 0.0f, 0);
+            llm->res->t_logits_argmax->op_params[3] = -target_k;
+        } else {
+            llm->res->t_logits_argmax = target_k == 1 ?
+                    ggml_argmax(llm->ctx0, llm->res->t_logits) :
+                    ggml_topk_ext(llm->ctx0, llm->res->t_logits, target_k, 0.0f, 0);
+        }
         ggml_build_forward_expand(llm->gf, llm->res->t_logits_argmax);
     }
 
@@ -4723,6 +4760,10 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
             return false;
         }
         if (ggml_backend_buffer_is_meta(t->buffer)) {
+            if (!dst->devices.empty() && dst->devices[0].is_meta && dst->devices[0].dev != nullptr &&
+                    ggml_backend_dev_supports_buft(dst->devices[0].dev, ggml_backend_buffer_get_type(t->buffer))) {
+                return false;
+            }
             return true;
         }
         if (ggml_backend_buffer_is_host(t->buffer)) {
@@ -4774,8 +4815,19 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
             quant_rows_fn_t quant_rows_fn = nullptr;
             copy_fp8_scatter_fn_t copy_fp8_scatter_fn = nullptr;
             copy_bytes_scatter_fn_t copy_bytes_scatter_fn = nullptr;
-            if (!dst->devices.empty() && dst->devices[0].dev) {
-                if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dst->devices[0].dev)) {
+            ggml_backend_dev_t gpu_proc_dev = nullptr;
+            for (const auto & d : dst->devices) {
+                if (d.dev && !d.is_meta) {
+                    gpu_proc_dev = d.dev;
+                    break;
+                }
+                if (d.dev && d.is_meta && ggml_backend_meta_dev_n_devs(d.dev) > 0) {
+                    gpu_proc_dev = ggml_backend_meta_dev_simple_dev(d.dev, 0);
+                    break;
+                }
+            }
+            if (gpu_proc_dev) {
+                if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(gpu_proc_dev)) {
                     quant_fn = (quant_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_quantize_bf16_to_fp8_row");
                     quant_rows_fn = (quant_rows_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_quantize_bf16_rows_to_fp8_row");
                     copy_fp8_scatter_fn = (copy_fp8_scatter_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_copy_fp8_rows_scatter");
@@ -4872,10 +4924,66 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
                 ggml_backend_buffer_t dbuf = ggml_backend_alloc_ctx_tensors_from_buft(dctx, head_buft);
                 ggml_backend_buffer_t vbuf = dbuf ? ggml_backend_alloc_ctx_tensors_from_buft(vctx, head_buft) : nullptr;
                 if (dbuf && vbuf) {
-                    ggml_backend_buffer_set_usage(dbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                    const bool meta_head_path =
+                        ggml_backend_buffer_is_meta(dbuf) || ggml_backend_buffer_is_meta(dst->output->buffer);
+                    // When meta_ingest updates OOV supplement rows in draft_head via ggml_backend_tensor_set(),
+                    // leaving dbuf as USAGE_ANY avoids bumping ggml_cuda_weight_buffer_epoch() and invalidating
+                    // both target and draft cached CUDA step graphs on every OOV token!
+                    if (!(meta_head_path && supp_cap > 0)) {
+                        ggml_backend_buffer_set_usage(dbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                    }
                     ggml_backend_tensor_set(draft_vocab, vocab_host.data(), 0, vocab_host.size() * sizeof(int32_t));
                     bool ok = false;
-                    if (head_fp8 && out_is_bf16) {
+                    if (meta_head_path) {
+                        const size_t src_rb = dst->output->nb[1];
+                        std::vector<uint8_t> raw_rows((size_t) draft_vocab_n * src_rb);
+                        ggml_backend_tensor_get(dst->output, raw_rows.data(), 0, (size_t) bpe_count * src_rb);
+                        ggml_backend_tensor_get(dst->output, raw_rows.data() + (size_t) bpe_count * src_rb,
+                                (size_t) kSpecialBase * src_rb, (size_t) kSpecialCount * src_rb);
+                        if (supp_cap > 0) {
+                            ggml_backend_tensor_get(dst->output, raw_rows.data() + (size_t) base_vocab_n * src_rb,
+                                    (size_t) bpe_count * src_rb, (size_t) supp_cap * src_rb);
+                        }
+                        if (head_fp8 && out_is_fp8) {
+                            std::vector<float> raw_s((size_t) draft_vocab_n);
+                            ggml_backend_tensor_get(dst->output_s, raw_s.data(), 0, (size_t) bpe_count * sizeof(float));
+                            ggml_backend_tensor_get(dst->output_s, raw_s.data() + bpe_count,
+                                    (size_t) kSpecialBase * sizeof(float), (size_t) kSpecialCount * sizeof(float));
+                            if (supp_cap > 0) {
+                                ggml_backend_tensor_get(dst->output_s, raw_s.data() + base_vocab_n,
+                                        (size_t) bpe_count * sizeof(float), (size_t) supp_cap * sizeof(float));
+                            }
+                            ggml_backend_tensor_set(draft_head,   raw_rows.data(), 0, raw_rows.size());
+                            ggml_backend_tensor_set(draft_head_s, raw_s.data(),    0, raw_s.size() * sizeof(float));
+                            ok = true;
+                        } else if (head_fp8 && out_is_bf16) {
+                            const auto * bf16_tr = ggml_get_type_traits(GGML_TYPE_BF16);
+                            const auto * fp8_tr  = ggml_get_type_traits(GGML_TYPE_F8_E4M3);
+                            std::vector<uint8_t> q_rows((size_t) draft_vocab_n * (size_t) n_embd);
+                            std::vector<float>   q_s((size_t) draft_vocab_n);
+                            std::vector<float>   fbuf((size_t) n_embd);
+                            for (int64_t r = 0; r < draft_vocab_n; ++r) {
+                                bf16_tr->to_float(raw_rows.data() + (size_t) r * src_rb, fbuf.data(), n_embd);
+                                float amax = 0.0f;
+                                for (int64_t c = 0; c < n_embd; ++c) {
+                                    amax = std::max(amax, std::fabs(fbuf[(size_t) c]));
+                                }
+                                const float sc = amax > 0.0f ? (amax / 448.0f) : 0.0f;
+                                const float inv_s = sc > 0.0f ? (1.0f / sc) : 0.0f;
+                                q_s[(size_t) r] = sc;
+                                for (int64_t c = 0; c < n_embd; ++c) {
+                                    fbuf[(size_t) c] *= inv_s;
+                                }
+                                fp8_tr->from_float_ref(fbuf.data(), q_rows.data() + (size_t) r * (size_t) n_embd, n_embd);
+                            }
+                            ggml_backend_tensor_set(draft_head,   q_rows.data(), 0, q_rows.size());
+                            ggml_backend_tensor_set(draft_head_s, q_s.data(),    0, q_s.size() * sizeof(float));
+                            ok = true;
+                        } else if (head_quant || out_is_bf16) {
+                            ggml_backend_tensor_set(draft_head, raw_rows.data(), 0, raw_rows.size());
+                            ok = true;
+                        }
+                    } else if (head_fp8 && out_is_bf16) {
                         ok = quant_rows_fn(dst->output->data, vocab_host.data(),
                                 draft_head->data, draft_head_s->data, draft_vocab_n, n_embd);
                     } else if (head_fp8 && out_is_fp8) {
@@ -4992,7 +5100,10 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
                     }
                 };
                 add_slot(dst->fc, dst->fc_s, dst->fc_in_s);
+                add_slot(dst->dflash2_selector_hidden, dst->dflash2_selector_hidden_s, nullptr);
                 for (auto & l : dst->layers) {
+                    add_slot(l.dflash2_attn_conv_proj, l.dflash2_attn_conv_proj_s, nullptr);
+                    add_slot(l.dflash2_ffn_conv_proj,  l.dflash2_ffn_conv_proj_s,  nullptr);
                     add_slot(l.wq, l.wq_s, l.wq_in_s);
                     add_slot(l.wk, l.wk_s, l.wk_in_s);
                     add_slot(l.wv, l.wv_s, l.wv_in_s);
@@ -5011,21 +5122,61 @@ void llama_model_share_tensors(llama_model * dst, const llama_model * src) {
                     for (const auto & sl : slots) {
                         ggml_tensor * src_w = *sl.w;
                         ggml_tensor * qw = ggml_new_tensor_2d(qctx, GGML_TYPE_F8_E4M3, src_w->ne[0], src_w->ne[1]);
-                        ggml_set_name(qw, (std::string(src_w->name) + ".fp8").c_str());
+                        // Keep canonical weight/scale tensor names so meta split rules shard
+                        // qw and qs identically to src_w under SPLIT_MODE_TENSOR.
+                        ggml_set_name(qw, src_w->name);
+                        std::string sname(src_w->name);
+                        const std::string w_suf = ".weight";
+                        if (sname.size() >= w_suf.size() &&
+                                sname.compare(sname.size() - w_suf.size(), w_suf.size(), w_suf) == 0) {
+                            sname.replace(sname.size() - w_suf.size(), w_suf.size(), ".scale");
+                        } else {
+                            sname += ".scale";
+                        }
                         ggml_tensor * qs = ggml_new_tensor_1d(qctx, GGML_TYPE_F32, src_w->ne[1]);
-                        ggml_set_name(qs, (std::string(src_w->name) + ".fp8_s").c_str());
+                        ggml_set_name(qs, sname.c_str());
                         qpairs.emplace_back(qw, qs);
                     }
                     ggml_backend_buffer_t qbuf = ggml_backend_alloc_ctx_tensors_from_buft(qctx, q_buft);
                     if (qbuf) {
                         ggml_backend_buffer_set_usage(qbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
                         bool all_ok = true;
-                        for (size_t si = 0; si < slots.size(); ++si) {
-                            const ggml_tensor * src_w = *slots[si].w;
-                            if (!quant_fn(src_w->data, qpairs[si].first->data, qpairs[si].second->data,
-                                    src_w->ne[1], src_w->ne[0])) {
-                                all_ok = false;
-                                break;
+                        if (ggml_backend_buffer_is_meta(qbuf)) {
+                            const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(qbuf);
+                            for (size_t si = 0; si < slots.size() && all_ok; ++si) {
+                                const ggml_tensor * src_w = *slots[si].w;
+                                if (!ggml_backend_buffer_is_meta(src_w->buffer) ||
+                                        ggml_backend_meta_buffer_n_bufs(src_w->buffer) != n_bufs) {
+                                    all_ok = false;
+                                    break;
+                                }
+                                for (size_t j = 0; j < n_bufs; ++j) {
+                                    const ggml_tensor * st_src = ggml_backend_meta_buffer_simple_tensor(src_w, j);
+                                    ggml_tensor * st_qw = ggml_backend_meta_buffer_simple_tensor(qpairs[si].first, j);
+                                    ggml_tensor * st_qs = ggml_backend_meta_buffer_simple_tensor(qpairs[si].second, j);
+                                    if (!st_src || !st_qw || !st_qs || st_src->ne[0] != st_qw->ne[0] ||
+                                            st_src->ne[1] != st_qw->ne[1] || st_qs->ne[0] != st_qw->ne[1]) {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                    if (st_src->ne[0] == 0 || st_src->ne[1] == 0) {
+                                        continue;
+                                    }
+                                    if (!quant_fn(st_src->data, st_qw->data, st_qs->data,
+                                            st_src->ne[1], st_src->ne[0])) {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (size_t si = 0; si < slots.size(); ++si) {
+                                const ggml_tensor * src_w = *slots[si].w;
+                                if (!quant_fn(src_w->data, qpairs[si].first->data, qpairs[si].second->data,
+                                        src_w->ne[1], src_w->ne[0])) {
+                                    all_ok = false;
+                                    break;
+                                }
                             }
                         }
                         if (all_ok) {
@@ -5789,6 +5940,48 @@ void llama_model_dflash2_draft_vocab_ingest(
             sp.slot_tok.data(),
             (size_t) sp.supp_offset * sizeof(int32_t),
             (size_t) sp.supp_cap * sizeof(int32_t));
+
+    const bool meta_ingest =
+        (model->dflash2_draft_head->buffer && ggml_backend_buffer_is_meta(model->dflash2_draft_head->buffer)) ||
+        (sp.src_output->buffer && ggml_backend_buffer_is_meta(sp.src_output->buffer));
+    if (meta_ingest) {
+        const size_t src_rb = sp.src_output->nb[1];
+        const size_t dst_rb = model->dflash2_draft_head->nb[1];
+        std::vector<uint8_t> raw_row(src_rb);
+        std::vector<float>   fbuf;
+        std::vector<uint8_t> q_row;
+        for (int64_t u = 0; u < n_upd; ++u) {
+            const int64_t srow = (int64_t) src_rows[(size_t) u];
+            const int64_t drow = (int64_t) dst_slots[(size_t) u];
+            ggml_backend_tensor_get(sp.src_output, raw_row.data(), (size_t) srow * src_rb, src_rb);
+            if (head_is_fp8 && sp.src_output->type == GGML_TYPE_F8_E4M3 && sp.src_output_s != nullptr) {
+                float sc = 0.0f;
+                ggml_backend_tensor_get(sp.src_output_s, &sc, (size_t) srow * sizeof(float), sizeof(float));
+                ggml_backend_tensor_set(model->dflash2_draft_head,   raw_row.data(), (size_t) drow * dst_rb, dst_rb);
+                ggml_backend_tensor_set(model->dflash2_draft_head_s, &sc,            (size_t) drow * sizeof(float), sizeof(float));
+            } else if (head_is_fp8 && sp.src_output->type == GGML_TYPE_BF16) {
+                fbuf.resize((size_t) n_embd);
+                q_row.resize((size_t) n_embd);
+                ggml_get_type_traits(GGML_TYPE_BF16)->to_float(raw_row.data(), fbuf.data(), n_embd);
+                float amax = 0.0f;
+                for (int64_t c = 0; c < n_embd; ++c) {
+                    amax = std::max(amax, std::fabs(fbuf[(size_t) c]));
+                }
+                const float sc = amax > 0.0f ? (amax / 448.0f) : 0.0f;
+                const float inv_s = sc > 0.0f ? (1.0f / sc) : 0.0f;
+                for (int64_t c = 0; c < n_embd; ++c) {
+                    fbuf[(size_t) c] *= inv_s;
+                }
+                ggml_get_type_traits(GGML_TYPE_F8_E4M3)->from_float_ref(fbuf.data(), q_row.data(), n_embd);
+                ggml_backend_tensor_set(model->dflash2_draft_head,   q_row.data(), (size_t) drow * dst_rb, dst_rb);
+                ggml_backend_tensor_set(model->dflash2_draft_head_s, &sc,          (size_t) drow * sizeof(float), sizeof(float));
+            } else if (model->dflash2_draft_head->type == sp.src_output->type) {
+                ggml_backend_tensor_set(model->dflash2_draft_head, raw_row.data(), (size_t) drow * dst_rb, dst_rb);
+            }
+        }
+        return;
+    }
+
     ggml_backend_tensor_set(
             sp.scratch_ids,
             src_rows.data(),

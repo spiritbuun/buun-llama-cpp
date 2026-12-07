@@ -5,12 +5,20 @@
 #include "llama-mmap.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <thread>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 #ifdef __linux__
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -1052,7 +1060,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
 
 class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
 public:
-    llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool) : mctx(mctx), kpool(kpool) {}
+    llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool, uint32_t indexer_top_k) :
+        mctx(mctx), kpool(kpool), indexer_top_k(indexer_top_k) {}
     virtual ~llm_graph_input_kpool() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
@@ -1069,14 +1078,20 @@ public:
             return false;
         }
 
+        const uint32_t cur_n_kv = idx->get_n_kv();
+        const bool cur_need_sel = (uint64_t) indexer_top_k + kpool - 1 < cur_n_kv;
+
         bool res = true;
 
+        res &= need_sel          == cur_need_sel;
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
-        res &= pool_cells->ne[0] == mctx->get_n_kpool();
-        res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
-        res &= !tail_idxs || tail_idxs->ne[1] == params.ubatch.n_tokens;
+        if (need_sel) {
+            res &= pool_cells->ne[0] == mctx->get_n_kpool();
+            res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
+            res &= !tail_idxs || tail_idxs->ne[1] == params.ubatch.n_tokens;
+        }
         // the scatter mask shape follows n_kv
-        res &= n_kv              == idx->get_n_kv();
+        res &= n_kv              == cur_n_kv;
         res &= n_new             == mctx->get_n_kpool_new();
 
         return res;
@@ -1093,9 +1108,11 @@ public:
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
-    uint32_t n_new = 0; // padded to a stable bound, never below 1
-    uint32_t n_sel = 0;
-    uint32_t n_kv  = 0;
+    const uint32_t indexer_top_k;
+    bool     need_sel = false;
+    uint32_t n_new    = 0; // padded to a stable bound, never below 1
+    uint32_t n_sel    = 0;
+    uint32_t n_kv     = 0;
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -1104,30 +1121,35 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     const uint32_t kpool  = hparams.indexer_kpool;
     const uint32_t n_pool = mctx_hyb->get_n_kpool();
+    const uint32_t n_kv   = mctx_idx->get_n_kv();
+    const bool need_sel   = (uint64_t) hparams.indexer_top_k + kpool - 1 < n_kv;
 
-    auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
+    auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool, hparams.indexer_top_k);
+    inp->need_sel = need_sel;
 
-    inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
-    inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
-    inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
-    // Singleton pools preserve the fork's ratio-1 checkpoints: each pooled key
-    // is its normalized/rotated raw key and there is no incomplete tail.
-    if (kpool > 1) {
-        inp->tail_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
-        ggml_set_input(inp->tail_idxs);
-        ggml_build_forward_expand(gf, inp->tail_idxs);
+    inp->k_idxs = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+    if (need_sel) {
+        inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+        inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+        inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+        // Singleton pools preserve the fork's ratio-1 checkpoints: each pooled key
+        // is its normalized/rotated raw key and there is no incomplete tail.
+        if (kpool > 1) {
+            inp->tail_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
+            ggml_set_input(inp->tail_idxs);
+            ggml_build_forward_expand(gf, inp->tail_idxs);
+        }
+        ggml_set_input(inp->pool_cells);
+        ggml_set_input(inp->pool_idxs);
+        ggml_set_input(inp->pool_mask);
+
+        // set_input fills them all, so keep them allocated even when no op reads them
+        ggml_build_forward_expand(gf, inp->pool_cells);
+        ggml_build_forward_expand(gf, inp->pool_idxs);
+        ggml_build_forward_expand(gf, inp->pool_mask);
     }
-    ggml_set_input(inp->pool_cells);
-    ggml_set_input(inp->pool_idxs);
-    ggml_set_input(inp->pool_mask);
 
-    // set_input fills them all, so keep them allocated even when no op reads them
-    ggml_build_forward_expand(gf, inp->pool_cells);
-    ggml_build_forward_expand(gf, inp->pool_idxs);
-    ggml_build_forward_expand(gf, inp->pool_mask);
-
-    inp->n_kv  = mctx_idx->get_n_kv();
+    inp->n_kv  = n_kv;
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
@@ -1158,7 +1180,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const int64_t idx_dim = hparams.indexer_head_size;
     const int64_t n_idx_h = hparams.indexer_n_head;
     const int64_t kpool   = inp_kpool->kpool;
-    const int64_t n_pool  = inp_kpool->pool_cells->ne[0];
     const int64_t n_new   = inp_kpool->n_new;
 
     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
@@ -1206,6 +1227,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     if ((uint64_t) hparams.indexer_top_k + kpool - 1 >= inp_kpool->n_kv) {
         return nullptr;
     }
+    const int64_t n_pool = inp_kpool->pool_cells->ne[0];
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
@@ -1318,12 +1340,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot);
     }
 
-    // these nodes are added to the graph together so that they are not reordered
-    // by doing so, the number of splits in the graph is reduced
-    // expand k later to enable rope fusion which directly writes into k-v cache
+    // Keep k_cur adjacent to cpy_k and v_cur adjacent to cpy_v so CUDA fuses FWHT -> Q8_0 SET_ROWS.
     ggml_build_forward_expand(gf, q_cur);
-    ggml_build_forward_expand(gf, v_cur);
-    ggml_build_forward_expand(gf, k_cur);
 
     const auto * mctx_cur = inp->mctx;
 
@@ -1332,7 +1350,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         const auto & k_idxs = inp->get_k_idxs();
         const auto & v_idxs = inp->get_v_idxs();
 
+        ggml_build_forward_expand(gf, k_cur);
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+        ggml_build_forward_expand(gf, v_cur);
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
 
@@ -1487,7 +1507,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         ggml_element_size(Qcur_full) * n_embd_head * 2,
         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
         ggml_element_size(Qcur_full) * n_embd_head);
-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
     cb(gate, "gate_reshaped", il);
 
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
@@ -1528,7 +1547,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
     cb(gate_sigmoid, "gate_sigmoid", il);
 
-    cur = ggml_mul(ctx0, cur, gate_sigmoid);
+    cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+    cur = ggml_mul_inplace(ctx0, cur, gate_sigmoid);
+    cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
     cb(cur, "attn_gated", il);
 
     cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s, model.layers[il].wo_in_s);
@@ -1766,7 +1787,12 @@ public:
     llm_graph_input_qwen4exp_ple(const llama_model & model,
                         const llama_kv_cache_context * mctx) : model(model),
                         pmodel(static_cast<const llama_model_qwen4exp &>(model)), mctx(mctx) {}
-    virtual ~llm_graph_input_qwen4exp_ple() = default;
+    virtual ~llm_graph_input_qwen4exp_ple() {
+        if (pinned_buf != nullptr) {
+            ggml_backend_buffer_free(pinned_buf);
+            pinned_buf = nullptr;
+        }
+    }
 
     void set_input(const llama_ubatch * ubatch) override;
 
@@ -1790,57 +1816,398 @@ public:
     std::vector<llama_token> prev;
     llama_mmap::ranges spans;
     std::vector<uint8_t> raw;
+    std::vector<float>   host_emb;
+    ggml_backend_buffer_t pinned_buf   = nullptr;
+    size_t                pinned_bytes = 0;
+    bool                  madv_done    = false;
+    float fp8_lut[256] = {};
+    bool  fp8_lut_ready = false;
+    bool fold_scale = false;
+    bool fold_bias  = false;
 
 private:
     void read_rows(const std::vector<int32_t> & idx);
 };
 
-// pread each row into the emb input, converting it to F32 there
+// Persistent lightweight thread pool for parallel PLE minor-page-fault gather on decode (e.g. T=8 -> 128 rows).
+// Spins briefly between active decode rounds (< 1 us wakeup) and sleeps cleanly on CV when idle.
+struct qwen4exp_ple_pool {
+    static constexpr size_t MAX_WORKERS = 7; // + caller = up to 8 threads
+    std::vector<std::thread> workers;
+    std::mutex               mu;
+    std::mutex               run_mu;
+    std::condition_variable  cv;
+    std::atomic<uint64_t>    gen{0};
+    std::atomic<size_t>      remaining{0};
+    std::atomic<int>         sleeping{0};
+    std::atomic<bool>        stop{false};
+
+    const std::function<void(size_t, size_t)> * cur_fn = nullptr;
+    size_t cur_n_items   = 0;
+    size_t cur_n_threads = 1;
+
+    static void cpu_pause() {
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#elif defined(__aarch64__)
+        asm volatile("yield");
+#else
+        std::this_thread::yield();
+#endif
+    }
+
+    qwen4exp_ple_pool() {
+        const unsigned hc = std::thread::hardware_concurrency();
+        const size_t nw = (hc >= 4) ? std::min<size_t>(MAX_WORKERS, (size_t) hc - 1) : 0;
+        workers.reserve(nw);
+        for (size_t wi = 0; wi < nw; ++wi) {
+            workers.emplace_back([this, wi]() {
+                uint64_t seen = 0;
+                int64_t last_active = ggml_time_us();
+                for (;;) {
+                    uint64_t g = gen.load(std::memory_order_acquire);
+                    while (g == seen) {
+                        if (stop.load(std::memory_order_relaxed)) {
+                            return;
+                        }
+                        if (ggml_time_us() - last_active < 15000) {
+                            for (int p = 0; p < 32; ++p) { cpu_pause(); }
+                            g = gen.load(std::memory_order_acquire);
+                            continue;
+                        }
+                        sleeping.fetch_add(1, std::memory_order_acq_rel);
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv.wait(lk, [&]() {
+                                return gen.load(std::memory_order_acquire) != seen ||
+                                       stop.load(std::memory_order_relaxed);
+                            });
+                        }
+                        sleeping.fetch_sub(1, std::memory_order_acq_rel);
+                        g = gen.load(std::memory_order_acquire);
+                        if (stop.load(std::memory_order_relaxed)) {
+                            return;
+                        }
+                    }
+                    seen = g;
+                    const size_t nt = cur_n_threads;
+                    const size_t tid = wi + 1;
+                    if (tid < nt) {
+                        const size_t per = (cur_n_items + nt - 1) / nt;
+                        const size_t k0  = tid * per;
+                        const size_t k1  = std::min(cur_n_items, k0 + per);
+                        if (k0 < k1) {
+                            (*cur_fn)(k0, k1);
+                        }
+                        remaining.fetch_sub(1, std::memory_order_release);
+                    }
+                    last_active = ggml_time_us();
+                }
+            });
+        }
+    }
+
+    ~qwen4exp_ple_pool() {
+        stop.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+        }
+        cv.notify_all();
+        for (auto & w : workers) {
+            if (w.joinable()) { w.join(); }
+        }
+    }
+
+    void run(size_t n_items, size_t n_threads, const std::function<void(size_t, size_t)> & fn) {
+        const size_t max_t = workers.size() + 1;
+        const size_t nt = std::min(n_threads, max_t);
+        if (nt <= 1) {
+            fn(0, n_items);
+            return;
+        }
+        std::lock_guard<std::mutex> run_lk(run_mu);
+        cur_fn        = &fn;
+        cur_n_items   = n_items;
+        cur_n_threads = nt;
+        remaining.store(nt - 1, std::memory_order_release);
+        gen.fetch_add(1, std::memory_order_release);
+        if (sleeping.load(std::memory_order_acquire) > 0) {
+            std::lock_guard<std::mutex> lk(mu);
+            cv.notify_all();
+        }
+        const size_t per = (n_items + nt - 1) / nt;
+        fn(0, std::min(n_items, per));
+        while (remaining.load(std::memory_order_acquire) != 0) {
+            cpu_pause();
+        }
+    }
+};
+
+static qwen4exp_ple_pool & qwen4exp_get_ple_pool() {
+    static qwen4exp_ple_pool pool;
+    return pool;
+}
+
+// gather/pread each row into the emb input, converting it to F32 (and optionally folding host scale/bias)
 void llm_graph_input_qwen4exp_ple::read_rows(const std::vector<int32_t> & idx) {
-#ifdef __linux__
     const ggml_tensor * table = pmodel.per_layer_tok_embd;
     const size_t row_size = table->nb[1];
     const int64_t n_dim   = table->ne[0];
     const auto * traits   = ggml_get_type_traits(table->type);
 
-    GGML_ASSERT(ggml_backend_buffer_is_host(emb->buffer));
-    float * dst = (float *) emb->data;
-
-    raw.resize(idx.size()*row_size);
-
-    auto read = [&](size_t k0, size_t k1) {
-        for (size_t k = k0; k < k1; ++k) {
-            uint8_t * buf = raw.data() + k*row_size;
-            const off_t offs = (off_t) (pmodel.ple_offs + (size_t) idx[k]*row_size);
-            for (size_t done = 0; done < row_size; ) {
-                const ssize_t n = pread(pmodel.ple_fd, buf + done, row_size - done, offs + done);
-                if (n <= 0) {
-                    GGML_ABORT("PLE row read failed: %s", n < 0 ? strerror(errno) : "end of file");
-                }
-                done += n;
+    const bool emb_on_host = ggml_backend_buffer_is_host(emb->buffer);
+    float * dst = nullptr;
+    const size_t n_floats = idx.size() * (size_t) n_dim;
+    const size_t n_bytes  = n_floats * sizeof(float);
+    if (emb_on_host) {
+        dst = (float *) emb->data;
+    } else {
+        // Use a pinned host staging buffer when available so ggml_backend_tensor_set
+        // avoids pageable bounce copies on multi-GPU META uploads.
+        if (n_bytes > pinned_bytes) {
+            if (pinned_buf != nullptr) {
+                ggml_backend_buffer_free(pinned_buf);
+                pinned_buf = nullptr;
+                pinned_bytes = 0;
             }
-            traits->to_float(buf, dst + k*n_dim, n_dim);
+            ggml_backend_buffer_type_t host_buft = nullptr;
+            if (emb->buffer) {
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(emb->buffer));
+                if (dev) {
+                    host_buft = ggml_backend_dev_host_buffer_type(dev);
+                }
+            }
+            if (!host_buft) {
+                const size_t n_dev = ggml_backend_dev_count();
+                for (size_t di = 0; di < n_dev; ++di) {
+                    ggml_backend_dev_t dev = ggml_backend_dev_get(di);
+                    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        host_buft = ggml_backend_dev_host_buffer_type(dev);
+                        if (host_buft) {
+                            break;
+                        }
+                    }
+                }
+            }
+            if (host_buft) {
+                const size_t alloc_sz = std::max<size_t>(n_bytes, 65536);
+                pinned_buf = ggml_backend_buft_alloc_buffer(host_buft, alloc_sz);
+                if (pinned_buf) {
+                    pinned_bytes = alloc_sz;
+                }
+            }
+        }
+        if (pinned_buf != nullptr && n_bytes <= pinned_bytes) {
+            dst = (float *) ggml_backend_buffer_get_base(pinned_buf);
+        } else {
+            host_emb.resize(n_floats);
+            dst = host_emb.data();
+        }
+    }
+
+    auto apply_post = [&](size_t k0, size_t k1) {
+        if (!fold_scale && !fold_bias) {
+            return;
+        }
+        const float sc = (fold_scale && pmodel.per_layer_tok_embd_scale)
+            ? *(const float *) pmodel.per_layer_tok_embd_scale->data
+            : 1.0f;
+        const float * bias = (fold_bias && pmodel.per_layer_tok_embd_bias)
+            ? (const float *) pmodel.per_layer_tok_embd_bias->data
+            : nullptr;
+        const int64_t n_heads = pmodel.hparams.ple_n_heads;
+        for (size_t k = k0; k < k1; ++k) {
+            float * row = dst + k * (size_t) n_dim;
+            const float * b = bias ? (bias + (k % (size_t) n_heads) * (size_t) n_dim) : nullptr;
+            if (fold_scale && b) {
+                for (int64_t d = 0; d < n_dim; ++d) { row[d] = row[d] * sc + b[d]; }
+            } else if (fold_scale) {
+                for (int64_t d = 0; d < n_dim; ++d) { row[d] *= sc; }
+            } else if (b) {
+                for (int64_t d = 0; d < n_dim; ++d) { row[d] += b[d]; }
+            }
         }
     };
 
-    // a prefill ubatch reads thousands of rows, some cold on disk
-    const size_t n_threads = std::min<size_t>(8, idx.size()/256);
-    if (n_threads <= 1) {
-        read(0, idx.size());
-        return;
-    }
-    std::vector<std::thread> workers;
-    const size_t per = (idx.size() + n_threads - 1)/n_threads;
-    for (size_t t = 0; t < n_threads; ++t) {
-        workers.emplace_back(read, t*per, std::min(idx.size(), (t + 1)*per));
-    }
-    for (auto & w : workers) {
-        w.join();
-    }
+    if (pmodel.ple_fd >= 0) {
+#ifdef __linux__
+        const size_t n_idx = idx.size();
+        raw.resize(n_idx * row_size);
+
+        auto read = [&](size_t k0, size_t k1) {
+            for (size_t k = k0; k < k1; ++k) {
+                uint8_t * buf = raw.data() + k * row_size;
+                const off_t offs = (off_t) (pmodel.ple_offs + (size_t) idx[k] * row_size);
+                for (size_t done = 0; done < row_size; ) {
+                    const ssize_t n = pread(pmodel.ple_fd, buf + done, row_size - done, offs + done);
+                    if (n <= 0) {
+                        GGML_ABORT("PLE row read failed: %s", n < 0 ? strerror(errno) : "end of file");
+                    }
+                    done += n;
+                }
+                traits->to_float(buf, dst + k * n_dim, n_dim);
+            }
+            apply_post(k0, k1);
+        };
+
+        // Use the persistent spin-wait PLE pool for decode/verify too (e.g. 128 rows for T=8 -> 8 threads x 16 preads)
+        static const int ple_threads_env = [] {
+            const char * e = getenv("LLAMA_PLE_THREADS");
+            return (e && *e) ? std::atoi(e) : 0;
+        }();
+        const size_t n_threads = (ple_threads_env > 0)
+            ? (size_t) ple_threads_env
+            : ((n_idx >= 32) ? std::min<size_t>(8, n_idx / 16) : 1);
+        if (n_threads <= 1) {
+            read(0, n_idx);
+        } else {
+            qwen4exp_get_ple_pool().run(n_idx, n_threads, read);
+        }
 #else
-    GGML_UNUSED(idx);
-    GGML_ABORT("PLE row reads need Linux");
+        GGML_UNUSED(idx);
+        GGML_ABORT("PLE row reads need Linux");
 #endif
+    } else {
+        GGML_ASSERT(table->buffer && ggml_backend_buffer_is_host(table->buffer));
+        const uint8_t * base = (const uint8_t *) table->data;
+#ifdef __linux__
+        if (base != nullptr) {
+            static std::mutex s_madv_mu;
+            static const void * s_madv_last = nullptr;
+            if (base != s_madv_last) {
+                std::lock_guard<std::mutex> lk(s_madv_mu);
+                if (base != s_madv_last) {
+                    const long pg = sysconf(_SC_PAGESIZE);
+                    if (pg > 0) {
+                        const uintptr_t p_lo = reinterpret_cast<uintptr_t>(base) & ~((uintptr_t) pg - 1U);
+                        const size_t    len  = ggml_nbytes(table) + (size_t) (reinterpret_cast<uintptr_t>(base) - p_lo);
+                        (void) madvise(reinterpret_cast<void *>(p_lo), len, MADV_RANDOM);
+                    }
+                    s_madv_last = base;
+                }
+            }
+        }
+#endif
+        const size_t n_idx = idx.size();
+        const float * bias = (fold_bias && pmodel.per_layer_tok_embd_bias)
+            ? (const float *) pmodel.per_layer_tok_embd_bias->data
+            : nullptr;
+        const int64_t n_heads = pmodel.hparams.ple_n_heads;
+
+        if (table->type == GGML_TYPE_F8_E4M3) {
+            if (!fp8_lut_ready) {
+                uint8_t all_bytes[256];
+                for (int b = 0; b < 256; ++b) { all_bytes[b] = (uint8_t) b; }
+                traits->to_float(all_bytes, fp8_lut, 256);
+                const float sc = (fold_scale && pmodel.per_layer_tok_embd_scale)
+                    ? *(const float *) pmodel.per_layer_tok_embd_scale->data
+                    : 1.0f;
+                if (fold_scale && sc != 1.0f) {
+                    for (int b = 0; b < 256; ++b) { fp8_lut[b] *= sc; }
+                }
+                fp8_lut_ready = true;
+            }
+            auto gather_fp8 = [&](size_t k0, size_t k1) {
+#if defined(__GNUC__) || defined(__clang__)
+                const size_t pf_end = std::min(k1, k0 + 256);
+                for (size_t k = k0; k < pf_end; ++k) {
+                    const uint8_t * p = base + (size_t) idx[k] * row_size;
+                    __builtin_prefetch(p, 0, 0);
+                    if (row_size > 64) {
+                        __builtin_prefetch(p + 64, 0, 0);
+                    }
+                }
+#endif
+                for (size_t k = k0; k < k1; ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+                    if (k + 256 < k1) {
+                        const uint8_t * pn = base + (size_t) idx[k + 256] * row_size;
+                        __builtin_prefetch(pn, 0, 0);
+                        if (row_size > 64) {
+                            __builtin_prefetch(pn + 64, 0, 0);
+                        }
+                    }
+#endif
+                    const uint8_t * src_row = base + (size_t) idx[k] * row_size;
+                    float * dst_row = dst + k * (size_t) n_dim;
+                    if (bias) {
+                        const float * b = bias + (k % (size_t) n_heads) * (size_t) n_dim;
+                        int64_t d = 0;
+                        for (; d + 4 <= n_dim; d += 4) {
+                            dst_row[d + 0] = fp8_lut[src_row[d + 0]] + b[d + 0];
+                            dst_row[d + 1] = fp8_lut[src_row[d + 1]] + b[d + 1];
+                            dst_row[d + 2] = fp8_lut[src_row[d + 2]] + b[d + 2];
+                            dst_row[d + 3] = fp8_lut[src_row[d + 3]] + b[d + 3];
+                        }
+                        for (; d < n_dim; ++d) {
+                            dst_row[d] = fp8_lut[src_row[d]] + b[d];
+                        }
+                    } else {
+                        int64_t d = 0;
+                        for (; d + 4 <= n_dim; d += 4) {
+                            dst_row[d + 0] = fp8_lut[src_row[d + 0]];
+                            dst_row[d + 1] = fp8_lut[src_row[d + 1]];
+                            dst_row[d + 2] = fp8_lut[src_row[d + 2]];
+                            dst_row[d + 3] = fp8_lut[src_row[d + 3]];
+                        }
+                        for (; d < n_dim; ++d) {
+                            dst_row[d] = fp8_lut[src_row[d]];
+                        }
+                    }
+                }
+            };
+            static const int ple_threads_env = [] {
+                const char * e = getenv("LLAMA_PLE_THREADS");
+                return (e && *e) ? std::atoi(e) : 0;
+            }();
+            const size_t n_threads = (ple_threads_env > 0)
+                ? (size_t) ple_threads_env
+                : ((n_idx >= 32) ? std::min<size_t>(8, n_idx / 16) : 1);
+            if (n_threads <= 1) {
+                gather_fp8(0, n_idx);
+            } else {
+                qwen4exp_get_ple_pool().run(n_idx, n_threads, gather_fp8);
+            }
+        } else {
+            auto gather = [&](size_t k0, size_t k1) {
+#if defined(__GNUC__) || defined(__clang__)
+                const size_t pf_end = std::min(k1, k0 + 256);
+                for (size_t k = k0; k < pf_end; ++k) {
+                    const uint8_t * p = base + (size_t) idx[k] * row_size;
+                    __builtin_prefetch(p, 0, 0);
+                    if (row_size > 64) { __builtin_prefetch(p + 64, 0, 0); }
+                }
+#endif
+                for (size_t k = k0; k < k1; ++k) {
+                    const uint8_t * src_row = base + (size_t) idx[k] * row_size;
+                    float * dst_row = dst + k * (size_t) n_dim;
+                    if (table->type == GGML_TYPE_F32) {
+                        std::memcpy(dst_row, src_row, (size_t) n_dim * sizeof(float));
+                    } else {
+                        traits->to_float(src_row, dst_row, n_dim);
+                    }
+                }
+                apply_post(k0, k1);
+            };
+            const size_t n_threads = std::min<size_t>(8, n_idx / 512);
+            if (n_threads <= 1) {
+                gather(0, n_idx);
+            } else {
+                std::vector<std::thread> workers;
+                const size_t per = (n_idx + n_threads - 1) / n_threads;
+                for (size_t t = 0; t < n_threads; ++t) {
+                    workers.emplace_back(gather, t * per, std::min(n_idx, (t + 1) * per));
+                }
+                for (auto & w : workers) {
+                    w.join();
+                }
+            }
+        }
+    }
+
+    if (!emb_on_host) {
+        ggml_backend_tensor_set(emb, dst, 0, n_bytes);
+    }
 }
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1979,10 +2346,33 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
 
-    // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
+    // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does.
+    // When the PLE table lives in host RAM (e.g. safetensors or mmap GGUF), gather the tiny
+    // decode/verify rows directly in set_input() so the GPU compute graph stays a single split
+    // with zero mid-graph CPU fallback or GPU sync!
+    const auto & qmodel = static_cast<const llama_model_qwen4exp &>(model);
+    const bool table_host_gather =
+        qmodel.ple_fd < 0 &&
+        model.per_layer_tok_embd != nullptr &&
+        model.per_layer_tok_embd->buffer != nullptr &&
+        ggml_backend_buffer_is_host(model.per_layer_tok_embd->buffer) &&
+        (model.per_layer_tok_embd->type == GGML_TYPE_F32 ||
+         ggml_get_type_traits(model.per_layer_tok_embd->type)->to_float != nullptr);
+    const bool use_host_emb = (qmodel.ple_fd >= 0) || table_host_gather;
+    const bool fold_scale = use_host_emb && model.per_layer_tok_embd_scale != nullptr &&
+        model.per_layer_tok_embd_scale->type == GGML_TYPE_F32 &&
+        model.per_layer_tok_embd_scale->buffer != nullptr &&
+        ggml_backend_buffer_is_host(model.per_layer_tok_embd_scale->buffer);
+    const bool fold_bias  = use_host_emb && model.per_layer_tok_embd_bias != nullptr &&
+        model.per_layer_tok_embd_bias->type == GGML_TYPE_F32 &&
+        model.per_layer_tok_embd_bias->buffer != nullptr &&
+        ggml_backend_buffer_is_host(model.per_layer_tok_embd_bias->buffer);
+
     ggml_tensor * emb = nullptr;
-    if (static_cast<const llama_model_qwen4exp &>(model).ple_fd >= 0) {
+    if (use_host_emb) {
         ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim, n_heads * n_tokens);
+        ple_inp->fold_scale = fold_scale;
+        ple_inp->fold_bias  = fold_bias;
         ggml_set_input(ple_inp->emb);
         emb = ple_inp->emb;
     } else {
@@ -1992,10 +2382,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     }
     res->add_input(std::move(ple_inp));
 
-    if (model.per_layer_tok_embd_scale) {
+    if (model.per_layer_tok_embd_scale && !fold_scale) {
         emb = ggml_mul(ctx0, emb, model.per_layer_tok_embd_scale);
     }
-    if (model.per_layer_tok_embd_bias) {
+    if (model.per_layer_tok_embd_bias && !fold_bias) {
         // rows are ordered token-major, head-minor: add the per-head bias over [dim, head, token]
         emb = ggml_reshape_3d(ctx0, emb, hparams.ple_head_dim, n_heads, n_tokens);
         emb = ggml_add(ctx0, emb, ggml_reshape_3d(ctx0, model.per_layer_tok_embd_bias, hparams.ple_head_dim, n_heads, 1));

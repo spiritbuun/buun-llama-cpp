@@ -1,4 +1,5 @@
 #include "unary.cuh"
+#include "fp8-channel-bf16.cuh"
 
 #if !defined(GGML_USE_HIP)
 static __global__ void fp8_static_fake_quant_kernel(
@@ -939,7 +940,7 @@ void ggml_cuda_scaled_swiglu(ggml_backend_cuda_context & ctx,
 }
 
 template <float (*op)(float), typename T>
-static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
+static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, half * dst_f16, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
     ggml_cuda_pdl_lc();
     const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
 
@@ -952,7 +953,13 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, 
     const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
 
     ggml_cuda_pdl_sync();
-    dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]));
+    const float out_f = op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]);
+    dst[i] = ggml_cuda_cast<T>(out_f);
+    if constexpr (std::is_same_v<T, float>) {
+        if (dst_f16 != nullptr) {
+            dst_f16[i] = __float2half_rn(out_f);
+        }
+    }
 }
 
 template <float (*op)(float)>
@@ -970,7 +977,7 @@ static __global__ void unary_gated_op_bf16_kernel(
 
 template <float (*op)(float), typename T>
 static __global__ void unary_gated_strided_op_kernel(
-        const T * x, const T * g, T * dst, const int64_t k,
+        const T * x, const T * g, T * dst, half * dst_f16, const int64_t k,
         const int64_t ne0, const int64_t ne1, const int64_t ne2,
         const int64_t sx1, const int64_t sx2, const int64_t sx3,
         const int64_t sg1, const int64_t sg2, const int64_t sg3) {
@@ -987,7 +994,13 @@ static __global__ void unary_gated_strided_op_kernel(
     const int64_t i3 = row / ne2;
     const int64_t jx = i0 + i1*sx1 + i2*sx2 + i3*sx3;
     const int64_t jg = i0 + i1*sg1 + i2*sg2 + i3*sg3;
-    dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[jx])) * ggml_cuda_cast<float>(g[jg]));
+    const float out_f = op(ggml_cuda_cast<float>(x[jx])) * ggml_cuda_cast<float>(g[jg]);
+    dst[i] = ggml_cuda_cast<T>(out_f);
+    if constexpr (std::is_same_v<T, float>) {
+        if (dst_f16 != nullptr) {
+            dst_f16[i] = __float2half_rn(out_f);
+        }
+    }
 }
 
 template <float (*op)(float)>
@@ -1051,10 +1064,10 @@ static __global__ void unary_gated_strided_256x24_op_bf16_kernel(
 }
 
 template <float (*op)(float), typename T>
-static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream) {
+static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream, half * dst_f16 = nullptr) {
     const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
-    ggml_cuda_kernel_launch(unary_gated_op_kernel<op, T>, launch_params, x, g, dst, k, n, o0, o1);
+    ggml_cuda_kernel_launch(unary_gated_op_kernel<op, T>, launch_params, x, g, dst, dst_f16, k, n, o0, o1);
 }
 
 template <float (*op)(float)>
@@ -1581,7 +1594,7 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
         } else {
             unary_gated_strided_op_kernel<op, half><<<blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
                 static_cast<const half *>(unary_src->data), static_cast<const half *>(other_src->data),
-                static_cast<half *>(mul_node->data), k,
+                static_cast<half *>(mul_node->data), nullptr, k,
                 unary_src->ne[0], unary_src->ne[1], unary_src->ne[2],
                 GGML_CUDA_UNARY_MUL_STRIDED_ARGS(unary_src),
                 GGML_CUDA_UNARY_MUL_STRIDED_ARGS(other_src));
@@ -1594,7 +1607,7 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
         } else {
             unary_gated_strided_op_kernel<op, nv_bfloat16><<<blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
                 static_cast<const nv_bfloat16 *>(unary_src->data), static_cast<const nv_bfloat16 *>(other_src->data),
-                static_cast<nv_bfloat16 *>(mul_node->data), k,
+                static_cast<nv_bfloat16 *>(mul_node->data), nullptr, k,
                 unary_src->ne[0], unary_src->ne[1], unary_src->ne[2],
                 GGML_CUDA_UNARY_MUL_STRIDED_ARGS(unary_src),
                 GGML_CUDA_UNARY_MUL_STRIDED_ARGS(other_src));
@@ -1641,10 +1654,18 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
         GGML_ASSERT(bf16_activation == nullptr);
 #endif
         {
+            half * dst_f16 = nullptr;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            const int cc = ggml_cuda_info().devices[ctx.device].cc;
+            if (cc >= GGML_CUDA_CC_AMPERE && cc < 890 && ctx.curr_stream_no == 0 &&
+                    !qwen35_gate && ggml_is_contiguous(mul_node) && k > 0 && k <= 16LL * 6144LL) {
+                dst_f16 = static_cast<half *>(ggml_cuda_hc_mix_f16_acquire(ctx.device, k, stream));
+            }
+#endif
             if (simple_rows) {
                 unary_gated_cuda<op>((const float *) unary_src->data, (const float *) other_src->data,
                                      (float *) mul_node->data, k, nc,
-                                     unary_stride / sizeof(float), other_stride / sizeof(float), stream);
+                                     unary_stride / sizeof(float), other_stride / sizeof(float), stream, dst_f16);
             } else if (qwen35_gate) {
                 unary_gated_strided_256x24_op_kernel<op, float><<<blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
                     static_cast<const float *>(unary_src->data), static_cast<const float *>(other_src->data),
@@ -1654,11 +1675,16 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
             } else {
                 unary_gated_strided_op_kernel<op, float><<<blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(
                     static_cast<const float *>(unary_src->data), static_cast<const float *>(other_src->data),
-                    static_cast<float *>(mul_node->data), k,
+                    static_cast<float *>(mul_node->data), dst_f16, k,
                     unary_src->ne[0], unary_src->ne[1], unary_src->ne[2],
                     GGML_CUDA_UNARY_MUL_STRIDED_ARGS(unary_src),
                     GGML_CUDA_UNARY_MUL_STRIDED_ARGS(other_src));
             }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (dst_f16 != nullptr) {
+                ggml_cuda_hc_mix_f16_publish(ctx.device, mul_node, ctx.curr_stream_no, dst_f16, k);
+            }
+#endif
         }
     }
 
