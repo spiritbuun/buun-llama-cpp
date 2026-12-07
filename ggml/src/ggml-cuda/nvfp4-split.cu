@@ -61,6 +61,33 @@ static __device__ __forceinline__ __half2 nvfp4_split_fp8_scales_x128_half2(uint
                    *reinterpret_cast<const __half2 *>(&k32768));
 }
 
+static __device__ __noinline__ float nvfp4_split_dot32_f32_cold(uint4 q, uint16_t s, const float * __restrict__ xf) {
+    // Full FP32 dot fallback taken ONLY when amax(x) > 1024: preserves both arbitrarily large
+    // inputs (no FP16 overflow) and tiny elements (no FP16 rescaling underflow).
+    const __half2 sc = nvfp4_split_fp8_scales_x128_half2((uint8_t) (s & 0xFFU), (uint8_t) (s >> 8));
+    const float2 sc_f = __half22float2(sc);
+    const float4 * x4 = reinterpret_cast<const float4 *>(xf);
+    auto acc_u32 = [&](uint32_t qw, int idx, float & acc) {
+        const float4 xv0 = x4[idx];
+        const float2 w0  = __half22float2(nvfp4_split_e2m1x2_raw_half2(qw      ));
+        const float2 w1  = __half22float2(nvfp4_split_e2m1x2_raw_half2(qw >>  8));
+        acc = fmaf(w0.x, xv0.x, acc); acc = fmaf(w0.y, xv0.y, acc);
+        acc = fmaf(w1.x, xv0.z, acc); acc = fmaf(w1.y, xv0.w, acc);
+        const float4 xv1 = x4[idx + 1];
+        const float2 w2  = __half22float2(nvfp4_split_e2m1x2_raw_half2(qw >> 16));
+        const float2 w3  = __half22float2(nvfp4_split_e2m1x2_raw_half2(qw >> 24));
+        acc = fmaf(w2.x, xv1.x, acc); acc = fmaf(w2.y, xv1.y, acc);
+        acc = fmaf(w3.x, xv1.z, acc); acc = fmaf(w3.y, xv1.w, acc);
+    };
+    float acc0 = 0.0f;
+    acc_u32(q.x, 0, acc0);
+    acc_u32(q.y, 2, acc0);
+    float acc1 = 0.0f;
+    acc_u32(q.z, 4, acc1);
+    acc_u32(q.w, 6, acc1);
+    return fmaf(sc_f.x * 16384.0f, acc0, (sc_f.y * 16384.0f) * acc1);
+}
+
 static __device__ __forceinline__ float nvfp4_split_dot32_hfma2(uint4 q, uint16_t s, const __half2 * __restrict__ xh) {
     // Callers guarantee |xh[k]| <= 1024.0h (via per-vector amax_x pre-scaling when amax_x > 1024),
     // so every 8-pair sum is bounded by 8 * 6.0 * 1024.0 = 49,152 < 65,504 (FP16 max) and can
@@ -490,8 +517,8 @@ static __global__ __launch_bounds__(128, SBUF ? 6 : 4) void nvfp4_split_moe_gemv
     const float * x = x_ptr + (int64_t) col * stride_col_y + (int64_t) ch_y * stride_channel_y;
 
     // Cache x[0..ncols_x-1] in shared memory as __half2 (4 KB for K=2048).
-    // Track amax(x) in parallel: if amax > 1024 (cold overflow-risk path), rescale s_x into
-    // [-1024, 1024] so 8-pair __hfma2 accumulation (<= 49,152) can never overflow FP16.
+    // Track amax(x) in parallel: if amax > 1024 (cold overflow-risk path), bypass __hfma2 and
+    // run the full-FP32 direct dot fallback so neither large nor tiny elements lose precision.
     extern __shared__ __half2 s_x[];
     __shared__ float s_amax[4];
     const float4 * x4 = reinterpret_cast<const float4 *>(x);
@@ -511,18 +538,7 @@ static __global__ __launch_bounds__(128, SBUF ? 6 : 4) void nvfp4_split_moe_gemv
         s_amax[tid >> 5] = local_max;
     }
     __syncthreads();
-    const float amax_x = fmaxf(fmaxf(s_amax[0], s_amax[1]), fmaxf(s_amax[2], s_amax[3]));
-    float x_restore = 1.0f;
-    if (amax_x > 1024.0f) {
-        const float inv_s = 1024.0f / amax_x;
-        x_restore = amax_x * (1.0f / 1024.0f);
-        for (int i = tid; i < n4; i += 128) {
-            const float4 v = x4[i];
-            s_x[2 * i + 0] = __float22half2_rn(make_float2(v.x * inv_s, v.y * inv_s));
-            s_x[2 * i + 1] = __float22half2_rn(make_float2(v.z * inv_s, v.w * inv_s));
-        }
-        __syncthreads();
-    }
+    const bool use_f32_cold = (fmaxf(fmaxf(s_amax[0], s_amax[1]), fmaxf(s_amax[2], s_amax[3])) > 1024.0f);
 
     if (row >= nrows_x) {
         return;
@@ -540,7 +556,19 @@ static __global__ __launch_bounds__(128, SBUF ? 6 : 4) void nvfp4_split_moe_gemv
     float acc_up   = 0.0f;
     float acc_gate = 0.0f;
 
-    if constexpr (SBUF) {
+    if (use_f32_cold) {
+        for (int c = lane; c < n_chunks; c += SUBWARP) {
+            const uint4    qu = nvfp4_split_ld_u128(reinterpret_cast<const uint4 *>(u_codes + c * 16));
+            const uint16_t su = nvfp4_split_ld_u16(reinterpret_cast<const uint16_t *>(u_scales + c * 2));
+            const float *  xf = x + c * 32;
+            acc_up += nvfp4_split_dot32_f32_cold(qu, su, xf);
+            if constexpr (HAS_GATE) {
+                const uint4    qg = nvfp4_split_ld_u128(reinterpret_cast<const uint4 *>(g_codes + c * 16));
+                const uint16_t sg = nvfp4_split_ld_u16(reinterpret_cast<const uint16_t *>(g_scales + c * 2));
+                acc_gate += nvfp4_split_dot32_f32_cold(qg, sg, xf);
+            }
+        }
+    } else if constexpr (SBUF) {
 #pragma unroll 2
         for (int c = lane; c < n_chunks; c += SUBWARP) {
             const uint4    qu = nvfp4_split_ld_u128(reinterpret_cast<const uint4 *>(u_codes + c * 16));
@@ -601,10 +629,10 @@ static __global__ __launch_bounds__(128, SBUF ? 6 : 4) void nvfp4_split_moe_gemv
     }
 
     if (lane == 0) {
-        const float xsc = (up_scale_ptr ? up_scale_ptr[expert] : 1.0f) * (1.0f / 128.0f) * x_restore;
+        const float xsc = (up_scale_ptr ? up_scale_ptr[expert] : 1.0f) * (1.0f / 128.0f);
         float res = acc_up * xsc;
         if constexpr (HAS_GATE) {
-            const float gsc = (gate_scale_ptr ? gate_scale_ptr[expert] : 1.0f) * (1.0f / 128.0f) * x_restore;
+            const float gsc = (gate_scale_ptr ? gate_scale_ptr[expert] : 1.0f) * (1.0f / 128.0f);
             res *= ggml_cuda_op_silu_single(acc_gate * gsc);
         }
         dst_ptr[(int64_t) col * stride_col_dst + (int64_t) ch * stride_channel_dst + row] = res;
@@ -737,7 +765,8 @@ static __global__ __launch_bounds__(256, SBUF ? 4 : 3) void nvfp4_split_moe_down
     uint16_t sa_nxt = 0U, sb_nxt = 0U;
 
     // Issue the very first GDDR6X weight loads BEFORE s_x setup to hide memory latency!
-    float x_restore = 1.0f;
+    const float * x_exp_ptr = nullptr;
+    bool use_f32_cold = false;
     if (valid_exp) {
         const uint8_t * exp_base   = vx_ptr + (int64_t) expert * expert_bytes;
         const uint8_t * exp_scales = exp_base + (int64_t) nrows_x * cb;
@@ -758,9 +787,10 @@ static __global__ __launch_bounds__(256, SBUF ? 4 : 3) void nvfp4_split_moe_down
             }
         }
         // Cache this expert's activation vector into s_x[e] (warp-private, no barrier needed!).
-        // If amax(x) > 1024, rescale s_x[e] into [-1024, 1024] so 8-pair __hfma2 never overflows FP16.
+        // If amax(x) > 1024, bypass __hfma2 and use full-FP32 direct dot fallback (no overflow or underflow).
         const int ch_y = (nchannels_y == 1) ? 0 : (e % nchannels_y);
-        const float4 * x4 = reinterpret_cast<const float4 *>(x_ptr + (int64_t) tok * stride_col_y + (int64_t) ch_y * stride_channel_y);
+        x_exp_ptr = x_ptr + (int64_t) tok * stride_col_y + (int64_t) ch_y * stride_channel_y;
+        const float4 * x4 = reinterpret_cast<const float4 *>(x_exp_ptr);
         const int n4 = ncols_x >> 2;
         float local_max = 0.0f;
         for (int i = lane; i < n4; i += 32) {
@@ -773,15 +803,7 @@ static __global__ __launch_bounds__(256, SBUF ? 4 : 3) void nvfp4_split_moe_down
         for (int off = 16; off >= 1; off >>= 1) {
             local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffU, local_max, off));
         }
-        if (local_max > 1024.0f) {
-            const float inv_s = 1024.0f / local_max;
-            x_restore = local_max * (1.0f / 1024.0f);
-            for (int i = lane; i < n4; i += 32) {
-                const float4 v = x4[i];
-                s_x[e][2 * i + 0] = __float22half2_rn(make_float2(v.x * inv_s, v.y * inv_s));
-                s_x[e][2 * i + 1] = __float22half2_rn(make_float2(v.z * inv_s, v.w * inv_s));
-            }
-        }
+        use_f32_cold = (local_max > 1024.0f);
         __syncwarp();
     }
 
@@ -799,10 +821,24 @@ static __global__ __launch_bounds__(256, SBUF ? 4 : 3) void nvfp4_split_moe_down
             }
         }
     } else {
-        const float es = (x_scale_ptr ? x_scale_ptr[expert] : 1.0f) * (1.0f / 128.0f) * x_restore;
+        const float es = (x_scale_ptr ? x_scale_ptr[expert] : 1.0f) * (1.0f / 128.0f);
         float acc_a = 0.0f;
         float acc_b = 0.0f;
-        if constexpr (SBUF) {
+        if (use_f32_cold) {
+            for (int c = gth; c < n_chunks; c += 4) {
+                const float * xf = x_exp_ptr + c * 32;
+                if (rc_a) {
+                    const uint4    qa = nvfp4_split_ld_u128(reinterpret_cast<const uint4 *>(rc_a + c * 16));
+                    const uint16_t sa = nvfp4_split_ld_u16(reinterpret_cast<const uint16_t *>(rs_a + c * 2));
+                    acc_a += nvfp4_split_dot32_f32_cold(qa, sa, xf);
+                }
+                if (rc_b) {
+                    const uint4    qb = nvfp4_split_ld_u128(reinterpret_cast<const uint4 *>(rc_b + c * 16));
+                    const uint16_t sb_v = nvfp4_split_ld_u16(reinterpret_cast<const uint16_t *>(rs_b + c * 2));
+                    acc_b += nvfp4_split_dot32_f32_cold(qb, sb_v, xf);
+                }
+            }
+        } else if constexpr (SBUF) {
 #pragma unroll 2
             for (int c = gth; c < n_chunks; c += 4) {
                 const __half2 * xh = s_x[e] + c * 16;
@@ -1634,7 +1670,7 @@ void ggml_cuda_nvfp4_split_get_router_piggyback(ggml_backend_cuda_context & ctx,
 void ggml_cuda_nvfp4_split_set_router_piggyback(
         ggml_backend_cuda_context & ctx,
         const void * x_data, int64_t K, int64_t n_tokens, int64_t s_x,
-        const void * shgate_w_data) {
+        const void * shgate_w_data, bool shgate_w_bf16) {
     __half * xbuf = nvfp4_split_get_x_fp16_scratch(ctx);
     if (xbuf != nullptr) {
         ctx.nvfp4_ctx.xf16_cache[ctx.curr_stream_no] = { x_data, K, n_tokens, s_x, xbuf };
@@ -1642,7 +1678,9 @@ void ggml_cuda_nvfp4_split_set_router_piggyback(
     if (shgate_w_data != nullptr) {
         float * sbuf = nvfp4_split_get_shgate_scratch(ctx);
         if (sbuf != nullptr) {
-            ctx.nvfp4_ctx.shgate_cache[ctx.curr_stream_no] = { shgate_w_data, x_data, n_tokens, sbuf };
+            ctx.nvfp4_ctx.shgate_cache[ctx.curr_stream_no] = {
+                shgate_w_data, x_data, K, n_tokens, s_x, shgate_w_bf16, sbuf
+            };
         }
     }
 }
@@ -1713,7 +1751,8 @@ bool ggml_cuda_nvfp4_split_moe_gate_up(
                 fuse_shgate && shexp_gate_w->type == GGML_TYPE_BF16);
             if (fuse_shgate) {
                 ctx.nvfp4_ctx.shgate_cache[ctx.curr_stream_no] = {
-                    shexp_gate_w->data, x->data, 1, shgate_sc
+                    shexp_gate_w->data, x->data, K, 1, 0,
+                    shexp_gate_w->type == GGML_TYPE_BF16, shgate_sc
                 };
             }
         } else {
@@ -1761,17 +1800,19 @@ bool ggml_cuda_nvfp4_split_moe_gate_up(
                 const bool xf_hit = (t0 == 0 && xf_entry.buf == x_fp16_buf &&
                     xf_entry.x_data == x->data && xf_entry.K == K &&
                     xf_entry.n_tokens == n_tokens && xf_entry.s_x == s12);
+                const bool shg_bf16 = fuse_shgate && shexp_gate_w->type == GGML_TYPE_BF16;
                 const bool sg_hit = (!fuse_shgate || (sg_entry.buf == shgate_sc &&
                     sg_entry.w_data == shexp_gate_w->data && sg_entry.x_data == x->data &&
-                    sg_entry.n_tokens == n_tokens));
+                    sg_entry.K == K && sg_entry.n_tokens == n_tokens &&
+                    sg_entry.s_x == s12 && sg_entry.w_bf16 == shg_bf16));
                 xf_entry = {};
                 if (!(xf_hit && sg_hit)) {
                     nvfp4_split_f32_to_f16_kernel<<<(unsigned) (cb + (fuse_shgate ? nt : 0)), 256, 0, ctx.stream()>>>(
                         x_off, x_fp16_buf, n4, K >> 2, s12 >> 2,
                         cb, fuse_shgate ? shexp_gate_w->data : nullptr, shgate_sc,
-                        (int) K, fuse_shgate && shexp_gate_w->type == GGML_TYPE_BF16);
+                        (int) K, shg_bf16);
                     if (fuse_shgate) {
-                        sg_entry = { shexp_gate_w->data, x->data, n_tokens, shgate_sc };
+                        sg_entry = { shexp_gate_w->data, x->data, K, n_tokens, s12, shg_bf16, shgate_sc };
                     }
                 }
                 const float * xh_as_f = reinterpret_cast<const float *>(x_fp16_buf);
@@ -1866,7 +1907,16 @@ bool ggml_cuda_nvfp4_split_moe_down_reduce(
     const bool has_shexp   = (shexp_gate_w != nullptr);
     const bool has_hc_post = (hc_residual != nullptr);
     const bool shexp_bf16  = has_shexp && (shexp_gate_w->type == GGML_TYPE_BF16);
-    if (has_shexp && (!shexp_gate_x || !shexp_out || (!shexp_bf16 && shexp_gate_w->type != GGML_TYPE_F32))) {
+    const int64_t shexp_k  = has_shexp ? shexp_gate_w->ne[0] : 0;
+    if (has_shexp && (!shexp_gate_x || !shexp_out ||
+            (!shexp_bf16 && shexp_gate_w->type != GGML_TYPE_F32) ||
+            shexp_gate_x->type != GGML_TYPE_F32 || shexp_out->type != GGML_TYPE_F32 ||
+            shexp_k <= 0 || shexp_gate_w->ne[1] != 1 || shexp_gate_w->ne[2] != 1 || shexp_gate_w->ne[3] != 1 ||
+            !ggml_is_contiguous(shexp_gate_w) ||
+            shexp_gate_x->ne[0] != shexp_k || shexp_gate_x->ne[1] < n_tokens ||
+            shexp_gate_x->nb[0] != sizeof(float) || (shexp_gate_x->nb[1] % sizeof(float)) != 0 ||
+            shexp_out->ne[0] != M || shexp_out->ne[1] < n_tokens ||
+            shexp_out->nb[0] != sizeof(float) || (shexp_out->nb[1] % sizeof(float)) != 0)) {
         return false;
     }
     if (has_hc_post && (!hc_inject || dst->ne[0] != M || dst->ne[1] != 4 || dst->ne[2] != n_tokens)) {
@@ -1926,9 +1976,12 @@ bool ggml_cuda_nvfp4_split_moe_down_reduce(
     ggml_cuda_pool_alloc<float> shgate_buf;
     const float * d_shgate_ptr = nullptr;
     if (has_shexp) {
+        const int64_t match_sx = (n_tokens == 1) ? 0 : stride_shgate_x;
         auto & sc_entry = ctx.nvfp4_ctx.shgate_cache[ctx.curr_stream_no];
         if (sc_entry.buf != nullptr && sc_entry.w_data == shexp_gate_w->data &&
-                sc_entry.x_data == shexp_gate_x->data && sc_entry.n_tokens == n_tokens) {
+                sc_entry.x_data == shexp_gate_x->data && sc_entry.K == shexp_k &&
+                sc_entry.n_tokens == n_tokens && sc_entry.s_x == match_sx &&
+                sc_entry.w_bf16 == shexp_bf16) {
             d_shgate_ptr = sc_entry.buf;
             sc_entry = {};
         } else {
@@ -1936,7 +1989,7 @@ bool ggml_cuda_nvfp4_split_moe_down_reduce(
             shgate_buf.alloc(ctx.pool(), (size_t) n_tokens);
             nvfp4_split_shgate_kernel<<<(unsigned) n_tokens, 256, 0, ctx.stream()>>>(
                 shexp_gate_w->data, (const float *) shexp_gate_x->data, shgate_buf.get(),
-                (int) M, stride_shgate_x, shexp_bf16);
+                (int) shexp_k, stride_shgate_x, shexp_bf16);
             d_shgate_ptr = shgate_buf.get();
         }
     }
@@ -2025,7 +2078,7 @@ void ggml_cuda_nvfp4_split_get_router_piggyback(ggml_backend_cuda_context &, hal
     if (out_shgate) { *out_shgate = nullptr; }
 }
 void ggml_cuda_nvfp4_split_set_router_piggyback(
-        ggml_backend_cuda_context &, const void *, int64_t, int64_t, int64_t, const void *) {}
+        ggml_backend_cuda_context &, const void *, int64_t, int64_t, int64_t, const void *, bool) {}
 bool ggml_cuda_nvfp4_split_repack_inplace(ggml_backend_cuda_context &, const ggml_tensor *) { return false; }
 bool ggml_cuda_nvfp4_split_unpack_inplace(ggml_backend_cuda_context &, const ggml_tensor *) { return false; }
 bool ggml_cuda_nvfp4_split_unpack_inplace_stream(int, const ggml_tensor *, cudaStream_t) { return false; }

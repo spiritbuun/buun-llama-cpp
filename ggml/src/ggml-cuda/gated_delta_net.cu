@@ -876,7 +876,6 @@ gated_delta_net_cuda_ilp_deferred(
         const float * __restrict__ beta,
         float * __restrict__       s_base,
         float * __restrict__       dst,
-        float * __restrict__       state_d,
         int64_t                    H,
         int64_t                    neqk1,
         int64_t                    n_tokens,
@@ -995,7 +994,9 @@ gated_delta_net_cuda_ilp_deferred(
     const float * curr_state = s_base +
         (int64_t) (use_deferred_in ? cell_id_in : row_in) * state_row_stride +
         (int64_t) h_idx * S_v * S_v + (int64_t) col0 * S_v;
-    float * dst_base_state = state_d + (int64_t) h_idx * S_v * S_v + (int64_t) col0 * S_v;
+    float * dst_base_state = s_base +
+        (int64_t) cell_id_out * state_row_stride +
+        (int64_t) h_idx * S_v * S_v + (int64_t) col0 * S_v;
     float * attn_data      = dst + (int64_t) h_idx * S_v;
 
     // Lane owns contiguous float4 [4*lane .. 4*lane+3] so state/q/k global & SMEM traffic uses 128-bit LDG/STG.
@@ -1278,13 +1279,13 @@ static bool try_launch_gated_delta_net_deferred(
     const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
     if (l2_norm.sum_eps) {
         ggml_cuda_kernel_launch((gated_delta_net_cuda_ilp_deferred<128, NC, true>), lp,
-            q_d, k_d, v_d, g_d, b_d, s_mut, dst_d, state_d,
+            q_d, k_d, v_d, g_d, b_d, s_mut, dst_d,
             H, neqk1, n_tokens, sq1, sq2, sv1, sv2, sb1, sb2,
             neqk1_magic, scale, state_row_stride, state_slot_stride, (int) n_cells, K, cell_id_out,
             l2_norm, input_rows, rec.hdr, rec.buf0, rec.buf1);
     } else {
         ggml_cuda_kernel_launch((gated_delta_net_cuda_ilp_deferred<128, NC, false>), lp,
-            q_d, k_d, v_d, g_d, b_d, s_mut, dst_d, state_d,
+            q_d, k_d, v_d, g_d, b_d, s_mut, dst_d,
             H, neqk1, n_tokens, sq1, sq2, sv1, sv2, sb1, sb2,
             neqk1_magic, scale, state_row_stride, state_slot_stride, (int) n_cells, K, cell_id_out,
             l2_norm, input_rows, rec.hdr, rec.buf0, rec.buf1);

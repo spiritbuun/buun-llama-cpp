@@ -3954,11 +3954,14 @@ static unsigned int * dsv4_hc_get_splitk_done_buf(ggml_backend_cuda_context & ct
     if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
         return nullptr;
     }
+    ggml_cuda_set_device(ctx.device);
     unsigned int * new_buf = nullptr;
     if (cudaMalloc(&new_buf, MAX_TILES * sizeof(unsigned int)) != cudaSuccess) {
+        (void) cudaGetLastError();
         return nullptr;
     }
-    if (cudaMemset(new_buf, 0, MAX_TILES * sizeof(unsigned int)) != cudaSuccess) {
+    if (cudaMemsetAsync(new_buf, 0, MAX_TILES * sizeof(unsigned int), stream) != cudaSuccess) {
+        (void) cudaGetLastError();
         cudaFree(new_buf);
         return nullptr;
     }
@@ -5101,7 +5104,7 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         unsigned int * done_buf = (!blackwell_mma_available(cc) && cc < 890 && m_tiles <= 256)
             ? dsv4_hc_get_splitk_done_buf(ctx, stream) : nullptr;
 
-        auto * ar1_hc = ggml_cuda_ar1_fused_hc_get(ctx.device);
+        auto * ar1_hc = ggml_cuda_ar1_fused_hc_get(ctx);
         const bool use_ar1_norm_f16 = (hc_post == nullptr && ctx.curr_stream_no == 0 &&
             ar1_hc->hc_mix == dst && !ar1_hc->is_bf16 &&
             ar1_hc->xn_16 != nullptr && ar1_hc->rs != nullptr);
@@ -5232,7 +5235,7 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                                 (!w_inject || hc_is_immutable(w_inject))) ? 1 : 0;
         const int w_up_imm   = hc_is_immutable(w_up) ? 1 : 0;
 
-        auto * ar1_hc = ggml_cuda_ar1_fused_hc_get(ctx.device);
+        auto * ar1_hc = ggml_cuda_ar1_fused_hc_get(ctx);
         const bool use_ar1_norm_bf16 = (hc_post == nullptr && ctx.curr_stream_no == 0 &&
             ar1_hc->hc_mix == dst && ar1_hc->is_bf16 &&
             ar1_hc->xn_16 != nullptr && ar1_hc->rs != nullptr);

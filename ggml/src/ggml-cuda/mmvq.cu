@@ -6747,7 +6747,7 @@ static unsigned int * nvfp4_down_get_splitu_done_buf(ggml_backend_cuda_context &
         (void) cudaGetLastError();
         return nullptr;
     }
-    if (cudaMemset(new_buf, 0, MAX_TILES * sizeof(unsigned int)) != cudaSuccess) {
+    if (cudaMemsetAsync(new_buf, 0, MAX_TILES * sizeof(unsigned int), ctx.stream()) != cudaSuccess) {
         (void) cudaGetLastError();
         cudaFree(new_buf);
         return nullptr;

@@ -600,10 +600,10 @@ static __device__ __forceinline__ void qsa_fwht_regs(float * reg, int lane) {
 template <int N, bool TO_Q8, typename idx_t>
 __launch_bounds__(4 * WARP_SIZE, 2)
 static __global__ void rms_norm_mul_rope_fwht_kernel(
-        const float   * __restrict__ x,
+        const float   * x,
         const float   * __restrict__ norm_w,
         const int32_t * __restrict__ pos,
-        float         * __restrict__ dst_f32,
+        float         * dst_f32,
         block_q8_0    * __restrict__ dst_q8,
         const idx_t   * __restrict__ idxs,
         const int n_heads,

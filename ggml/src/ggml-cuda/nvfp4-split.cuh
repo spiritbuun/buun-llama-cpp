@@ -18,7 +18,7 @@ void ggml_cuda_nvfp4_split_get_router_piggyback(ggml_backend_cuda_context & ctx,
 void ggml_cuda_nvfp4_split_set_router_piggyback(
         ggml_backend_cuda_context & ctx,
         const void * x_data, int64_t K, int64_t n_tokens, int64_t s_x,
-        const void * shgate_w_data);
+        const void * shgate_w_data, bool shgate_w_bf16);
 
 // Repack one NVFP4 weight tensor [K, M, E] in-place from block_nvfp4 -> split (codes, scales),
 // or unpack back from split -> block_nvfp4. Must run outside CUDA graph capture.

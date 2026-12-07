@@ -2193,7 +2193,7 @@ struct ggml_backend_cuda_context {
         cudaEvent_t  direct_event = nullptr;
     } pending_step_upload;
 
-    // Per-context 2-slot FP16 activation handoff ring (zero cross-context sharing; retired on growth)
+    // Per-context, per-stream 2-slot FP16 activation handoff ring (zero cross-context/cross-stream sharing)
     static constexpr int HC_MIX_F16_SLOTS = 2;
     struct hc_mix_f16_slot {
         void *              dev_buf             = nullptr;
@@ -2208,7 +2208,20 @@ struct ggml_backend_cuda_context {
         hc_mix_f16_slot     slots[HC_MIX_F16_SLOTS] = {};
         int                 next_slot               = 0;
         std::vector<void *> retired;
-    } hc_mix_f16_ring;
+    } hc_mix_f16_rings[GGML_CUDA_MAX_STREAMS];
+
+    // Per-context TP allreduce fused-HC/DFlash2 handoff (isolated from sibling contexts on same GPU)
+    struct ar1_fused_hc_state_t {
+        const ggml_tensor * hc_post  = nullptr;
+        const ggml_tensor * hc_mix   = nullptr;
+        const void        * xn_16    = nullptr;
+        const float       * rs       = nullptr;
+        bool                is_bf16  = false;
+        const ggml_tensor * df2_conv = nullptr;
+        const ggml_tensor * df2_add  = nullptr;
+        const ggml_tensor * df2_rms  = nullptr;
+        const ggml_tensor * df2_mul  = nullptr;
+    } ar1_fused_hc;
 
     // Per-context NVFP4 split & split-K/split-U scratch/counters (zero cross-context sharing)
     struct nvfp4_split_ctx_state_t {
@@ -2220,7 +2233,10 @@ struct ggml_backend_cuda_context {
         struct shgate_entry {
             const void * w_data   = nullptr;
             const void * x_data   = nullptr;
+            int64_t      K        = 0;
             int64_t      n_tokens = 0;
+            int64_t      s_x      = 0;
+            bool         w_bf16   = false;
             float *      buf      = nullptr;
         } shgate_cache[GGML_CUDA_MAX_STREAMS];
         struct xf16_entry {

@@ -1737,7 +1737,7 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
             const bool do_piggy_shg = (do_piggy_x && piggy_shgate != nullptr && shexp_gate_w != nullptr &&
                 shexp_gate_w->ne[0] == k_dim && shexp_gate_w->ne[1] == 1 &&
                 (shexp_gate_w->type == GGML_TYPE_BF16 || shexp_gate_w->type == GGML_TYPE_F32) &&
-                (((uintptr_t) shexp_gate_w->data & 7U) == 0U));
+                (((uintptr_t) shexp_gate_w->data & (shexp_gate_w->type == GGML_TYPE_BF16 ? 7U : 15U)) == 0U));
             const int total_ctas = n_router_ctas + (do_piggy_x ? (int) x->ne[1] : 0);
 
             float * partials_d = nullptr;

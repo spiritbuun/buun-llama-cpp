@@ -33,6 +33,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <mutex>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -931,11 +932,64 @@ struct dflash_crosskv_proj {
     }
 };
 
+namespace {
+
+struct dflash_deferred_borrow_entry {
+    llama_context * target  = nullptr;
+    llama_context * drafter = nullptr;
+};
+
+static std::mutex & dflash_borrow_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+static std::vector<dflash_deferred_borrow_entry> & dflash_borrow_registry() {
+    static std::vector<dflash_deferred_borrow_entry> v;
+    return v;
+}
+
+static void dflash_borrow_register(llama_context * target, llama_context * drafter) {
+    std::lock_guard<std::mutex> lock(dflash_borrow_mutex());
+    auto & reg = dflash_borrow_registry();
+    for (auto it = reg.begin(); it != reg.end(); ++it) {
+        if (it->target == target) {
+            if (drafter == nullptr) {
+                reg.erase(it);
+            } else {
+                it->drafter = drafter;
+            }
+            return;
+        }
+    }
+    if (drafter != nullptr) {
+        reg.push_back({ target, drafter });
+    }
+}
+
+static void dflash_borrow_on_destroy(llama_context * ctx) {
+    std::lock_guard<std::mutex> lock(dflash_borrow_mutex());
+    auto & reg = dflash_borrow_registry();
+    for (auto it = reg.begin(); it != reg.end(); ) {
+        if (it->target == ctx) {
+            it = reg.erase(it);
+        } else if (it->drafter == ctx) {
+            it->target->dflash_deferred_carry = {};
+            it = reg.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+} // namespace
+
 llama_context::~llama_context() {
     // Context teardown is a terminal lifecycle boundary. Drain pending decode work while both the
     // scheduler and memory tree are still alive, so deferred VBR work reaches its normal fence and
     // pending asynchronous copies into the output buffers finish before those buffers are freed.
     synchronize();
+    dflash_borrow_on_destroy(this);
 
     if (dflash_carry_event != nullptr) {
         ggml_backend_event_free(dflash_carry_event);
@@ -2780,6 +2834,9 @@ void llama_context::set_dflash_inject_rows(const int32_t * rows, int32_t n) {
 // caller must have fenced this context's in-flight compute after the capture decode
 // (common_speculative's process() synchronizes before its per-seq loop)
 void llama_context::dflash_draft_stage_defer_carry(llama_context * ctx_dft, int32_t src_row0, int32_t n_rows, int32_t dst_row0) {
+    if (dflash_deferred_carry.ctx_dft != ctx_dft) {
+        dflash_borrow_register(this, ctx_dft);
+    }
     dflash_deferred_carry = { true, ctx_dft, src_row0, n_rows, dst_row0 };
 }
 
@@ -2787,8 +2844,9 @@ bool llama_context::dflash_draft_stage_consume_deferred() {
     if (!dflash_deferred_carry.armed) {
         return false;
     }
-    dflash_deferred_carry.armed   = false;
-    dflash_deferred_carry.ctx_dft = nullptr;
+    // Keep ctx_dft registered so steady-state rounds avoid mutex traffic; ~llama_context()
+    // automatically disarms and clears ctx_dft if the drafter is destroyed first.
+    dflash_deferred_carry.armed = false;
     return true;
 }
 

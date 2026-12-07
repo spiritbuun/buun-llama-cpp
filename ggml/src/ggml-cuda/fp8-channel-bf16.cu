@@ -2,6 +2,7 @@
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
 #include "unary.cuh"
+#include <algorithm>
 #include <cublasLt.h>
 
 namespace {
@@ -2070,11 +2071,12 @@ extern "C" bool ggml_cuda_copy_fp8_rows_scatter(
 
 void * ggml_cuda_hc_mix_f16_acquire(
         ggml_backend_cuda_context & ctx, int64_t n_elems, cudaStream_t stream, const void * exclude_ptr) {
-    if (n_elems <= 0) {
+    const int stream_no = ctx.curr_stream_no;
+    if (n_elems <= 0 || stream_no < 0 || stream_no >= GGML_CUDA_MAX_STREAMS) {
         return nullptr;
     }
     constexpr int N_SLOTS = ggml_backend_cuda_context::HC_MIX_F16_SLOTS;
-    auto & ring = ctx.hc_mix_f16_ring;
+    auto & ring = ctx.hc_mix_f16_rings[stream_no];
     int slot_idx = ring.next_slot;
     if (exclude_ptr != nullptr && ring.slots[slot_idx].dev_buf == exclude_ptr) {
         slot_idx = (slot_idx + 1) % N_SLOTS;
@@ -2097,7 +2099,20 @@ void * ggml_cuda_hc_mix_f16_acquire(
         return nullptr;
     }
     ggml_cuda_set_device(ctx.device);
-    const int64_t alloc_elems = std::max<int64_t>(n_elems, 16LL * 6144LL);
+    int64_t max_cap = 0;
+    for (int i = 0; i < N_SLOTS; ++i) {
+        max_cap = std::max(max_cap, ring.slots[i].cap_elems);
+    }
+    // Grow geometrically (2x) so repeated slight size increases do not churn allocations.
+    const int64_t alloc_elems = std::max<int64_t>({ n_elems, 16LL * 6144LL, max_cap * 2 });
+    bool has_graphs = false;
+#ifdef USE_CUDA_GRAPH
+    has_graphs = has_graphs || !ctx.cuda_graphs.empty();
+#endif
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    has_graphs = has_graphs || !ctx.step_graph_epoch_refs.empty();
+#endif
+    bool synced_stream = false;
     for (int i = 0; i < N_SLOTS; ++i) {
         auto & si = ring.slots[i];
         if (exclude_ptr != nullptr && si.dev_buf == exclude_ptr) {
@@ -2114,10 +2129,19 @@ void * ggml_cuda_hc_mix_f16_acquire(
             }
             continue;
         }
-        // Retain prior allocations until context destruction so previously captured CUDA graphs
-        // that baked the old device pointer never dereference freed memory.
+        // When CUDA graphs exist on this context, retain prior allocations until teardown so
+        // captured executables referencing the old pointer remain valid. In eager contexts with
+        // no captured graphs, drain this stream once and free superseded storage immediately.
         if (si.dev_buf != nullptr) {
-            ring.retired.push_back(si.dev_buf);
+            if (has_graphs) {
+                ring.retired.push_back(si.dev_buf);
+            } else {
+                if (!synced_stream) {
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    synced_stream = true;
+                }
+                CUDA_CHECK(cudaFree(si.dev_buf));
+            }
         }
         si.dev_buf            = new_buf;
         si.cap_elems          = alloc_elems;
@@ -2141,11 +2165,11 @@ void * ggml_cuda_hc_mix_f16_acquire(
 
 void ggml_cuda_hc_mix_f16_publish(
         ggml_backend_cuda_context & ctx, const ggml_tensor * dst, int stream_no, void * ptr, int64_t n_elems) {
-    if (!dst || !ptr || n_elems <= 0) {
+    if (!dst || !ptr || n_elems <= 0 || stream_no < 0 || stream_no >= GGML_CUDA_MAX_STREAMS) {
         return;
     }
     constexpr int N_SLOTS = ggml_backend_cuda_context::HC_MIX_F16_SLOTS;
-    auto & ring = ctx.hc_mix_f16_ring;
+    auto & ring = ctx.hc_mix_f16_rings[stream_no];
     for (int i = 0; i < N_SLOTS; ++i) {
         auto & s = ring.slots[i];
         if (s.dev_buf == ptr) {
@@ -2165,11 +2189,11 @@ void ggml_cuda_hc_mix_f16_publish(
 
 const void * ggml_cuda_hc_mix_f16_lookup(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src, int stream_no) {
-    if (!src) {
+    if (!src || stream_no < 0 || stream_no >= GGML_CUDA_MAX_STREAMS) {
         return nullptr;
     }
     constexpr int N_SLOTS = ggml_backend_cuda_context::HC_MIX_F16_SLOTS;
-    const auto & ring = ctx.hc_mix_f16_ring;
+    const auto & ring = ctx.hc_mix_f16_rings[stream_no];
     for (int i = 0; i < N_SLOTS; ++i) {
         const auto & s = ring.slots[i];
         if (s.dev_buf == nullptr || s.src_data == nullptr || s.stream_no != stream_no) {
@@ -2186,51 +2210,55 @@ const void * ggml_cuda_hc_mix_f16_lookup(
 void ggml_cuda_hc_mix_f16_invalidate(
         ggml_backend_cuda_context & ctx, const ggml_tensor * written_dst, bool broad_write) {
     constexpr int N_SLOTS = ggml_backend_cuda_context::HC_MIX_F16_SLOTS;
-    auto & ring = ctx.hc_mix_f16_ring;
-    for (int i = 0; i < N_SLOTS; ++i) {
-        auto & s = ring.slots[i];
-        if (s.src_data == nullptr) {
-            continue;
-        }
-        if (broad_write || written_dst == nullptr) {
-            s.src_tensor          = nullptr;
-            s.src_data            = nullptr;
-            s.src_elems           = 0;
-            s.awaiting_self_inval = false;
-            continue;
-        }
-        if (written_dst == s.src_tensor) {
-            s.awaiting_self_inval = false;
-            continue;
-        }
-        if (s.awaiting_self_inval) {
-            continue;
-        }
-        const uintptr_t a0 = (uintptr_t) s.src_data;
-        const uintptr_t a1 = a0 + (size_t) s.src_elems * sizeof(float);
-        const uintptr_t b0 = (uintptr_t) written_dst->data;
-        const uintptr_t b1 = b0 + ggml_nbytes(written_dst);
-        if (b0 < a1 && a0 < b1) {
-            s.src_tensor          = nullptr;
-            s.src_data            = nullptr;
-            s.src_elems           = 0;
-            s.awaiting_self_inval = false;
+    for (int st = 0; st < GGML_CUDA_MAX_STREAMS; ++st) {
+        auto & ring = ctx.hc_mix_f16_rings[st];
+        for (int i = 0; i < N_SLOTS; ++i) {
+            auto & s = ring.slots[i];
+            if (s.src_data == nullptr) {
+                continue;
+            }
+            if (broad_write || written_dst == nullptr) {
+                s.src_tensor          = nullptr;
+                s.src_data            = nullptr;
+                s.src_elems           = 0;
+                s.awaiting_self_inval = false;
+                continue;
+            }
+            if (written_dst == s.src_tensor) {
+                s.awaiting_self_inval = false;
+                continue;
+            }
+            if (s.awaiting_self_inval) {
+                continue;
+            }
+            const uintptr_t a0 = (uintptr_t) s.src_data;
+            const uintptr_t a1 = a0 + (size_t) s.src_elems * sizeof(float);
+            const uintptr_t b0 = (uintptr_t) written_dst->data;
+            const uintptr_t b1 = b0 + ggml_nbytes(written_dst);
+            if (b0 < a1 && a0 < b1) {
+                s.src_tensor          = nullptr;
+                s.src_data            = nullptr;
+                s.src_elems           = 0;
+                s.awaiting_self_inval = false;
+            }
         }
     }
 }
 
 void ggml_cuda_hc_mix_f16_clear(ggml_backend_cuda_context & ctx) {
     constexpr int N_SLOTS = ggml_backend_cuda_context::HC_MIX_F16_SLOTS;
-    auto & ring = ctx.hc_mix_f16_ring;
-    for (int i = 0; i < N_SLOTS; ++i) {
-        auto & s = ring.slots[i];
-        s.src_tensor          = nullptr;
-        s.src_data            = nullptr;
-        s.src_elems           = 0;
-        s.stream_no           = -1;
-        s.awaiting_self_inval = false;
+    for (int st = 0; st < GGML_CUDA_MAX_STREAMS; ++st) {
+        auto & ring = ctx.hc_mix_f16_rings[st];
+        for (int i = 0; i < N_SLOTS; ++i) {
+            auto & s = ring.slots[i];
+            s.src_tensor          = nullptr;
+            s.src_data            = nullptr;
+            s.src_elems           = 0;
+            s.stream_no           = -1;
+            s.awaiting_self_inval = false;
+        }
+        ring.next_slot = 0;
     }
-    ring.next_slot = 0;
 }
 
 #else

@@ -1,12 +1,5 @@
 #include "allreduce-oneshot.cuh"
 
-static ggml_cuda_ar1_fused_hc_state g_ar1_fused_hc[GGML_CUDA_MAX_DEVICES];
-
-ggml_cuda_ar1_fused_hc_state * ggml_cuda_ar1_fused_hc_get(int device) {
-    GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
-    return &g_ar1_fused_hc[device];
-}
-
 #if defined(__linux__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 #include <cuda_bf16.h>
@@ -2246,7 +2239,7 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
         GGML_ASSERT(cuda_ctx->device == st->devices[i]);
         ggml_cuda_set_device(st->devices[i]);
         cudaStream_t stream = cuda_ctx->stream();
-        auto * ar1_hc_state = ggml_cuda_ar1_fused_hc_get(st->devices[i]);
+        auto * ar1_hc_state = ggml_cuda_ar1_fused_hc_get(*cuda_ctx);
         *ar1_hc_state = {};
 
         static const bool prefetch = getenv("GGML_CUDA_AR1_PREFETCH") == nullptr || atoi(getenv("GGML_CUDA_AR1_PREFETCH")) != 0;
@@ -2293,7 +2286,7 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
         for (int r = 0; r < st->n_ranks; r++) {
             bases.p[r] = st->dev_slices[i][r];
         }
-        auto * ar1_hc_state = ggml_cuda_ar1_fused_hc_get(st->devices[i]);
+        auto * ar1_hc_state = ggml_cuda_ar1_fused_hc_get(*cuda_ctx);
         *ar1_hc_state = {};
 
         auto ar1_is_view = [](const ggml_tensor * t) -> bool {

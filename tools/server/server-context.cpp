@@ -8702,6 +8702,10 @@ private:
 
         ctx_tgt = nullptr;
         model_tgt = nullptr;
+        last_lora_active       = false;
+        last_lora_ctx          = nullptr;
+        last_embeddings_active = -1;
+        last_embeddings_ctx    = nullptr;
 
         mtmd_free(mctx);
         mctx = nullptr;
@@ -10346,6 +10350,10 @@ private:
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
+        last_lora_active       = false;
+        last_lora_ctx          = nullptr;
+        last_embeddings_active = -1;
+        last_embeddings_ctx    = nullptr;
 
         if (model_tgt == nullptr) {
             SRV_ERR("failed to load model, '%s'\n", params_base.model.path.c_str());
