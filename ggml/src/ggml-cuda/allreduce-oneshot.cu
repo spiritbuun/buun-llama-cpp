@@ -24,6 +24,8 @@
 //   flag block: [n_slots + 1][n_ranks][3] x 128 bytes (published / done / chunk reduced)
 static constexpr int    GGML_CUDA_AR1_MAX_RANKS = GGML_CUDA_MAX_DEVICES;
 static constexpr int    GGML_CUDA_AR1_SLOTS     = 4;
+static constexpr int    GGML_CUDA_AR1_F4_SLOTS  = 8;
+static_assert((GGML_CUDA_AR1_F4_SLOTS & (GGML_CUDA_AR1_F4_SLOTS - 1)) == 0, "GGML_CUDA_AR1_F4_SLOTS must be a power of 2");
 static constexpr size_t GGML_CUDA_AR1_LINE      = 128;
 
 struct ggml_cuda_ar_oneshot {
@@ -57,7 +59,7 @@ struct ggml_cuda_ar_oneshot {
     // Pure float4 P2P push + per-token single-flag sync (2-rank NVLink/P2P fast path: 0% tag overhead, 0 SMEM transpose)
     char     * p2p_f4_recv[GGML_CUDA_AR1_MAX_RANKS] = {}; // [2 halves: hc_norm + df2] x 8 slots x 16 tok x 2048 f32 = 2 MiB/GPU
     uint32_t * p2p_f4_flag[GGML_CUDA_AR1_MAX_RANKS] = {}; // 32 uint32s: [0..15] hc_norm flags, [16..31] df2 flags
-    uint32_t * p2p_f4_seq[GGML_CUDA_AR1_MAX_RANKS]  = {}; // 80 uint32s: [0..63] hc_norm (t*4+h), [64..79] df2 (t)
+    uint32_t * p2p_f4_seq[GGML_CUDA_AR1_MAX_RANKS]  = {}; // 96 uint32s: [0..63] hc_norm (t*4+h), [64..65] df2 uint64 gen, [66..81] df2 CTA barrier
 };
 // flags live in mapped host memory: system-scope acquire loads and release stores, with a system fence after
 // each store so the flag is pushed out while the same thread keeps polling
@@ -626,7 +628,7 @@ k_ar1_f4_p2p_2rank_hc_norm(
     }
     __syncthreads();
     const uint32_t seq  = s_seq;
-    const int      slot = (int) (seq & 7u);
+    const int      slot = (int) (seq & (uint32_t) (GGML_CUDA_AR1_F4_SLOTS - 1));
 
     const float4 * dst4 = reinterpret_cast<const float4 *>(dst + (size_t) t * N_EMBD);
     const float4 v0 = active ? dst4[tid]       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -673,7 +675,7 @@ k_ar1_f4_p2p_2rank_hc_norm(
     const float4 ga1 = ld_f4(g_p + (tid + 256) * 4);
 
     if (tid == 0) {
-        while (ar1_ld_acq_sys(my_flag + t) < seq) {
+        while ((int32_t) (ar1_ld_acq_sys(my_flag + t) - seq) < 0) {
         }
     }
     __syncthreads();
@@ -795,7 +797,7 @@ __device__ __forceinline__ float4 ar1_df2_load_base4<half>(const half * p) {
 template <typename BaseT>
 static __global__ void __launch_bounds__(256)
 k_ar1_f4_p2p_2rank_dflash2_conv_norm(
-        const float * __restrict__ dst, int * state,
+        const float * __restrict__ dst,
         char * my_f4_base, char * peer_f4_base,
         uint32_t * my_flag, uint32_t * peer_flag,
         uint32_t * seq_base,
@@ -816,6 +818,7 @@ k_ar1_f4_p2p_2rank_dflash2_conv_norm(
         const int needs_barrier) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     constexpr int N_EMBD = 2048;
+    constexpr unsigned long long AR1_DF2_F4_LCM = 720720ULL; // lcm(1..16)
 
     const int tid  = (int) threadIdx.x;
     const int warp = tid >> 5;
@@ -826,10 +829,12 @@ k_ar1_f4_p2p_2rank_dflash2_conv_norm(
     __shared__ float    s_sq[8];
     __shared__ float    s_p[256];
 
+    // Launch-wide generation shared by all active token CTAs (valid across width changes
+    // like 1 -> 2 and 8 -> 1 -> 8 and across CUDA graph replay).
     if (tid == 0) {
-        const uint32_t seq = seq_base[t] + 1u;
-        seq_base[t] = seq;
-        s_seq = seq;
+        const unsigned long long inc = AR1_DF2_F4_LCM / (unsigned long long) nt_tok;
+        const unsigned long long old = atomicAdd(reinterpret_cast<unsigned long long *>(seq_base), inc);
+        s_seq = (uint32_t) (old / AR1_DF2_F4_LCM) + 1u;
     }
     const float * p_row = projected + (int64_t) t * (4 * n_groups) + (int64_t) side * 2 * n_groups;
     if (tid < (int) (2 * n_groups)) {
@@ -837,7 +842,7 @@ k_ar1_f4_p2p_2rank_dflash2_conv_norm(
     }
     __syncthreads();
     const uint32_t seq  = s_seq;
-    const int      slot = (int) (seq & 7u);
+    const int      slot = (int) (seq & (uint32_t) (GGML_CUDA_AR1_F4_SLOTS - 1));
     const bool has_prev = (t % block_size) != 0;
 
     const float4 * dst4 = reinterpret_cast<const float4 *>(dst + (size_t) t * N_EMBD);
@@ -879,10 +884,10 @@ k_ar1_f4_p2p_2rank_dflash2_conv_norm(
     const float4 bk11 = has_prev ? ar1_df2_load_base4(b_row + N_EMBD + (tid + 256) * 4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     if (tid == 0) {
-        while (ar1_ld_acq_sys(my_flag + t) < seq) {
+        while ((int32_t) (ar1_ld_acq_sys(my_flag + t) - seq) < 0) {
         }
         if (has_prev) {
-            while (ar1_ld_acq_sys(my_flag + (t - 1)) < seq) {
+            while ((int32_t) (ar1_ld_acq_sys(my_flag + (t - 1)) - seq) < 0) {
             }
         }
     }
@@ -913,16 +918,17 @@ k_ar1_f4_p2p_2rank_dflash2_conv_norm(
     }
 
     // All reads from dst and projected are complete; barrier before writing add_dst/norm_dst if aliased.
+    // Dedicated barrier slots at seq_base[2 + 0..15] avoid colliding with LL's dev_state barrier.
     if (needs_barrier && nt_tok > 1) {
         if (tid == 0) {
             asm volatile("st.release.gpu.global.u32 [%0], %1;"
-                :: "l"(&state[6 + GGML_CUDA_AR1_SLOTS + t]), "r"(seq) : "memory");
+                :: "l"(&seq_base[2 + t]), "r"(seq) : "memory");
         }
         if (tid < nt_tok) {
             uint32_t v = 0u;
             do {
                 asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                    : "=r"(v) : "l"(&state[6 + GGML_CUDA_AR1_SLOTS + tid]) : "memory");
+                    : "=r"(v) : "l"(&seq_base[2 + tid]) : "memory");
             } while (v != seq);
         }
         __syncthreads();
@@ -982,7 +988,7 @@ k_ar1_f4_p2p_2rank_dflash2_conv_norm(
     ar1_st_f4_maybe_unaligned(norm_dst + row_off + (tid + 256) * 4,
         make_float4(y1.x * inv * ga1.x, y1.y * inv * ga1.y, y1.z * inv * ga1.z, y1.w * inv * ga1.w));
 #else
-    GGML_UNUSED_VARS(dst, state, my_f4_base, peer_f4_base, my_flag, peer_flag, seq_base, rank, nt_tok, active,
+    GGML_UNUSED_VARS(dst, my_f4_base, peer_f4_base, my_flag, peer_flag, seq_base, rank, nt_tok, active,
         pf, projected, base, residual, gamma, add_dst, norm_dst, n_groups, side, group_size, block_size, eps, write_add, needs_barrier);
     NO_DEVICE_CODE;
 #endif
@@ -2037,8 +2043,8 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
         ggml_cuda_set_device(devices[i]);
         void * dptr = nullptr;
         if (cudaHostGetDevicePointer(&dptr, st->host_base, 0) != cudaSuccess ||
-                cudaMalloc(&st->dev_state[i], (6 + GGML_CUDA_AR1_SLOTS + 8) * sizeof(int)) != cudaSuccess ||
-                cudaMemset(st->dev_state[i], 0, (6 + GGML_CUDA_AR1_SLOTS + 8) * sizeof(int)) != cudaSuccess) {
+                cudaMalloc(&st->dev_state[i], (6 + GGML_CUDA_AR1_SLOTS + 16) * sizeof(int)) != cudaSuccess ||
+                cudaMemset(st->dev_state[i], 0, (6 + GGML_CUDA_AR1_SLOTS + 16) * sizeof(int)) != cudaSuccess) {
             (void) cudaGetLastError();
             ggml_cuda_ar_oneshot_free(st);
             return nullptr;
@@ -2125,13 +2131,13 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
                             if (st->p2p_xn_16[i] != nullptr) { (void) cudaFree(st->p2p_xn_16[i]); st->p2p_xn_16[i] = nullptr; }
                             if (st->p2p_rs[i] != nullptr)    { (void) cudaFree(st->p2p_rs[i]);    st->p2p_rs[i]    = nullptr; }
                         }
-                        const size_t f4_recv_bytes = (size_t) 2 * GGML_CUDA_AR1_SLOTS * 16 * 2048 * sizeof(float);
+                        const size_t f4_recv_bytes = (size_t) 2 * GGML_CUDA_AR1_F4_SLOTS * 16 * 2048 * sizeof(float);
                         if (cudaMalloc((void **) &st->p2p_f4_recv[i], f4_recv_bytes) != cudaSuccess ||
                                 cudaMemset(st->p2p_f4_recv[i], 0, f4_recv_bytes) != cudaSuccess ||
                                 cudaMalloc((void **) &st->p2p_f4_flag[i], 32 * sizeof(uint32_t)) != cudaSuccess ||
                                 cudaMemset(st->p2p_f4_flag[i], 0, 32 * sizeof(uint32_t)) != cudaSuccess ||
-                                cudaMalloc((void **) &st->p2p_f4_seq[i],  80 * sizeof(uint32_t)) != cudaSuccess ||
-                                cudaMemset(st->p2p_f4_seq[i],  0, 80 * sizeof(uint32_t)) != cudaSuccess) {
+                                cudaMalloc((void **) &st->p2p_f4_seq[i],  96 * sizeof(uint32_t)) != cudaSuccess ||
+                                cudaMemset(st->p2p_f4_seq[i],  0, 96 * sizeof(uint32_t)) != cudaSuccess) {
                             (void) cudaGetLastError();
                             if (st->p2p_f4_recv[i] != nullptr) { (void) cudaFree(st->p2p_f4_recv[i]); st->p2p_f4_recv[i] = nullptr; }
                             if (st->p2p_f4_flag[i] != nullptr) { (void) cudaFree(st->p2p_f4_flag[i]); st->p2p_f4_flag[i] = nullptr; }
@@ -2158,6 +2164,18 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
                         if (st->p2p_rs[i] != nullptr) {
                             (void) cudaFree(st->p2p_rs[i]);
                             st->p2p_rs[i] = nullptr;
+                        }
+                        if (st->p2p_f4_recv[i] != nullptr) {
+                            (void) cudaFree(st->p2p_f4_recv[i]);
+                            st->p2p_f4_recv[i] = nullptr;
+                        }
+                        if (st->p2p_f4_flag[i] != nullptr) {
+                            (void) cudaFree(st->p2p_f4_flag[i]);
+                            st->p2p_f4_flag[i] = nullptr;
+                        }
+                        if (st->p2p_f4_seq[i] != nullptr) {
+                            (void) cudaFree(st->p2p_f4_seq[i]);
+                            st->p2p_f4_seq[i] = nullptr;
                         }
                     }
                 }
@@ -2264,10 +2282,11 @@ bool ggml_cuda_ar_oneshot_eligible(const ggml_cuda_ar_oneshot * st, ggml_tensor 
     return true;
 }
 
-// Every rank's launches go to that rank's own stream and the mode decisions depend only on the message, so
-// the ranks can be enqueued independently (one issuer thread per device); the kernels synchronize on-device.
+// Every rank's launches go to that rank's own stream and the mode/epilogue decisions are computed
+// symmetrically from both ranks' tensors and `next_all[0..n_ranks-1]`, so the ranks can be enqueued
+// independently (one issuer thread per device) while always agreeing on the exact wire protocol.
 bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend_t backend, ggml_tensor ** tensors, int rank,
-        const ggml_cgraph * next) {
+        const ggml_cgraph * next, const ggml_cgraph * const * next_all) {
     if (tensors[0] != nullptr && tensors[0]->op == GGML_OP_GET_ROWS) {
         const int i = rank;
         auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
@@ -2384,16 +2403,39 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
             const ar1_prefetch pf = ar1_prefetch_plan(prefetch ? next : nullptr, ggml_cuda_info().devices[st->devices[i]].l2_size / 2);
             static const bool fuse_hc = getenv("GGML_CUDA_AR1_FUSE_HC") == nullptr || atoi(getenv("GGML_CUDA_AR1_FUSE_HC")) != 0;
             if (st->use_p2p && st->n_ranks == 2 && (size_t) ((n + 2) / 3) * 16 <= st->p2p_ll_bytes) {
-                const ggml_tensor * matched_post = nullptr;
-                const ggml_tensor * matched_mix  = nullptr;
-                bool matched_mix_bf16 = false;
-                ar1_hc_post_args hp = {};
-                int post_n_embd = 0;
-                int post_nt     = 0;
+                enum ar1_epi_kind {
+                    AR1_EPI_NONE = 0,
+                    AR1_EPI_HC_POST,
+                    AR1_EPI_HC_NORM,
+                    AR1_EPI_DF2_CONV_NORM,
+                };
+                struct ar1_rank_epilogue_plan {
+                    ar1_epi_kind        kind             = AR1_EPI_NONE;
+                    const ggml_tensor * matched_post     = nullptr;
+                    const ggml_tensor * matched_mix      = nullptr;
+                    bool                matched_mix_bf16 = false;
+                    ar1_hc_post_args    hp               = {};
+                    int                 post_n_embd      = 0;
+                    int                 post_nt          = 0;
+                    const ggml_tensor * matched_df2_conv = nullptr;
+                    const ggml_tensor * matched_df2_add  = nullptr;
+                    const ggml_tensor * matched_df2_rms  = nullptr;
+                    const ggml_tensor * matched_df2_mul  = nullptr;
+                    const ggml_tensor * df2_residual     = nullptr;
+                    const ggml_tensor * df2_gamma        = nullptr;
+                    int                 df2_write_add    = 1;
+                    int                 df2_needs_bar    = 0;
+                    int                 df2_nt           = 0;
+                    int32_t             df2_group_size   = 0;
+                };
 
-                if (fuse_hc && next != nullptr && next->n_nodes > 0) {
-                    const int post_idx = ar1_next_non_view(next, 0);
-                    const ggml_tensor * post = (post_idx < next->n_nodes) ? next->nodes[post_idx] : nullptr;
+                auto match_rank_epilogue = [&](int r, const ggml_tensor * tensor_r, const ggml_cgraph * next_r) -> ar1_rank_epilogue_plan {
+                    ar1_rank_epilogue_plan p;
+                    if (!fuse_hc || tensor_r == nullptr || next_r == nullptr || next_r->n_nodes <= 0) {
+                        return p;
+                    }
+                    const int post_idx = ar1_next_non_view(next_r, 0);
+                    const ggml_tensor * post = (post_idx < next_r->n_nodes) ? next_r->nodes[post_idx] : nullptr;
                     if (post != nullptr && post->op == GGML_OP_DSV4_HC_POST &&
                             (post->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
                             post->src[0] != nullptr && post->src[1] != nullptr &&
@@ -2406,7 +2448,7 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                         const int64_t ne1 = px->ne[1];
                         if (px->type == GGML_TYPE_F32 && pres->type == GGML_TYPE_F32 && pinj->type == GGML_TYPE_F32 &&
                                 ggml_is_contiguous(px) && ggml_is_contiguous(pres) &&
-                                px->data == tensors[i]->data && ggml_nbytes(px) == ggml_nbytes(tensors[i]) &&
+                                px->data == tensor_r->data && ggml_nbytes(px) == ggml_nbytes(tensor_r) &&
                                 ne0 > 0 && (ne0 % 4) == 0 && ne1 >= 1 && ne1 <= 16 &&
                                 px->ne[2] == 1 && px->ne[3] == 1 &&
                                 post->ne[0] == ne0 && post->ne[1] == 4 && post->ne[2] == ne1 && post->ne[3] == 1 &&
@@ -2416,40 +2458,40 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                                 (((uintptr_t) px->data & 15) == 0) &&
                                 (post->data == pres->data || !ar1_ranges_overlap(post, pres)) &&
                                 !ar1_ranges_overlap(post, px) && !ar1_ranges_overlap(post, pinj)) {
-                            matched_post    = post;
-                            post_n_embd     = (int) ne0;
-                            post_nt         = (int) ne1;
-                            hp.res          = (const float *) pres->data;
-                            hp.inj          = (const float *) pinj->data;
-                            hp.dst          = (float *) post->data;
-                            hp.sp0          = (int64_t) (pinj->nb[0] / sizeof(float));
-                            hp.sp1          = (int64_t) (pinj->nb[1] / sizeof(float));
-                            hp.from_inject  = ggml_get_op_params_i32(post, 0) != 0 ? 1 : 0;
-                            hp.inject_scale = ggml_get_op_params_f32(post, 1);
+                            p.matched_post    = post;
+                            p.post_n_embd     = (int) ne0;
+                            p.post_nt         = (int) ne1;
+                            p.hp.res          = (const float *) pres->data;
+                            p.hp.inj          = (const float *) pinj->data;
+                            p.hp.dst          = (float *) post->data;
+                            p.hp.sp0          = (int64_t) (pinj->nb[0] / sizeof(float));
+                            p.hp.sp1          = (int64_t) (pinj->nb[1] / sizeof(float));
+                            p.hp.from_inject  = ggml_get_op_params_i32(post, 0) != 0 ? 1 : 0;
+                            p.hp.inject_scale = ggml_get_op_params_f32(post, 1);
+                            p.kind            = AR1_EPI_HC_POST;
 
                             // Fuse AR + hc_post + 32-CTA hc_mix RMSNorm on T in [2..8], n_embd == 2048 when
                             // px has no other consumers after post (zero race across the 4 stream CTAs!).
-                            // Eliminates 80x dsv4_hc_mix_norm_{f16,bf16}_kernel launches (~175 us/rd!).
-                            if (post_nt >= 2) {
-                                const int mix_idx = ar1_next_non_view(next, post_idx + 1);
-                                const ggml_tensor * mix = (mix_idx < next->n_nodes) ? next->nodes[mix_idx] : nullptr;
+                            if (p.post_nt >= 2) {
+                                const int mix_idx = ar1_next_non_view(next_r, post_idx + 1);
+                                const ggml_tensor * mix = (mix_idx < next_r->n_nodes) ? next_r->nodes[mix_idx] : nullptr;
                                 if (mix != nullptr && mix->op == GGML_OP_DSV4_HC_MIX &&
                                         (mix->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
                                         mix->src[2] != nullptr &&
                                         (mix->src[2]->type == GGML_TYPE_F8_E4M3 || mix->src[2]->type == GGML_TYPE_BF16)) {
-                                    bool px_dead_after_post = ((tensors[i]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0);
+                                    bool px_dead_after_post = ((tensor_r->flags & GGML_TENSOR_FLAG_OUTPUT) == 0);
                                     if (px_dead_after_post) {
                                         auto ar1_aliases_px = [&](const ggml_tensor * t) -> bool {
                                             while (t != nullptr) {
-                                                if (t == px || t == tensors[i]) {
+                                                if (t == px || t == tensor_r) {
                                                     return true;
                                                 }
                                                 t = t->view_src;
                                             }
                                             return false;
                                         };
-                                        for (int k = post_idx + 1; k < next->n_nodes; ++k) {
-                                            const ggml_tensor * kn = next->nodes[k];
+                                        for (int k = post_idx + 1; k < next_r->n_nodes; ++k) {
+                                            const ggml_tensor * kn = next_r->nodes[k];
                                             for (int s = 0; s < GGML_MAX_SRC; ++s) {
                                                 if (ar1_aliases_px(kn->src[s])) {
                                                     px_dead_after_post = false;
@@ -2460,120 +2502,136 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                                         }
                                     }
                                     const bool norm_ok = px_dead_after_post &&
-                                        post_n_embd == 2048 && post_nt <= 8 &&
-                                        cuda_ctx->curr_stream_no == 0 &&
-                                        st->p2p_xn_16[i] != nullptr && st->p2p_rs[i] != nullptr &&
+                                        p.post_n_embd == 2048 && p.post_nt <= 8 &&
+                                        st->p2p_xn_16[r] != nullptr && st->p2p_rs[r] != nullptr &&
                                         mix->src[0] != nullptr && mix->src[0]->data == post->data &&
                                         mix->src[1] != nullptr && mix->src[1]->type == GGML_TYPE_F32 &&
                                         ggml_is_contiguous(mix->src[1]) &&
                                         mix->src[1]->ne[0] == 2048 && mix->src[1]->ne[1] == 4;
                                     if (norm_ok) {
-                                        matched_mix      = mix;
-                                        matched_mix_bf16 = (mix->src[2]->type == GGML_TYPE_BF16);
+                                        p.matched_mix      = mix;
+                                        p.matched_mix_bf16 = (mix->src[2]->type == GGML_TYPE_BF16);
+                                        p.kind             = AR1_EPI_HC_NORM;
                                     } else {
-                                        matched_post = nullptr;
+                                        p.matched_post = nullptr;
+                                        p.kind         = AR1_EPI_NONE;
                                     }
                                 }
                             }
                         }
                     }
-                }
 
-                const ggml_tensor * matched_df2_conv = nullptr;
-                const ggml_tensor * matched_df2_add  = nullptr;
-                const ggml_tensor * matched_df2_rms  = nullptr;
-                const ggml_tensor * matched_df2_mul  = nullptr;
-                const ggml_tensor * df2_residual     = nullptr;
-                const ggml_tensor * df2_gamma        = nullptr;
-                int                 df2_write_add    = 1;
-                int                 df2_needs_bar    = 0;
-
-                if (fuse_hc && matched_post == nullptr && next != nullptr && next->n_nodes >= 4) {
-                    const int c_idx = ar1_next_non_view(next, 0);
-                    const ggml_tensor * conv = (c_idx < next->n_nodes) ? next->nodes[c_idx] : nullptr;
-                    if (conv != nullptr && conv->op == GGML_OP_DFLASH2_CONV &&
-                            (conv->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
-                            (conv->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
-                            conv->src[0] != nullptr && conv->src[1] != nullptr && conv->src[2] != nullptr &&
-                            conv->type == GGML_TYPE_F32 && ggml_is_contiguous(conv) &&
-                            conv->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(conv->src[0]) &&
-                            conv->src[0]->data == tensors[i]->data &&
-                            ggml_nbytes(conv->src[0]) == ggml_nbytes(tensors[i]) &&
-                            conv->ne[0] == 2048 && conv->ne[1] >= 1 && conv->ne[1] <= 8 &&
-                            conv->ne[2] == 1 && conv->ne[3] == 1 &&
-                            ggml_get_op_params_i32(conv, 1) >= 16 &&
-                            (conv->src[2]->type == GGML_TYPE_F16 || conv->src[2]->type == GGML_TYPE_BF16 || conv->src[2]->type == GGML_TYPE_F32)) {
-                        const int a_idx = ar1_next_non_view(next, c_idx + 1);
-                        const int r_idx = (a_idx < next->n_nodes) ? ar1_next_non_view(next, a_idx + 1) : next->n_nodes;
-                        const int m_idx = (r_idx < next->n_nodes) ? ar1_next_non_view(next, r_idx + 1) : next->n_nodes;
-                        if (m_idx < next->n_nodes) {
-                            const ggml_tensor * add = next->nodes[a_idx];
-                            const ggml_tensor * rms = next->nodes[r_idx];
-                            const ggml_tensor * mul = next->nodes[m_idx];
-                            if (add->op == GGML_OP_ADD && rms->op == GGML_OP_RMS_NORM && mul->op == GGML_OP_MUL &&
-                                    (rms->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
-                                    (add->src[0] == conv || add->src[1] == conv) &&
-                                    rms->src[0] == add &&
-                                    (mul->src[0] == rms || mul->src[1] == rms)) {
-                                const ggml_tensor * res = (add->src[0] == conv) ? add->src[1] : add->src[0];
-                                const ggml_tensor * gam = (mul->src[0] == rms)  ? mul->src[1] : mul->src[0];
-                                bool dead_ok = ((tensors[i]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0);
-                                bool add_dead_in_next = ((add->flags & GGML_TENSOR_FLAG_OUTPUT) == 0);
-                                auto aliases_any = [&](const ggml_tensor * t, const ggml_tensor * target) -> bool {
-                                    while (t != nullptr) {
-                                        if (t == target) { return true; }
-                                        t = t->view_src;
-                                    }
-                                    return false;
-                                };
-                                // Ensure tensors[i]/conv->src[0], conv, and rms are never read after their fused consumer.
-                                for (int k = c_idx + 1; k < next->n_nodes && dead_ok; ++k) {
-                                    const ggml_tensor * kn = next->nodes[k];
-                                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                                        if (aliases_any(kn->src[s], tensors[i]) || aliases_any(kn->src[s], conv->src[0])) {
-                                            dead_ok = false; break;
+                    if (p.matched_post == nullptr && next_r->n_nodes >= 4) {
+                        const int c_idx = ar1_next_non_view(next_r, 0);
+                        const ggml_tensor * conv = (c_idx < next_r->n_nodes) ? next_r->nodes[c_idx] : nullptr;
+                        if (conv != nullptr && conv->op == GGML_OP_DFLASH2_CONV &&
+                                (conv->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                                (conv->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                conv->src[0] != nullptr && conv->src[1] != nullptr && conv->src[2] != nullptr &&
+                                conv->type == GGML_TYPE_F32 && ggml_is_contiguous(conv) &&
+                                conv->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(conv->src[0]) &&
+                                conv->src[0]->data == tensor_r->data &&
+                                ggml_nbytes(conv->src[0]) == ggml_nbytes(tensor_r) &&
+                                conv->ne[0] == 2048 && conv->ne[1] >= 1 && conv->ne[1] <= 8 &&
+                                conv->ne[2] == 1 && conv->ne[3] == 1 &&
+                                ggml_get_op_params_i32(conv, 1) >= 16 &&
+                                (conv->src[2]->type == GGML_TYPE_F16 || conv->src[2]->type == GGML_TYPE_BF16 || conv->src[2]->type == GGML_TYPE_F32)) {
+                            const int a_idx = ar1_next_non_view(next_r, c_idx + 1);
+                            const int r_idx = (a_idx < next_r->n_nodes) ? ar1_next_non_view(next_r, a_idx + 1) : next_r->n_nodes;
+                            const int m_idx = (r_idx < next_r->n_nodes) ? ar1_next_non_view(next_r, r_idx + 1) : next_r->n_nodes;
+                            if (m_idx < next_r->n_nodes) {
+                                const ggml_tensor * add = next_r->nodes[a_idx];
+                                const ggml_tensor * rms = next_r->nodes[r_idx];
+                                const ggml_tensor * mul = next_r->nodes[m_idx];
+                                if (add->op == GGML_OP_ADD && rms->op == GGML_OP_RMS_NORM && mul->op == GGML_OP_MUL &&
+                                        (rms->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                        (add->src[0] == conv || add->src[1] == conv) &&
+                                        rms->src[0] == add &&
+                                        (mul->src[0] == rms || mul->src[1] == rms)) {
+                                    const ggml_tensor * res = (add->src[0] == conv) ? add->src[1] : add->src[0];
+                                    const ggml_tensor * gam = (mul->src[0] == rms)  ? mul->src[1] : mul->src[0];
+                                    bool dead_ok = ((tensor_r->flags & GGML_TENSOR_FLAG_OUTPUT) == 0);
+                                    bool add_dead_in_next = ((add->flags & GGML_TENSOR_FLAG_OUTPUT) == 0);
+                                    auto aliases_any = [&](const ggml_tensor * t, const ggml_tensor * target) -> bool {
+                                        while (t != nullptr) {
+                                            if (t == target) { return true; }
+                                            t = t->view_src;
                                         }
-                                        if (k != a_idx && aliases_any(kn->src[s], conv)) {
-                                            dead_ok = false; break;
-                                        }
-                                        if (k != m_idx && aliases_any(kn->src[s], rms)) {
-                                            dead_ok = false; break;
-                                        }
-                                        if (k != r_idx && aliases_any(kn->src[s], add)) {
-                                            add_dead_in_next = false;
+                                        return false;
+                                    };
+                                    for (int k = c_idx + 1; k < next_r->n_nodes && dead_ok; ++k) {
+                                        const ggml_tensor * kn = next_r->nodes[k];
+                                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                                            if (aliases_any(kn->src[s], tensor_r) || aliases_any(kn->src[s], conv->src[0])) {
+                                                dead_ok = false; break;
+                                            }
+                                            if (k != a_idx && aliases_any(kn->src[s], conv)) {
+                                                dead_ok = false; break;
+                                            }
+                                            if (k != m_idx && aliases_any(kn->src[s], rms)) {
+                                                dead_ok = false; break;
+                                            }
+                                            if (k != r_idx && aliases_any(kn->src[s], add)) {
+                                                add_dead_in_next = false;
+                                            }
                                         }
                                     }
-                                }
-                                const bool add_aliased_to_mul = (add->data == mul->data && add_dead_in_next);
-                                const bool am_ok = !ar1_ranges_overlap(add, mul) || add_aliased_to_mul;
-                                if (dead_ok && am_ok && res != nullptr && gam != nullptr &&
-                                        add->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32 &&
-                                        gam->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
-                                        ggml_is_contiguous(res) && ggml_is_contiguous(add) &&
-                                        ggml_is_contiguous(gam) && ggml_is_contiguous(mul) &&
-                                        ggml_are_same_shape(conv, res) && ggml_are_same_shape(conv, add) &&
-                                        ggml_are_same_shape(conv, mul) &&
-                                        gam->ne[0] == 2048 && gam->ne[1] == 1 && gam->ne[2] == 1 && gam->ne[3] == 1 &&
-                                        !ar1_ranges_overlap(add, conv->src[2]) &&
-                                        !ar1_ranges_overlap(add, gam) &&
-                                        (add->data == res->data || !ar1_ranges_overlap(add, res)) &&
-                                        !ar1_ranges_overlap(mul, conv->src[2]) &&
-                                        !ar1_ranges_overlap(mul, gam) &&
-                                        (mul->data == res->data || !ar1_ranges_overlap(mul, res))) {
-                                    matched_df2_conv = conv;
-                                    matched_df2_add  = add;
-                                    matched_df2_rms  = rms;
-                                    matched_df2_mul  = mul;
-                                    df2_residual     = res;
-                                    df2_gamma        = gam;
-                                    df2_write_add    = add_aliased_to_mul ? 0 : 1;
-                                    df2_needs_bar    = (ar1_ranges_overlap(add, tensors[i]) ||
-                                                        ar1_ranges_overlap(mul, tensors[i]) ||
-                                                        ar1_ranges_overlap(add, conv->src[1]) ||
-                                                        ar1_ranges_overlap(mul, conv->src[1])) ? 1 : 0;
+                                    const bool add_aliased_to_mul = (add->data == mul->data && add_dead_in_next);
+                                    const bool am_ok = !ar1_ranges_overlap(add, mul) || add_aliased_to_mul;
+                                    if (dead_ok && am_ok && res != nullptr && gam != nullptr &&
+                                            add->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32 &&
+                                            gam->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
+                                            ggml_is_contiguous(res) && ggml_is_contiguous(add) &&
+                                            ggml_is_contiguous(gam) && ggml_is_contiguous(mul) &&
+                                            ggml_are_same_shape(conv, res) && ggml_are_same_shape(conv, add) &&
+                                            ggml_are_same_shape(conv, mul) &&
+                                            gam->ne[0] == 2048 && gam->ne[1] == 1 && gam->ne[2] == 1 && gam->ne[3] == 1 &&
+                                            !ar1_ranges_overlap(add, conv->src[2]) &&
+                                            !ar1_ranges_overlap(add, gam) &&
+                                            (add->data == res->data || !ar1_ranges_overlap(add, res)) &&
+                                            !ar1_ranges_overlap(mul, conv->src[2]) &&
+                                            !ar1_ranges_overlap(mul, gam) &&
+                                            (mul->data == res->data || !ar1_ranges_overlap(mul, res))) {
+                                        p.kind             = AR1_EPI_DF2_CONV_NORM;
+                                        p.matched_df2_conv = conv;
+                                        p.matched_df2_add  = add;
+                                        p.matched_df2_rms  = rms;
+                                        p.matched_df2_mul  = mul;
+                                        p.df2_residual     = res;
+                                        p.df2_gamma        = gam;
+                                        p.df2_write_add    = add_aliased_to_mul ? 0 : 1;
+                                        p.df2_needs_bar    = (ar1_ranges_overlap(add, tensor_r) ||
+                                                              ar1_ranges_overlap(mul, tensor_r) ||
+                                                              ar1_ranges_overlap(add, conv->src[1]) ||
+                                                              ar1_ranges_overlap(mul, conv->src[1])) ? 1 : 0;
+                                        p.df2_nt           = (int) conv->ne[1];
+                                        p.df2_group_size   = ggml_get_op_params_i32(conv, 1);
+                                    }
                                 }
                             }
                         }
+                    }
+                    return p;
+                };
+
+                // Negotiate epilogue/protocol symmetrically across both ranks from the immutable
+                // per-rank next subgraphs so one rank declining an epilogue (e.g. local buffer
+                // overlap) forces both ranks onto the exact same wire protocol (no F4/LL mismatch).
+                ar1_rank_epilogue_plan my_plan;
+                ar1_epi_kind agreed_kind = AR1_EPI_NONE;
+                if (fuse_hc && next_all != nullptr && next_all[0] != nullptr && next_all[1] != nullptr) {
+                    const ar1_rank_epilogue_plan plan0 = match_rank_epilogue(0, tensors[0], next_all[0]);
+                    const ar1_rank_epilogue_plan plan1 = match_rank_epilogue(1, tensors[1], next_all[1]);
+                    my_plan = (i == 0) ? plan0 : plan1;
+                    if (plan0.kind == AR1_EPI_HC_NORM && plan1.kind == AR1_EPI_HC_NORM &&
+                            plan0.post_nt == plan1.post_nt) {
+                        agreed_kind = AR1_EPI_HC_NORM;
+                    } else if (plan0.matched_post != nullptr && plan1.matched_post != nullptr &&
+                            plan0.post_n_embd == plan1.post_n_embd && plan0.post_nt == plan1.post_nt) {
+                        agreed_kind = AR1_EPI_HC_POST;
+                    } else if (plan0.kind == AR1_EPI_DF2_CONV_NORM && plan1.kind == AR1_EPI_DF2_CONV_NORM &&
+                            plan0.df2_nt == plan1.df2_nt && plan0.df2_group_size == plan1.df2_group_size) {
+                        agreed_kind = AR1_EPI_DF2_CONV_NORM;
                     }
                 }
 
@@ -2585,23 +2643,22 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                                          st->p2p_f4_recv[0] != nullptr && st->p2p_f4_recv[1] != nullptr &&
                                          st->p2p_f4_flag[0] != nullptr && st->p2p_f4_flag[1] != nullptr &&
                                          st->p2p_f4_seq[0]  != nullptr && st->p2p_f4_seq[1]  != nullptr);
-                if (matched_mix != nullptr) {
-                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], matched_post, stream);
-                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], matched_mix, stream);
-                    const float eps = ggml_get_op_params_f32(matched_mix, 0);
-                    // Protocol selection depends only on communicator capabilities and shared tensor shapes
-                    // (tensors[0..n_ranks-1] 16B alignment was already verified across all ranks in can_allreduce).
+                if (agreed_kind == AR1_EPI_HC_NORM) {
+                    GGML_ASSERT(cuda_ctx->curr_stream_no == 0);
+                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], my_plan.matched_post, stream);
+                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], my_plan.matched_mix, stream);
+                    const float eps = ggml_get_op_params_f32(my_plan.matched_mix, 0);
                     const bool use_f4_hc = use_f4_p2p &&
-                        (ar1_f4_mode > 0 ? (post_nt >= 1 && post_nt <= 16) : (post_nt == 1));
+                        (ar1_f4_mode > 0 ? (my_plan.post_nt >= 1 && my_plan.post_nt <= 16) : (my_plan.post_nt == 1));
                     if (use_f4_hc) {
-                        const dim3 grid_hc((unsigned) post_nt, 4, 1);
-                        if (matched_mix_bf16) {
+                        const dim3 grid_hc((unsigned) my_plan.post_nt, 4, 1);
+                        if (my_plan.matched_mix_bf16) {
                             k_ar1_f4_p2p_2rank_hc_norm<true><<<grid_hc, 256, 0, stream>>>(
                                 (const float *) tensors[i]->data,
                                 st->p2p_f4_recv[i], st->p2p_f4_recv[1 - i],
                                 st->p2p_f4_flag[i], st->p2p_f4_flag[1 - i],
                                 st->p2p_f4_seq[i], i, active, pf,
-                                hp, (const float *) matched_mix->src[1]->data,
+                                my_plan.hp, (const float *) my_plan.matched_mix->src[1]->data,
                                 st->p2p_xn_16[i], st->p2p_rs[i], eps);
                         } else {
                             k_ar1_f4_p2p_2rank_hc_norm<false><<<grid_hc, 256, 0, stream>>>(
@@ -2609,145 +2666,143 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                                 st->p2p_f4_recv[i], st->p2p_f4_recv[1 - i],
                                 st->p2p_f4_flag[i], st->p2p_f4_flag[1 - i],
                                 st->p2p_f4_seq[i], i, active, pf,
-                                hp, (const float *) matched_mix->src[1]->data,
+                                my_plan.hp, (const float *) my_plan.matched_mix->src[1]->data,
                                 st->p2p_xn_16[i], st->p2p_rs[i], eps);
                         }
                     } else {
                         const dim3 grid_hc(8, 4, 1);
                         const int state_inc = AR1_MB_BLOCKS / 32;
-                        if (matched_mix_bf16) {
+                        if (my_plan.matched_mix_bf16) {
                             k_ar1_ll_p2p_2rank_hc_norm<true><<<grid_hc, 256, 0, stream>>>(
                                 (float *) tensors[i]->data, st->dev_state[i],
                                 st->p2p_recv[i], st->p2p_recv[1 - i],
-                                st->p2p_ll_bytes, i, post_nt, state_inc, active,
-                                pf, hp, (const float *) matched_mix->src[1]->data,
+                                st->p2p_ll_bytes, i, my_plan.post_nt, state_inc, active,
+                                pf, my_plan.hp, (const float *) my_plan.matched_mix->src[1]->data,
                                 st->p2p_xn_16[i], st->p2p_rs[i], eps);
                         } else {
                             k_ar1_ll_p2p_2rank_hc_norm<false><<<grid_hc, 256, 0, stream>>>(
                                 (float *) tensors[i]->data, st->dev_state[i],
                                 st->p2p_recv[i], st->p2p_recv[1 - i],
-                                st->p2p_ll_bytes, i, post_nt, state_inc, active,
-                                pf, hp, (const float *) matched_mix->src[1]->data,
+                                st->p2p_ll_bytes, i, my_plan.post_nt, state_inc, active,
+                                pf, my_plan.hp, (const float *) my_plan.matched_mix->src[1]->data,
                                 st->p2p_xn_16[i], st->p2p_rs[i], eps);
                         }
                     }
-                    ar1_hc_state->hc_post = matched_post;
-                    ar1_hc_state->hc_mix  = matched_mix;
+                    ar1_hc_state->hc_post = my_plan.matched_post;
+                    ar1_hc_state->hc_mix  = my_plan.matched_mix;
                     ar1_hc_state->xn_16   = st->p2p_xn_16[i];
                     ar1_hc_state->rs      = st->p2p_rs[i];
-                    ar1_hc_state->is_bf16 = matched_mix_bf16;
-                } else if (matched_post != nullptr) {
-                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], matched_post, stream);
+                    ar1_hc_state->is_bf16 = my_plan.matched_mix_bf16;
+                } else if (agreed_kind == AR1_EPI_HC_POST) {
+                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], my_plan.matched_post, stream);
                     k_ar1_ll_p2p_2rank_hc_post<<<AR1_LL_BLOCKS, AR1_LL_THREADS, 0, stream>>>(
                         (float *) tensors[i]->data, st->dev_state[i],
                         st->p2p_recv[i], st->p2p_recv[1 - i],
-                        st->p2p_ll_bytes, i, post_n_embd, post_nt, active, pf, hp);
-                    ar1_hc_state->hc_post = matched_post;
-                } else if (matched_df2_conv != nullptr) {
-                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], matched_df2_conv, stream);
-                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], matched_df2_add, stream);
-                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], matched_df2_rms, stream);
-                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], matched_df2_mul, stream);
-                    const int nt_df2         = (int) matched_df2_conv->ne[1];
-                    const int32_t side       = ggml_get_op_params_i32(matched_df2_conv, 0);
-                    const int32_t group_size = ggml_get_op_params_i32(matched_df2_conv, 1);
-                    const int32_t block_size = ggml_get_op_params_i32(matched_df2_conv, 2);
+                        st->p2p_ll_bytes, i, my_plan.post_n_embd, my_plan.post_nt, active, pf, my_plan.hp);
+                    ar1_hc_state->hc_post = my_plan.matched_post;
+                } else if (agreed_kind == AR1_EPI_DF2_CONV_NORM) {
+                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], my_plan.matched_df2_conv, stream);
+                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], my_plan.matched_df2_add, stream);
+                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], my_plan.matched_df2_rms, stream);
+                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], my_plan.matched_df2_mul, stream);
+                    const int nt_df2         = my_plan.df2_nt;
+                    const int32_t side       = ggml_get_op_params_i32(my_plan.matched_df2_conv, 0);
+                    const int32_t group_size = my_plan.df2_group_size;
+                    const int32_t block_size = ggml_get_op_params_i32(my_plan.matched_df2_conv, 2);
                     const int64_t n_groups   = 2048 / group_size;
                     float eps = 0.0f;
-                    memcpy(&eps, matched_df2_rms->op_params, sizeof(float));
-                    // Protocol selection depends strictly on communicator capabilities and shared
-                    // tensor shapes/op_params — never on local residual/gamma/output alignment.
+                    memcpy(&eps, my_plan.matched_df2_rms->op_params, sizeof(float));
                     const bool use_f4_df2 = use_f4_p2p &&
                         (ar1_f4_mode > 0 ? (nt_df2 >= 1 && nt_df2 <= 16) : (nt_df2 == 1)) &&
                         (group_size % 4) == 0;
                     if (use_f4_df2) {
-                        const size_t df2_f4_off = (size_t) GGML_CUDA_AR1_SLOTS * 16 * 2048 * sizeof(float);
+                        const size_t df2_f4_off = (size_t) GGML_CUDA_AR1_F4_SLOTS * 16 * 2048 * sizeof(float);
                         char * my_df2   = st->p2p_f4_recv[i]     + df2_f4_off;
                         char * peer_df2 = st->p2p_f4_recv[1 - i] + df2_f4_off;
-                        if (matched_df2_conv->src[2]->type == GGML_TYPE_F16) {
+                        if (my_plan.matched_df2_conv->src[2]->type == GGML_TYPE_F16) {
                             k_ar1_f4_p2p_2rank_dflash2_conv_norm<half><<<(unsigned) nt_df2, 256, 0, stream>>>(
-                                (const float *) tensors[i]->data, st->dev_state[i],
+                                (const float *) tensors[i]->data,
                                 my_df2, peer_df2,
                                 st->p2p_f4_flag[i] + 16, st->p2p_f4_flag[1 - i] + 16,
                                 st->p2p_f4_seq[i] + 64, i, nt_df2, active, pf,
-                                (const float *) matched_df2_conv->src[1]->data,
-                                (const half *) matched_df2_conv->src[2]->data,
-                                (const float *) df2_residual->data,
-                                (const float *) df2_gamma->data,
-                                (float *) matched_df2_add->data,
-                                (float *) matched_df2_mul->data,
-                                n_groups, side, group_size, block_size, eps, df2_write_add, df2_needs_bar);
-                        } else if (matched_df2_conv->src[2]->type == GGML_TYPE_BF16) {
+                                (const float *) my_plan.matched_df2_conv->src[1]->data,
+                                (const half *) my_plan.matched_df2_conv->src[2]->data,
+                                (const float *) my_plan.df2_residual->data,
+                                (const float *) my_plan.df2_gamma->data,
+                                (float *) my_plan.matched_df2_add->data,
+                                (float *) my_plan.matched_df2_mul->data,
+                                n_groups, side, group_size, block_size, eps, my_plan.df2_write_add, my_plan.df2_needs_bar);
+                        } else if (my_plan.matched_df2_conv->src[2]->type == GGML_TYPE_BF16) {
                             k_ar1_f4_p2p_2rank_dflash2_conv_norm<nv_bfloat16><<<(unsigned) nt_df2, 256, 0, stream>>>(
-                                (const float *) tensors[i]->data, st->dev_state[i],
+                                (const float *) tensors[i]->data,
                                 my_df2, peer_df2,
                                 st->p2p_f4_flag[i] + 16, st->p2p_f4_flag[1 - i] + 16,
                                 st->p2p_f4_seq[i] + 64, i, nt_df2, active, pf,
-                                (const float *) matched_df2_conv->src[1]->data,
-                                (const nv_bfloat16 *) matched_df2_conv->src[2]->data,
-                                (const float *) df2_residual->data,
-                                (const float *) df2_gamma->data,
-                                (float *) matched_df2_add->data,
-                                (float *) matched_df2_mul->data,
-                                n_groups, side, group_size, block_size, eps, df2_write_add, df2_needs_bar);
+                                (const float *) my_plan.matched_df2_conv->src[1]->data,
+                                (const nv_bfloat16 *) my_plan.matched_df2_conv->src[2]->data,
+                                (const float *) my_plan.df2_residual->data,
+                                (const float *) my_plan.df2_gamma->data,
+                                (float *) my_plan.matched_df2_add->data,
+                                (float *) my_plan.matched_df2_mul->data,
+                                n_groups, side, group_size, block_size, eps, my_plan.df2_write_add, my_plan.df2_needs_bar);
                         } else {
                             k_ar1_f4_p2p_2rank_dflash2_conv_norm<float><<<(unsigned) nt_df2, 256, 0, stream>>>(
-                                (const float *) tensors[i]->data, st->dev_state[i],
+                                (const float *) tensors[i]->data,
                                 my_df2, peer_df2,
                                 st->p2p_f4_flag[i] + 16, st->p2p_f4_flag[1 - i] + 16,
                                 st->p2p_f4_seq[i] + 64, i, nt_df2, active, pf,
-                                (const float *) matched_df2_conv->src[1]->data,
-                                (const float *) matched_df2_conv->src[2]->data,
-                                (const float *) df2_residual->data,
-                                (const float *) df2_gamma->data,
-                                (float *) matched_df2_add->data,
-                                (float *) matched_df2_mul->data,
-                                n_groups, side, group_size, block_size, eps, df2_write_add, df2_needs_bar);
+                                (const float *) my_plan.matched_df2_conv->src[1]->data,
+                                (const float *) my_plan.matched_df2_conv->src[2]->data,
+                                (const float *) my_plan.df2_residual->data,
+                                (const float *) my_plan.df2_gamma->data,
+                                (float *) my_plan.matched_df2_add->data,
+                                (float *) my_plan.matched_df2_mul->data,
+                                n_groups, side, group_size, block_size, eps, my_plan.df2_write_add, my_plan.df2_needs_bar);
                         }
                     } else {
                         const int state_inc = AR1_MB_BLOCKS / 8;
-                        if (matched_df2_conv->src[2]->type == GGML_TYPE_F16) {
+                        if (my_plan.matched_df2_conv->src[2]->type == GGML_TYPE_F16) {
                             k_ar1_ll_p2p_2rank_dflash2_conv_norm<half><<<8, 256, 0, stream>>>(
                                 (float *) tensors[i]->data, st->dev_state[i],
                                 st->p2p_recv[i], st->p2p_recv[1 - i],
                                 st->p2p_ll_bytes, i, nt_df2, state_inc, active, pf,
-                                (const float *) matched_df2_conv->src[1]->data,
-                                (const half *) matched_df2_conv->src[2]->data,
-                                (const float *) df2_residual->data,
-                                (const float *) df2_gamma->data,
-                                (float *) matched_df2_add->data,
-                                (float *) matched_df2_mul->data,
-                                n_groups, side, group_size, block_size, eps, df2_write_add, df2_needs_bar);
-                        } else if (matched_df2_conv->src[2]->type == GGML_TYPE_BF16) {
+                                (const float *) my_plan.matched_df2_conv->src[1]->data,
+                                (const half *) my_plan.matched_df2_conv->src[2]->data,
+                                (const float *) my_plan.df2_residual->data,
+                                (const float *) my_plan.df2_gamma->data,
+                                (float *) my_plan.matched_df2_add->data,
+                                (float *) my_plan.matched_df2_mul->data,
+                                n_groups, side, group_size, block_size, eps, my_plan.df2_write_add, my_plan.df2_needs_bar);
+                        } else if (my_plan.matched_df2_conv->src[2]->type == GGML_TYPE_BF16) {
                             k_ar1_ll_p2p_2rank_dflash2_conv_norm<nv_bfloat16><<<8, 256, 0, stream>>>(
                                 (float *) tensors[i]->data, st->dev_state[i],
                                 st->p2p_recv[i], st->p2p_recv[1 - i],
                                 st->p2p_ll_bytes, i, nt_df2, state_inc, active, pf,
-                                (const float *) matched_df2_conv->src[1]->data,
-                                (const nv_bfloat16 *) matched_df2_conv->src[2]->data,
-                                (const float *) df2_residual->data,
-                                (const float *) df2_gamma->data,
-                                (float *) matched_df2_add->data,
-                                (float *) matched_df2_mul->data,
-                                n_groups, side, group_size, block_size, eps, df2_write_add, df2_needs_bar);
+                                (const float *) my_plan.matched_df2_conv->src[1]->data,
+                                (const nv_bfloat16 *) my_plan.matched_df2_conv->src[2]->data,
+                                (const float *) my_plan.df2_residual->data,
+                                (const float *) my_plan.df2_gamma->data,
+                                (float *) my_plan.matched_df2_add->data,
+                                (float *) my_plan.matched_df2_mul->data,
+                                n_groups, side, group_size, block_size, eps, my_plan.df2_write_add, my_plan.df2_needs_bar);
                         } else {
                             k_ar1_ll_p2p_2rank_dflash2_conv_norm<float><<<8, 256, 0, stream>>>(
                                 (float *) tensors[i]->data, st->dev_state[i],
                                 st->p2p_recv[i], st->p2p_recv[1 - i],
                                 st->p2p_ll_bytes, i, nt_df2, state_inc, active, pf,
-                                (const float *) matched_df2_conv->src[1]->data,
-                                (const float *) matched_df2_conv->src[2]->data,
-                                (const float *) df2_residual->data,
-                                (const float *) df2_gamma->data,
-                                (float *) matched_df2_add->data,
-                                (float *) matched_df2_mul->data,
-                                n_groups, side, group_size, block_size, eps, df2_write_add, df2_needs_bar);
+                                (const float *) my_plan.matched_df2_conv->src[1]->data,
+                                (const float *) my_plan.matched_df2_conv->src[2]->data,
+                                (const float *) my_plan.df2_residual->data,
+                                (const float *) my_plan.df2_gamma->data,
+                                (float *) my_plan.matched_df2_add->data,
+                                (float *) my_plan.matched_df2_mul->data,
+                                n_groups, side, group_size, block_size, eps, my_plan.df2_write_add, my_plan.df2_needs_bar);
                         }
                     }
-                    ar1_hc_state->df2_conv = matched_df2_conv;
-                    ar1_hc_state->df2_add  = matched_df2_add;
-                    ar1_hc_state->df2_rms  = matched_df2_rms;
-                    ar1_hc_state->df2_mul  = matched_df2_mul;
+                    ar1_hc_state->df2_conv = my_plan.matched_df2_conv;
+                    ar1_hc_state->df2_add  = my_plan.matched_df2_add;
+                    ar1_hc_state->df2_rms  = my_plan.matched_df2_rms;
+                    ar1_hc_state->df2_mul  = my_plan.matched_df2_mul;
                 } else {
                     k_ar1_ll_p2p_2rank<<<AR1_LL_BLOCKS, AR1_LL_THREADS, 0, stream>>>(
                         (float *) tensors[i]->data, st->dev_state[i],

@@ -1439,12 +1439,27 @@ static bool try_launch_gated_delta_net_deferred(
         return false;
     }
 
+    const size_t new_rec_span = (size_t) K * (size_t) state_slot_stride * sizeof(float);
+    // Prove the full K-plane deferred span fits strictly inside the backing buffer allocation so
+    // freeing an adjacent owned allocation can never overlap by_range and retire this live state.
+    void * const    buf_base = ggml_backend_buffer_get_base(cache->data_buffer);
+    const size_t    buf_size = ggml_backend_buffer_get_size(cache->data_buffer);
+    const uintptr_t buf_lo   = (uintptr_t) buf_base;
+    const uintptr_t buf_hi   = buf_lo + buf_size;
+    const uintptr_t s_lo     = (uintptr_t) s_d;
+    const uintptr_t st_lo    = (uintptr_t) state_d;
+    if (buf_base == nullptr || buf_hi < buf_lo ||
+        s_lo < buf_lo || s_lo > buf_hi || new_rec_span > buf_hi - s_lo ||
+        s_in_span_bytes > buf_hi - s_lo ||
+        st_lo < buf_lo || st_lo > buf_hi || state_span_bytes > buf_hi - st_lo) {
+        return false;
+    }
+
     std::shared_ptr<gdn_deferred_rec_data> rec;
     uint64_t capture_id = 0;
     const bool capturing = gdn_deferred_get_capture_id(stream, capture_id);
     auto & ds = g_gdn_deferred[phys_dev];
     std::unique_lock<std::mutex> lock(ds.mtx);
-    const size_t new_rec_span = (size_t) K * (size_t) state_slot_stride * sizeof(float);
     auto find_existing = [&]() -> int {
         int matched = 0;
         for (const auto & r : ds.recs) {

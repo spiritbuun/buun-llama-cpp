@@ -2566,7 +2566,10 @@ struct ggml_backend_meta_context {
     // `next` is the rank's subgraph that follows the reduce (the backend may prefetch its weights); the proc name
     // carries _v2 since `next` was added, so a core and a backend of mismatched versions fall back to the collective.
     typedef bool (*comm_allreduce_rank_t)(void * comm_ctx, struct ggml_tensor ** tensors, int rank, const struct ggml_cgraph * next);
-    comm_allreduce_rank_t comm_allreduce_rank = nullptr;
+    typedef bool (*comm_allreduce_rank_v3_t)(void * comm_ctx, struct ggml_tensor ** tensors, int rank, const struct ggml_cgraph * next,
+                                             const struct ggml_cgraph * const * next_all);
+    comm_allreduce_rank_t    comm_allreduce_rank    = nullptr;
+    comm_allreduce_rank_v3_t comm_allreduce_rank_v3 = nullptr;
 
     // whole-step capture (see ggml_backend_step_*_t): one recorded device graph per backend per
     // ggml graph uid, replayed with a single launch per device instead of a host-driven fan-out
@@ -2649,6 +2652,12 @@ struct ggml_backend_meta_context {
             step_records.erase(oldest);
         }
         rec.last_used = ggml_time_us();
+        try {
+            step_records.reserve(step_records.size() + 1);
+        } catch (...) {
+            step_record_free(rec);
+            throw;
+        }
         step_records.push_back(std::move(rec));
     }
 
@@ -2682,6 +2691,9 @@ struct ggml_backend_meta_context {
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
+            comm_allreduce_rank_v3 = (comm_allreduce_rank_v3_t)
+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor_rank_v3");
             comm_allreduce_rank = (comm_allreduce_rank_t)
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor_rank_v2");
@@ -3692,14 +3704,18 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
         // stream wait on the other's launch, which one sequential issuer can deadlock on a host sync)
         static const size_t thread_min = getenv("GGML_META_PAIR_THREADS") && atoi(getenv("GGML_META_PAIR_THREADS")) != 0 ? 1 : 2;
         if (n_backends > thread_min &&
-                backend_ctx->comm_ctx != nullptr && backend_ctx->comm_allreduce_rank != nullptr) {
+                backend_ctx->comm_ctx != nullptr &&
+                (backend_ctx->comm_allreduce_rank_v3 != nullptr || backend_ctx->comm_allreduce_rank != nullptr)) {
             const size_t n_sub = backend_ctx->n_subgraphs;
             std::vector<std::vector<ggml_tensor *>> boundary(n_sub);
+            std::vector<std::vector<const ggml_cgraph *>> next_graphs(n_sub);
             for (size_t i = 0; i + 1 < n_sub; i++) {
                 boundary[i].resize(n_backends);
+                next_graphs[i].resize(n_backends);
                 for (size_t j = 0; j < n_backends; j++) {
                     ggml_cgraph * cg = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
                     boundary[i][j] = cg->nodes[cg->n_nodes - 1];
+                    next_graphs[i][j] = backend_ctx->backend_configs[j].cgraphs[i + 1].cgraph_main;
                 }
             }
             std::mutex              m;
@@ -3764,9 +3780,13 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                     }
                     barrier_only();
                     if (i + 1 < n_sub) {
-                        // the per-rank decision is a pure function of the message, so all threads take the same branch
-                        if (!backend_ctx->comm_allreduce_rank(backend_ctx->comm_ctx, boundary[i].data(), (int) j,
-                                                              bcj.cgraphs[i + 1].cgraph_main)) {
+                        // the per-rank decision sees all ranks' next subgraphs (read-only), so all threads take the same branch
+                        const bool handled = backend_ctx->comm_allreduce_rank_v3 != nullptr
+                            ? backend_ctx->comm_allreduce_rank_v3(backend_ctx->comm_ctx, boundary[i].data(), (int) j,
+                                                                  bcj.cgraphs[i + 1].cgraph_main, next_graphs[i].data())
+                            : backend_ctx->comm_allreduce_rank(backend_ctx->comm_ctx, boundary[i].data(), (int) j,
+                                                               bcj.cgraphs[i + 1].cgraph_main);
+                        if (!handled) {
                             rendezvous(i);
                         }
                     }
@@ -3825,11 +3845,19 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                         ggml_cgraph * cgraph_ij = bcj.cgraphs[i].cgraph_main;
                         nodes.push_back(cgraph_ij->nodes[cgraph_ij->n_nodes-1]);
                     }
-                    if (backend_ctx->comm_allreduce_rank != nullptr) {
+                    if (backend_ctx->comm_allreduce_rank_v3 != nullptr || backend_ctx->comm_allreduce_rank != nullptr) {
+                        const ggml_cgraph * next_all[GGML_BACKEND_META_MAX_DEVICES] = {};
+                        for (size_t j = 0; j < n_backends; j++) {
+                            next_all[j] = backend_ctx->backend_configs[j].cgraphs[i + 1].cgraph_main;
+                        }
                         bool rank_ok = true;
                         for (size_t j = 0; j < n_backends; j++) {
-                            if (!backend_ctx->comm_allreduce_rank(backend_ctx->comm_ctx, nodes.data(), (int) j,
-                                    backend_ctx->backend_configs[j].cgraphs[i + 1].cgraph_main)) {
+                            const bool handled = backend_ctx->comm_allreduce_rank_v3 != nullptr
+                                ? backend_ctx->comm_allreduce_rank_v3(backend_ctx->comm_ctx, nodes.data(), (int) j,
+                                                                      next_all[j], next_all)
+                                : backend_ctx->comm_allreduce_rank(backend_ctx->comm_ctx, nodes.data(), (int) j,
+                                                                   next_all[j]);
+                            if (!handled) {
                                 rank_ok = false;
                                 break;
                             }
@@ -3891,16 +3919,27 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                     pre_epochs[j] = backend_ctx->step_epoch(backend_ctx->backend_configs[j].backend);
                 }
                 size_t n_began = 0;
-                // Own every successfully started rank capture from the instant begin succeeds so
-                // a host allocation failure on a later rank, during run_subgraphs, or while
-                // spawning parallel end workers never strands an active stream capture.
+                std::vector<void *> steps(n_backends, nullptr);
+                // Own every successfully started rank capture AND every completed step handle
+                // until ownership transfers into step_record_add so no host OOM (during begin,
+                // run_subgraphs, end-worker spawn, or cache insertion) can strand an active
+                // capture, double-end rank 0, or leak completed graph handles / epoch refs.
                 struct step_capture_unwind_guard {
                     ggml_backend_meta_context * ctx;
                     size_t &                    n_began;
+                    std::vector<void *> &       steps;
                     bool                        ended[GGML_BACKEND_META_MAX_DEVICES] = {};
                     bool                        armed = true;
+                    void free_completed_steps() noexcept {
+                        for (size_t j = 0; j < steps.size(); ++j) {
+                            if (steps[j] != nullptr) {
+                                ctx->step_free(ctx->backend_configs[j].backend, steps[j]);
+                                steps[j] = nullptr;
+                            }
+                        }
+                    }
                     ~step_capture_unwind_guard() {
-                        if (!armed || n_began == 0) {
+                        if (!armed) {
                             return;
                         }
                         for (size_t j = 0; j < n_began; ++j) {
@@ -3912,8 +3951,9 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                                 ctx->step_free(ctx->backend_configs[j].backend, s);
                             }
                         }
+                        free_completed_steps();
                     }
-                } capture_unwind{ backend_ctx, n_began };
+                } capture_unwind{ backend_ctx, n_began, steps };
                 for (size_t j = 0; j < n_backends; j++) {
                     if (!backend_ctx->step_capture_begin(backend_ctx->backend_configs[j].backend)) {
                         break;
@@ -3926,39 +3966,36 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                     status = run_subgraphs(/*capturing =*/ true, capture_ok);
                 }
                 // ending a capture instantiates and uploads a graph of thousands of nodes: do the devices in parallel
-                std::vector<void *> steps(n_backends, nullptr);
-                std::vector<std::thread> workers;
-                if (n_began > 1) {
-                    workers.reserve(n_began - 1);
-                }
-                struct worker_join_guard {
-                    std::vector<std::thread> & ws;
-                    ~worker_join_guard() {
-                        for (auto & w : ws) {
-                            if (w.joinable()) {
-                                w.join();
+                {
+                    std::vector<std::thread> workers;
+                    if (n_began > 1) {
+                        workers.reserve(n_began - 1);
+                    }
+                    struct worker_join_guard {
+                        std::vector<std::thread> & ws;
+                        ~worker_join_guard() {
+                            for (auto & w : ws) {
+                                if (w.joinable()) {
+                                    w.join();
+                                }
                             }
                         }
+                    } join_guard{ workers };
+                    for (size_t j = 1; j < n_began; j++) {
+                        workers.emplace_back([&, j]() {
+                            steps[j] = backend_ctx->step_capture_end(backend_ctx->backend_configs[j].backend);
+                        });
+                        if (j < GGML_BACKEND_META_MAX_DEVICES) {
+                            capture_unwind.ended[j] = true;
+                        }
                     }
-                } join_guard{ workers };
-                for (size_t j = 1; j < n_began; j++) {
-                    workers.emplace_back([&, j]() {
-                        steps[j] = backend_ctx->step_capture_end(backend_ctx->backend_configs[j].backend);
-                    });
-                    if (j < GGML_BACKEND_META_MAX_DEVICES) {
-                        capture_unwind.ended[j] = true;
+                    if (n_began > 0) {
+                        // Mark rank 0 ended BEFORE invoking step_capture_end so unwinding can never
+                        // call step_capture_end a second time on rank 0.
+                        capture_unwind.ended[0] = true;
+                        steps[0] = backend_ctx->step_capture_end(backend_ctx->backend_configs[0].backend);
                     }
-                }
-                if (n_began > 0) {
-                    steps[0] = backend_ctx->step_capture_end(backend_ctx->backend_configs[0].backend);
-                    capture_unwind.ended[0] = true;
-                }
-                for (auto & w : workers) {
-                    if (w.joinable()) {
-                        w.join();
-                    }
-                }
-                capture_unwind.armed = false;
+                } // join_guard joins every worker before capture_unwind inspects steps[]
                 for (size_t j = 0; j < n_began; j++) {
                     capture_ok = capture_ok && steps[j] != nullptr;
                 }
@@ -3971,27 +4008,30 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                         }
                     }
                 }
-                ggml_backend_meta_context::step_record rec;
-                rec.steps = steps;
                 if (status != GGML_STATUS_SUCCESS) {
+                    capture_unwind.free_completed_steps();
+                    capture_unwind.armed = false;
                     layout_lease.unlock();
-                    backend_ctx->step_record_free(rec);
                     return status;
                 }
                 if (capture_ok && !epoch_moved) {
                     // keep the recent shapes (decode at each KV size, prefill chunks, batches with a slot
                     // missing all alternate in a server); evict the least recently used
-                    rec.sig   = step_sig;
-                    rec.valid = true;
-                    rec.nodes = cgraph->n_nodes;
+                    ggml_backend_meta_context::step_record rec;
+                    rec.sig    = step_sig;
+                    rec.valid  = true;
+                    rec.nodes  = cgraph->n_nodes;
                     rec.epochs = std::move(pre_epochs);
+                    rec.steps  = std::move(steps);
+                    capture_unwind.armed = false; // ownership moved into rec (freed by step_record_add on OOM)
                     backend_ctx->step_record_add(std::move(rec));
                     if (getenv("GGML_META_DEBUG") != nullptr) {
                         fprintf(stderr, "ggml_backend_meta: recorded step graph for signature %016" PRIx64 " (%zu subgraphs x %zu devices, %zu records, %d GGML nodes)\n",
                                 step_sig, backend_ctx->n_subgraphs, n_backends, backend_ctx->step_records.size(), cgraph->n_nodes);
                     }
                     // capture recorded the work without executing it: run this compute via replay
-                    if (launch_steps(steps)) {
+                    const auto & cached_steps = backend_ctx->step_records.back().steps;
+                    if (launch_steps(cached_steps)) {
                         layout_lease.unlock();
                         return GGML_STATUS_SUCCESS;
                     }
@@ -4002,8 +4042,9 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                     backend_ctx->step_records.back().sig = 0;
                     // fall through: execute uncaptured
                 } else {
+                    capture_unwind.free_completed_steps();
+                    capture_unwind.armed = false;
                     layout_lease.unlock();
-                    backend_ctx->step_record_free(rec);
                     if (!epoch_moved) {
                         ggml_backend_meta_context::step_record bad;
                         bad.sig   = step_sig;
