@@ -19,6 +19,26 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <unordered_set>
+
+// Execution and progress contract for oneshot collectives:
+//   1. Physical-device exclusivity: ggml_cuda_ar_oneshot_init requires distinct physical GPUs
+//      within a communicator AND enforces process-wide exclusivity across active communicators
+//      (any overlapping second communicator declines and uses the non-spinning fallback).
+//   2. No intra-grid CTA waiting: every spinning kernel is either single-CTA (grid == 1) or the
+//      consumption phase of a 2-phase stream-ordered split whose publication phase is strictly
+//      non-spinning and whose consumption CTAs have zero intra-grid dependencies. Thus no resident
+//      CTA ever waits on an unscheduled CTA regardless of CUDA block scheduling order.
+//   3. Separate release/acquire publication (PTX §8.2.4 / §8.9): every cross-GPU payload is written
+//      completely before a system-scope fence + separate 64-bit st.release.sys.global.u64 generation
+//      flag, and every receiver acquires that generation via ld.acquire.sys.global.u64 before loading
+//      any payload element. No vector load/store atomicity is assumed.
+//   4. Cross-process sharing: if two independent OS processes share the same GPUs concurrently, set
+//      GGML_CUDA_ALLREDUCE_ONESHOT=0 to select the non-spinning fallback.
+
+static std::mutex              g_ar1_phys_mtx;
+static std::unordered_set<int> g_ar1_active_phys_devices;
 
 // Pinned host memory layout:
 //   one slice block per rank, [n_slots][max_bytes], bound to the NUMA node of that rank's GPU (a rank writes
@@ -69,7 +89,6 @@ struct ar1_rank_epilogue_plan {
     const ggml_tensor * df2_residual     = nullptr;
     const ggml_tensor * df2_gamma        = nullptr;
     int                 df2_write_add    = 1;
-    int                 df2_needs_bar    = 0;
     int                 df2_nt           = 0;
     int32_t             df2_group_size   = 0;
 };
@@ -87,11 +106,10 @@ struct ar1_prepared_plan {
     int                    n             = 0;
     int                    scatter       = 0;
     int                    multi_block   = 0;
-    int                    ll            = 0;
+    int                    use_p2p       = 0;
     bool                   use_p2p_2r    = false;
     bool                   use_p2p_nr    = false;
     bool                   use_f4_p2p    = false;
-    int                    ar1_f4_mode   = 0;
     ar1_epi_kind           agreed_kind   = AR1_EPI_NONE;
     ar1_rank_epilogue_plan epi           = {};
     ar1_prefetch           pf            = {};
@@ -119,6 +137,8 @@ struct ar1_prepared_plan {
 struct ggml_cuda_ar_oneshot {
     int    n_ranks = 0;
     int    devices[GGML_CUDA_AR1_MAX_RANKS] = {};
+    int    phys_devices[GGML_CUDA_AR1_MAX_RANKS] = {};
+    int    n_claimed_phys = 0;
     size_t max_bytes = 0;
 
     void * host_base = nullptr;   // flag block: cudaHostAlloc(Mapped | Portable)
@@ -126,55 +146,41 @@ struct ggml_cuda_ar_oneshot {
     size_t flag_bytes = 0;
 
     // per-rank slice blocks and their device-visible pointers on every device: dev_slices[device][rank]
-    // Layout per rank: [GGML_CUDA_AR1_SLOTS] Host SB slices + [1] Host MB slice, followed at
-    // host_ll_offset by [GGML_CUDA_AR1_SLOTS] dedicated Host LL slices (disjoint from SB/MB so
-    // raw SB F32 payloads can never impersonate an LL quiet-NaN tag).
+    // Layout per rank: [GGML_CUDA_AR1_SLOTS] Host SB slices + [1] Host MB slice.
     void * host_slices[GGML_CUDA_AR1_MAX_RANKS] = {};
     char * dev_stage[GGML_CUDA_AR1_MAX_RANKS] = {};      // per-rank device staging for the BF16 large-message payload
     bool   slice_mmapped[GGML_CUDA_AR1_MAX_RANKS] = {};   // mmap+mbind+cudaHostRegister (else cudaHostAlloc)
     size_t slice_bytes    = 0;
-    size_t host_ll_bytes  = 0;
-    size_t host_ll_offset = 0;
     char * dev_slices[GGML_CUDA_AR1_MAX_RANKS][GGML_CUDA_AR1_MAX_RANKS] = {};
 
     // device-visible pointers to the flag block, per rank (mapped memory may map differently per device)
     char * dev_base[GGML_CUDA_AR1_MAX_RANKS] = {};
-    // device-side per-rank state (70 uint32_t, all uint64 slots even-indexed & 8B-aligned):
+    // device-side per-rank state (18 uint32_t, all uint64 slots even-indexed & 8B-aligned):
     //   [0..1]   uint64 dedicated Host SB launch counter (token x AR1_MB_BLOCKS)
-    //   [2..3]   uint64 dedicated Host MB launch counter (independent of LL/SB!)
+    //   [2..3]   uint64 dedicated Host MB launch counter
     //   [4..5]   uint64 current large MB token
     //   [6..7]   uint64 previous large MB token (0 = none)
     //   [8..15]  uint64[4] last Host SB token per small slot
-    //   [16..19] uint32[4] Host LL dirty line count per small slot
-    //   [20..23] uint32[4] Host LL scrubbed half-epoch per small slot
-    //   [24..25] uint32[2] MB phase-2 / phase-3 arrival counters
-    //   [26..27] uint64 dedicated P2P LL launch counter (token x AR1_MB_BLOCKS)
-    //   [28..31] uint32[4] P2P LL dirty line count per small slot
-    //   [32..35] uint32[4] P2P LL scrubbed half-epoch per small slot
-    //   [36..67] uint64[16] P2P LL DF2 CTA barrier (full 64-bit generation)
-    //   [68..69] uint64 dedicated Host LL launch counter (token x AR1_MB_BLOCKS)
-    static constexpr size_t DEV_STATE_WORDS = 70;
+    //   [16..17] uint64 P2P generic / topk / hc_post monotonic generation counter
+    static constexpr size_t DEV_STATE_WORDS = 18;
     uint32_t * dev_state[GGML_CUDA_AR1_MAX_RANKS] = {};
 
     bool       all_ampere  = false; // true iff every participating rank has >= sm_80 hardware AND compiled Ampere kernel code
-    bool       mb_resident = false; // true iff all ranks map to distinct physical GPUs that can co-reside AR1_MB_BLOCKS of AR1_THREADS
-    int        ll_max_resident_ctas     = 0; // min across ranks of resident 192-thread CTAs for 8-block LL kernels
-    int        hc_f4_max_resident_ctas  = 0; // min across ranks of resident 256-thread CTAs for HC_NORM F4 kernels
-    int        hc_ll_max_resident_ctas  = 0; // min across ranks of resident 256-thread CTAs for HC_NORM LL kernels
-    int        df2_f4_max_resident_ctas = 0; // min across ranks of resident 256-thread CTAs for DF2 F4 kernels
-    int        df2_ll_max_resident_ctas = 0; // min across ranks of resident 256-thread CTAs for DF2 LL kernels
     ar1_prepared_plan prepared[GGML_CUDA_AR1_MAX_RANKS] = {}; // frozen by prepare_rank, consumed by prepared v5 submit or cleared by cancel_rank
 
-    // direct P2P VRAM push-to-peer buffers for LL decode AllReduce (allocated when full P2P mesh is available)
-    bool       use_p2p      = false;
-    size_t     p2p_ll_bytes = 0;
-    char     * p2p_recv[GGML_CUDA_AR1_MAX_RANKS]    = {};
-    void     * p2p_xn_16[GGML_CUDA_AR1_MAX_RANKS]   = {}; // persistent 256 KiB FP16/BF16 RMSNorm output for fused AR+HC_POST+NORM
-    float    * p2p_rs[GGML_CUDA_AR1_MAX_RANKS]      = {}; // persistent 256 B inv-RMS output for fused AR+HC_POST+NORM
-    // Pure float4 P2P push + per-token single-flag sync (2-rank NVLink/P2P fast path: 0% tag overhead, 0 SMEM transpose)
-    char     * p2p_f4_recv[GGML_CUDA_AR1_MAX_RANKS] = {}; // [2 halves: hc_norm + df2] x 8 slots x 16 tok x 2048 f32 = 2 MiB/GPU
-    uint64_t * p2p_f4_flag[GGML_CUDA_AR1_MAX_RANKS] = {}; // 32 uint64s: [0..15] hc_norm flags, [16..31] df2 flags
-    uint64_t * p2p_f4_seq[GGML_CUDA_AR1_MAX_RANKS]  = {}; // 96 uint64s: [0..63] hc_norm (t*4+h), [64] df2 LCM counter, [65..80] df2 CTA barrier
+    // direct P2P VRAM push-to-peer buffers (allocated when full P2P mesh is available)
+    bool       use_p2p         = false;
+    size_t     p2p_slice_bytes = 0;
+    char     * p2p_recv[GGML_CUDA_AR1_MAX_RANKS]     = {}; // [GGML_CUDA_AR1_SLOTS][n_ranks][p2p_slice_bytes]
+    uint64_t * p2p_flag[GGML_CUDA_AR1_MAX_RANKS]     = {}; // [AR1_P2P_MAX_RANKS] 64-bit peer-published flags
+    void     * p2p_xn_16[GGML_CUDA_AR1_MAX_RANKS]    = {}; // persistent 256 KiB FP16/BF16 RMSNorm output for fused AR+HC_POST+NORM
+    float    * p2p_rs[GGML_CUDA_AR1_MAX_RANKS]       = {}; // persistent 256 B inv-RMS output for fused AR+HC_POST+NORM
+    // Pure float4 P2P push + single-flag release/acquire sync for 2-rank fused HC_NORM / DF2 epilogues
+    char     * p2p_f4_recv[GGML_CUDA_AR1_MAX_RANKS]  = {}; // [2 halves: hc_norm + df2] x 8 slots x 16 tok x 2048 f32 = 2 MiB/GPU
+    char     * p2p_df2_loc[GGML_CUDA_AR1_MAX_RANKS]  = {}; // 16 tok x 2048 f32 = 128 KiB local snapshot for 2-phase DF2
+    float    * p2p_df2_proj[GGML_CUDA_AR1_MAX_RANKS] = {}; // 16 tok x 256 f32 = 16 KiB local projected snapshot for 2-phase DF2
+    uint64_t * p2p_f4_flag[GGML_CUDA_AR1_MAX_RANKS]  = {}; // 2 uint64s: [0] hc_norm peer flag, [1] df2 peer flag
+    uint64_t * p2p_f4_seq[GGML_CUDA_AR1_MAX_RANKS]   = {}; // 4 uint64s: [0..1] hc_norm start/done, [2..3] df2 start/done
 };
 // flags live in mapped host memory (128B per flag line): 64-bit unsigned system-scope acquire/release
 // so dormant 0 flags never wrap past a 32-bit half-range even after >2^31 small collectives.
@@ -241,55 +247,12 @@ static __device__ __forceinline__ uint64_t ar1_next_mb_token64(uint32_t * counte
     const unsigned long long old = atomicAdd(reinterpret_cast<unsigned long long *>(counter_pair), 1ULL);
     return (uint64_t) old + 1ULL;
 }
+static __device__ __forceinline__ uint64_t ar1_next_u64(uint32_t * counter_pair) {
+    const unsigned long long old = atomicAdd(reinterpret_cast<unsigned long long *>(counter_pair), 1ULL);
+    return (uint64_t) old + 1ULL;
+}
 static __device__ __forceinline__ uint64_t * ar1_state_u64(uint32_t * state, int word_idx) {
     return reinterpret_cast<uint64_t *>(state + word_idx);
-}
-static __device__ __forceinline__ void ar1_st_line(float4 * p, float4 v);
-
-// Scrub untouched tail lines in the guaranteed-idle slot (slot ^ 2) once per 2^21 half-epoch so a
-// wide message's old 22-bit quiet-NaN tail tag can NEVER match when the tag wraps 2^22 collectives later.
-// Thread 0 snapshots the decision and dirty count into shared memory across an unconditional CTA barrier
-// so all warps observe the exact same branch even when n_dirty == 0.
-static __device__ __forceinline__ void ar1_ll_scrub_idle_host(
-        uint32_t * dirty_lines, uint32_t * scrub_epoch,
-        const ar1_bases & bases, size_t host_ll_bytes, int rank,
-        uint32_t slot, uint64_t token, uint32_t my_nl, int tid, int nthreads) {
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    __shared__ uint32_t s_need_scrub;
-    __shared__ uint32_t s_n_dirty;
-    const uint32_t half_epoch = (uint32_t) (token >> 21);
-    const uint32_t s_idle     = slot ^ 2u;
-    if (tid == 0) {
-        const uint32_t need = (scrub_epoch[s_idle] != half_epoch) ? 1u : 0u;
-        s_need_scrub = need;
-        s_n_dirty    = need ? dirty_lines[s_idle] : 0u;
-    }
-    __syncthreads();
-    if (s_need_scrub) {
-        const uint32_t n_dirty = s_n_dirty;
-        if (n_dirty > 0u) {
-            float4 * idle_slice = ar1_slice(bases, host_ll_bytes, s_idle, rank);
-            const float4 zero_line = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            for (uint32_t l = (uint32_t) tid; l < n_dirty; l += (uint32_t) nthreads) {
-                ar1_st_line(idle_slice + l, zero_line);
-            }
-            __syncthreads();
-            if (tid == 0) {
-                __threadfence_system();
-            }
-        }
-        if (tid == 0) {
-            dirty_lines[s_idle] = 0u;
-            scrub_epoch[s_idle] = half_epoch;
-        }
-        __syncthreads();
-    }
-    if (tid == 0 && my_nl > dirty_lines[slot]) {
-        dirty_lines[slot] = my_nl;
-    }
-#else
-    GGML_UNUSED_VARS(dirty_lines, scrub_epoch, bases, host_ll_bytes, rank, slot, token, my_nl, tid, nthreads);
-#endif
 }
 
 static __global__ void __launch_bounds__(AR1_THREADS)
@@ -385,25 +348,77 @@ k_ar1_allreduce(float4 * __restrict__ dst, char * base, const ar1_bases bases, u
     }
 }
 
-// Decode-sized messages: LL lines. Every 16-byte line carries three floats and a tag derived from the token,
-// written with one system-scope vector store and read with one vector load, so a reader that sees the tag
-// sees the data: no fences or flags on the critical path, one host round trip per peer. A rank never runs
-// more than one reduce ahead of a peer (it cannot finish reduce k before every peer published k, which a peer
-// does only after finishing k - 1), so the GGML_CUDA_AR1_SLOTS slots never collide and no done flags are
-// needed. The tag is a quiet NaN with the token as payload, so stale data of the slot's previous user (an
-// earlier tag, or floats of the flag-based kernel) cannot match.
-static constexpr int AR1_LL_BLOCKS    = 8;
-static constexpr int AR1_LL_THREADS   = 192;
-static constexpr int AR1_LL_MAX_RANKS = 8;
-static_assert(AR1_MB_BLOCKS % AR1_LL_BLOCKS == 0, "the LL kernel advances the launch counter by AR1_MB_BLOCKS");
+// Direct P2P VRAM push-to-peer transport constants and PTX synchronization primitives.
+// Every P2P collective writes pure float4/float2 payloads followed by a system-scope fence and a
+// separate 64-bit st.release.sys.global.u64 flag (never assuming vector load/store atomicity per
+// PTX §8.2.4). Receivers acquire the 64-bit flag via ld.acquire.sys.global.u64 before loading any
+// payload element. Because a rank cannot begin generation k + 2 until every peer has published k + 1
+// (and therefore finished reading slot k % S), at most 2 generations are ever live concurrently.
+static constexpr int AR1_P2P_MAX_RANKS = 8;
+static constexpr unsigned long long AR1_F4_LCM = 720720ULL; // lcm(1..16)
 
-static __device__ __forceinline__ void ar1_st_line(float4 * p, float4 v) {
-    asm volatile("st.relaxed.sys.global.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+struct ar1_flag_ptrs {
+    uint64_t * p[GGML_CUDA_AR1_MAX_RANKS];
+};
+
+static __device__ __forceinline__ void ar1_st_rel_sys(uint64_t * p, uint64_t v) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(p), "l"((unsigned long long) v) : "memory");
+#else
+    GGML_UNUSED_VARS(p, v);
+    NO_DEVICE_CODE;
+#endif
 }
-static __device__ __forceinline__ float4 ar1_ld_line(const float4 * p) {
+
+static __device__ __forceinline__ uint64_t ar1_ld_acq_sys(const uint64_t * p) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    unsigned long long v;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return (uint64_t) v;
+#else
+    GGML_UNUSED(p);
+    NO_DEVICE_CODE;
+    return 0ULL;
+#endif
+}
+
+static __device__ __forceinline__ uint64_t ar1_atom_acq_rel_sys_add(uint64_t * p, uint64_t inc) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    unsigned long long old;
+    asm volatile("atom.acq_rel.sys.global.add.u64 %0, [%1], %2;"
+                 : "=l"(old) : "l"(p), "l"((unsigned long long) inc) : "memory");
+    return (uint64_t) old;
+#else
+    GGML_UNUSED_VARS(p, inc);
+    NO_DEVICE_CODE;
+    return 0ULL;
+#endif
+}
+
+static __device__ __forceinline__ float4 ar1_ld_cg_f4(const float4 * p) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
     float4 v;
-    asm volatile("ld.relaxed.sys.global.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p) : "memory");
+    asm volatile("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p) : "memory");
     return v;
+#else
+    GGML_UNUSED(p);
+    NO_DEVICE_CODE;
+    return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#endif
+}
+
+static __device__ __forceinline__ float2 ar1_ld_cg_f2(const float2 * p) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    float2 v;
+    asm volatile("ld.global.cg.v2.f32 {%0, %1}, [%2];"
+                 : "=f"(v.x), "=f"(v.y) : "l"(p) : "memory");
+    return v;
+#else
+    GGML_UNUSED(p);
+    NO_DEVICE_CODE;
+    return make_float2(0.0f, 0.0f);
+#endif
 }
 
 // the device weights read by the first AR1_PF_NODES nodes of `next`, up to the first one that exceeds `budget`
@@ -440,99 +455,6 @@ static __device__ __forceinline__ float4 * ar1_p2p_slot_slice(
     return (float4 *) (rank_buf + ((size_t) slot * (size_t) n_ranks + (size_t) sender) * slice_bytes);
 }
 
-// Scrub untouched tail lines in the idle P2P slot (slot ^ 2) once per 2^21 half-epoch BEFORE CTA 0
-// publishes line 0 of `token` (guarantees no peer can finish `token` or enter `token + 2` before scrub).
-// Thread 0 snapshots the decision and dirty count across an unconditional barrier so all warps converge.
-static __device__ __forceinline__ void ar1_ll_scrub_idle_p2p_2rank(
-        uint32_t * dirty_lines, uint32_t * scrub_epoch,
-        char * my_recv_base, char * peer_recv_base, size_t slice_bytes,
-        int rank, uint32_t slot, uint64_t token, uint32_t my_nl, int tid, int nthreads) {
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    __shared__ uint32_t s_need_scrub;
-    __shared__ uint32_t s_n_dirty;
-    const uint32_t half_epoch = (uint32_t) (token >> 21);
-    const uint32_t s_idle     = slot ^ 2u;
-    if (tid == 0) {
-        const uint32_t need = (scrub_epoch[s_idle] != half_epoch) ? 1u : 0u;
-        s_need_scrub = need;
-        s_n_dirty    = need ? dirty_lines[s_idle] : 0u;
-    }
-    __syncthreads();
-    if (s_need_scrub) {
-        const uint32_t n_dirty = s_n_dirty;
-        if (n_dirty > 0u) {
-            float4 * peer_idle = (float4 *) (peer_recv_base + ((size_t) s_idle * 2u + (size_t) rank) * slice_bytes);
-            float4 * loc_idle  = (float4 *) (my_recv_base   + ((size_t) s_idle * 2u + (size_t) rank) * slice_bytes);
-            const float4 zero_line = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            for (uint32_t l = (uint32_t) tid; l < n_dirty; l += (uint32_t) nthreads) {
-                ar1_st_line(peer_idle + l, zero_line);
-                ar1_st_line(loc_idle  + l, zero_line);
-            }
-            __syncthreads();
-            if (tid == 0) {
-                __threadfence_system();
-            }
-        }
-        if (tid == 0) {
-            dirty_lines[s_idle] = 0u;
-            scrub_epoch[s_idle] = half_epoch;
-        }
-        __syncthreads();
-    }
-    if (tid == 0 && my_nl > dirty_lines[slot]) {
-        dirty_lines[slot] = my_nl;
-    }
-#else
-    GGML_UNUSED_VARS(dirty_lines, scrub_epoch, my_recv_base, peer_recv_base, slice_bytes, rank, slot, token, my_nl, tid, nthreads);
-#endif
-}
-
-static __device__ __forceinline__ void ar1_ll_scrub_idle_p2p_nrank(
-        uint32_t * dirty_lines, uint32_t * scrub_epoch,
-        const ar1_bases & p2p, size_t slice_bytes, int n_ranks, int rank,
-        uint32_t slot, uint64_t token, uint32_t my_nl, int tid, int nthreads) {
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    __shared__ uint32_t s_need_scrub;
-    __shared__ uint32_t s_n_dirty;
-    const uint32_t half_epoch = (uint32_t) (token >> 21);
-    const uint32_t s_idle     = slot ^ 2u;
-    if (tid == 0) {
-        const uint32_t need = (scrub_epoch[s_idle] != half_epoch) ? 1u : 0u;
-        s_need_scrub = need;
-        s_n_dirty    = need ? dirty_lines[s_idle] : 0u;
-    }
-    __syncthreads();
-    if (s_need_scrub) {
-        const uint32_t n_dirty = s_n_dirty;
-        if (n_dirty > 0u) {
-            const float4 zero_line = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            for (uint32_t l = (uint32_t) tid; l < n_dirty; l += (uint32_t) nthreads) {
-#pragma unroll
-                for (int r = 0; r < AR1_LL_MAX_RANKS; ++r) {
-                    if (r < n_ranks && r != rank) {
-                        ar1_st_line(ar1_p2p_slot_slice(p2p.p[r], slice_bytes, n_ranks, s_idle, rank) + l, zero_line);
-                    }
-                }
-            }
-            __syncthreads();
-            if (tid == 0) {
-                __threadfence_system();
-            }
-        }
-        if (tid == 0) {
-            dirty_lines[s_idle] = 0u;
-            scrub_epoch[s_idle] = half_epoch;
-        }
-        __syncthreads();
-    }
-    if (tid == 0 && my_nl > dirty_lines[slot]) {
-        dirty_lines[slot] = my_nl;
-    }
-#else
-    GGML_UNUSED_VARS(dirty_lines, scrub_epoch, p2p, slice_bytes, n_ranks, rank, slot, token, my_nl, tid, nthreads);
-#endif
-}
-
 static __device__ __forceinline__ float ar1_hc_post_pv(const ar1_hc_post_args & hp, int h, int t) {
     float pv = hp.inj[(int64_t) h * hp.sp0 + (int64_t) t * hp.sp1];
     if (hp.from_inject) {
@@ -540,463 +462,6 @@ static __device__ __forceinline__ float ar1_hc_post_pv(const ar1_hc_post_args & 
         pv = __fmaf_rn(2.0f, 1.0f / (1.0f + expf(-scaled)), 0.0f);
     }
     return pv;
-}
-
-// Zero-fence 2-rank P2P LL AllReduce fused with leading identity-comb DSV4_HC_POST.
-// Eliminates standalone dsv4_hc_post_vec4_f32 kernel launch and global re-read of reduced x.
-static __global__ void __launch_bounds__(AR1_LL_THREADS)
-k_ar1_ll_p2p_2rank_hc_post(float * __restrict__ dst, uint32_t * state,
-        char * my_recv_base, char * peer_recv_base,
-        const size_t slice_bytes, const int rank, const int n_embd, const int nt_tok, const int active,
-        const ar1_prefetch pf, const ar1_hc_post_args hp) {
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    __shared__ uint64_t s_token;
-    __shared__ float    s_pv[16][4];
-    if (threadIdx.x == 0) {
-        s_token = ar1_next_token64(&state[26], (uint32_t) (AR1_MB_BLOCKS / AR1_LL_BLOCKS));
-    }
-    if ((int) threadIdx.x < nt_tok * 4) {
-        const int t = (int) threadIdx.x >> 2;
-        const int h = (int) threadIdx.x & 3;
-        s_pv[t][h] = ar1_hc_post_pv(hp, h, t);
-    }
-    __syncthreads();
-    const uint64_t token = s_token;
-    const uint32_t slot  = (uint32_t) (token % (uint64_t) GGML_CUDA_AR1_SLOTS);
-    const float tag = __uint_as_float(0x7FC00000u | ((uint32_t) token & 0x3FFFFFu));
-    const int   n   = n_embd * nt_tok;
-    const int   nl  = (n + 2) / 3;
-    if (blockIdx.x == 0) {
-        ar1_ll_scrub_idle_p2p_2rank(&state[28], &state[32], my_recv_base, peer_recv_base, slice_bytes,
-            rank, slot, token, (uint32_t) nl, (int) threadIdx.x, AR1_LL_THREADS);
-    }
-    const int   t0  = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
-    const int   nt  = (int) gridDim.x * (int) blockDim.x;
-
-    float4 * peer_dst     = (float4 *) (peer_recv_base + ((size_t) slot * 2 + (size_t) rank) * slice_bytes);
-    const float4 * my_src = (const float4 *) (my_recv_base + ((size_t) slot * 2 + (size_t) (1 - rank)) * slice_bytes);
-
-    auto apply_post = [&](const int idx, const float r) {
-        dst[idx] = r;
-        const int t = (nt_tok == 1) ? 0 : (idx / n_embd);
-        const int c = (nt_tok == 1) ? idx : (idx - t * n_embd);
-        const int64_t base_off = (int64_t) t * (4 * n_embd) + c;
-#pragma unroll
-        for (int h = 0; h < 4; ++h) {
-            const int64_t off = base_off + (int64_t) h * n_embd;
-            hp.dst[off] = __fadd_rn(__fmul_rn(r, s_pv[t][h]), hp.res[off]);
-        }
-    };
-
-    // Fast coalesced float4 path for single-token decode (T=1, n_embd=2048, nl=683 <= nt=1536):
-    // stages dst and reduced values through 2.3 KiB SMEM so all global dst / hp.res / hp.dst
-    // accesses are 100% coalesced float4 transactions, and preloads all 4 hp.res streams while
-    // the NVLink P2P lines are in flight.
-    if (nt_tok == 1 && (n_embd & 3) == 0 && nl <= nt &&
-            (((uintptr_t) dst & 15) == 0) &&
-            (((uintptr_t) hp.res & 15) == 0) &&
-            (((uintptr_t) hp.dst & 15) == 0)) {
-        alignas(16) __shared__ float s_buf[AR1_LL_THREADS * 3]; // 192 * 3 = 576 floats = 144 float4s
-        const int tid     = (int) threadIdx.x;
-        const int n4      = n_embd >> 2;
-        const int c4_base = (int) blockIdx.x * (AR1_LL_THREADS * 3 / 4); // b * 144
-        const int c4      = c4_base + tid;
-        const bool has_c4 = (tid < (AR1_LL_THREADS * 3 / 4)) && (c4 < n4);
-
-        if (has_c4) {
-            const float4 v4 = active ? reinterpret_cast<const float4 *>(dst)[c4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            reinterpret_cast<float4 *>(s_buf)[tid] = v4;
-        }
-        __syncthreads();
-
-        float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f;
-        if (t0 < nl) {
-            c0 = s_buf[3 * tid + 0];
-            c1 = s_buf[3 * tid + 1];
-            c2 = s_buf[3 * tid + 2];
-            ar1_st_line(peer_dst + t0, make_float4(c0, c1, c2, tag));
-        }
-
-#pragma unroll
-        for (int j = 0; j < AR1_PF_MAX; j++) {
-            ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
-        }
-
-        // Preload all 4 residual streams while peer NVLink writes are in flight.
-        float4 rv0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 rv1 = rv0, rv2 = rv0, rv3 = rv0;
-        if (has_c4) {
-            const float4 * res4 = reinterpret_cast<const float4 *>(hp.res);
-            rv0 = res4[0 * n4 + c4];
-            rv1 = res4[1 * n4 + c4];
-            rv2 = res4[2 * n4 + c4];
-            rv3 = res4[3 * n4 + c4];
-        }
-
-        if (t0 < nl) {
-            float4 o = ar1_ld_line(my_src + t0);
-            while (__float_as_int(o.w) != __float_as_int(tag)) {
-                __nanosleep(10);
-                o = ar1_ld_line(my_src + t0);
-            }
-            s_buf[3 * tid + 0] = (rank == 0) ? (c0 + o.x) : (o.x + c0);
-            s_buf[3 * tid + 1] = (rank == 0) ? (c1 + o.y) : (o.y + c1);
-            s_buf[3 * tid + 2] = (rank == 0) ? (c2 + o.z) : (o.z + c2);
-        }
-        __syncthreads();
-
-        if (has_c4) {
-            const float4 r4 = reinterpret_cast<const float4 *>(s_buf)[tid];
-            asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
-                :: "l"(reinterpret_cast<float4 *>(dst) + c4), "f"(r4.x), "f"(r4.y), "f"(r4.z), "f"(r4.w) : "memory");
-            float4 * hp_dst4 = reinterpret_cast<float4 *>(hp.dst);
-            const float pv0 = s_pv[0][0];
-            const float pv1 = s_pv[0][1];
-            const float pv2 = s_pv[0][2];
-            const float pv3 = s_pv[0][3];
-            hp_dst4[0 * n4 + c4] = make_float4(__fadd_rn(__fmul_rn(r4.x, pv0), rv0.x), __fadd_rn(__fmul_rn(r4.y, pv0), rv0.y), __fadd_rn(__fmul_rn(r4.z, pv0), rv0.z), __fadd_rn(__fmul_rn(r4.w, pv0), rv0.w));
-            hp_dst4[1 * n4 + c4] = make_float4(__fadd_rn(__fmul_rn(r4.x, pv1), rv1.x), __fadd_rn(__fmul_rn(r4.y, pv1), rv1.y), __fadd_rn(__fmul_rn(r4.z, pv1), rv1.z), __fadd_rn(__fmul_rn(r4.w, pv1), rv1.w));
-            hp_dst4[2 * n4 + c4] = make_float4(__fadd_rn(__fmul_rn(r4.x, pv2), rv2.x), __fadd_rn(__fmul_rn(r4.y, pv2), rv2.y), __fadd_rn(__fmul_rn(r4.z, pv2), rv2.z), __fadd_rn(__fmul_rn(r4.w, pv2), rv2.w));
-            hp_dst4[3 * n4 + c4] = make_float4(__fadd_rn(__fmul_rn(r4.x, pv3), rv3.x), __fadd_rn(__fmul_rn(r4.y, pv3), rv3.y), __fadd_rn(__fmul_rn(r4.z, pv3), rv3.z), __fadd_rn(__fmul_rn(r4.w, pv3), rv3.w));
-        }
-        return;
-    }
-
-    // Coalesced float4 SMEM staging for multi-token verify (2 <= nt_tok <= 16, nl <= 4 * nt, e.g. DF2 b=8).
-    if (nt_tok > 1 && nt_tok <= 16 && (n_embd & 3) == 0 && nl <= 4 * nt &&
-            (((uintptr_t) dst & 15) == 0) &&
-            (((uintptr_t) hp.res & 15) == 0) &&
-            (((uintptr_t) hp.dst & 15) == 0)) {
-        alignas(16) __shared__ float s_buf[AR1_LL_THREADS * 3]; // 576 floats = 144 float4s
-        const int tid    = (int) threadIdx.x;
-        const int n4     = n_embd >> 2;
-        const int tot_c4 = n4 * nt_tok;
-        constexpr int c4_per_cta = AR1_LL_THREADS * 3 / 4; // 144
-        const int c4_stride      = (int) gridDim.x * c4_per_cta; // 8 * 144 = 1152
-
-        float c0[4], c1[4], c2[4];
-#pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const int c4 = it * c4_stride + (int) blockIdx.x * c4_per_cta + tid;
-            if (tid < c4_per_cta && c4 < tot_c4) {
-                const float4 v4 = active ? reinterpret_cast<const float4 *>(dst)[c4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                reinterpret_cast<float4 *>(s_buf)[tid] = v4;
-            }
-            __syncthreads();
-            const int l = t0 + it * nt;
-            if (l < nl) {
-                c0[it] = s_buf[3 * tid + 0];
-                c1[it] = s_buf[3 * tid + 1];
-                c2[it] = s_buf[3 * tid + 2];
-                ar1_st_line(peer_dst + l, make_float4(c0[it], c1[it], c2[it], tag));
-            }
-            __syncthreads();
-        }
-#pragma unroll
-        for (int j = 0; j < AR1_PF_MAX; j++) {
-            ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
-        }
-        const float4 * res4    = reinterpret_cast<const float4 *>(hp.res);
-        float4       * hp_dst4 = reinterpret_cast<float4 *>(hp.dst);
-#pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const int l = t0 + it * nt;
-            if (l < nl) {
-                float4 o = ar1_ld_line(my_src + l);
-                while (__float_as_int(o.w) != __float_as_int(tag)) {
-                    __nanosleep(10);
-                    o = ar1_ld_line(my_src + l);
-                }
-                s_buf[3 * tid + 0] = (rank == 0) ? (c0[it] + o.x) : (o.x + c0[it]);
-                s_buf[3 * tid + 1] = (rank == 0) ? (c1[it] + o.y) : (o.y + c1[it]);
-                s_buf[3 * tid + 2] = (rank == 0) ? (c2[it] + o.z) : (o.z + c2[it]);
-            }
-            __syncthreads();
-            const int c4 = it * c4_stride + (int) blockIdx.x * c4_per_cta + tid;
-            if (tid < c4_per_cta && c4 < tot_c4) {
-                const float4 r4 = reinterpret_cast<const float4 *>(s_buf)[tid];
-                asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
-                    :: "l"(reinterpret_cast<float4 *>(dst) + c4), "f"(r4.x), "f"(r4.y), "f"(r4.z), "f"(r4.w) : "memory");
-                const int t    = c4 / n4;
-                const int col4 = c4 - t * n4;
-                const int64_t base4 = (int64_t) t * (4 * n4) + col4;
-#pragma unroll
-                for (int h = 0; h < 4; ++h) {
-                    const float pv = s_pv[t][h];
-                    const float4 rv = res4[base4 + (int64_t) h * n4];
-                    hp_dst4[base4 + (int64_t) h * n4] = make_float4(
-                        __fadd_rn(__fmul_rn(r4.x, pv), rv.x),
-                        __fadd_rn(__fmul_rn(r4.y, pv), rv.y),
-                        __fadd_rn(__fmul_rn(r4.z, pv), rv.z),
-                        __fadd_rn(__fmul_rn(r4.w, pv), rv.w));
-                }
-            }
-            __syncthreads();
-        }
-        return;
-    }
-
-    if (nl <= 4 * nt) {
-        float c0[4], c1[4], c2[4];
-        int n_cached = 0;
-#pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const int l = t0 + it * nt;
-            if (l < nl) {
-                const float v0 = (active && 3 * l + 0 < n) ? dst[3 * l + 0] : 0.0f;
-                const float v1 = (active && 3 * l + 1 < n) ? dst[3 * l + 1] : 0.0f;
-                const float v2 = (active && 3 * l + 2 < n) ? dst[3 * l + 2] : 0.0f;
-                c0[it] = v0; c1[it] = v1; c2[it] = v2;
-                ar1_st_line(peer_dst + l, make_float4(v0, v1, v2, tag));
-                ++n_cached;
-            }
-        }
-#pragma unroll
-        for (int j = 0; j < AR1_PF_MAX; j++) {
-            ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
-        }
-#pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            if (it < n_cached) {
-                const int l = t0 + it * nt;
-                float4 o = ar1_ld_line(my_src + l);
-                while (__float_as_int(o.w) != __float_as_int(tag)) {
-                    __nanosleep(10);
-                    o = ar1_ld_line(my_src + l);
-                }
-                const float r0 = (rank == 0) ? (c0[it] + o.x) : (o.x + c0[it]);
-                const float r1 = (rank == 0) ? (c1[it] + o.y) : (o.y + c1[it]);
-                const float r2 = (rank == 0) ? (c2[it] + o.z) : (o.z + c2[it]);
-                if (3 * l + 0 < n) apply_post(3 * l + 0, r0);
-                if (3 * l + 1 < n) apply_post(3 * l + 1, r1);
-                if (3 * l + 2 < n) apply_post(3 * l + 2, r2);
-            }
-        }
-    } else {
-        for (int l = t0; l < nl; l += nt) {
-            const float v0 = (active && 3 * l + 0 < n) ? dst[3 * l + 0] : 0.0f;
-            const float v1 = (active && 3 * l + 1 < n) ? dst[3 * l + 1] : 0.0f;
-            const float v2 = (active && 3 * l + 2 < n) ? dst[3 * l + 2] : 0.0f;
-            ar1_st_line(peer_dst + l, make_float4(v0, v1, v2, tag));
-        }
-#pragma unroll
-        for (int j = 0; j < AR1_PF_MAX; j++) {
-            ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
-        }
-        for (int l = t0; l < nl; l += nt) {
-            float4 o = ar1_ld_line(my_src + l);
-            while (__float_as_int(o.w) != __float_as_int(tag)) {
-                __nanosleep(10);
-                o = ar1_ld_line(my_src + l);
-            }
-            const float v0 = (active && 3 * l + 0 < n) ? dst[3 * l + 0] : 0.0f;
-            const float v1 = (active && 3 * l + 1 < n) ? dst[3 * l + 1] : 0.0f;
-            const float v2 = (active && 3 * l + 2 < n) ? dst[3 * l + 2] : 0.0f;
-            if (3 * l + 0 < n) apply_post(3 * l + 0, (rank == 0) ? (v0 + o.x) : (o.x + v0));
-            if (3 * l + 1 < n) apply_post(3 * l + 1, (rank == 0) ? (v1 + o.y) : (o.y + v1));
-            if (3 * l + 2 < n) apply_post(3 * l + 2, (rank == 0) ? (v2 + o.z) : (o.z + v2));
-        }
-    }
-#else
-    GGML_UNUSED_VARS(dst, state, my_recv_base, peer_recv_base, slice_bytes, rank, n_embd, nt_tok, active, pf, hp);
-    NO_DEVICE_CODE;
-#endif
-}
-
-static __device__ __forceinline__ void ar1_st_rel_sys(uint64_t * p, uint64_t v) {
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(p), "l"((unsigned long long) v) : "memory");
-#else
-    GGML_UNUSED_VARS(p, v);
-    NO_DEVICE_CODE;
-#endif
-}
-
-static __device__ __forceinline__ uint64_t ar1_ld_acq_sys(const uint64_t * p) {
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    unsigned long long v;
-    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
-    return (uint64_t) v;
-#else
-    GGML_UNUSED(p);
-    NO_DEVICE_CODE;
-    return 0ULL;
-#endif
-}
-
-static __device__ __forceinline__ float4 ar1_ld_cg_f4(const float4 * p) {
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    float4 v;
-    asm volatile("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
-                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
-    return v;
-#else
-    GGML_UNUSED(p);
-    NO_DEVICE_CODE;
-    return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-#endif
-}
-
-// Pure float4 P2P push + per-token single-flag sync + fused HC_POST + HC_MIX RMSNorm into FP16/BF16.
-// Eliminates 33% LL tag bandwidth overhead, s_ar[2048] SMEM transpose, and per-line volatile polling,
-// and overlaps local res4/gamma4 DRAM loads with NVLink transit. Bit-exact with k_ar1_ll_p2p_2rank_hc_norm.
-template <bool OutBF16>
-static __global__ void __launch_bounds__(256)
-k_ar1_f4_p2p_2rank_hc_norm(
-        const float * __restrict__ dst,
-        char * my_f4_base, char * peer_f4_base,
-        uint64_t * my_flag, uint64_t * peer_flag,
-        uint64_t * seq_base,
-        const int rank, const int active,
-        const ar1_prefetch pf,
-        const ar1_hc_post_args hp,
-        const float * __restrict__ gamma,
-        void * __restrict__ xn_16_ptr,
-        float * __restrict__ rs_ptr,
-        const float eps) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    constexpr int N_EMBD = 2048;
-    constexpr int HC     = 4;
-    constexpr int HC_DIM = HC * N_EMBD;
-
-    const int tid  = (int) threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int t    = (int) blockIdx.x;
-    const int h    = (int) blockIdx.y;
-
-    __shared__ uint64_t s_seq;
-    __shared__ float    s_pv;
-    __shared__ float    s_sq[8];
-
-    if (tid == 0) {
-        const uint64_t seq = seq_base[t * 4 + h] + 1ULL;
-        seq_base[t * 4 + h] = seq;
-        s_seq = seq;
-        s_pv  = ar1_hc_post_pv(hp, h, t);
-    }
-    __syncthreads();
-    const uint64_t seq  = s_seq;
-    const int      slot = (int) (seq & (uint64_t) (GGML_CUDA_AR1_F4_SLOTS - 1));
-
-    const float4 * dst4 = reinterpret_cast<const float4 *>(dst + (size_t) t * N_EMBD);
-    const float4 v0 = active ? dst4[tid]       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    const float4 v1 = active ? dst4[tid + 256] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-
-    if (h == 0) {
-        float4 * peer4 = reinterpret_cast<float4 *>(peer_f4_base + ((size_t) slot * 16 + (size_t) t) * (N_EMBD * sizeof(float)));
-        peer4[tid]       = v0;
-        peer4[tid + 256] = v1;
-        __syncthreads();
-        if (tid == 0) {
-            __threadfence_system();
-            ar1_st_rel_sys(peer_flag + t, seq);
-        }
-#pragma unroll
-        for (int j = 0; j < AR1_PF_MAX; j++) {
-            ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
-        }
-    }
-
-    // Overlap local residual + gamma DRAM loads while peer's 8 KiB travels over NVLink.
-    auto ld_f4 = [](const float * p) -> float4 {
-        if ((((uintptr_t) p) & 15U) == 0U) {
-            return *reinterpret_cast<const float4 *>(p);
-        }
-        return make_float4(p[0], p[1], p[2], p[3]);
-    };
-    auto st_f4 = [](float * p, float4 v) {
-        if ((((uintptr_t) p) & 15U) == 0U) {
-            *reinterpret_cast<float4 *>(p) = v;
-        } else {
-            p[0] = v.x; p[1] = v.y; p[2] = v.z; p[3] = v.w;
-        }
-    };
-    const int64_t tok_h_off = (int64_t) t * HC_DIM + (int64_t) h * N_EMBD;
-    const float * res_p  = hp.res + tok_h_off;
-    float       * pdst_p = hp.dst + tok_h_off;
-    const float * g_p    = gamma + (int64_t) h * N_EMBD;
-    uint2       * out    = reinterpret_cast<uint2 *>(reinterpret_cast<uint16_t *>(xn_16_ptr) + tok_h_off);
-
-    const float4 rv0 = ld_f4(res_p + tid * 4);
-    const float4 rv1 = ld_f4(res_p + (tid + 256) * 4);
-    const float4 ga0 = ld_f4(g_p + tid * 4);
-    const float4 ga1 = ld_f4(g_p + (tid + 256) * 4);
-
-    if (tid == 0) {
-        while (ar1_ld_acq_sys(my_flag + t) < seq) {
-        }
-    }
-    __syncthreads();
-
-    const float4 * my4 = reinterpret_cast<const float4 *>(my_f4_base + ((size_t) slot * 16 + (size_t) t) * (N_EMBD * sizeof(float)));
-    const float4 o0 = ar1_ld_cg_f4(my4 + tid);
-    const float4 o1 = ar1_ld_cg_f4(my4 + tid + 256);
-
-    const float4 b0 = (rank == 0)
-        ? make_float4(v0.x + o0.x, v0.y + o0.y, v0.z + o0.z, v0.w + o0.w)
-        : make_float4(o0.x + v0.x, o0.y + v0.y, o0.z + v0.z, o0.w + v0.w);
-    const float4 b1 = (rank == 0)
-        ? make_float4(v1.x + o1.x, v1.y + o1.y, v1.z + o1.z, v1.w + o1.w)
-        : make_float4(o1.x + v1.x, o1.y + v1.y, o1.z + v1.z, o1.w + v1.w);
-
-    const float pv = s_pv;
-    const float4 a0 = make_float4(
-        __fadd_rn(__fmul_rn(b0.x, pv), rv0.x), __fadd_rn(__fmul_rn(b0.y, pv), rv0.y),
-        __fadd_rn(__fmul_rn(b0.z, pv), rv0.z), __fadd_rn(__fmul_rn(b0.w, pv), rv0.w));
-    const float4 a1 = make_float4(
-        __fadd_rn(__fmul_rn(b1.x, pv), rv1.x), __fadd_rn(__fmul_rn(b1.y, pv), rv1.y),
-        __fadd_rn(__fmul_rn(b1.z, pv), rv1.z), __fadd_rn(__fmul_rn(b1.w, pv), rv1.w));
-    st_f4(pdst_p + tid * 4, a0);
-    st_f4(pdst_p + (tid + 256) * 4, a1);
-
-    float sq = a0.x * a0.x + a0.y * a0.y + a0.z * a0.z + a0.w * a0.w +
-               a1.x * a1.x + a1.y * a1.y + a1.z * a1.z + a1.w * a1.w;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
-    }
-    if (lane == 0) {
-        s_sq[warp] = sq;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        float tot = (lane < 8) ? s_sq[lane] : 0.0f;
-#pragma unroll
-        for (int off = 4; off > 0; off >>= 1) {
-            tot += __shfl_xor_sync(0xFFFFFFFFu, tot, off);
-        }
-        if (lane == 0) {
-            const float inv = rsqrtf(tot / (float) N_EMBD + eps);
-            s_sq[0] = inv;
-            rs_ptr[t * HC + h] = inv;
-        }
-    }
-    __syncthreads();
-    const float s = s_sq[0];
-
-    auto pack4 = [s](const float4 & a, const float4 & g) -> uint2 {
-        uint2 u;
-        if constexpr (OutBF16) {
-            const nv_bfloat162 h0 = __floats2bfloat162_rn(s * a.x * g.x, s * a.y * g.y);
-            const nv_bfloat162 h1 = __floats2bfloat162_rn(s * a.z * g.z, s * a.w * g.w);
-            u.x = *reinterpret_cast<const uint32_t *>(&h0);
-            u.y = *reinterpret_cast<const uint32_t *>(&h1);
-        } else {
-            const __half2 h0 = __floats2half2_rn(s * a.x * g.x, s * a.y * g.y);
-            const __half2 h1 = __floats2half2_rn(s * a.z * g.z, s * a.w * g.w);
-            u.x = *reinterpret_cast<const uint32_t *>(&h0);
-            u.y = *reinterpret_cast<const uint32_t *>(&h1);
-        }
-        return u;
-    };
-    out[tid]       = pack4(a0, ga0);
-    out[tid + 256] = pack4(a1, ga1);
-#else
-    GGML_UNUSED_VARS(dst, my_f4_base, peer_f4_base, my_flag, peer_flag, seq_base, rank, active,
-        pf, hp, gamma, xn_16_ptr, rs_ptr, eps);
-    NO_DEVICE_CODE;
-#endif
 }
 
 static __device__ __forceinline__ float4 ar1_ld_f4_maybe_unaligned(const float * p) {
@@ -1041,16 +506,351 @@ __device__ __forceinline__ float4 ar1_df2_load_base4<half>(const half * p) {
     return make_float4(__half2float(p[0]), __half2float(p[1]), __half2float(p[2]), __half2float(p[3]));
 }
 
-// Pure float4 P2P push + per-token single-flag sync + fused DFlash2 conv_finish + ADD + RMS_NORM + MUL(gamma).
-// Grid = (nt_tok, 1, 1), block = (256, 1, 1), zero s_cur/s_prev SMEM, 100% vectorized float4 loads/stores.
+// Single-CTA 2-rank P2P float4 AllReduce fused with leading identity-comb DSV4_HC_POST.
+// Uses pure float4 payload writes + separate 64-bit system-scope release/acquire flags.
+static __global__ void __launch_bounds__(512)
+k_ar1_f4_p2p_2rank_hc_post(float * __restrict__ dst, uint32_t * state,
+        char * my_recv_base, char * peer_recv_base,
+        uint64_t * my_flag, uint64_t * peer_flag,
+        const size_t slice_bytes, const int rank, const int n_embd, const int nt_tok, const int active,
+        const ar1_prefetch pf, const ar1_hc_post_args hp) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    const int tid = (int) threadIdx.x;
+    __shared__ uint64_t s_seq;
+    __shared__ float    s_pv[16][4];
+    if (tid == 0) {
+        s_seq = ar1_next_u64(&state[16]);
+    }
+    if (tid < nt_tok * 4) {
+        s_pv[tid >> 2][tid & 3] = ar1_hc_post_pv(hp, tid & 3, tid >> 2);
+    }
+    __syncthreads();
+    const uint64_t seq  = s_seq;
+    const uint32_t slot = (uint32_t) (seq & (uint64_t) (GGML_CUDA_AR1_SLOTS - 1));
+
+    const int n4      = (n_embd * nt_tok) >> 2;
+    const int n_embd4 = n_embd >> 2;
+    float4       * dst4     = reinterpret_cast<float4 *>(dst);
+    float4       * peer_dst = reinterpret_cast<float4 *>(peer_recv_base + ((size_t) slot * 2 + (size_t) rank) * slice_bytes);
+    const float4 * my_src   = reinterpret_cast<const float4 *>(my_recv_base + ((size_t) slot * 2 + (size_t) (1 - rank)) * slice_bytes);
+
+    const bool fast_aligned = ((n_embd & 3) == 0) &&
+        ((((uintptr_t) hp.res) & 15U) == 0U) &&
+        ((((uintptr_t) hp.dst) & 15U) == 0U);
+
+    // Fast 1-token path (e.g. T=1, n_embd=2048 -> n4=512 = 1 float4/thread): register-cached dst
+    // and overlapped residual loads while peer float4 writes travel over NVLink/P2P.
+    if (nt_tok == 1 && n4 <= 512 && fast_aligned) {
+        const float4 c4 = (tid < n4 && active) ? dst4[tid] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (tid < n4) {
+            peer_dst[tid] = c4;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence_system();
+            ar1_st_rel_sys(peer_flag, seq);
+        }
+#pragma unroll
+        for (int j = 0; j < AR1_PF_MAX; j++) {
+            ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
+        }
+        float4 rv0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 rv1 = rv0, rv2 = rv0, rv3 = rv0;
+        if (tid < n4) {
+            const float4 * res4 = reinterpret_cast<const float4 *>(hp.res);
+            rv0 = res4[0 * n_embd4 + tid];
+            rv1 = res4[1 * n_embd4 + tid];
+            rv2 = res4[2 * n_embd4 + tid];
+            rv3 = res4[3 * n_embd4 + tid];
+        }
+        if (tid == 0) {
+            while (ar1_ld_acq_sys(my_flag) < seq) {
+            }
+        }
+        __syncthreads();
+        if (tid < n4) {
+            const float4 o4 = ar1_ld_cg_f4(my_src + tid);
+            const float4 r4 = (rank == 0)
+                ? make_float4(c4.x + o4.x, c4.y + o4.y, c4.z + o4.z, c4.w + o4.w)
+                : make_float4(o4.x + c4.x, o4.y + c4.y, o4.z + c4.z, o4.w + c4.w);
+            asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+                :: "l"(dst4 + tid), "f"(r4.x), "f"(r4.y), "f"(r4.z), "f"(r4.w) : "memory");
+            float4 * hp_dst4 = reinterpret_cast<float4 *>(hp.dst);
+            const float pv0 = s_pv[0][0];
+            const float pv1 = s_pv[0][1];
+            const float pv2 = s_pv[0][2];
+            const float pv3 = s_pv[0][3];
+            hp_dst4[0 * n_embd4 + tid] = make_float4(__fadd_rn(__fmul_rn(r4.x, pv0), rv0.x), __fadd_rn(__fmul_rn(r4.y, pv0), rv0.y), __fadd_rn(__fmul_rn(r4.z, pv0), rv0.z), __fadd_rn(__fmul_rn(r4.w, pv0), rv0.w));
+            hp_dst4[1 * n_embd4 + tid] = make_float4(__fadd_rn(__fmul_rn(r4.x, pv1), rv1.x), __fadd_rn(__fmul_rn(r4.y, pv1), rv1.y), __fadd_rn(__fmul_rn(r4.z, pv1), rv1.z), __fadd_rn(__fmul_rn(r4.w, pv1), rv1.w));
+            hp_dst4[2 * n_embd4 + tid] = make_float4(__fadd_rn(__fmul_rn(r4.x, pv2), rv2.x), __fadd_rn(__fmul_rn(r4.y, pv2), rv2.y), __fadd_rn(__fmul_rn(r4.z, pv2), rv2.z), __fadd_rn(__fmul_rn(r4.w, pv2), rv2.w));
+            hp_dst4[3 * n_embd4 + tid] = make_float4(__fadd_rn(__fmul_rn(r4.x, pv3), rv3.x), __fadd_rn(__fmul_rn(r4.y, pv3), rv3.y), __fadd_rn(__fmul_rn(r4.z, pv3), rv3.z), __fadd_rn(__fmul_rn(r4.w, pv3), rv3.w));
+        }
+        return;
+    }
+
+    for (int i = tid; i < n4; i += 512) {
+        peer_dst[i] = active ? dst4[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        ar1_st_rel_sys(peer_flag, seq);
+    }
+#pragma unroll
+    for (int j = 0; j < AR1_PF_MAX; j++) {
+        ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
+    }
+    if (tid == 0) {
+        while (ar1_ld_acq_sys(my_flag) < seq) {
+        }
+    }
+    __syncthreads();
+
+    if (fast_aligned) {
+        const float4 * res4    = reinterpret_cast<const float4 *>(hp.res);
+        float4       * hp_dst4 = reinterpret_cast<float4 *>(hp.dst);
+        for (int i = tid; i < n4; i += 512) {
+            const float4 c4 = active ? dst4[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float4 o4 = ar1_ld_cg_f4(my_src + i);
+            const float4 r4 = (rank == 0)
+                ? make_float4(c4.x + o4.x, c4.y + o4.y, c4.z + o4.z, c4.w + o4.w)
+                : make_float4(o4.x + c4.x, o4.y + c4.y, o4.z + c4.z, o4.w + c4.w);
+            dst4[i] = r4;
+            const int t  = (nt_tok == 1) ? 0 : (i / n_embd4);
+            const int c  = (nt_tok == 1) ? i : (i - t * n_embd4);
+            const int64_t b4 = (int64_t) t * (4 * n_embd4) + c;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const int64_t off4 = b4 + (int64_t) h * n_embd4;
+                const float4 rv    = res4[off4];
+                const float  pv    = s_pv[t][h];
+                hp_dst4[off4] = make_float4(
+                    __fadd_rn(__fmul_rn(r4.x, pv), rv.x),
+                    __fadd_rn(__fmul_rn(r4.y, pv), rv.y),
+                    __fadd_rn(__fmul_rn(r4.z, pv), rv.z),
+                    __fadd_rn(__fmul_rn(r4.w, pv), rv.w));
+            }
+        }
+    } else {
+        auto apply_post = [&](const int idx, const float r) {
+            dst[idx] = r;
+            const int t = (nt_tok == 1) ? 0 : (idx / n_embd);
+            const int c = (nt_tok == 1) ? idx : (idx - t * n_embd);
+            const int64_t base_off = (int64_t) t * (4 * n_embd) + c;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const int64_t off = base_off + (int64_t) h * n_embd;
+                hp.dst[off] = __fadd_rn(__fmul_rn(r, s_pv[t][h]), hp.res[off]);
+            }
+        };
+        for (int i = tid; i < n4; i += 512) {
+            const float4 c4 = active ? dst4[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float4 o4 = ar1_ld_cg_f4(my_src + i);
+            const float4 r4 = (rank == 0)
+                ? make_float4(c4.x + o4.x, c4.y + o4.y, c4.z + o4.z, c4.w + o4.w)
+                : make_float4(o4.x + c4.x, o4.y + c4.y, o4.z + c4.z, o4.w + c4.w);
+            apply_post(4 * i + 0, r4.x);
+            apply_post(4 * i + 1, r4.y);
+            apply_post(4 * i + 2, r4.z);
+            apply_post(4 * i + 3, r4.w);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(dst, state, my_recv_base, peer_recv_base, my_flag, peer_flag,
+        slice_bytes, rank, n_embd, nt_tok, active, pf, hp);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// 2-phase stream-ordered P2P float4 AllReduce + HC_POST + HC_MIX RMSNorm into FP16/BF16 (2 <= nt <= 8).
+// Phase 1 (k_ar1_f4_p2p_2rank_hc_publish) is strictly non-spinning: every token CTA writes its float4
+// slice to peer VRAM and exits; the last CTA releases peer_flag via an acq_rel.sys arrival chain.
+// Phase 2 (k_ar1_f4_p2p_2rank_hc_norm_consume) launches after Phase 1 completes in stream order; each
+// (t, h) CTA waits only on peer's non-spinning Phase 1 flag with zero intra-grid CTA dependencies.
+static __global__ void __launch_bounds__(256)
+k_ar1_f4_p2p_2rank_hc_publish(
+        const float * __restrict__ dst,
+        char * peer_f4_base,
+        uint64_t * peer_flag,
+        uint64_t * seq_base,
+        const int nt_tok, const int active,
+        const ar1_prefetch pf) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    constexpr int N_EMBD = 2048;
+    const int tid = (int) threadIdx.x;
+    const int t   = (int) blockIdx.x;
+    const uint64_t inc = AR1_F4_LCM / (uint64_t) nt_tok;
+
+    __shared__ uint64_t s_seq;
+    if (tid == 0) {
+        const unsigned long long old = atomicAdd(reinterpret_cast<unsigned long long *>(&seq_base[0]), (unsigned long long) inc);
+        s_seq = (uint64_t) (old / AR1_F4_LCM) + 1ULL;
+    }
+    __syncthreads();
+    const uint64_t seq  = s_seq;
+    const int      slot = (int) (seq & (uint64_t) (GGML_CUDA_AR1_F4_SLOTS - 1));
+
+    const float4 * dst4  = reinterpret_cast<const float4 *>(dst + (size_t) t * N_EMBD);
+    float4       * peer4 = reinterpret_cast<float4 *>(peer_f4_base + ((size_t) slot * 16 + (size_t) t) * (N_EMBD * sizeof(float)));
+    peer4[tid]       = active ? dst4[tid]       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    peer4[tid + 256] = active ? dst4[tid + 256] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (t == 0) {
+#pragma unroll
+        for (int j = 0; j < AR1_PF_MAX; j++) {
+            ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        const uint64_t d = ar1_atom_acq_rel_sys_add(&seq_base[1], inc);
+        if ((d + inc) % AR1_F4_LCM == 0ULL) {
+            ar1_st_rel_sys(peer_flag, seq);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(dst, peer_f4_base, peer_flag, seq_base, nt_tok, active, pf);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <bool OutBF16>
+static __global__ void __launch_bounds__(256)
+k_ar1_f4_p2p_2rank_hc_norm_consume(
+        const float * __restrict__ dst,
+        char * my_f4_base,
+        const uint64_t * my_flag,
+        const uint64_t * seq_base,
+        const int rank, const int active,
+        const ar1_hc_post_args hp,
+        const float * __restrict__ gamma,
+        void * __restrict__ xn_16_ptr,
+        float * __restrict__ rs_ptr,
+        const float eps) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    constexpr int N_EMBD = 2048;
+    constexpr int HC     = 4;
+    constexpr int HC_DIM = HC * N_EMBD;
+
+    const int tid  = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int t    = (int) blockIdx.x;
+    const int h    = (int) blockIdx.y;
+
+    __shared__ uint64_t s_seq;
+    __shared__ float    s_pv;
+    __shared__ float    s_sq[8];
+
+    if (tid == 0) {
+        s_seq = seq_base[0] / AR1_F4_LCM;
+        s_pv  = ar1_hc_post_pv(hp, h, t);
+    }
+    __syncthreads();
+    const uint64_t seq  = s_seq;
+    const int      slot = (int) (seq & (uint64_t) (GGML_CUDA_AR1_F4_SLOTS - 1));
+
+    const float4 * dst4 = reinterpret_cast<const float4 *>(dst + (size_t) t * N_EMBD);
+    const float4 v0 = active ? dst4[tid]       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 v1 = active ? dst4[tid + 256] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    const int64_t tok_h_off = (int64_t) t * HC_DIM + (int64_t) h * N_EMBD;
+    const float * res_p  = hp.res + tok_h_off;
+    float       * pdst_p = hp.dst + tok_h_off;
+    const float * g_p    = gamma + (int64_t) h * N_EMBD;
+    uint2       * out    = reinterpret_cast<uint2 *>(reinterpret_cast<uint16_t *>(xn_16_ptr) + tok_h_off);
+
+    const float4 rv0 = ar1_ld_f4_maybe_unaligned(res_p + tid * 4);
+    const float4 rv1 = ar1_ld_f4_maybe_unaligned(res_p + (tid + 256) * 4);
+    const float4 ga0 = ar1_ld_f4_maybe_unaligned(g_p + tid * 4);
+    const float4 ga1 = ar1_ld_f4_maybe_unaligned(g_p + (tid + 256) * 4);
+
+    if (tid == 0) {
+        while (ar1_ld_acq_sys(my_flag) < seq) {
+        }
+    }
+    __syncthreads();
+
+    const float4 * my4 = reinterpret_cast<const float4 *>(my_f4_base + ((size_t) slot * 16 + (size_t) t) * (N_EMBD * sizeof(float)));
+    const float4 o0 = ar1_ld_cg_f4(my4 + tid);
+    const float4 o1 = ar1_ld_cg_f4(my4 + tid + 256);
+
+    const float4 b0 = (rank == 0)
+        ? make_float4(v0.x + o0.x, v0.y + o0.y, v0.z + o0.z, v0.w + o0.w)
+        : make_float4(o0.x + v0.x, o0.y + v0.y, o0.z + v0.z, o0.w + v0.w);
+    const float4 b1 = (rank == 0)
+        ? make_float4(v1.x + o1.x, v1.y + o1.y, v1.z + o1.z, v1.w + o1.w)
+        : make_float4(o1.x + v1.x, o1.y + v1.y, o1.z + v1.z, o1.w + v1.w);
+
+    const float pv = s_pv;
+    const float4 a0 = make_float4(
+        __fadd_rn(__fmul_rn(b0.x, pv), rv0.x), __fadd_rn(__fmul_rn(b0.y, pv), rv0.y),
+        __fadd_rn(__fmul_rn(b0.z, pv), rv0.z), __fadd_rn(__fmul_rn(b0.w, pv), rv0.w));
+    const float4 a1 = make_float4(
+        __fadd_rn(__fmul_rn(b1.x, pv), rv1.x), __fadd_rn(__fmul_rn(b1.y, pv), rv1.y),
+        __fadd_rn(__fmul_rn(b1.z, pv), rv1.z), __fadd_rn(__fmul_rn(b1.w, pv), rv1.w));
+    ar1_st_f4_maybe_unaligned(pdst_p + tid * 4, a0);
+    ar1_st_f4_maybe_unaligned(pdst_p + (tid + 256) * 4, a1);
+
+    float sq = a0.x * a0.x + a0.y * a0.y + a0.z * a0.z + a0.w * a0.w +
+               a1.x * a1.x + a1.y * a1.y + a1.z * a1.z + a1.w * a1.w;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+    }
+    if (lane == 0) {
+        s_sq[warp] = sq;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 8) ? s_sq[lane] : 0.0f;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            tot += __shfl_xor_sync(0xFFFFFFFFu, tot, off);
+        }
+        if (lane == 0) {
+            const float inv = rsqrtf(tot / (float) N_EMBD + eps);
+            s_sq[0] = inv;
+            rs_ptr[t * HC + h] = inv;
+        }
+    }
+    __syncthreads();
+    const float s = s_sq[0];
+
+    auto pack4 = [s](const float4 & a, const float4 & g) -> uint2 {
+        uint2 u;
+        if constexpr (OutBF16) {
+            const nv_bfloat162 h0 = __floats2bfloat162_rn(s * a.x * g.x, s * a.y * g.y);
+            const nv_bfloat162 h1 = __floats2bfloat162_rn(s * a.z * g.z, s * a.w * g.w);
+            u.x = *reinterpret_cast<const uint32_t *>(&h0);
+            u.y = *reinterpret_cast<const uint32_t *>(&h1);
+        } else {
+            const __half2 h0 = __floats2half2_rn(s * a.x * g.x, s * a.y * g.y);
+            const __half2 h1 = __floats2half2_rn(s * a.z * g.z, s * a.w * g.w);
+            u.x = *reinterpret_cast<const uint32_t *>(&h0);
+            u.y = *reinterpret_cast<const uint32_t *>(&h1);
+        }
+        return u;
+    };
+    out[tid]       = pack4(a0, ga0);
+    out[tid + 256] = pack4(a1, ga1);
+#else
+    GGML_UNUSED_VARS(dst, my_f4_base, my_flag, seq_base, rank, active,
+        hp, gamma, xn_16_ptr, rs_ptr, eps);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Single-CTA P2P float4 AllReduce + DFlash2 conv_finish + ADD + RMS_NORM + MUL(gamma) for nt == 1.
+// Only 1 CTA per rank (zero intra-grid CTA dependency, single kernel launch).
 template <typename BaseT>
 static __global__ void __launch_bounds__(256)
-k_ar1_f4_p2p_2rank_dflash2_conv_norm(
+k_ar1_f4_p2p_2rank_df2_1tok(
         const float * dst,
         char * my_f4_base, char * peer_f4_base,
         uint64_t * my_flag, uint64_t * peer_flag,
         uint64_t * seq_base,
-        const int rank, const int nt_tok, const int active,
+        const int rank, const int active,
         const ar1_prefetch pf,
         const float * projected,
         const BaseT * __restrict__ base,
@@ -1061,14 +861,216 @@ k_ar1_f4_p2p_2rank_dflash2_conv_norm(
         const int64_t n_groups,
         const int32_t side,
         const int32_t group_size,
-        const int32_t block_size,
         const float eps,
-        const int write_add,
-        const int needs_barrier) {
+        const int write_add) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     constexpr int N_EMBD = 2048;
-    constexpr unsigned long long AR1_DF2_F4_LCM = 720720ULL; // lcm(1..16)
+    const int tid  = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
 
+    __shared__ uint64_t s_seq;
+    __shared__ float    s_sq[8];
+    __shared__ float    s_p[256];
+
+    if (tid == 0) {
+        const unsigned long long old = atomicAdd(reinterpret_cast<unsigned long long *>(&seq_base[0]), AR1_F4_LCM);
+        s_seq = (uint64_t) (old / AR1_F4_LCM) + 1ULL;
+    }
+    const float * p_row = projected + (int64_t) side * 2 * n_groups;
+    if (tid < (int) (2 * n_groups)) {
+        s_p[tid] = p_row[tid];
+    }
+    __syncthreads();
+    const uint64_t seq  = s_seq;
+    const int      slot = (int) (seq & (uint64_t) (GGML_CUDA_AR1_F4_SLOTS - 1));
+
+    const float4 * dst4 = reinterpret_cast<const float4 *>(dst);
+    const float4 c0 = active ? dst4[tid]       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 c1 = active ? dst4[tid + 256] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    float4 * peer4 = reinterpret_cast<float4 *>(peer_f4_base + ((size_t) slot * 16) * (N_EMBD * sizeof(float)));
+    peer4[tid]       = c0;
+    peer4[tid + 256] = c1;
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        (void) ar1_atom_acq_rel_sys_add(&seq_base[1], AR1_F4_LCM);
+        ar1_st_rel_sys(peer_flag, seq);
+    }
+#pragma unroll
+    for (int j = 0; j < AR1_PF_MAX; j++) {
+        ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
+    }
+
+    const float4 rv0 = ar1_ld_f4_maybe_unaligned(residual + tid * 4);
+    const float4 rv1 = ar1_ld_f4_maybe_unaligned(residual + (tid + 256) * 4);
+    const float4 ga0 = ar1_ld_f4_maybe_unaligned(gamma + tid * 4);
+    const float4 ga1 = ar1_ld_f4_maybe_unaligned(gamma + (tid + 256) * 4);
+    const BaseT * b_row = base + (int64_t) side * 2 * N_EMBD;
+    const float4 bk00 = ar1_df2_load_base4(b_row + tid * 4);
+    const float4 bk01 = ar1_df2_load_base4(b_row + (tid + 256) * 4);
+    // Load the second tap unconditionally (matching CPU and standalone DF2 boundary semantics
+    // even when finite base + projected overflows to Inf before multiplying by prev == 0.0f).
+    const float4 bk10 = ar1_df2_load_base4(b_row + N_EMBD + tid * 4);
+    const float4 bk11 = ar1_df2_load_base4(b_row + N_EMBD + (tid + 256) * 4);
+
+    if (tid == 0) {
+        while (ar1_ld_acq_sys(my_flag) < seq) {
+        }
+    }
+    __syncthreads();
+
+    const float4 * my4_cur = reinterpret_cast<const float4 *>(my_f4_base + ((size_t) slot * 16) * (N_EMBD * sizeof(float)));
+    const float4 o0 = ar1_ld_cg_f4(my4_cur + tid);
+    const float4 o1 = ar1_ld_cg_f4(my4_cur + tid + 256);
+    const float4 cur0 = (rank == 0)
+        ? make_float4(c0.x + o0.x, c0.y + o0.y, c0.z + o0.z, c0.w + o0.w)
+        : make_float4(o0.x + c0.x, o0.y + c0.y, o0.z + c0.z, o0.w + c0.w);
+    const float4 cur1 = (rank == 0)
+        ? make_float4(c1.x + o1.x, c1.y + o1.y, c1.z + o1.z, c1.w + o1.w)
+        : make_float4(o1.x + c1.x, o1.y + c1.y, o1.z + c1.z, o1.w + c1.w);
+
+    const int gshift = ((group_size & (group_size - 1)) == 0) ? (__ffs(group_size) - 1) : -1;
+    const int ch0 = tid * 4;
+    const int ch1 = (tid + 256) * 4;
+    const int g0  = (gshift >= 0) ? (ch0 >> gshift) : (ch0 / group_size);
+    const int g1  = (gshift >= 0) ? (ch1 >> gshift) : (ch1 / group_size);
+    const float p00 = s_p[g0];
+    const float p10 = s_p[g0 + n_groups];
+    const float p01 = s_p[g1];
+    const float p11 = s_p[g1 + n_groups];
+
+    const float4 y0 = make_float4(
+        __fadd_rn(__fmul_rn(__fadd_rn(bk00.x, p00), cur0.x), __fmul_rn(__fadd_rn(bk10.x, p10), 0.0f)) + rv0.x,
+        __fadd_rn(__fmul_rn(__fadd_rn(bk00.y, p00), cur0.y), __fmul_rn(__fadd_rn(bk10.y, p10), 0.0f)) + rv0.y,
+        __fadd_rn(__fmul_rn(__fadd_rn(bk00.z, p00), cur0.z), __fmul_rn(__fadd_rn(bk10.z, p10), 0.0f)) + rv0.z,
+        __fadd_rn(__fmul_rn(__fadd_rn(bk00.w, p00), cur0.w), __fmul_rn(__fadd_rn(bk10.w, p10), 0.0f)) + rv0.w);
+    const float4 y1 = make_float4(
+        __fadd_rn(__fmul_rn(__fadd_rn(bk01.x, p01), cur1.x), __fmul_rn(__fadd_rn(bk11.x, p11), 0.0f)) + rv1.x,
+        __fadd_rn(__fmul_rn(__fadd_rn(bk01.y, p01), cur1.y), __fmul_rn(__fadd_rn(bk11.y, p11), 0.0f)) + rv1.y,
+        __fadd_rn(__fmul_rn(__fadd_rn(bk01.z, p01), cur1.z), __fmul_rn(__fadd_rn(bk11.z, p11), 0.0f)) + rv1.z,
+        __fadd_rn(__fmul_rn(__fadd_rn(bk01.w, p01), cur1.w), __fmul_rn(__fadd_rn(bk11.w, p11), 0.0f)) + rv1.w);
+
+    if (write_add) {
+        ar1_st_f4_maybe_unaligned(add_dst + tid * 4, y0);
+        ar1_st_f4_maybe_unaligned(add_dst + (tid + 256) * 4, y1);
+    }
+
+    float sq = y0.x * y0.x + y0.y * y0.y + y0.z * y0.z + y0.w * y0.w +
+               y1.x * y1.x + y1.y * y1.y + y1.z * y1.z + y1.w * y1.w;
+    sq = warp_reduce_sum(sq);
+    if (lane == 0) { s_sq[warp] = sq; }
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? s_sq[lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) { s_sq[0] = rsqrtf(v * (1.0f / (float) N_EMBD) + eps); }
+    }
+    __syncthreads();
+    const float scale = s_sq[0];
+
+    const float4 n0 = make_float4(y0.x * scale * ga0.x, y0.y * scale * ga0.y, y0.z * scale * ga0.z, y0.w * scale * ga0.w);
+    const float4 n1 = make_float4(y1.x * scale * ga1.x, y1.y * scale * ga1.y, y1.z * scale * ga1.z, y1.w * scale * ga1.w);
+    ar1_st_f4_maybe_unaligned(norm_dst + tid * 4, n0);
+    ar1_st_f4_maybe_unaligned(norm_dst + (tid + 256) * 4, n1);
+#else
+    GGML_UNUSED_VARS(dst, my_f4_base, peer_f4_base, my_flag, peer_flag, seq_base, rank, active,
+        pf, projected, base, residual, gamma, add_dst, norm_dst, n_groups, side, group_size, eps, write_add);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// 2-phase stream-ordered P2P float4 AllReduce + DFlash2 conv_finish + ADD + RMS_NORM + MUL(gamma) (2 <= nt <= 8).
+// Phase 1 (k_ar1_f4_p2p_2rank_df2_publish) is strictly non-spinning: snapshots dst and projected to local
+// communicator scratch and pushes dst to peer VRAM; the last CTA releases peer_flag via an acq_rel.sys chain.
+// Phase 2 (k_ar1_f4_p2p_2rank_df2_consume) reads only local snapshots and peer VRAM (never dst or projected),
+// completely eliminating both intra-grid aliasing barriers and predecessor-CTA dependencies.
+static __global__ void __launch_bounds__(256)
+k_ar1_f4_p2p_2rank_df2_publish(
+        const float * dst,
+        char * peer_f4_base,
+        char * my_df2_loc,
+        float * my_df2_proj,
+        uint64_t * peer_flag,
+        uint64_t * seq_base,
+        const int nt_tok, const int active,
+        const ar1_prefetch pf,
+        const float * projected,
+        const int64_t n_groups,
+        const int32_t side) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    constexpr int N_EMBD = 2048;
+    const int tid = (int) threadIdx.x;
+    const int t   = (int) blockIdx.x;
+    const uint64_t inc = AR1_F4_LCM / (uint64_t) nt_tok;
+
+    __shared__ uint64_t s_seq;
+    if (tid == 0) {
+        const unsigned long long old = atomicAdd(reinterpret_cast<unsigned long long *>(&seq_base[0]), (unsigned long long) inc);
+        s_seq = (uint64_t) (old / AR1_F4_LCM) + 1ULL;
+    }
+    const float * p_row = projected + (int64_t) t * (4 * n_groups) + (int64_t) side * 2 * n_groups;
+    if (tid < (int) (2 * n_groups)) {
+        my_df2_proj[(size_t) t * 256 + tid] = p_row[tid];
+    }
+    __syncthreads();
+    const uint64_t seq  = s_seq;
+    const int      slot = (int) (seq & (uint64_t) (GGML_CUDA_AR1_F4_SLOTS - 1));
+
+    const float4 * dst4 = reinterpret_cast<const float4 *>(dst + (size_t) t * N_EMBD);
+    const float4 c0 = active ? dst4[tid]       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 c1 = active ? dst4[tid + 256] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    float4 * peer4 = reinterpret_cast<float4 *>(peer_f4_base + ((size_t) slot * 16 + (size_t) t) * (N_EMBD * sizeof(float)));
+    float4 * loc4  = reinterpret_cast<float4 *>(my_df2_loc   + (size_t) t * (N_EMBD * sizeof(float)));
+    peer4[tid]       = c0;
+    peer4[tid + 256] = c1;
+    loc4[tid]        = c0;
+    loc4[tid + 256]  = c1;
+    if (t == 0) {
+#pragma unroll
+        for (int j = 0; j < AR1_PF_MAX; j++) {
+            ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        const uint64_t d = ar1_atom_acq_rel_sys_add(&seq_base[1], inc);
+        if ((d + inc) % AR1_F4_LCM == 0ULL) {
+            ar1_st_rel_sys(peer_flag, seq);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(dst, peer_f4_base, my_df2_loc, my_df2_proj, peer_flag, seq_base,
+        nt_tok, active, pf, projected, n_groups, side);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <typename BaseT>
+static __global__ void __launch_bounds__(256)
+k_ar1_f4_p2p_2rank_df2_consume(
+        char * my_f4_base,
+        const char * my_df2_loc,
+        const float * my_df2_proj,
+        const uint64_t * my_flag,
+        const uint64_t * seq_base,
+        const int rank,
+        const BaseT * __restrict__ base,
+        const float * residual,
+        const float * __restrict__ gamma,
+        float * add_dst,
+        float * norm_dst,
+        const int64_t n_groups,
+        const int32_t side,
+        const int32_t group_size,
+        const int32_t block_size,
+        const float eps,
+        const int write_add) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    constexpr int N_EMBD = 2048;
     const int tid  = (int) threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -1078,49 +1080,29 @@ k_ar1_f4_p2p_2rank_dflash2_conv_norm(
     __shared__ float    s_sq[8];
     __shared__ float    s_p[256];
 
-    // Launch-wide 64-bit generation shared by all active token CTAs (valid across width changes
-    // like 1 -> 2 and 8 -> 1 -> 8 and across CUDA graph replay without 32-bit wrap).
     if (tid == 0) {
-        const unsigned long long inc = AR1_DF2_F4_LCM / (unsigned long long) nt_tok;
-        const unsigned long long old = atomicAdd(reinterpret_cast<unsigned long long *>(seq_base), inc);
-        s_seq = (uint64_t) (old / AR1_DF2_F4_LCM) + 1ULL;
+        s_seq = seq_base[0] / AR1_F4_LCM;
     }
-    const float * p_row = projected + (int64_t) t * (4 * n_groups) + (int64_t) side * 2 * n_groups;
     if (tid < (int) (2 * n_groups)) {
-        s_p[tid] = p_row[tid];
+        s_p[tid] = my_df2_proj[(size_t) t * 256 + tid];
     }
     __syncthreads();
     const uint64_t seq  = s_seq;
     const int      slot = (int) (seq & (uint64_t) (GGML_CUDA_AR1_F4_SLOTS - 1));
     const bool has_prev = (t % block_size) != 0;
 
-    const float4 * dst4 = reinterpret_cast<const float4 *>(dst + (size_t) t * N_EMBD);
-    const float4 c0 = active ? dst4[tid]       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    const float4 c1 = active ? dst4[tid + 256] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 * loc4 = reinterpret_cast<const float4 *>(my_df2_loc + (size_t) t * (N_EMBD * sizeof(float)));
+    const float4 c0 = loc4[tid];
+    const float4 c1 = loc4[tid + 256];
 
-    float4 * peer4 = reinterpret_cast<float4 *>(peer_f4_base + ((size_t) slot * 16 + (size_t) t) * (N_EMBD * sizeof(float)));
-    peer4[tid]       = c0;
-    peer4[tid + 256] = c1;
-    __syncthreads();
-    if (tid == 0) {
-        __threadfence_system();
-        ar1_st_rel_sys(peer_flag + t, seq);
-    }
-    if (t == 0) {
-#pragma unroll
-        for (int j = 0; j < AR1_PF_MAX; j++) {
-            ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
-        }
-    }
-
-    // Overlap local previous-token dst, residual, gamma, and base loads while NVLink is in flight.
     float4 lp0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 lp1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (has_prev && active) {
-        const float4 * dst4_prev = dst4 - 512;
-        lp0 = dst4_prev[tid];
-        lp1 = dst4_prev[tid + 256];
+    if (has_prev) {
+        const float4 * loc4_prev = loc4 - 512;
+        lp0 = loc4_prev[tid];
+        lp1 = loc4_prev[tid + 256];
     }
+
     const int64_t row_off = (int64_t) t * N_EMBD;
     const float4 rv0 = ar1_ld_f4_maybe_unaligned(residual + row_off + tid * 4);
     const float4 rv1 = ar1_ld_f4_maybe_unaligned(residual + row_off + (tid + 256) * 4);
@@ -1129,17 +1111,11 @@ k_ar1_f4_p2p_2rank_dflash2_conv_norm(
     const BaseT * b_row = base + (int64_t) side * 2 * N_EMBD;
     const float4 bk00 = ar1_df2_load_base4(b_row + tid * 4);
     const float4 bk01 = ar1_df2_load_base4(b_row + (tid + 256) * 4);
-    // Load the second tap unconditionally (matching CPU, standalone, and LL DF2 boundary semantics
-    // even when finite base + projected overflows to Inf before multiplying by prev == 0.0f).
     const float4 bk10 = ar1_df2_load_base4(b_row + N_EMBD + tid * 4);
     const float4 bk11 = ar1_df2_load_base4(b_row + N_EMBD + (tid + 256) * 4);
 
     if (tid == 0) {
-        while (ar1_ld_acq_sys(my_flag + t) < seq) {
-        }
-        if (has_prev) {
-            while (ar1_ld_acq_sys(my_flag + (t - 1)) < seq) {
-            }
+        while (ar1_ld_acq_sys(my_flag) < seq) {
         }
     }
     __syncthreads();
@@ -1166,23 +1142,6 @@ k_ar1_f4_p2p_2rank_dflash2_conv_norm(
         prev1 = (rank == 0)
             ? make_float4(lp1.x + op1.x, lp1.y + op1.y, lp1.z + op1.z, lp1.w + op1.w)
             : make_float4(op1.x + lp1.x, op1.y + lp1.y, op1.z + lp1.z, op1.w + lp1.w);
-    }
-
-    // All reads from dst and projected are complete; barrier before writing add_dst/norm_dst if aliased.
-    // Dedicated 64-bit barrier slots at seq_base[1..16] avoid colliding with LL's dev_state barrier and never wrap at 2^32.
-    if (needs_barrier && nt_tok > 1) {
-        if (tid == 0) {
-            asm volatile("st.release.gpu.global.u64 [%0], %1;"
-                :: "l"(&seq_base[1 + t]), "l"((unsigned long long) seq) : "memory");
-        }
-        if (tid < nt_tok) {
-            unsigned long long v = 0ULL;
-            do {
-                asm volatile("ld.acquire.gpu.global.u64 %0, [%1];"
-                    : "=l"(v) : "l"(&seq_base[1 + tid]) : "memory");
-            } while ((uint64_t) v != seq);
-        }
-        __syncthreads();
     }
 
     const int gshift = ((group_size & (group_size - 1)) == 0) ? (__ffs(group_size) - 1) : -1;
@@ -1213,373 +1172,6 @@ k_ar1_f4_p2p_2rank_dflash2_conv_norm(
 
     float sq = y0.x * y0.x + y0.y * y0.y + y0.z * y0.z + y0.w * y0.w +
                y1.x * y1.x + y1.y * y1.y + y1.z * y1.z + y1.w * y1.w;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
-    }
-    if (lane == 0) {
-        s_sq[warp] = sq;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        float tot = (lane < 8) ? s_sq[lane] : 0.0f;
-#pragma unroll
-        for (int off = 4; off > 0; off >>= 1) {
-            tot += __shfl_xor_sync(0xFFFFFFFFu, tot, off);
-        }
-        if (lane == 0) {
-            s_sq[0] = rsqrtf(tot / (float) N_EMBD + eps);
-        }
-    }
-    __syncthreads();
-    const float inv = s_sq[0];
-
-    ar1_st_f4_maybe_unaligned(norm_dst + row_off + tid * 4,
-        make_float4(y0.x * inv * ga0.x, y0.y * inv * ga0.y, y0.z * inv * ga0.z, y0.w * inv * ga0.w));
-    ar1_st_f4_maybe_unaligned(norm_dst + row_off + (tid + 256) * 4,
-        make_float4(y1.x * inv * ga1.x, y1.y * inv * ga1.y, y1.z * inv * ga1.z, y1.w * inv * ga1.w));
-#else
-    GGML_UNUSED_VARS(dst, my_f4_base, peer_f4_base, my_flag, peer_flag, seq_base, rank, nt_tok, active,
-        pf, projected, base, residual, gamma, add_dst, norm_dst, n_groups, side, group_size, block_size, eps, write_add, needs_barrier);
-    NO_DEVICE_CODE;
-#endif
-}
-
-// Zero-fence 32-CTA (grid=(8, 4)) 2-rank P2P LL AllReduce fused with DSV4_HC_POST + DSV4_HC_MIX RMSNorm
-// (n_embd == 2048, 2 <= nt <= 8, dead px after post). 100% bit-exact FP32 LL wire!
-template <bool IS_BF16>
-static __global__ void __launch_bounds__(256)
-k_ar1_ll_p2p_2rank_hc_norm(float * __restrict__ dst, uint32_t * state,
-        char * my_recv_base, char * peer_recv_base,
-        const size_t slice_bytes, const int rank, const int nt_tok, const int state_inc, const int active,
-        const ar1_prefetch pf, const ar1_hc_post_args hp,
-        const float * __restrict__ gamma, void * __restrict__ xn_16_ptr, float * __restrict__ rs_ptr,
-        const float eps) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    constexpr int N_EMBD = 2048;
-    constexpr int NL_TOK = (N_EMBD + 2) / 3; // 683 lines/tok
-    constexpr int HC     = 4;
-    constexpr int HC_DIM = HC * N_EMBD;
-
-    const int tid = (int) threadIdx.x;
-    const int t   = (int) blockIdx.x;
-    const int h   = (int) blockIdx.y;
-
-    __shared__ uint64_t s_token;
-    __shared__ float    s_pv;
-    __shared__ float    s_sq[8];
-    __shared__ __align__(16) float s_ar[N_EMBD];
-
-    if (tid == 0) {
-        s_token = ar1_next_token64(&state[26], (uint32_t) state_inc);
-        if (t < nt_tok) {
-            s_pv = ar1_hc_post_pv(hp, h, t);
-        }
-    }
-    __syncthreads();
-    const uint64_t token = s_token;
-    const uint32_t slot  = (uint32_t) (token % (uint64_t) GGML_CUDA_AR1_SLOTS);
-    if (blockIdx.x == 0 && blockIdx.y == 0) {
-        ar1_ll_scrub_idle_p2p_2rank(&state[28], &state[32], my_recv_base, peer_recv_base, slice_bytes,
-            rank, slot, token, (uint32_t) (nt_tok * NL_TOK), tid, 256);
-    }
-    if (t >= nt_tok) {
-        return;
-    }
-
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const float tag = __uint_as_float(0x7FC00000u | ((uint32_t) token & 0x3FFFFFu));
-    const float * dst_t = dst + (size_t) t * N_EMBD;
-    float4 * peer_tok     = (float4 *) (peer_recv_base + ((size_t) slot * 2 + (size_t) rank) * slice_bytes) + (size_t) t * NL_TOK;
-    const float4 * my_tok = (const float4 *) (my_recv_base + ((size_t) slot * 2 + (size_t) (1 - rank)) * slice_bytes) + (size_t) t * NL_TOK;
-
-    float c0[3], c1[3], c2[3];
-    const bool push_mine = ((warp & 3) == h);
-#pragma unroll
-    for (int it = 0; it < 3; ++it) {
-        const int l = tid + it * 256;
-        if (l < NL_TOK) {
-            const float v0 = (active && 3 * l + 0 < N_EMBD) ? dst_t[3 * l + 0] : 0.0f;
-            const float v1 = (active && 3 * l + 1 < N_EMBD) ? dst_t[3 * l + 1] : 0.0f;
-            const float v2 = (active && 3 * l + 2 < N_EMBD) ? dst_t[3 * l + 2] : 0.0f;
-            c0[it] = v0; c1[it] = v1; c2[it] = v2;
-            if (push_mine) {
-                ar1_st_line(peer_tok + l, make_float4(v0, v1, v2, tag));
-            }
-        }
-    }
-    if (h == 0) {
-#pragma unroll
-        for (int j = 0; j < AR1_PF_MAX; j++) {
-            ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
-        }
-    }
-
-    // Overlap local residual + gamma DRAM loads while peer writes travel over NVLink.
-    const int64_t tok_h_off = (int64_t) t * HC_DIM + (int64_t) h * N_EMBD;
-    const float * res_p  = hp.res + tok_h_off;
-    float       * pdst_p = hp.dst + tok_h_off;
-    const float * g_p    = gamma + (int64_t) h * N_EMBD;
-    uint2       * out    = reinterpret_cast<uint2 *>(reinterpret_cast<uint16_t *>(xn_16_ptr) + tok_h_off);
-    const float4 rv0 = ar1_ld_f4_maybe_unaligned(res_p + tid * 4);
-    const float4 rv1 = ar1_ld_f4_maybe_unaligned(res_p + (tid + 256) * 4);
-    const float4 ga0 = ar1_ld_f4_maybe_unaligned(g_p + tid * 4);
-    const float4 ga1 = ar1_ld_f4_maybe_unaligned(g_p + (tid + 256) * 4);
-
-#pragma unroll
-    for (int it = 0; it < 3; ++it) {
-        const int l = tid + it * 256;
-        if (l < NL_TOK) {
-            float4 o = ar1_ld_line(my_tok + l);
-            while (__float_as_int(o.w) != __float_as_int(tag)) {
-                __nanosleep(10);
-                o = ar1_ld_line(my_tok + l);
-            }
-            const float r0 = (rank == 0) ? (c0[it] + o.x) : (o.x + c0[it]);
-            const float r1 = (rank == 0) ? (c1[it] + o.y) : (o.y + c1[it]);
-            const float r2 = (rank == 0) ? (c2[it] + o.z) : (o.z + c2[it]);
-            if (3 * l + 0 < N_EMBD) { s_ar[3 * l + 0] = r0; }
-            if (3 * l + 1 < N_EMBD) { s_ar[3 * l + 1] = r1; }
-            if (3 * l + 2 < N_EMBD) { s_ar[3 * l + 2] = r2; }
-        }
-    }
-    __syncthreads();
-
-    const float4 * s_ar4 = reinterpret_cast<const float4 *>(s_ar);
-    const float4 b0 = s_ar4[tid];
-    const float4 b1 = s_ar4[tid + 256];
-
-    const float pv = s_pv;
-    const float4 a0 = make_float4(
-        __fadd_rn(__fmul_rn(b0.x, pv), rv0.x), __fadd_rn(__fmul_rn(b0.y, pv), rv0.y),
-        __fadd_rn(__fmul_rn(b0.z, pv), rv0.z), __fadd_rn(__fmul_rn(b0.w, pv), rv0.w));
-    const float4 a1 = make_float4(
-        __fadd_rn(__fmul_rn(b1.x, pv), rv1.x), __fadd_rn(__fmul_rn(b1.y, pv), rv1.y),
-        __fadd_rn(__fmul_rn(b1.z, pv), rv1.z), __fadd_rn(__fmul_rn(b1.w, pv), rv1.w));
-    ar1_st_f4_maybe_unaligned(pdst_p + tid * 4, a0);
-    ar1_st_f4_maybe_unaligned(pdst_p + (tid + 256) * 4, a1);
-
-    float sq = a0.x * a0.x + a0.y * a0.y + a0.z * a0.z + a0.w * a0.w +
-               a1.x * a1.x + a1.y * a1.y + a1.z * a1.z + a1.w * a1.w;
-    sq = warp_reduce_sum(sq);
-    if (lane == 0) { s_sq[warp] = sq; }
-    __syncthreads();
-    if (warp == 0) {
-        float v = (lane < 8) ? s_sq[lane] : 0.0f;
-        v = warp_reduce_sum(v);
-        if (lane == 0) {
-            const float s = rsqrtf(v * (1.0f / (float) N_EMBD) + eps);
-            s_sq[0] = s;
-            rs_ptr[t * HC + h] = s;
-        }
-    }
-    __syncthreads();
-    const float s = s_sq[0];
-    auto pack4 = [&](const float4 & a, const float4 & g) -> uint2 {
-        uint2 u;
-        if constexpr (IS_BF16) {
-            const nv_bfloat162 h0 = __floats2bfloat162_rn(s * a.x * g.x, s * a.y * g.y);
-            const nv_bfloat162 h1 = __floats2bfloat162_rn(s * a.z * g.z, s * a.w * g.w);
-            u.x = *reinterpret_cast<const uint32_t *>(&h0);
-            u.y = *reinterpret_cast<const uint32_t *>(&h1);
-        } else {
-            const __half2 h0 = __floats2half2_rn(s * a.x * g.x, s * a.y * g.y);
-            const __half2 h1 = __floats2half2_rn(s * a.z * g.z, s * a.w * g.w);
-            u.x = *reinterpret_cast<const uint32_t *>(&h0);
-            u.y = *reinterpret_cast<const uint32_t *>(&h1);
-        }
-        return u;
-    };
-    out[tid]       = pack4(a0, ga0);
-    out[tid + 256] = pack4(a1, ga1);
-#else
-    GGML_UNUSED_VARS(dst, state, my_recv_base, peer_recv_base, slice_bytes, rank, nt_tok, state_inc, active,
-        pf, hp, gamma, xn_16_ptr, rs_ptr, eps);
-    NO_DEVICE_CODE;
-#endif
-}
-
-template <typename BaseT>
-static __device__ __forceinline__ float ar1_df2_base_to_f32(BaseT v) {
-    return (float) v;
-}
-
-template <>
-__device__ __forceinline__ float ar1_df2_base_to_f32<nv_bfloat16>(nv_bfloat16 v) {
-    return __bfloat162float(v);
-}
-
-// Fused 2-rank P2P LL AllReduce + DFlash2 conv_finish + residual ADD + RMS_NORM + MUL(gamma).
-// Grid = (8, 1, 1), block = (256, 1, 1): 1 CTA per token t in [0..nt_tok-1] (n_embd == 2048).
-// Each CTA writes its local slice to BOTH peer_recv[slot*2+rank][t] and the unused local half
-// my_recv[slot*2+rank][t], so CTA t+1 can read local[t] + peer[t] from my_recv with zero race
-// even if norm_dst aliases dst! 100% bit-exact with standalone AR + dflash2_conv_add_rms_mul_f32.
-template <typename BaseT>
-static __global__ void __launch_bounds__(256)
-k_ar1_ll_p2p_2rank_dflash2_conv_norm(
-        float * dst, uint32_t * state,
-        char * my_recv_base, char * peer_recv_base,
-        const size_t slice_bytes, const int rank, const int nt_tok, const int state_inc, const int active,
-        const ar1_prefetch pf,
-        const float * projected,
-        const BaseT * __restrict__ base,
-        const float * residual,
-        const float * __restrict__ gamma,
-        float * add_dst,
-        float * norm_dst,
-        const int64_t n_groups,
-        const int32_t side,
-        const int32_t group_size,
-        const int32_t block_size,
-        const float eps,
-        const int write_add,
-        const int needs_barrier) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    constexpr int N_EMBD = 2048;
-    constexpr int NL_TOK = (N_EMBD + 2) / 3; // 683 lines/tok
-
-    const int tid  = (int) threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int t    = (int) blockIdx.x;
-
-    __shared__ uint64_t s_token;
-    __shared__ float    s_sq[8];
-    __shared__ float    s_p[256];
-    __shared__ __align__(16) float s_cur[N_EMBD];
-    __shared__ __align__(16) float s_prev[N_EMBD];
-
-    if (tid == 0) {
-        s_token = ar1_next_token64(&state[26], (uint32_t) state_inc);
-    }
-    __syncthreads();
-    const uint64_t token   = s_token;
-    const uint32_t token32 = (uint32_t) token;
-    const uint32_t slot    = (uint32_t) (token % (uint64_t) GGML_CUDA_AR1_SLOTS);
-    if (t == 0) {
-        ar1_ll_scrub_idle_p2p_2rank(&state[28], &state[32], my_recv_base, peer_recv_base, slice_bytes,
-            rank, slot, token, (uint32_t) (nt_tok * NL_TOK), tid, 256);
-    }
-    if (t >= nt_tok) {
-        return;
-    }
-
-    const float * p_row = projected + (int64_t) t * (4 * n_groups) + (int64_t) side * 2 * n_groups;
-    if (tid < (int) (2 * n_groups)) {
-        s_p[tid] = p_row[tid];
-    }
-
-    const float tag = __uint_as_float(0x7FC00000u | (token32 & 0x3FFFFFu));
-    const float * dst_t = dst + (size_t) t * N_EMBD;
-    float4 * peer_send = (float4 *) (peer_recv_base + ((size_t) slot * 2 + (size_t) rank) * slice_bytes) + (size_t) t * NL_TOK;
-    float4 * my_loc_w  = (float4 *) (my_recv_base   + ((size_t) slot * 2 + (size_t) rank) * slice_bytes) + (size_t) t * NL_TOK;
-    const float4 * my_peer_cur  = (const float4 *) (my_recv_base + ((size_t) slot * 2 + (size_t) (1 - rank)) * slice_bytes) + (size_t) t * NL_TOK;
-    const bool has_prev = (t % block_size) != 0;
-    const float4 * my_peer_prev = has_prev ? (my_peer_cur - NL_TOK) : nullptr;
-    const float4 * my_loc_prev  = has_prev ? (my_loc_w    - NL_TOK) : nullptr;
-
-    float c0[3], c1[3], c2[3];
-#pragma unroll
-    for (int it = 0; it < 3; ++it) {
-        const int l = tid + it * 256;
-        if (l < NL_TOK) {
-            const float v0 = (active && 3 * l + 0 < N_EMBD) ? dst_t[3 * l + 0] : 0.0f;
-            const float v1 = (active && 3 * l + 1 < N_EMBD) ? dst_t[3 * l + 1] : 0.0f;
-            const float v2 = (active && 3 * l + 2 < N_EMBD) ? dst_t[3 * l + 2] : 0.0f;
-            c0[it] = v0; c1[it] = v1; c2[it] = v2;
-            const float4 line = make_float4(v0, v1, v2, tag);
-            ar1_st_line(peer_send + l, line);
-            if (t + 1 < nt_tok && ((t + 1) % block_size) != 0) {
-                ar1_st_line(my_loc_w + l, line);
-            }
-        }
-    }
-    if (t == 0) {
-#pragma unroll
-        for (int j = 0; j < AR1_PF_MAX; j++) {
-            ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
-        }
-    }
-
-#pragma unroll
-    for (int it = 0; it < 3; ++it) {
-        const int l = tid + it * 256;
-        if (l < NL_TOK) {
-            float4 o = ar1_ld_line(my_peer_cur + l);
-            while (__float_as_int(o.w) != __float_as_int(tag)) {
-                __nanosleep(10);
-                o = ar1_ld_line(my_peer_cur + l);
-            }
-            const float r0 = (rank == 0) ? (c0[it] + o.x) : (o.x + c0[it]);
-            const float r1 = (rank == 0) ? (c1[it] + o.y) : (o.y + c1[it]);
-            const float r2 = (rank == 0) ? (c2[it] + o.z) : (o.z + c2[it]);
-            if (3 * l + 0 < N_EMBD) { s_cur[3 * l + 0] = r0; }
-            if (3 * l + 1 < N_EMBD) { s_cur[3 * l + 1] = r1; }
-            if (3 * l + 2 < N_EMBD) { s_cur[3 * l + 2] = r2; }
-
-            if (has_prev) {
-                float4 lp = ar1_ld_line(my_loc_prev + l);
-                while (__float_as_int(lp.w) != __float_as_int(tag)) {
-                    __nanosleep(10);
-                    lp = ar1_ld_line(my_loc_prev + l);
-                }
-                float4 op = ar1_ld_line(my_peer_prev + l);
-                while (__float_as_int(op.w) != __float_as_int(tag)) {
-                    __nanosleep(10);
-                    op = ar1_ld_line(my_peer_prev + l);
-                }
-                const float p0 = (rank == 0) ? (lp.x + op.x) : (op.x + lp.x);
-                const float p1 = (rank == 0) ? (lp.y + op.y) : (op.y + lp.y);
-                const float p2 = (rank == 0) ? (lp.z + op.z) : (op.z + lp.z);
-                if (3 * l + 0 < N_EMBD) { s_prev[3 * l + 0] = p0; }
-                if (3 * l + 1 < N_EMBD) { s_prev[3 * l + 1] = p1; }
-                if (3 * l + 2 < N_EMBD) { s_prev[3 * l + 2] = p2; }
-            }
-        }
-    }
-    __syncthreads();
-
-    if (needs_barrier && nt_tok > 1) {
-        uint64_t * ll_df2_bar = ar1_state_u64(state, 36);
-        if (tid == 0) {
-            asm volatile("st.release.gpu.global.u64 [%0], %1;"
-                :: "l"(&ll_df2_bar[t]), "l"((unsigned long long) token) : "memory");
-        }
-        if (tid < nt_tok) {
-            unsigned long long v = 0ULL;
-            do {
-                asm volatile("ld.acquire.gpu.global.u64 %0, [%1];"
-                    : "=l"(v) : "l"(&ll_df2_bar[tid]) : "memory");
-            } while ((uint64_t) v != token);
-        }
-        __syncthreads();
-    }
-
-    const int64_t row_off = (int64_t) t * N_EMBD;
-    const BaseT * b_row   = base + (int64_t) side * 2 * N_EMBD;
-    const float * r_row   = residual + row_off;
-    float       * a_row   = add_dst  + row_off;
-    float       * n_row   = norm_dst + row_off;
-
-    const int gshift = ((group_size & (group_size - 1)) == 0) ? (__ffs(group_size) - 1) : -1;
-    float y_reg[8];
-    float sq = 0.0f;
-#pragma unroll
-    for (int it = 0; it < 8; ++it) {
-        const int ch    = it * 256 + tid;
-        const int group = (gshift >= 0) ? (ch >> gshift) : (ch / group_size);
-        const float k0   = __fadd_rn(ar1_df2_base_to_f32(b_row[ch]), s_p[group]);
-        const float k1   = __fadd_rn(ar1_df2_base_to_f32(b_row[ch + N_EMBD]), s_p[group + n_groups]);
-        const float prev = has_prev ? s_prev[ch] : 0.0f;
-        const float cv   = __fadd_rn(__fmul_rn(k0, s_cur[ch]), __fmul_rn(k1, prev));
-        const float y    = cv + r_row[ch];
-        if (write_add) {
-            a_row[ch] = y;
-        }
-        y_reg[it]        = y;
-        sq              += y * y;
-    }
     sq = warp_reduce_sum(sq);
     if (lane == 0) { s_sq[warp] = sq; }
     __syncthreads();
@@ -1590,205 +1182,186 @@ k_ar1_ll_p2p_2rank_dflash2_conv_norm(
     }
     __syncthreads();
     const float scale = s_sq[0];
-#pragma unroll
-    for (int it = 0; it < 8; ++it) {
-        const int ch = it * 256 + tid;
-        n_row[ch] = y_reg[it] * scale * gamma[ch];
-    }
+
+    const float4 n0 = make_float4(y0.x * scale * ga0.x, y0.y * scale * ga0.y, y0.z * scale * ga0.z, y0.w * scale * ga0.w);
+    const float4 n1 = make_float4(y1.x * scale * ga1.x, y1.y * scale * ga1.y, y1.z * scale * ga1.z, y1.w * scale * ga1.w);
+    ar1_st_f4_maybe_unaligned(norm_dst + row_off + tid * 4, n0);
+    ar1_st_f4_maybe_unaligned(norm_dst + row_off + (tid + 256) * 4, n1);
 #else
-    GGML_UNUSED_VARS(dst, state, my_recv_base, peer_recv_base, slice_bytes, rank, nt_tok, state_inc, active,
-        pf, projected, base, residual, gamma, add_dst, norm_dst, n_groups, side, group_size, block_size, eps,
-        write_add, needs_barrier);
+    GGML_UNUSED_VARS(my_f4_base, my_df2_loc, my_df2_proj, my_flag, seq_base, rank,
+        base, residual, gamma, add_dst, norm_dst, n_groups, side, group_size, block_size, eps, write_add);
     NO_DEVICE_CODE;
 #endif
 }
 
-// Fast 2-rank direct P2P VRAM push-to-peer LL AllReduce:
-// Uses zero-fence 16-byte tagged lines (3 floats + quiet-NaN token tag) directly into peer VRAM,
-// hardcoded 2-rank pointers (0 bytes local stack spill vs 128B for generic ar1_bases), and
-// register-cached local values (<= 64 KiB) so Phase 2 never re-reads dst from DRAM/L2.
-// Accumulates in strict rank order (rank 0 + rank 1) for 100% bit-exact FP32 parity.
-static __global__ void __launch_bounds__(AR1_LL_THREADS)
-k_ar1_ll_p2p_2rank(float * __restrict__ dst, uint32_t * state,
+// Single-CTA 2-rank direct P2P VRAM push-to-peer float4 AllReduce:
+// Pure float4 payload + separate 64-bit system-scope release/acquire flag, register-cached
+// local values up to 64 KiB, strict rank-order FP32 accumulation (rank 0 + rank 1).
+static __global__ void __launch_bounds__(AR1_THREADS)
+k_ar1_f4_p2p_2rank(float4 * __restrict__ dst, uint32_t * state,
         char * my_recv_base, char * peer_recv_base,
-        const size_t slice_bytes, const int rank, const int n, const int active,
+        uint64_t * my_flag, uint64_t * peer_flag,
+        const size_t slice_bytes, const int rank, const int n4, const int active,
         const ar1_prefetch pf) {
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    __shared__ uint64_t s_token;
-    if (threadIdx.x == 0) {
-        s_token = ar1_next_token64(&state[26], (uint32_t) (AR1_MB_BLOCKS / AR1_LL_BLOCKS));
+    const int tid = (int) threadIdx.x;
+    __shared__ uint64_t s_seq;
+    if (tid == 0) {
+        s_seq = ar1_next_u64(&state[16]);
     }
     __syncthreads();
-    const uint64_t token = s_token;
-    const uint32_t slot  = (uint32_t) (token % (uint64_t) GGML_CUDA_AR1_SLOTS);
-    const float tag = __uint_as_float(0x7FC00000u | ((uint32_t) token & 0x3FFFFFu));
-    const int   nl  = (n + 2) / 3;
-    if (blockIdx.x == 0) {
-        ar1_ll_scrub_idle_p2p_2rank(&state[28], &state[32], my_recv_base, peer_recv_base, slice_bytes,
-            rank, slot, token, (uint32_t) nl, (int) threadIdx.x, AR1_LL_THREADS);
-    }
-    const int   t0  = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
-    const int   nt  = (int) gridDim.x * (int) blockDim.x;
+    const uint64_t seq  = s_seq;
+    const uint32_t slot = (uint32_t) (seq & (uint64_t) (GGML_CUDA_AR1_SLOTS - 1));
 
-    float4 * peer_dst     = (float4 *) (peer_recv_base + ((size_t) slot * 2 + (size_t) rank) * slice_bytes);
-    const float4 * my_src = (const float4 *) (my_recv_base + ((size_t) slot * 2 + (size_t) (1 - rank)) * slice_bytes);
+    float4       * peer_dst = reinterpret_cast<float4 *>(peer_recv_base + ((size_t) slot * 2 + (size_t) rank) * slice_bytes);
+    const float4 * my_src   = reinterpret_cast<const float4 *>(my_recv_base + ((size_t) slot * 2 + (size_t) (1 - rank)) * slice_bytes);
 
-    if (nl <= 4 * nt) {
-        float c0[4], c1[4], c2[4];
+    if (n4 <= 4 * AR1_THREADS) {
+        float4 c[4];
         int n_cached = 0;
 #pragma unroll
         for (int it = 0; it < 4; ++it) {
-            const int l = t0 + it * nt;
-            if (l < nl) {
-                const float v0 = (active && 3 * l + 0 < n) ? dst[3 * l + 0] : 0.0f;
-                const float v1 = (active && 3 * l + 1 < n) ? dst[3 * l + 1] : 0.0f;
-                const float v2 = (active && 3 * l + 2 < n) ? dst[3 * l + 2] : 0.0f;
-                c0[it] = v0; c1[it] = v1; c2[it] = v2;
-                ar1_st_line(peer_dst + l, make_float4(v0, v1, v2, tag));
+            const int i = tid + it * AR1_THREADS;
+            if (i < n4) {
+                c[it] = active ? dst[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                peer_dst[i] = c[it];
                 ++n_cached;
             }
         }
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence_system();
+            ar1_st_rel_sys(peer_flag, seq);
+        }
 #pragma unroll
         for (int j = 0; j < AR1_PF_MAX; j++) {
             ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
         }
+        if (tid == 0) {
+            while (ar1_ld_acq_sys(my_flag) < seq) {
+            }
+        }
+        __syncthreads();
 #pragma unroll
         for (int it = 0; it < 4; ++it) {
             if (it < n_cached) {
-                const int l = t0 + it * nt;
-                float4 o = ar1_ld_line(my_src + l);
-                while (__float_as_int(o.w) != __float_as_int(tag)) {
-                    __nanosleep(10);
-                    o = ar1_ld_line(my_src + l);
-                }
-                const float r0 = (rank == 0) ? (c0[it] + o.x) : (o.x + c0[it]);
-                const float r1 = (rank == 0) ? (c1[it] + o.y) : (o.y + c1[it]);
-                const float r2 = (rank == 0) ? (c2[it] + o.z) : (o.z + c2[it]);
-                if (3 * l + 0 < n) dst[3 * l + 0] = r0;
-                if (3 * l + 1 < n) dst[3 * l + 1] = r1;
-                if (3 * l + 2 < n) dst[3 * l + 2] = r2;
+                const int i = tid + it * AR1_THREADS;
+                const float4 o = ar1_ld_cg_f4(my_src + i);
+                dst[i] = (rank == 0)
+                    ? make_float4(c[it].x + o.x, c[it].y + o.y, c[it].z + o.z, c[it].w + o.w)
+                    : make_float4(o.x + c[it].x, o.y + c[it].y, o.z + c[it].z, o.w + c[it].w);
             }
         }
     } else {
-        for (int l = t0; l < nl; l += nt) {
-            const float v0 = (active && 3 * l + 0 < n) ? dst[3 * l + 0] : 0.0f;
-            const float v1 = (active && 3 * l + 1 < n) ? dst[3 * l + 1] : 0.0f;
-            const float v2 = (active && 3 * l + 2 < n) ? dst[3 * l + 2] : 0.0f;
-            ar1_st_line(peer_dst + l, make_float4(v0, v1, v2, tag));
+        for (int i = tid; i < n4; i += AR1_THREADS) {
+            peer_dst[i] = active ? dst[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence_system();
+            ar1_st_rel_sys(peer_flag, seq);
         }
 #pragma unroll
         for (int j = 0; j < AR1_PF_MAX; j++) {
             ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
         }
-        for (int l = t0; l < nl; l += nt) {
-            float4 o = ar1_ld_line(my_src + l);
-            while (__float_as_int(o.w) != __float_as_int(tag)) {
-                __nanosleep(10);
-                o = ar1_ld_line(my_src + l);
+        if (tid == 0) {
+            while (ar1_ld_acq_sys(my_flag) < seq) {
             }
-            const float v0 = (active && 3 * l + 0 < n) ? dst[3 * l + 0] : 0.0f;
-            const float v1 = (active && 3 * l + 1 < n) ? dst[3 * l + 1] : 0.0f;
-            const float v2 = (active && 3 * l + 2 < n) ? dst[3 * l + 2] : 0.0f;
-            if (3 * l + 0 < n) dst[3 * l + 0] = (rank == 0) ? (v0 + o.x) : (o.x + v0);
-            if (3 * l + 1 < n) dst[3 * l + 1] = (rank == 0) ? (v1 + o.y) : (o.y + v1);
-            if (3 * l + 2 < n) dst[3 * l + 2] = (rank == 0) ? (v2 + o.z) : (o.z + v2);
+        }
+        __syncthreads();
+        for (int i = tid; i < n4; i += AR1_THREADS) {
+            const float4 c = active ? dst[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float4 o = ar1_ld_cg_f4(my_src + i);
+            dst[i] = (rank == 0)
+                ? make_float4(c.x + o.x, c.y + o.y, c.z + o.z, c.w + o.w)
+                : make_float4(o.x + c.x, o.y + c.y, o.z + c.z, o.w + c.w);
         }
     }
 #else
-    GGML_UNUSED_VARS(dst, state, my_recv_base, peer_recv_base, slice_bytes, rank, n, active, pf);
+    GGML_UNUSED_VARS(dst, state, my_recv_base, peer_recv_base, my_flag, peer_flag,
+        slice_bytes, rank, n4, active, pf);
     NO_DEVICE_CODE;
 #endif
 }
 
-// Direct P2P VRAM push-to-peer LL AllReduce: each rank pushes 16-byte tagged lines (3 floats + NaN tag)
-// directly into every peer's local VRAM via NVLink/PCIe P2P posted writes, then polls its own local VRAM
-// and sums in strict rank order (0..n_ranks-1) for 100% bit-exact FP32 results across all ranks.
-static __global__ void __launch_bounds__(AR1_LL_THREADS)
-k_ar1_ll_p2p(float * __restrict__ dst, uint32_t * state, const ar1_bases p2p, const size_t slice_bytes,
-        const int n_ranks, const int rank, const int n, const int active, const ar1_prefetch pf) {
+// Single-CTA N-rank direct P2P VRAM push-to-peer float4 AllReduce (2 <= n_ranks <= AR1_P2P_MAX_RANKS).
+static __global__ void __launch_bounds__(AR1_THREADS)
+k_ar1_f4_p2p_nrank(float4 * __restrict__ dst, uint32_t * state,
+        const ar1_bases p2p, const ar1_flag_ptrs p2p_flags,
+        const size_t slice_bytes, const int n_ranks, const int rank, const int n4, const int active,
+        const ar1_prefetch pf) {
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    __shared__ uint64_t s_token;
-    if (threadIdx.x == 0) {
-        s_token = ar1_next_token64(&state[26], (uint32_t) (AR1_MB_BLOCKS / AR1_LL_BLOCKS));
+    const int tid = (int) threadIdx.x;
+    __shared__ uint64_t s_seq;
+    if (tid == 0) {
+        s_seq = ar1_next_u64(&state[16]);
     }
     __syncthreads();
-    const uint64_t token = s_token;
-    const uint32_t slot  = (uint32_t) (token % (uint64_t) GGML_CUDA_AR1_SLOTS);
-    const float tag = __uint_as_float(0x7FC00000u | ((uint32_t) token & 0x3FFFFFu));
-    const int   nl  = (n + 2) / 3;
-    if (blockIdx.x == 0) {
-        ar1_ll_scrub_idle_p2p_nrank(&state[28], &state[32], p2p, slice_bytes, n_ranks,
-            rank, slot, token, (uint32_t) nl, (int) threadIdx.x, AR1_LL_THREADS);
-    }
-    const int   t0  = blockIdx.x * blockDim.x + threadIdx.x;
-    const int   nt  = gridDim.x * blockDim.x;
+    const uint64_t seq  = s_seq;
+    const uint32_t slot = (uint32_t) (seq & (uint64_t) (GGML_CUDA_AR1_SLOTS - 1));
 
-    // Phase 1: push own slice directly into each peer's local VRAM buffer
-    for (int l = t0; l < nl; l += nt) {
-        const float v0 = (active && 3 * l + 0 < n) ? dst[3 * l + 0] : 0.0f;
-        const float v1 = (active && 3 * l + 1 < n) ? dst[3 * l + 1] : 0.0f;
-        const float v2 = (active && 3 * l + 2 < n) ? dst[3 * l + 2] : 0.0f;
-        const float4 line = make_float4(v0, v1, v2, tag);
+    for (int i = tid; i < n4; i += AR1_THREADS) {
+        const float4 v = active ? dst[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
-        for (int r = 0; r < AR1_LL_MAX_RANKS; r++) {
+        for (int r = 0; r < AR1_P2P_MAX_RANKS; r++) {
             if (r < n_ranks && r != rank) {
-                ar1_st_line(ar1_p2p_slot_slice(p2p.p[r], slice_bytes, n_ranks, slot, rank) + l, line);
+                ar1_p2p_slot_slice(p2p.p[r], slice_bytes, n_ranks, slot, rank)[i] = v;
             }
         }
     }
-
-    // Overlap next-subgraph L2 weight prefetch while peer writes travel over NVLink/P2P
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (tid < n_ranks && tid != rank) {
+        ar1_st_rel_sys(&p2p_flags.p[tid][rank], seq);
+    }
 #pragma unroll
     for (int j = 0; j < AR1_PF_MAX; j++) {
         ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
     }
+    if (tid < n_ranks && tid != rank) {
+        const uint64_t * my_flags = p2p_flags.p[rank];
+        while (ar1_ld_acq_sys(&my_flags[tid]) < seq) {
+            __nanosleep(10);
+        }
+    }
+    __syncthreads();
 
-    // Phase 2: poll local VRAM receive slots and accumulate in strict rank order
-    char * my_buf = p2p.p[rank];
-    for (int l = t0; l < nl; l += nt) {
-        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
+    for (int i = tid; i < n4; i += AR1_THREADS) {
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
-        for (int r = 0; r < AR1_LL_MAX_RANKS; r++) {
+        for (int r = 0; r < AR1_P2P_MAX_RANKS; r++) {
             if (r == rank) {
-                if (active) {
-                    if (3 * l + 0 < n) acc0 += dst[3 * l + 0];
-                    if (3 * l + 1 < n) acc1 += dst[3 * l + 1];
-                    if (3 * l + 2 < n) acc2 += dst[3 * l + 2];
-                }
+                const float4 v = active ? dst[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
             } else if (r < n_ranks) {
-                const float4 * src = ar1_p2p_slot_slice(my_buf, slice_bytes, n_ranks, slot, r) + l;
-                float4 o = ar1_ld_line(src);
-                while (__float_as_int(o.w) != __float_as_int(tag)) {
-                    __nanosleep(10);
-                    o = ar1_ld_line(src);
-                }
-                acc0 += o.x;
-                acc1 += o.y;
-                acc2 += o.z;
+                const float4 o = ar1_ld_cg_f4(ar1_p2p_slot_slice(p2p.p[rank], slice_bytes, n_ranks, slot, r) + i);
+                acc.x += o.x; acc.y += o.y; acc.z += o.z; acc.w += o.w;
             }
         }
-        if (3 * l + 0 < n) dst[3 * l + 0] = acc0;
-        if (3 * l + 1 < n) dst[3 * l + 1] = acc1;
-        if (3 * l + 2 < n) dst[3 * l + 2] = acc2;
+        dst[i] = acc;
     }
 #else
-    GGML_UNUSED_VARS(dst, state, p2p, slice_bytes, n_ranks, rank, n, active, pf);
+    GGML_UNUSED_VARS(dst, state, p2p, p2p_flags, slice_bytes, n_ranks, rank, n4, active, pf);
     NO_DEVICE_CODE;
 #endif
 }
 
-// 2-rank P2P LL merge for vocab-sharded TOP_K + GET_ROWS (top_k <= 16).
-// Each rank pushes its local (val, global_idx) pairs (16 bytes/entry with inline tag) to peer VRAM,
-// polls its own receive buffer, merges 2 * top_k <= 32 candidates per row via 1-warp register bitonic
-// sort with deterministic (val desc, global_idx asc) tie-breaking, and writes the global top-K
-// values and indices back in place to `unary` and `cands`.
+// Single-CTA 2-rank P2P merge for vocab-sharded TOP_K + GET_ROWS (top_k <= 16).
+// Pure float2 payload (val, global_idx) + separate 64-bit release/acquire flag, followed by
+// 1-warp register bitonic sort with deterministic (val desc, global_idx asc) tie-breaking.
 static __global__ void __launch_bounds__(256)
-k_ar1_ll_p2p_2rank_topk_merge(
+k_ar1_f4_p2p_2rank_topk_merge(
         float   * __restrict__ unary,
         int32_t * __restrict__ cands,
         uint32_t * state,
         char    * my_recv_base,
         char    * peer_recv_base,
+        uint64_t * my_flag,
+        uint64_t * peer_flag,
         const size_t slice_bytes,
         const int rank,
         const int32_t rank_offset,
@@ -1800,37 +1373,40 @@ k_ar1_ll_p2p_2rank_topk_merge(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ uint64_t s_token;
+    __shared__ uint64_t s_seq;
     if (tid == 0) {
-        s_token = ar1_next_token64(&state[26], (uint32_t) AR1_MB_BLOCKS);
+        s_seq = ar1_next_u64(&state[16]);
     }
     __syncthreads();
-    const uint64_t token = s_token;
-    const uint32_t slot  = (uint32_t) (token % (uint64_t) GGML_CUDA_AR1_SLOTS);
-    const float tag = __uint_as_float(0x7FC00000u | ((uint32_t) token & 0x3FFFFFu));
+    const uint64_t seq  = s_seq;
+    const uint32_t slot = (uint32_t) (seq & (uint64_t) (GGML_CUDA_AR1_SLOTS - 1));
 
-    float4       * peer_lines = (float4 *)       (peer_recv_base + ((size_t) slot * 2 + (size_t) rank) * slice_bytes);
-    const float4 * my_lines   = (const float4 *) (my_recv_base   + ((size_t) slot * 2 + (size_t) (1 - rank)) * slice_bytes);
+    float2       * peer_lines = reinterpret_cast<float2 *>(peer_recv_base + ((size_t) slot * 2 + (size_t) rank) * slice_bytes);
+    const float2 * my_lines   = reinterpret_cast<const float2 *>(my_recv_base + ((size_t) slot * 2 + (size_t) (1 - rank)) * slice_bytes);
 
     const int total = nrows * top_k;
-    ar1_ll_scrub_idle_p2p_2rank(&state[28], &state[32], my_recv_base, peer_recv_base, slice_bytes,
-        rank, slot, token, (uint32_t) total, tid, 256);
     for (int idx = tid; idx < total; idx += 256) {
         float v = unary[idx];
         if (isnan(v)) {
             v = -INFINITY;
         }
         const int32_t g = cands[idx] + rank_offset;
-        ar1_st_line(peer_lines + idx, make_float4(v, __int_as_float(g), 0.0f, tag));
+        peer_lines[idx] = make_float2(v, __int_as_float(g));
     }
-    // Barrier before any warp merges and overwrites unary/cands in-place so warps still
-    // publishing rows via the flat-thread loop never read merged values or double-add rank_offset.
     __syncthreads();
-
+    if (tid == 0) {
+        __threadfence_system();
+        ar1_st_rel_sys(peer_flag, seq);
+    }
 #pragma unroll
     for (int j = 0; j < AR1_PF_MAX; j++) {
         ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
     }
+    if (tid == 0) {
+        while (ar1_ld_acq_sys(my_flag) < seq) {
+        }
+    }
+    __syncthreads();
 
     auto beats = [] __device__ (float va, int32_t ga, float vb, int32_t gb) -> bool {
         if (va != vb) {
@@ -1850,11 +1426,7 @@ k_ar1_ll_p2p_2rank_topk_merge(
             my_g = cands[row * top_k + lane] + rank_offset;
         } else if (lane < 2 * top_k) {
             const int idx = row * top_k + (lane - top_k);
-            float4 o = ar1_ld_line(my_lines + idx);
-            while (__float_as_int(o.w) != __float_as_int(tag)) {
-                __nanosleep(10);
-                o = ar1_ld_line(my_lines + idx);
-            }
+            const float2 o = ar1_ld_cg_f2(my_lines + idx);
             my_v = o.x;
             my_g = __float_as_int(o.y);
         }
@@ -1883,122 +1455,26 @@ k_ar1_ll_p2p_2rank_topk_merge(
         }
     }
 #else
-    GGML_UNUSED_VARS(unary, cands, state, my_recv_base, peer_recv_base, slice_bytes, rank, rank_offset, top_k, nrows, pf);
+    GGML_UNUSED_VARS(unary, cands, state, my_recv_base, peer_recv_base, my_flag, peer_flag,
+        slice_bytes, rank, rank_offset, top_k, nrows, pf);
     NO_DEVICE_CODE;
 #endif
 }
 
-// grid-strided over lines: a thread owns the floats of its lines, so it publishes, reduces and overwrites them
-// without any barrier
-static __global__ void __launch_bounds__(AR1_LL_THREADS)
-k_ar1_ll(float * __restrict__ dst, uint32_t * state, const ar1_bases bases, const size_t host_ll_bytes,
-        const int n_ranks, const int rank, const int n, const int active, const ar1_prefetch pf, const int lean) {
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    __shared__ uint64_t s_token;
-    if (threadIdx.x == 0) {
-        s_token = ar1_next_token64(&state[68], (uint32_t) (AR1_MB_BLOCKS / AR1_LL_BLOCKS));
-    }
-    __syncthreads();
-    const uint64_t token = s_token;
-    const uint32_t slot  = (uint32_t) (token % (uint64_t) GGML_CUDA_AR1_SLOTS);
-    const float tag = __uint_as_float(0x7FC00000u | ((uint32_t) token & 0x3FFFFFu));
-    const int   nl  = (n + 2) / 3;
-    if (blockIdx.x == 0) {
-        ar1_ll_scrub_idle_host(&state[16], &state[20], bases, host_ll_bytes, rank, slot, token, (uint32_t) nl, (int) threadIdx.x, AR1_LL_THREADS);
-    }
-    const int   t0  = blockIdx.x * blockDim.x + threadIdx.x;
-    const int   nt  = gridDim.x * blockDim.x;
-
-    float4 * mine = ar1_slice(bases, host_ll_bytes, slot, rank);
-    for (int l = t0; l < nl; l += nt) {
-        float v[3];
-        for (int k = 0; k < 3; k++) {
-            v[k] = active && 3 * l + k < n ? dst[3 * l + k] : 0.0f;
-        }
-        ar1_st_line(mine + l, make_float4(v[0], v[1], v[2], tag));
-    }
-    // after publishing, so the prefetches do not delay the peers
-#pragma unroll
-    for (int j = 0; j < AR1_PF_MAX; j++) {
-        ggml_cuda_prefetch_l2(pf.p[j], pf.bytes[j]);
-    }
-    // warp-uniform trip count, so the lean wait below can use warp votes
-    const int lane = threadIdx.x % WARP_SIZE;
-    for (int b = t0 - lane; b < nl; b += nt) {
-        const int  l     = b + lane;
-        const bool valid = l < nl;
-        float4 o[AR1_LL_MAX_RANKS];
-#pragma unroll
-        for (int r = 0; r < AR1_LL_MAX_RANKS; r++) {
-            if (valid && r < n_ranks && r != rank) {
-                o[r] = ar1_ld_line(ar1_slice(bases, host_ll_bytes, slot, r) + l);
-            }
-        }
-        // sum in rank order from zero, like the flag-based kernel, so every rank gets bit-identical results
-        float acc[3] = { 0.0f, 0.0f, 0.0f };
-#pragma unroll
-        for (int r = 0; r < AR1_LL_MAX_RANKS; r++) {
-            if (r == rank) {
-                for (int k = 0; k < 3; k++) {
-                    acc[k] += active && valid && 3 * l + k < n ? dst[3 * l + k] : 0.0f;
-                }
-            } else if (r < n_ranks) {
-                const float4 * src = ar1_slice(bases, host_ll_bytes, slot, r) + l;
-                if (lean) {
-                    // EXP: one waiting lane per warp polls and the rest reload once its line is in. A peer's warp
-                    // publishes these 32 lines with one coalesced store, so they land together; every lane polling
-                    // instead keeps ~12 GB/s of host reads in flight per waiting device, which starves the host
-                    // reads of a device staging expert copies (2 pollers: 62 -> 92 us per 1.4 MiB matrix).
-                    bool ready = !valid || __float_as_int(o[r].w) == __float_as_int(tag);
-                    for (unsigned pending; (pending = __ballot_sync(0xffffffff, !ready)) != 0; ) {
-                        const int leader = __ffs(pending) - 1;
-                        if (lane == leader) {
-                            do {
-                                __nanosleep(20);
-                                o[r] = ar1_ld_line(src);
-                            } while (__float_as_int(o[r].w) != __float_as_int(tag));
-                        }
-                        __syncwarp();
-                        if (!ready && lane != leader) {
-                            o[r] = ar1_ld_line(src);
-                        }
-                        ready = !valid || __float_as_int(o[r].w) == __float_as_int(tag);
-                    }
-                } else if (valid) {
-                    while (__float_as_int(o[r].w) != __float_as_int(tag)) {
-                        __nanosleep(20);
-                        o[r] = ar1_ld_line(src);
-                    }
-                }
-                if (valid) {
-                    acc[0] += o[r].x; acc[1] += o[r].y; acc[2] += o[r].z;
-                }
-            }
-        }
-        for (int k = 0; valid && k < 3 && 3 * l + k < n; k++) {
-            dst[3 * l + k] = acc[k];
-        }
-    }
-#else
-    GGML_UNUSED_VARS(dst, state, bases, host_ll_bytes, n_ranks, rank, n, active, pf, lean);
-    NO_DEVICE_CODE;
-#endif
-}
-
-// Multi-megabyte messages (prompt processing). GPU-initiated stores to mapped host memory run at ~3 GB/s
-// while kernel loads reach ~18 GB/s and a copy-engine memcpy runs at PCIe rate, so the slice is published
-// with a D2H memcpy issued by the host between two kernels (stream-ordered, capturable):
-//   k_ar1_mb_begin  (1 block)  token; wait until every peer is done with the previous large message
-//   cudaMemcpyAsync D2H        dst -> own slice in the dedicated large-message slot (zeros if inactive)
-//   k_ar1_mb_reduce (16 blocks) publish, wait peers, reduce-scatter chunk `rank` in place, publish, wait,
-//                              gather; the last block of a phase (per-launch device counter) sets the flag
-// Large messages use their own slot (index GGML_CUDA_AR1_SLOTS) so they never share memory with the small
-// pipelined ones, and the host cannot know a token under graph replay, so there is exactly one such slot:
-// consecutive large reduces are serialized by the begin kernel's wait. All blocks must be co-resident.
+// Multi-megabyte messages (prompt processing), split into strictly stream-ordered phases so no
+// multi-CTA kernel ever spins or waits on another CTA:
+//   k_ar1_mb_begin    (1 CTA)    token; wait until every peer finished the previous large message
+//   cudaMemcpyAsync   D2H        dst -> own slice in the dedicated large-message slot (zeros if inactive)
+//   k_ar1_mb_pub_wait (1 CTA)    release flag 0 + wait all peers' flag 0
+//   k_ar1_mb_rs*      (32 CTAs)  non-spinning reduce-scatter of chunk `rank` in place
+//   k_ar1_mb_rs_sync  (1 CTA)    release flag 2 + wait all peers' flag 2
+//   k_ar1_mb_ag*      (32 CTAs)  non-spinning all-gather of reduced chunks into dst
+//   k_ar1_mb_done     (1 CTA)    non-spinning release of flag 1 (done reading)
 static constexpr uint32_t AR1_MB_SLOT = (uint32_t) GGML_CUDA_AR1_SLOTS;
 
 static __global__ void k_ar1_mb_begin(char * base, uint32_t * state, const size_t data_bytes,
         const int n_ranks, const int rank) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
     if (threadIdx.x != 0) {
         return;
     }
@@ -2012,12 +1488,67 @@ static __global__ void k_ar1_mb_begin(char * base, uint32_t * state, const size_
             ar1_spin(ar1_flag(base, data_bytes, n_ranks, AR1_MB_SLOT, r, 1), prev);
         }
     }
+#else
+    GGML_UNUSED_VARS(base, state, data_bytes, n_ranks, rank);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static __global__ void k_ar1_mb_pub_wait(char * base, uint32_t * state, const size_t data_bytes,
+        const int n_ranks, const int rank) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    if (threadIdx.x != 0) {
+        return;
+    }
+    const uint64_t token = *ar1_state_u64(state, 4);
+    __threadfence_system();
+    ar1_store_flag(ar1_flag(base, data_bytes, n_ranks, AR1_MB_SLOT, rank, 0), token);
+    for (int r = 0; r < n_ranks; r++) {
+        if (r == rank) continue;
+        ar1_spin(ar1_flag(base, data_bytes, n_ranks, AR1_MB_SLOT, r, 0), token);
+    }
+#else
+    GGML_UNUSED_VARS(base, state, data_bytes, n_ranks, rank);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static __global__ void k_ar1_mb_rs_sync(char * base, uint32_t * state, const size_t data_bytes,
+        const int n_ranks, const int rank) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    if (threadIdx.x != 0) {
+        return;
+    }
+    const uint64_t token = *ar1_state_u64(state, 4);
+    __threadfence_system();
+    ar1_store_flag(ar1_flag(base, data_bytes, n_ranks, AR1_MB_SLOT, rank, 2), token);
+    for (int r = 0; r < n_ranks; r++) {
+        if (r == rank) continue;
+        ar1_spin(ar1_flag(base, data_bytes, n_ranks, AR1_MB_SLOT, r, 2), token);
+    }
+#else
+    GGML_UNUSED_VARS(base, state, data_bytes, n_ranks, rank);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static __global__ void k_ar1_mb_done(char * base, uint32_t * state, const size_t data_bytes,
+        const int n_ranks, const int rank) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    if (threadIdx.x != 0) {
+        return;
+    }
+    const uint64_t token = *ar1_state_u64(state, 4);
+    __threadfence_system();
+    ar1_store_flag(ar1_flag(base, data_bytes, n_ranks, AR1_MB_SLOT, rank, 1), token);
+#else
+    GGML_UNUSED_VARS(base, state, data_bytes, n_ranks, rank);
+    NO_DEVICE_CODE;
+#endif
 }
 
 // BF16 payload variant (GGML_CUDA_AR1_BF16=1): the shard is converted to BF16 on the device, published as
 // half the bytes, reduce-scattered with F32 accumulation into a BF16 chunk, and gathered back to F32.
-// Halves the host reads and the memcpy of every multi-MB reduce at the cost of BF16 rounding of the
-// summands (what the NCCL path did for large tensors).
 static __device__ __forceinline__ float4 ar1_bf16x4_to_f32(uint2 v) {
     return make_float4(__bfloat162float(__ushort_as_bfloat16((unsigned short) (v.x & 0xFFFF))),
                        __bfloat162float(__ushort_as_bfloat16((unsigned short) (v.x >> 16))),
@@ -2038,121 +1569,70 @@ static __global__ void k_ar1_f32_to_bf16(const float4 * __restrict__ src, uint2 
 }
 
 static __global__ void __launch_bounds__(AR1_THREADS)
-k_ar1_mb_reduce_bf16(float4 * __restrict__ dst, char * base, const ar1_bases bases, uint32_t * state,
-        const size_t data_bytes, const size_t max_bytes,
+k_ar1_mb_rs_bf16(const ar1_bases bases, const size_t max_bytes,
         const int n_ranks, const int rank, const int n4) {
-    const uint64_t token = *ar1_state_u64(state, 4);
-    const uint32_t slot  = AR1_MB_SLOT;
-    const int nb    = gridDim.x;
-    const int b     = blockIdx.x;
-
-    if (threadIdx.x == 0) {
-        if (b == 0) {
-            ar1_store_flag(ar1_flag(base, data_bytes, n_ranks, slot, rank, 0), token);
-        }
-        for (int r = 0; r < n_ranks; r++) {
-            ar1_spin(ar1_flag(base, data_bytes, n_ranks, slot, r, 0), token);
-        }
-        __threadfence();
-    }
-    __syncthreads();
-
-    uint2 * mine = (uint2 *) ar1_slice(bases, max_bytes, slot, rank);
+    const int nb = gridDim.x;
+    const int b  = blockIdx.x;
+    uint2 * mine = (uint2 *) ar1_slice(bases, max_bytes, AR1_MB_SLOT, rank);
     const int q  = (n4 + n_ranks - 1) / n_ranks;
     const int c0 = rank * q;
     const int c1 = min(c0 + q, n4);
     for (int i = c0 + b * AR1_THREADS + threadIdx.x; i < c1; i += nb * AR1_THREADS) {
         float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (int r = 0; r < n_ranks; r++) {
-            const float4 o = ar1_bf16x4_to_f32(__ldcv((const uint2 *) ar1_slice(bases, max_bytes, slot, r) + i));
+            const float4 o = ar1_bf16x4_to_f32(__ldcv((const uint2 *) ar1_slice(bases, max_bytes, AR1_MB_SLOT, r) + i));
             acc.x += o.x; acc.y += o.y; acc.z += o.z; acc.w += o.w;
         }
         mine[i] = ar1_f32_to_bf16x4(acc);
     }
-    __threadfence_system();
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        if (atomicAdd(&state[24], 1u) % (uint32_t) nb == (uint32_t) (nb - 1)) {
-            ar1_store_flag(ar1_flag(base, data_bytes, n_ranks, slot, rank, 2), token);
-        }
-        for (int r = 0; r < n_ranks; r++) {
-            ar1_spin(ar1_flag(base, data_bytes, n_ranks, slot, r, 2), token);
-        }
-        __threadfence();
-    }
-    __syncthreads();
-
-    for (int i = b * AR1_THREADS + threadIdx.x; i < n4; i += nb * AR1_THREADS) {
-        dst[i] = ar1_bf16x4_to_f32(__ldcv((const uint2 *) ar1_slice(bases, max_bytes, slot, i / q) + i));
-    }
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence_system();
-        if (atomicAdd(&state[25], 1u) % (uint32_t) nb == (uint32_t) (nb - 1)) {
-            ar1_store_flag(ar1_flag(base, data_bytes, n_ranks, slot, rank, 1), token);
-        }
     }
 }
 
 static __global__ void __launch_bounds__(AR1_THREADS)
-k_ar1_mb_reduce(float4 * __restrict__ dst, char * base, const ar1_bases bases, uint32_t * state,
-        const size_t data_bytes, const size_t max_bytes,
-        const int n_ranks, const int rank, const int n4) {
-    const uint64_t token = *ar1_state_u64(state, 4);
-    const uint32_t slot  = AR1_MB_SLOT;
-    const int nb    = gridDim.x;
-    const int b     = blockIdx.x;
-
-    // the memcpy that published this rank's slice completed before this kernel started (stream order)
-    if (threadIdx.x == 0) {
-        if (b == 0) {
-            ar1_store_flag(ar1_flag(base, data_bytes, n_ranks, slot, rank, 0), token);
-        }
-        for (int r = 0; r < n_ranks; r++) {
-            ar1_spin(ar1_flag(base, data_bytes, n_ranks, slot, r, 0), token);
-        }
-        __threadfence();
-    }
-    __syncthreads();
-
-    // reduce this block's part of chunk `rank` in place (position `rank` of the own slice is read by nobody else)
-    float4 * mine = ar1_slice(bases, max_bytes, slot, rank);
+k_ar1_mb_ag_bf16(float4 * __restrict__ dst, const ar1_bases bases, const size_t max_bytes,
+        const int n_ranks, const int n4) {
+    const int nb = gridDim.x;
+    const int b  = blockIdx.x;
     const int q  = (n4 + n_ranks - 1) / n_ranks;
-    const int c0 = rank * q;
-    const int c1 = min(c0 + q, n4);
+    for (int i = b * AR1_THREADS + threadIdx.x; i < n4; i += nb * AR1_THREADS) {
+        dst[i] = ar1_bf16x4_to_f32(__ldcv((const uint2 *) ar1_slice(bases, max_bytes, AR1_MB_SLOT, i / q) + i));
+    }
+}
+
+static __global__ void __launch_bounds__(AR1_THREADS)
+k_ar1_mb_rs(const ar1_bases bases, const size_t max_bytes,
+        const int n_ranks, const int rank, const int n4) {
+    const int nb = gridDim.x;
+    const int b  = blockIdx.x;
+    float4 * mine = ar1_slice(bases, max_bytes, AR1_MB_SLOT, rank);
+    const int q   = (n4 + n_ranks - 1) / n_ranks;
+    const int c0  = rank * q;
+    const int c1  = min(c0 + q, n4);
     for (int i = c0 + b * AR1_THREADS + threadIdx.x; i < c1; i += nb * AR1_THREADS) {
         float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (int r = 0; r < n_ranks; r++) {
-            const float4 o = __ldcv(ar1_slice(bases, max_bytes, slot, r) + i);
+            const float4 o = __ldcv(ar1_slice(bases, max_bytes, AR1_MB_SLOT, r) + i);
             acc.x += o.x; acc.y += o.y; acc.z += o.z; acc.w += o.w;
         }
         mine[i] = acc;
     }
-    __threadfence_system();
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        // per-launch counter: every launch adds exactly nb, so the block that brings the count to a multiple
-        // of nb is this launch's last
-        if (atomicAdd(&state[24], 1u) % (uint32_t) nb == (uint32_t) (nb - 1)) {
-            ar1_store_flag(ar1_flag(base, data_bytes, n_ranks, slot, rank, 2), token);
-        }
-        for (int r = 0; r < n_ranks; r++) {
-            ar1_spin(ar1_flag(base, data_bytes, n_ranks, slot, r, 2), token);
-        }
-        __threadfence();
-    }
-    __syncthreads();
-
-    // gather the reduced chunks, this block's range
-    for (int i = b * AR1_THREADS + threadIdx.x; i < n4; i += nb * AR1_THREADS) {
-        dst[i] = __ldcv(ar1_slice(bases, max_bytes, slot, i / q) + i);
-    }
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence_system();
-        if (atomicAdd(&state[25], 1u) % (uint32_t) nb == (uint32_t) (nb - 1)) {
-            ar1_store_flag(ar1_flag(base, data_bytes, n_ranks, slot, rank, 1), token);
-        }
+    }
+}
+
+static __global__ void __launch_bounds__(AR1_THREADS)
+k_ar1_mb_ag(float4 * __restrict__ dst, const ar1_bases bases, const size_t max_bytes,
+        const int n_ranks, const int n4) {
+    const int nb = gridDim.x;
+    const int b  = blockIdx.x;
+    const int q  = (n4 + n_ranks - 1) / n_ranks;
+    for (int i = b * AR1_THREADS + threadIdx.x; i < n4; i += nb * AR1_THREADS) {
+        dst[i] = __ldcv(ar1_slice(bases, max_bytes, AR1_MB_SLOT, i / q) + i);
     }
 }
 
@@ -2276,13 +1756,13 @@ static bool ar1_round_up_checked(size_t v, size_t align, size_t & out) {
     return true;
 }
 
-// Maximum tensor byte size admitted by oneshot kernels so signed int counts n = nbytes/4,
-// n4 = nbytes/16, and 3 * ((n + 2) / 3) never overflow int32_t.
+// Maximum tensor byte size admitted by oneshot kernels so signed int counts n = nbytes/4
+// and n4 = nbytes/16 never overflow int32_t.
 static constexpr size_t AR1_MAX_SUPPORTED_BYTES = ((size_t) (INT_MAX - 3) / 16) * 16;
 
-static size_t ar1_ll_max_bytes() {
-    static const size_t ll_max = ar1_parse_env_size("GGML_CUDA_AR1_LL", (size_t) 1024 * 1024);
-    return ll_max;
+static size_t ar1_p2p_max_bytes() {
+    static const size_t p2p_max = ar1_parse_env_size("GGML_CUDA_AR1_LL", (size_t) 1024 * 1024);
+    return p2p_max;
 }
 
 template <typename KernelT>
@@ -2314,13 +1794,14 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
                       __func__, max_bytes, AR1_MAX_SUPPORTED_BYTES);
         return nullptr;
     }
-    // Oneshot kernels spin on peer publication flags/tags; decline completely if any two logical
-    // ranks map to the same physical GPU so the communicator uses its non-spinning fallback
-    // (avoids SM oversubscription deadlock on both multiblock and single-block paths).
+    // Oneshot kernels spin on peer publication flags; require distinct physical GPUs within
+    // this communicator AND process-wide physical-device exclusivity across active communicators
+    // so two concurrent oneshot communicators can never share a physical GPU and contend.
+    int phys_devs[GGML_CUDA_AR1_MAX_RANKS] = {};
     for (size_t i = 0; i < n_devices; i++) {
-        const int pi = ggml_cuda_info().devices[devices[i]].physical_device;
-        for (size_t j = i + 1; j < n_devices; j++) {
-            if (pi == ggml_cuda_info().devices[devices[j]].physical_device) {
+        phys_devs[i] = ggml_cuda_info().devices[devices[i]].physical_device;
+        for (size_t j = 0; j < i; j++) {
+            if (phys_devs[i] == phys_devs[j]) {
                 return nullptr;
             }
         }
@@ -2328,8 +1809,9 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
     for (size_t i = 0; i < n_devices; i++) {
         ggml_cuda_set_device(devices[i]);
         const int cc = ggml_cuda_info().devices[devices[i]].cc;
-        if (!ar1_kernel_compiled_arch_at_least(cc, GGML_CUDA_CC_VOLTA, k_ar1_allreduce)) {
-            return nullptr; // __nanosleep / Volta+ PTX
+        if (!ar1_kernel_compiled_arch_at_least(cc, GGML_CUDA_CC_VOLTA, k_ar1_allreduce) ||
+                !ar1_kernel_compiled_arch_at_least(cc, GGML_CUDA_CC_VOLTA, k_ar1_f4_p2p_2rank)) {
+            return nullptr; // __nanosleep / Volta+ PTX release-acquire
         }
     }
     const long page_l = sysconf(_SC_PAGESIZE);
@@ -2343,49 +1825,54 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
     if (!ar1_round_up_checked(max_bytes, 16, aligned_max) || aligned_max > AR1_MAX_SUPPORTED_BYTES) {
         return nullptr;
     }
-    const size_t ll_cap_msg   = std::min(aligned_max, ar1_ll_max_bytes());
-    const size_t ll_raw_bytes = (ll_cap_msg > 0) ? (((ll_cap_msg / 4) + 2) / 3) * 16 : 0;
-    size_t ll_aligned = 0;
-    if (!ar1_round_up_checked(ll_raw_bytes, GGML_CUDA_AR1_LINE, ll_aligned)) {
-        return nullptr;
-    }
-    const size_t host_ll_bytes = std::min(aligned_max, ll_aligned);
 
-    size_t sb_mb_bytes = 0, host_ll_offset = 0, host_ll_total = 0, raw_slice_bytes = 0, slice_bytes = 0;
+    size_t sb_mb_bytes = 0, slice_bytes = 0;
     if (!ar1_mul_checked((size_t) (GGML_CUDA_AR1_SLOTS + 1), aligned_max, sb_mb_bytes) ||
-            !ar1_round_up_checked(sb_mb_bytes, GGML_CUDA_AR1_LINE, host_ll_offset) ||
-            !ar1_mul_checked((size_t) GGML_CUDA_AR1_SLOTS, host_ll_bytes, host_ll_total) ||
-            !ar1_add_checked(host_ll_offset, host_ll_total, raw_slice_bytes) ||
-            !ar1_round_up_checked(raw_slice_bytes, page, slice_bytes)) {
+            !ar1_round_up_checked(sb_mb_bytes, page, slice_bytes)) {
         return nullptr;
     }
 
-    auto * st = new ggml_cuda_ar_oneshot{};
+    // Atomically claim process-wide physical-device exclusivity before allocating resources.
+    {
+        std::lock_guard<std::mutex> lk(g_ar1_phys_mtx);
+        for (size_t i = 0; i < n_devices; i++) {
+            if (g_ar1_active_phys_devices.count(phys_devs[i]) != 0) {
+                GGML_LOG_WARN("%s: physical device %d already owned by another active oneshot communicator; declining\n",
+                              __func__, phys_devs[i]);
+                return nullptr;
+            }
+        }
+        for (size_t i = 0; i < n_devices; i++) {
+            g_ar1_active_phys_devices.insert(phys_devs[i]);
+        }
+    }
+
+    auto * st = new (std::nothrow) ggml_cuda_ar_oneshot{};
+    if (st == nullptr) {
+        std::lock_guard<std::mutex> lk(g_ar1_phys_mtx);
+        for (size_t i = 0; i < n_devices; i++) {
+            g_ar1_active_phys_devices.erase(phys_devs[i]);
+        }
+        return nullptr;
+    }
     st->n_ranks        = (int) n_devices;
+    st->n_claimed_phys = (int) n_devices;
     st->max_bytes      = aligned_max;
-    st->host_ll_bytes  = host_ll_bytes;
-    st->host_ll_offset = host_ll_offset;
     st->slice_bytes    = slice_bytes;
     st->all_ampere     = true;
-    st->mb_resident    = true;
-    st->ll_max_resident_ctas     = INT_MAX;
-    st->hc_f4_max_resident_ctas  = INT_MAX;
-    st->hc_ll_max_resident_ctas  = INT_MAX;
-    st->df2_f4_max_resident_ctas = INT_MAX;
-    st->df2_ll_max_resident_ctas = INT_MAX;
     for (size_t i = 0; i < n_devices; i++) {
-        st->devices[i] = devices[i];
+        st->devices[i]      = devices[i];
+        st->phys_devices[i] = phys_devs[i];
     }
     st->data_bytes = 0;
     st->flag_bytes = (size_t) (GGML_CUDA_AR1_SLOTS + 1) * n_devices * AR1_FLAGS_PER_RANK * GGML_CUDA_AR1_LINE;
     if (cudaHostAlloc(&st->host_base, st->flag_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         (void) cudaGetLastError();
-        delete st;
+        ggml_cuda_ar_oneshot_free(st);
         return nullptr;
     }
     memset(st->host_base, 0, st->flag_bytes);
     // one slice block per rank on the NUMA node of its GPU (GGML_CUDA_AR1_NUMA=0 keeps plain pinned allocations).
-    // Reserve dedicated Host LL slots after the SB+MB region so raw SB F32 payloads never share bytes with LL tags.
     static const bool numa_slices = getenv("GGML_CUDA_AR1_NUMA") == nullptr || atoi(getenv("GGML_CUDA_AR1_NUMA")) != 0;
     for (size_t r = 0; r < n_devices; r++) {
         const int node = numa_slices ? ar1_gpu_numa_node(devices[r]) : -1;
@@ -2444,78 +1931,11 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
             ggml_cuda_ar_oneshot_free(st);
             return nullptr;
         }
-        const int cc  = ggml_cuda_info().devices[devices[i]].cc;
-        const int nsm = ggml_cuda_info().devices[devices[i]].nsm;
-        {
-            // Multi-CTA LL kernels (AR1_LL_BLOCKS = 8 CTAs x 192 threads) spin on matching peer CTAs;
-            // verify full-grid CTA co-residency on every distinct physical GPU or fall back to 1-CTA SB.
-            int ll_h = 0, ll_p2p_nr = 0, ll_p2p_2r = 0, ll_hc_post = 0;
-            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ll_h,       k_ar1_ll,                   AR1_LL_THREADS, 0) != cudaSuccess ||
-                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ll_p2p_nr,  k_ar1_ll_p2p,               AR1_LL_THREADS, 0) != cudaSuccess ||
-                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ll_p2p_2r,  k_ar1_ll_p2p_2rank,         AR1_LL_THREADS, 0) != cudaSuccess ||
-                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ll_hc_post, k_ar1_ll_p2p_2rank_hc_post, AR1_LL_THREADS, 0) != cudaSuccess) {
-                (void) cudaGetLastError();
-                st->ll_max_resident_ctas = 0;
-            } else {
-                const int min_ll_blk = std::min(std::min(ll_h, ll_p2p_nr), std::min(ll_p2p_2r, ll_hc_post));
-                st->ll_max_resident_ctas = std::min(st->ll_max_resident_ctas, nsm * min_ll_blk);
-            }
-        }
+        const int cc = ggml_cuda_info().devices[devices[i]].cc;
         if (st->all_ampere) {
-            if (!ar1_kernel_compiled_arch_at_least(cc, GGML_CUDA_CC_AMPERE, k_ar1_ll_p2p_2rank_hc_norm<true>) ||
-                    !ar1_kernel_compiled_arch_at_least(cc, GGML_CUDA_CC_AMPERE, k_ar1_ll_p2p_2rank_dflash2_conv_norm<float>)) {
+            if (!ar1_kernel_compiled_arch_at_least(cc, GGML_CUDA_CC_AMPERE, k_ar1_f4_p2p_2rank_hc_norm_consume<true>) ||
+                    !ar1_kernel_compiled_arch_at_least(cc, GGML_CUDA_CC_AMPERE, k_ar1_f4_p2p_2rank_df2_consume<float>)) {
                 st->all_ampere = false;
-                st->hc_f4_max_resident_ctas  = 0;
-                st->hc_ll_max_resident_ctas  = 0;
-                st->df2_f4_max_resident_ctas = 0;
-                st->df2_ll_max_resident_ctas = 0;
-            } else {
-                int hc_f4_f16 = 0, hc_f4_bf16 = 0, hc_ll_f16 = 0, hc_ll_bf16 = 0;
-                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&hc_f4_f16,  k_ar1_f4_p2p_2rank_hc_norm<false>, 256, 0) != cudaSuccess ||
-                        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&hc_f4_bf16, k_ar1_f4_p2p_2rank_hc_norm<true>,  256, 0) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    st->hc_f4_max_resident_ctas = 0;
-                } else {
-                    st->hc_f4_max_resident_ctas = std::min(st->hc_f4_max_resident_ctas, nsm * std::min(hc_f4_f16, hc_f4_bf16));
-                }
-                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&hc_ll_f16,  k_ar1_ll_p2p_2rank_hc_norm<false>, 256, 0) != cudaSuccess ||
-                        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&hc_ll_bf16, k_ar1_ll_p2p_2rank_hc_norm<true>,  256, 0) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    st->hc_ll_max_resident_ctas = 0;
-                } else {
-                    st->hc_ll_max_resident_ctas = std::min(st->hc_ll_max_resident_ctas, nsm * std::min(hc_ll_f16, hc_ll_bf16));
-                }
-
-                int f4_f16 = 0, f4_bf16 = 0, f4_f32 = 0;
-                int ll_f16 = 0, ll_bf16 = 0, ll_f32 = 0;
-                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&f4_f16,  k_ar1_f4_p2p_2rank_dflash2_conv_norm<half>,        256, 0) != cudaSuccess ||
-                        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&f4_bf16, k_ar1_f4_p2p_2rank_dflash2_conv_norm<nv_bfloat16>, 256, 0) != cudaSuccess ||
-                        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&f4_f32,  k_ar1_f4_p2p_2rank_dflash2_conv_norm<float>,       256, 0) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    st->df2_f4_max_resident_ctas = 0;
-                } else {
-                    const int min_f4 = std::min(f4_f16, std::min(f4_bf16, f4_f32));
-                    st->df2_f4_max_resident_ctas = std::min(st->df2_f4_max_resident_ctas, nsm * min_f4);
-                }
-                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ll_f16,  k_ar1_ll_p2p_2rank_dflash2_conv_norm<half>,        256, 0) != cudaSuccess ||
-                        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ll_bf16, k_ar1_ll_p2p_2rank_dflash2_conv_norm<nv_bfloat16>, 256, 0) != cudaSuccess ||
-                        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ll_f32,  k_ar1_ll_p2p_2rank_dflash2_conv_norm<float>,       256, 0) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    st->df2_ll_max_resident_ctas = 0;
-                } else {
-                    const int min_ll = std::min(ll_f16, std::min(ll_bf16, ll_f32));
-                    st->df2_ll_max_resident_ctas = std::min(st->df2_ll_max_resident_ctas, nsm * min_ll);
-                }
-            }
-        }
-        if (st->mb_resident) {
-            int max_blks_f32 = 0, max_blks_bf16 = 0;
-            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blks_f32, k_ar1_mb_reduce, AR1_THREADS, 0) != cudaSuccess ||
-                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blks_bf16, k_ar1_mb_reduce_bf16, AR1_THREADS, 0) != cudaSuccess) {
-                (void) cudaGetLastError();
-                st->mb_resident = false;
-            } else if (nsm * std::min(max_blks_f32, max_blks_bf16) < AR1_MB_BLOCKS) {
-                st->mb_resident = false;
             }
         }
         st->dev_base[i] = (char *) dptr;
@@ -2546,10 +1966,10 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
             }
         }
     }
-    // Enable direct P2P VRAM push-to-peer LL path when all participating physical GPUs support full-mesh P2P
+    // Enable direct P2P VRAM push-to-peer path when all participating physical GPUs support full-mesh P2P
     // (e.g., NVLink NV4/NV12 or P2P PCIe). Opt-out with GGML_CUDA_AR1_P2P=0.
     static const bool enable_p2p = getenv("GGML_CUDA_AR1_P2P") == nullptr || atoi(getenv("GGML_CUDA_AR1_P2P")) != 0;
-    if (enable_p2p && n_devices >= 2 && n_devices <= (size_t) AR1_LL_MAX_RANKS) {
+    if (enable_p2p && n_devices >= 2 && n_devices <= (size_t) AR1_P2P_MAX_RANKS) {
         bool all_p2p = true;
         for (size_t i = 0; i < n_devices && all_p2p; i++) {
             const int pi = ggml_cuda_info().devices[devices[i]].physical_device;
@@ -2580,72 +2000,75 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
                 }
             }
             if (enabled_ok) {
-                const size_t p2p_slice = std::min(st->max_bytes, (size_t) 512 * 1024);
+                const size_t p2p_slice     = std::min(st->max_bytes, (size_t) 512 * 1024);
                 const size_t total_per_dev = (size_t) GGML_CUDA_AR1_SLOTS * n_devices * p2p_slice;
-                const size_t xn16_bytes = (size_t) 16 * 4 * 2048 * sizeof(uint16_t);
-                const size_t rs_bytes   = (size_t) 16 * 4 * sizeof(float);
+                const size_t flag_bytes_p2p = (size_t) AR1_P2P_MAX_RANKS * sizeof(uint64_t);
+                const size_t xn16_bytes    = (size_t) 16 * 4 * 2048 * sizeof(uint16_t);
+                const size_t rs_bytes      = (size_t) 16 * 4 * sizeof(float);
+                const size_t f4_recv_bytes = (size_t) 2 * GGML_CUDA_AR1_F4_SLOTS * 16 * 2048 * sizeof(float);
+                const size_t df2_loc_bytes = (size_t) 16 * 2048 * sizeof(float);
+                const size_t df2_prj_bytes = (size_t) 16 * 256 * sizeof(float);
                 bool alloc_ok = true;
+                bool hc_ok    = (n_devices == 2);
+                bool f4_ok    = (n_devices == 2);
                 for (size_t i = 0; i < n_devices; i++) {
                     ggml_cuda_set_device(devices[i]);
                     if (cudaMalloc((void **) &st->p2p_recv[i], total_per_dev) != cudaSuccess ||
-                            cudaMemset(st->p2p_recv[i], 0, total_per_dev) != cudaSuccess) {
+                            cudaMemset(st->p2p_recv[i], 0, total_per_dev) != cudaSuccess ||
+                            cudaMalloc((void **) &st->p2p_flag[i], flag_bytes_p2p) != cudaSuccess ||
+                            cudaMemset(st->p2p_flag[i], 0, flag_bytes_p2p) != cudaSuccess) {
                         (void) cudaGetLastError();
                         alloc_ok = false;
                         break;
                     }
                     if (n_devices == 2) {
-                        if (cudaMalloc(&st->p2p_xn_16[i], xn16_bytes) != cudaSuccess ||
-                                cudaMalloc((void **) &st->p2p_rs[i], rs_bytes) != cudaSuccess) {
+                        if (hc_ok && (cudaMalloc(&st->p2p_xn_16[i], xn16_bytes) != cudaSuccess ||
+                                cudaMalloc((void **) &st->p2p_rs[i], rs_bytes) != cudaSuccess)) {
                             (void) cudaGetLastError();
-                            if (st->p2p_xn_16[i] != nullptr) { (void) cudaFree(st->p2p_xn_16[i]); st->p2p_xn_16[i] = nullptr; }
-                            if (st->p2p_rs[i] != nullptr)    { (void) cudaFree(st->p2p_rs[i]);    st->p2p_rs[i]    = nullptr; }
+                            hc_ok = false;
                         }
-                        const size_t f4_recv_bytes = (size_t) 2 * GGML_CUDA_AR1_F4_SLOTS * 16 * 2048 * sizeof(float);
-                        if (cudaMalloc((void **) &st->p2p_f4_recv[i], f4_recv_bytes) != cudaSuccess ||
+                        if (f4_ok && (cudaMalloc((void **) &st->p2p_f4_recv[i], f4_recv_bytes) != cudaSuccess ||
                                 cudaMemset(st->p2p_f4_recv[i], 0, f4_recv_bytes) != cudaSuccess ||
-                                cudaMalloc((void **) &st->p2p_f4_flag[i], 32 * sizeof(uint64_t)) != cudaSuccess ||
-                                cudaMemset(st->p2p_f4_flag[i], 0, 32 * sizeof(uint64_t)) != cudaSuccess ||
-                                cudaMalloc((void **) &st->p2p_f4_seq[i],  96 * sizeof(uint64_t)) != cudaSuccess ||
-                                cudaMemset(st->p2p_f4_seq[i],  0, 96 * sizeof(uint64_t)) != cudaSuccess) {
+                                cudaMalloc((void **) &st->p2p_df2_loc[i], df2_loc_bytes) != cudaSuccess ||
+                                cudaMemset(st->p2p_df2_loc[i], 0, df2_loc_bytes) != cudaSuccess ||
+                                cudaMalloc((void **) &st->p2p_df2_proj[i], df2_prj_bytes) != cudaSuccess ||
+                                cudaMemset(st->p2p_df2_proj[i], 0, df2_prj_bytes) != cudaSuccess ||
+                                cudaMalloc((void **) &st->p2p_f4_flag[i], 2 * sizeof(uint64_t)) != cudaSuccess ||
+                                cudaMemset(st->p2p_f4_flag[i], 0, 2 * sizeof(uint64_t)) != cudaSuccess ||
+                                cudaMalloc((void **) &st->p2p_f4_seq[i],  4 * sizeof(uint64_t)) != cudaSuccess ||
+                                cudaMemset(st->p2p_f4_seq[i],  0, 4 * sizeof(uint64_t)) != cudaSuccess)) {
                             (void) cudaGetLastError();
-                            if (st->p2p_f4_recv[i] != nullptr) { (void) cudaFree(st->p2p_f4_recv[i]); st->p2p_f4_recv[i] = nullptr; }
-                            if (st->p2p_f4_flag[i] != nullptr) { (void) cudaFree(st->p2p_f4_flag[i]); st->p2p_f4_flag[i] = nullptr; }
-                            if (st->p2p_f4_seq[i]  != nullptr) { (void) cudaFree(st->p2p_f4_seq[i]);  st->p2p_f4_seq[i]  = nullptr; }
+                            f4_ok = false;
                         }
                     }
                 }
+                if (n_devices == 2 && (!alloc_ok || !hc_ok)) {
+                    for (size_t i = 0; i < n_devices; i++) {
+                        ggml_cuda_set_device(devices[i]);
+                        if (st->p2p_xn_16[i] != nullptr) { (void) cudaFree(st->p2p_xn_16[i]); st->p2p_xn_16[i] = nullptr; }
+                        if (st->p2p_rs[i] != nullptr)    { (void) cudaFree(st->p2p_rs[i]);    st->p2p_rs[i]    = nullptr; }
+                    }
+                }
+                if (n_devices == 2 && (!alloc_ok || !f4_ok)) {
+                    for (size_t i = 0; i < n_devices; i++) {
+                        ggml_cuda_set_device(devices[i]);
+                        if (st->p2p_f4_recv[i]  != nullptr) { (void) cudaFree(st->p2p_f4_recv[i]);  st->p2p_f4_recv[i]  = nullptr; }
+                        if (st->p2p_df2_loc[i]  != nullptr) { (void) cudaFree(st->p2p_df2_loc[i]);  st->p2p_df2_loc[i]  = nullptr; }
+                        if (st->p2p_df2_proj[i] != nullptr) { (void) cudaFree(st->p2p_df2_proj[i]); st->p2p_df2_proj[i] = nullptr; }
+                        if (st->p2p_f4_flag[i]  != nullptr) { (void) cudaFree(st->p2p_f4_flag[i]);  st->p2p_f4_flag[i]  = nullptr; }
+                        if (st->p2p_f4_seq[i]   != nullptr) { (void) cudaFree(st->p2p_f4_seq[i]);   st->p2p_f4_seq[i]   = nullptr; }
+                    }
+                }
                 if (alloc_ok) {
-                    st->use_p2p      = true;
-                    st->p2p_ll_bytes = p2p_slice;
-                    GGML_LOG_INFO("%s: enabled direct P2P VRAM push-to-peer LL AllReduce for %zu devices (%zu KiB/slice, %.2f MiB/GPU)\n",
+                    st->use_p2p         = true;
+                    st->p2p_slice_bytes = p2p_slice;
+                    GGML_LOG_INFO("%s: enabled direct P2P VRAM float4 AllReduce for %zu devices (%zu KiB/slice, %.2f MiB/GPU)\n",
                         __func__, n_devices, p2p_slice / 1024, total_per_dev / (1024.0 * 1024.0));
                 } else {
                     for (size_t i = 0; i < n_devices; i++) {
                         ggml_cuda_set_device(devices[i]);
-                        if (st->p2p_recv[i] != nullptr) {
-                            (void) cudaFree(st->p2p_recv[i]);
-                            st->p2p_recv[i] = nullptr;
-                        }
-                        if (st->p2p_xn_16[i] != nullptr) {
-                            (void) cudaFree(st->p2p_xn_16[i]);
-                            st->p2p_xn_16[i] = nullptr;
-                        }
-                        if (st->p2p_rs[i] != nullptr) {
-                            (void) cudaFree(st->p2p_rs[i]);
-                            st->p2p_rs[i] = nullptr;
-                        }
-                        if (st->p2p_f4_recv[i] != nullptr) {
-                            (void) cudaFree(st->p2p_f4_recv[i]);
-                            st->p2p_f4_recv[i] = nullptr;
-                        }
-                        if (st->p2p_f4_flag[i] != nullptr) {
-                            (void) cudaFree(st->p2p_f4_flag[i]);
-                            st->p2p_f4_flag[i] = nullptr;
-                        }
-                        if (st->p2p_f4_seq[i] != nullptr) {
-                            (void) cudaFree(st->p2p_f4_seq[i]);
-                            st->p2p_f4_seq[i] = nullptr;
-                        }
+                        if (st->p2p_recv[i] != nullptr) { (void) cudaFree(st->p2p_recv[i]); st->p2p_recv[i] = nullptr; }
+                        if (st->p2p_flag[i] != nullptr) { (void) cudaFree(st->p2p_flag[i]); st->p2p_flag[i] = nullptr; }
                     }
                 }
             }
@@ -2672,6 +2095,10 @@ void ggml_cuda_ar_oneshot_free(ggml_cuda_ar_oneshot * st) {
             ggml_cuda_set_device(st->devices[i]);
             (void) cudaFree(st->p2p_recv[i]);
         }
+        if (st->p2p_flag[i] != nullptr) {
+            ggml_cuda_set_device(st->devices[i]);
+            (void) cudaFree(st->p2p_flag[i]);
+        }
         if (st->p2p_xn_16[i] != nullptr) {
             ggml_cuda_set_device(st->devices[i]);
             (void) cudaFree(st->p2p_xn_16[i]);
@@ -2683,6 +2110,14 @@ void ggml_cuda_ar_oneshot_free(ggml_cuda_ar_oneshot * st) {
         if (st->p2p_f4_recv[i] != nullptr) {
             ggml_cuda_set_device(st->devices[i]);
             (void) cudaFree(st->p2p_f4_recv[i]);
+        }
+        if (st->p2p_df2_loc[i] != nullptr) {
+            ggml_cuda_set_device(st->devices[i]);
+            (void) cudaFree(st->p2p_df2_loc[i]);
+        }
+        if (st->p2p_df2_proj[i] != nullptr) {
+            ggml_cuda_set_device(st->devices[i]);
+            (void) cudaFree(st->p2p_df2_proj[i]);
         }
         if (st->p2p_f4_flag[i] != nullptr) {
             ggml_cuda_set_device(st->devices[i]);
@@ -2706,6 +2141,12 @@ void ggml_cuda_ar_oneshot_free(ggml_cuda_ar_oneshot * st) {
     }
     if (st->host_base != nullptr) {
         (void) cudaFreeHost(st->host_base);
+    }
+    if (st->n_claimed_phys > 0) {
+        std::lock_guard<std::mutex> lk(g_ar1_phys_mtx);
+        for (int i = 0; i < st->n_claimed_phys; i++) {
+            g_ar1_active_phys_devices.erase(st->phys_devices[i]);
+        }
     }
     delete st;
 }
@@ -2740,7 +2181,7 @@ bool ggml_cuda_ar_oneshot_eligible(const ggml_cuda_ar_oneshot * st, ggml_tensor 
             return false;
         }
         const size_t total_lines = (size_t) tensors[0]->ne[1] * (size_t) nrows;
-        return total_lines <= st->p2p_ll_bytes / 16;
+        return total_lines <= st->p2p_slice_bytes / sizeof(float2);
     }
     const size_t nbytes = ggml_nbytes(tensors[0]);
     if (nbytes == 0 || nbytes > st->max_bytes || nbytes > AR1_MAX_SUPPORTED_BYTES || nbytes % 16 != 0) {
@@ -2755,16 +2196,17 @@ bool ggml_cuda_ar_oneshot_eligible(const ggml_cuda_ar_oneshot * st, ggml_tensor 
     return true;
 }
 
-static bool ar1_use_f4_mode_enabled(const ggml_cuda_ar_oneshot * st, int & ar1_f4_mode_out) {
+static bool ar1_use_f4_mode_enabled(const ggml_cuda_ar_oneshot * st) {
     static const int ar1_f4_mode = []() {
         const char * e = getenv("GGML_CUDA_AR1_F4");
-        return e ? atoi(e) : 0; // 0: f4 on T==1 only, 1: f4 on all T<=16, -1: disable f4
+        return e ? atoi(e) : 1; // >= 0: enable F4 fused HC_NORM / DF2 epilogues (all T<=8), < 0: disable
     }();
-    ar1_f4_mode_out = ar1_f4_mode;
     return st->all_ampere && ar1_f4_mode >= 0 &&
-           st->p2p_f4_recv[0] != nullptr && st->p2p_f4_recv[1] != nullptr &&
-           st->p2p_f4_flag[0] != nullptr && st->p2p_f4_flag[1] != nullptr &&
-           st->p2p_f4_seq[0]  != nullptr && st->p2p_f4_seq[1]  != nullptr;
+           st->p2p_f4_recv[0]  != nullptr && st->p2p_f4_recv[1]  != nullptr &&
+           st->p2p_df2_loc[0]  != nullptr && st->p2p_df2_loc[1]  != nullptr &&
+           st->p2p_df2_proj[0] != nullptr && st->p2p_df2_proj[1] != nullptr &&
+           st->p2p_f4_flag[0]  != nullptr && st->p2p_f4_flag[1]  != nullptr &&
+           st->p2p_f4_seq[0]   != nullptr && st->p2p_f4_seq[1]   != nullptr;
 }
 
 static ar1_epi_kind ar1_negotiate_2rank_epilogue(
@@ -3028,10 +2470,6 @@ static ar1_epi_kind ar1_negotiate_2rank_epilogue(
                             p.df2_residual     = res;
                             p.df2_gamma        = gam;
                             p.df2_write_add    = add_aliased_to_mul ? 0 : 1;
-                            p.df2_needs_bar    = (ar1_ranges_overlap(add, tensor_r) ||
-                                                  ar1_ranges_overlap(mul, tensor_r) ||
-                                                  ar1_ranges_overlap(add, conv->src[1]) ||
-                                                  ar1_ranges_overlap(mul, conv->src[1])) ? 1 : 0;
                             p.df2_nt           = (int) conv->ne[1];
                             p.df2_group_size   = ggml_get_op_params_i32(conv, 1);
                         }
@@ -3042,11 +2480,7 @@ static ar1_epi_kind ar1_negotiate_2rank_epilogue(
         return p;
     };
 
-    int ar1_f4_mode = 0;
-    const bool use_f4_p2p = ar1_use_f4_mode_enabled(st, ar1_f4_mode);
-    // Fused HC_NORM and DF2_CONV_NORM LL kernels pitch by 683 x 16B packets PER TOKEN
-    // (not flat ceil(n/3) x 16B), so verify per-token padded footprint fits p2p_ll_bytes.
-    constexpr size_t AR1_LL_2048_TOK_BYTES = (size_t) ((2048 + 2) / 3) * 16;
+    const bool use_f4_p2p = ar1_use_f4_mode_enabled(st);
 
     const ggml_cgraph * cur0 = (cur_all != nullptr) ? cur_all[0] : nullptr;
     const ggml_cgraph * cur1 = (cur_all != nullptr) ? cur_all[1] : nullptr;
@@ -3055,39 +2489,19 @@ static ar1_epi_kind ar1_negotiate_2rank_epilogue(
     my_plan_out = (rank == 0) ? plan0 : plan1;
     if (st->all_ampere && plan0.kind == AR1_EPI_HC_NORM && plan1.kind == AR1_EPI_HC_NORM &&
             plan0.post_nt == plan1.post_nt) {
-        const bool hc_uses_f4 = use_f4_p2p &&
-            (ar1_f4_mode > 0 ? (plan0.post_nt >= 1 && plan0.post_nt <= 16) : (plan0.post_nt == 1));
-        if (hc_uses_f4) {
-            if (st->hc_f4_max_resident_ctas >= 4 * plan0.post_nt) {
-                return AR1_EPI_HC_NORM;
-            }
-        } else if ((size_t) plan0.post_nt * AR1_LL_2048_TOK_BYTES <= st->p2p_ll_bytes) {
-            if (st->hc_ll_max_resident_ctas >= 32) {
-                return AR1_EPI_HC_NORM;
-            }
+        if (use_f4_p2p && plan0.post_nt >= 2 && plan0.post_nt <= 8) {
+            return AR1_EPI_HC_NORM;
         }
-        return (st->ll_max_resident_ctas >= AR1_LL_BLOCKS) ? AR1_EPI_HC_POST : AR1_EPI_NONE;
+        return AR1_EPI_HC_POST;
     }
     if (plan0.matched_post != nullptr && plan1.matched_post != nullptr &&
             plan0.post_n_embd == plan1.post_n_embd && plan0.post_nt == plan1.post_nt) {
-        return (st->ll_max_resident_ctas >= AR1_LL_BLOCKS) ? AR1_EPI_HC_POST : AR1_EPI_NONE;
+        return AR1_EPI_HC_POST;
     }
     if (st->all_ampere && plan0.kind == AR1_EPI_DF2_CONV_NORM && plan1.kind == AR1_EPI_DF2_CONV_NORM &&
             plan0.df2_nt == plan1.df2_nt && plan0.df2_group_size == plan1.df2_group_size) {
-        const bool df2_uses_f4 = use_f4_p2p &&
-            (ar1_f4_mode > 0 ? (plan0.df2_nt >= 1 && plan0.df2_nt <= 16) : (plan0.df2_nt == 1)) &&
-            (plan0.df2_group_size % 4) == 0;
-        // Both disjoint and aliased multi-token DF2 kernels wait on peer/predecessor token CTAs
-        // (and LL DF2 launches an 8-CTA grid with CTA-0 scrub + predecessor polling); symmetrically
-        // require full-grid CTA co-residency on every rank before admitting the epilogue.
-        if (df2_uses_f4) {
-            if (st->df2_f4_max_resident_ctas >= plan0.df2_nt) {
-                return AR1_EPI_DF2_CONV_NORM;
-            }
-        } else if ((size_t) plan0.df2_nt * AR1_LL_2048_TOK_BYTES <= st->p2p_ll_bytes) {
-            if (st->df2_ll_max_resident_ctas >= 8) {
-                return AR1_EPI_DF2_CONV_NORM;
-            }
+        if (use_f4_p2p && plan0.df2_nt >= 1 && plan0.df2_nt <= 8 && (plan0.df2_group_size % 4) == 0) {
+            return AR1_EPI_DF2_CONV_NORM;
         }
     }
     return AR1_EPI_NONE;
@@ -3124,46 +2538,35 @@ static ar1_prepared_plan ar1_build_rank_plan(
     // reduce-scatter mode from this message size on (GGML_CUDA_AR1_SCATTER=<bytes>, 0 = never)
     static const size_t scatter_from = ar1_parse_env_size("GGML_CUDA_AR1_SCATTER", (size_t) 32 * 1024);
     plan.scatter = scatter_from != 0 && msg_bytes >= scatter_from && plan.n4 >= st->n_ranks;
-    // multi-block large-message path requires distinct physical devices with proven 32-CTA co-residency
+    // multi-block large-message path: stream-ordered non-spinning rs/ag + 1-CTA sync kernels
     static const size_t mb_from = ar1_parse_env_size("GGML_CUDA_AR1_MB_FROM", (size_t) 1024 * 1024);
-    plan.multi_block = st->mb_resident && msg_bytes > mb_from && plan.n4 >= st->n_ranks * AR1_MB_BLOCKS;
+    plan.multi_block = msg_bytes > mb_from && plan.n4 >= st->n_ranks * AR1_MB_BLOCKS;
 
-    const size_t ll_need     = (size_t) ((plan.n + 2) / 3) * 16;
-    const bool   ll_8cta_ok  = (st->ll_max_resident_ctas >= AR1_LL_BLOCKS);
-    const bool   can_p2p_2r  = st->use_p2p && st->n_ranks == 2 && ll_need <= st->p2p_ll_bytes;
-    const bool   can_p2p_nr  = st->use_p2p && !can_p2p_2r && ll_need <= st->p2p_ll_bytes && ll_8cta_ok;
-    const bool   can_host_ll = ll_need <= st->host_ll_bytes && ll_8cta_ok;
-    plan.ll = !plan.multi_block && msg_bytes <= ar1_ll_max_bytes() &&
-              st->n_ranks <= AR1_LL_MAX_RANKS && (can_p2p_2r || can_p2p_nr || can_host_ll);
-    if (plan.ll) {
+    const bool can_p2p_2r = st->use_p2p && st->n_ranks == 2 && msg_bytes <= st->p2p_slice_bytes;
+    const bool can_p2p_nr = st->use_p2p && !can_p2p_2r && msg_bytes <= st->p2p_slice_bytes;
+    plan.use_p2p = !plan.multi_block && msg_bytes <= ar1_p2p_max_bytes() &&
+                   st->n_ranks <= AR1_P2P_MAX_RANKS && (can_p2p_2r || can_p2p_nr);
+    if (plan.use_p2p) {
         plan.pf         = ar1_prefetch_plan(prefetch ? next : nullptr, ggml_cuda_info().devices[st->devices[rank]].l2_size / 2);
         plan.use_p2p_2r = can_p2p_2r;
         plan.use_p2p_nr = can_p2p_nr;
         if (plan.use_p2p_2r) {
             plan.agreed_kind = ar1_negotiate_2rank_epilogue(st, tensors, rank, next_all, cur_all, plan.epi);
-            if (plan.agreed_kind == AR1_EPI_NONE && !ll_8cta_ok) {
-                // Multi-CTA LL fallback (k_ar1_ll_p2p_2rank / k_ar1_ll) cannot co-reside all 8 CTAs;
-                // decline LL completely so both ranks take the 1-CTA-per-GPU Host SB fallback.
-                plan.ll          = 0;
-                plan.use_p2p_2r  = false;
-                plan.use_p2p_nr  = false;
-            } else {
-                plan.use_f4_p2p  = ar1_use_f4_mode_enabled(st, plan.ar1_f4_mode);
-                if (plan.agreed_kind == AR1_EPI_HC_NORM) {
-                    plan.hc_mix_gamma = (const float *) plan.epi.matched_mix->src[1]->data;
-                    plan.hc_mix_eps   = ggml_get_op_params_f32(plan.epi.matched_mix, 0);
-                } else if (plan.agreed_kind == AR1_EPI_DF2_CONV_NORM) {
-                    plan.df2_proj      = (const float *) plan.epi.matched_df2_conv->src[1]->data;
-                    plan.df2_base      = plan.epi.matched_df2_conv->src[2]->data;
-                    plan.df2_base_type = plan.epi.matched_df2_conv->src[2]->type;
-                    plan.df2_res_ptr   = (const float *) plan.epi.df2_residual->data;
-                    plan.df2_gam_ptr   = (const float *) plan.epi.df2_gamma->data;
-                    plan.df2_add_ptr   = (float *) plan.epi.matched_df2_add->data;
-                    plan.df2_mul_ptr   = (float *) plan.epi.matched_df2_mul->data;
-                    plan.df2_side      = ggml_get_op_params_i32(plan.epi.matched_df2_conv, 0);
-                    plan.df2_block_sz  = ggml_get_op_params_i32(plan.epi.matched_df2_conv, 2);
-                    memcpy(&plan.df2_eps, plan.epi.matched_df2_rms->op_params, sizeof(float));
-                }
+            plan.use_f4_p2p  = ar1_use_f4_mode_enabled(st);
+            if (plan.agreed_kind == AR1_EPI_HC_NORM) {
+                plan.hc_mix_gamma = (const float *) plan.epi.matched_mix->src[1]->data;
+                plan.hc_mix_eps   = ggml_get_op_params_f32(plan.epi.matched_mix, 0);
+            } else if (plan.agreed_kind == AR1_EPI_DF2_CONV_NORM) {
+                plan.df2_proj      = (const float *) plan.epi.matched_df2_conv->src[1]->data;
+                plan.df2_base      = plan.epi.matched_df2_conv->src[2]->data;
+                plan.df2_base_type = plan.epi.matched_df2_conv->src[2]->type;
+                plan.df2_res_ptr   = (const float *) plan.epi.df2_residual->data;
+                plan.df2_gam_ptr   = (const float *) plan.epi.df2_gamma->data;
+                plan.df2_add_ptr   = (float *) plan.epi.matched_df2_add->data;
+                plan.df2_mul_ptr   = (float *) plan.epi.matched_df2_mul->data;
+                plan.df2_side      = ggml_get_op_params_i32(plan.epi.matched_df2_conv, 0);
+                plan.df2_block_sz  = ggml_get_op_params_i32(plan.epi.matched_df2_conv, 2);
+                memcpy(&plan.df2_eps, plan.epi.matched_df2_rms->op_params, sizeof(float));
             }
         }
     }
@@ -3177,7 +2580,7 @@ static void ar1_materialize_rank_plan(
         const ar1_prepared_plan & plan,
         cudaStream_t stream) {
     ggml_cuda_gdn_deferred_materialize_node(st->devices[rank], plan.boundary, stream);
-    if (!plan.is_topk && plan.ll && plan.use_p2p_2r) {
+    if (!plan.is_topk && plan.use_p2p && plan.use_p2p_2r) {
         if (plan.agreed_kind == AR1_EPI_HC_NORM) {
             ggml_cuda_gdn_deferred_materialize_node(st->devices[rank], plan.epi.matched_post, stream);
             ggml_cuda_gdn_deferred_materialize_node(st->devices[rank], plan.epi.matched_mix, stream);
@@ -3255,13 +2658,15 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
     }
 
     if (plan.is_topk) {
-        k_ar1_ll_p2p_2rank_topk_merge<<<1, 256, 0, stream>>>(
+        k_ar1_f4_p2p_2rank_topk_merge<<<1, 256, 0, stream>>>(
             (float *) plan.boundary_ptr,
             plan.topk_cands,
             st->dev_state[i],
             st->p2p_recv[i],
             st->p2p_recv[1 - i],
-            st->p2p_ll_bytes,
+            st->p2p_flag[i] + (1 - i),
+            st->p2p_flag[1 - i] + i,
+            st->p2p_slice_bytes,
             i, plan.topk_offset, plan.topk_k, plan.topk_nrows, plan.pf);
         CUDA_CHECK(cudaGetLastError());
         return true;
@@ -3274,7 +2679,7 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
 
     if (plan.multi_block) {
         // BF16 payload by default (GGML_CUDA_AR1_BF16=0 keeps F32): halves the host traffic of every
-        // multi-MB reduce; the NCCL path rounded these tensors to BF16 as well
+        // multi-MB reduce; the NCCL path rounded these tensors to BF16 as well.
         static const bool bf16 = getenv("GGML_CUDA_AR1_BF16") == nullptr || atoi(getenv("GGML_CUDA_AR1_BF16")) != 0;
         k_ar1_mb_begin<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
         // host address of the own slice (UVA resolves the direction); the memset uses the device alias
@@ -3287,63 +2692,53 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
             } else {
                 CUDA_CHECK(cudaMemsetAsync(slice_dev, 0, (size_t) plan.n4 * 8, stream));
             }
-            k_ar1_mb_reduce_bf16<<<AR1_MB_BLOCKS, AR1_THREADS, 0, stream>>>(
-                (float4 *) plan.boundary_ptr, st->dev_base[i], bases, st->dev_state[i],
-                st->data_bytes, st->max_bytes, st->n_ranks, i, plan.n4);
+            k_ar1_mb_pub_wait<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
+            k_ar1_mb_rs_bf16<<<AR1_MB_BLOCKS, AR1_THREADS, 0, stream>>>(bases, st->max_bytes, st->n_ranks, i, plan.n4);
+            k_ar1_mb_rs_sync<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
+            k_ar1_mb_ag_bf16<<<AR1_MB_BLOCKS, AR1_THREADS, 0, stream>>>((float4 *) plan.boundary_ptr, bases, st->max_bytes, st->n_ranks, plan.n4);
+            k_ar1_mb_done<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
         } else {
             if (plan.active) {
                 CUDA_CHECK(cudaMemcpyAsync(slice_host, plan.boundary_ptr, (size_t) plan.n4 * 16, cudaMemcpyDefault, stream));
             } else {
                 CUDA_CHECK(cudaMemsetAsync(slice_dev, 0, (size_t) plan.n4 * 16, stream));
             }
-            k_ar1_mb_reduce<<<AR1_MB_BLOCKS, AR1_THREADS, 0, stream>>>(
-                (float4 *) plan.boundary_ptr, st->dev_base[i], bases, st->dev_state[i],
-                st->data_bytes, st->max_bytes, st->n_ranks, i, plan.n4);
+            k_ar1_mb_pub_wait<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
+            k_ar1_mb_rs<<<AR1_MB_BLOCKS, AR1_THREADS, 0, stream>>>(bases, st->max_bytes, st->n_ranks, i, plan.n4);
+            k_ar1_mb_rs_sync<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
+            k_ar1_mb_ag<<<AR1_MB_BLOCKS, AR1_THREADS, 0, stream>>>((float4 *) plan.boundary_ptr, bases, st->max_bytes, st->n_ranks, plan.n4);
+            k_ar1_mb_done<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
         }
-    } else if (plan.ll) {
+    } else if (plan.use_p2p) {
         if (plan.use_p2p_2r) {
             const ar1_rank_epilogue_plan & my_plan = plan.epi;
             if (plan.agreed_kind == AR1_EPI_HC_NORM) {
                 GGML_ASSERT(cuda_ctx->curr_stream_no == 0);
-                const bool use_f4_hc = plan.use_f4_p2p &&
-                    (plan.ar1_f4_mode > 0 ? (my_plan.post_nt >= 1 && my_plan.post_nt <= 16) : (my_plan.post_nt == 1));
-                if (use_f4_hc) {
-                    const dim3 grid_hc((unsigned) my_plan.post_nt, 4, 1);
-                    if (my_plan.matched_mix_bf16) {
-                        k_ar1_f4_p2p_2rank_hc_norm<true><<<grid_hc, 256, 0, stream>>>(
-                            (const float *) plan.boundary_ptr,
-                            st->p2p_f4_recv[i], st->p2p_f4_recv[1 - i],
-                            st->p2p_f4_flag[i], st->p2p_f4_flag[1 - i],
-                            st->p2p_f4_seq[i], i, plan.active, plan.pf,
-                            my_plan.hp, plan.hc_mix_gamma,
-                            st->p2p_xn_16[i], st->p2p_rs[i], plan.hc_mix_eps);
-                    } else {
-                        k_ar1_f4_p2p_2rank_hc_norm<false><<<grid_hc, 256, 0, stream>>>(
-                            (const float *) plan.boundary_ptr,
-                            st->p2p_f4_recv[i], st->p2p_f4_recv[1 - i],
-                            st->p2p_f4_flag[i], st->p2p_f4_flag[1 - i],
-                            st->p2p_f4_seq[i], i, plan.active, plan.pf,
-                            my_plan.hp, plan.hc_mix_gamma,
-                            st->p2p_xn_16[i], st->p2p_rs[i], plan.hc_mix_eps);
-                    }
+                const dim3 grid_hc((unsigned) my_plan.post_nt, 4, 1);
+                k_ar1_f4_p2p_2rank_hc_publish<<<(unsigned) my_plan.post_nt, 256, 0, stream>>>(
+                    (const float *) plan.boundary_ptr,
+                    st->p2p_f4_recv[1 - i],
+                    st->p2p_f4_flag[1 - i] + 0,
+                    st->p2p_f4_seq[i] + 0,
+                    my_plan.post_nt, plan.active, plan.pf);
+                if (my_plan.matched_mix_bf16) {
+                    k_ar1_f4_p2p_2rank_hc_norm_consume<true><<<grid_hc, 256, 0, stream>>>(
+                        (const float *) plan.boundary_ptr,
+                        st->p2p_f4_recv[i],
+                        st->p2p_f4_flag[i] + 0,
+                        st->p2p_f4_seq[i] + 0,
+                        i, plan.active,
+                        my_plan.hp, plan.hc_mix_gamma,
+                        st->p2p_xn_16[i], st->p2p_rs[i], plan.hc_mix_eps);
                 } else {
-                    const dim3 grid_hc(8, 4, 1);
-                    const int state_inc = AR1_MB_BLOCKS / 32;
-                    if (my_plan.matched_mix_bf16) {
-                        k_ar1_ll_p2p_2rank_hc_norm<true><<<grid_hc, 256, 0, stream>>>(
-                            (float *) plan.boundary_ptr, st->dev_state[i],
-                            st->p2p_recv[i], st->p2p_recv[1 - i],
-                            st->p2p_ll_bytes, i, my_plan.post_nt, state_inc, plan.active,
-                            plan.pf, my_plan.hp, plan.hc_mix_gamma,
-                            st->p2p_xn_16[i], st->p2p_rs[i], plan.hc_mix_eps);
-                    } else {
-                        k_ar1_ll_p2p_2rank_hc_norm<false><<<grid_hc, 256, 0, stream>>>(
-                            (float *) plan.boundary_ptr, st->dev_state[i],
-                            st->p2p_recv[i], st->p2p_recv[1 - i],
-                            st->p2p_ll_bytes, i, my_plan.post_nt, state_inc, plan.active,
-                            plan.pf, my_plan.hp, plan.hc_mix_gamma,
-                            st->p2p_xn_16[i], st->p2p_rs[i], plan.hc_mix_eps);
-                    }
+                    k_ar1_f4_p2p_2rank_hc_norm_consume<false><<<grid_hc, 256, 0, stream>>>(
+                        (const float *) plan.boundary_ptr,
+                        st->p2p_f4_recv[i],
+                        st->p2p_f4_flag[i] + 0,
+                        st->p2p_f4_seq[i] + 0,
+                        i, plan.active,
+                        my_plan.hp, plan.hc_mix_gamma,
+                        st->p2p_xn_16[i], st->p2p_rs[i], plan.hc_mix_eps);
                 }
                 ar1_hc_state->hc_post = my_plan.matched_post;
                 ar1_hc_state->hc_mix  = my_plan.matched_mix;
@@ -3351,82 +2746,82 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                 ar1_hc_state->rs      = st->p2p_rs[i];
                 ar1_hc_state->is_bf16 = my_plan.matched_mix_bf16;
             } else if (plan.agreed_kind == AR1_EPI_HC_POST) {
-                k_ar1_ll_p2p_2rank_hc_post<<<AR1_LL_BLOCKS, AR1_LL_THREADS, 0, stream>>>(
+                k_ar1_f4_p2p_2rank_hc_post<<<1, 512, 0, stream>>>(
                     (float *) plan.boundary_ptr, st->dev_state[i],
                     st->p2p_recv[i], st->p2p_recv[1 - i],
-                    st->p2p_ll_bytes, i, my_plan.post_n_embd, my_plan.post_nt, plan.active, plan.pf, my_plan.hp);
+                    st->p2p_flag[i] + (1 - i), st->p2p_flag[1 - i] + i,
+                    st->p2p_slice_bytes, i, my_plan.post_n_embd, my_plan.post_nt, plan.active, plan.pf, my_plan.hp);
                 ar1_hc_state->hc_post = my_plan.matched_post;
             } else if (plan.agreed_kind == AR1_EPI_DF2_CONV_NORM) {
                 const int nt_df2         = my_plan.df2_nt;
                 const int32_t group_size = my_plan.df2_group_size;
                 const int64_t n_groups   = 2048 / group_size;
-                const bool use_f4_df2 = plan.use_f4_p2p &&
-                    (plan.ar1_f4_mode > 0 ? (nt_df2 >= 1 && nt_df2 <= 16) : (nt_df2 == 1)) &&
-                    (group_size % 4) == 0;
-                if (use_f4_df2) {
-                    const size_t df2_f4_off = (size_t) GGML_CUDA_AR1_F4_SLOTS * 16 * 2048 * sizeof(float);
-                    char * my_df2   = st->p2p_f4_recv[i]     + df2_f4_off;
-                    char * peer_df2 = st->p2p_f4_recv[1 - i] + df2_f4_off;
+                const size_t df2_f4_off  = (size_t) GGML_CUDA_AR1_F4_SLOTS * 16 * 2048 * sizeof(float);
+                char * my_df2   = st->p2p_f4_recv[i]     + df2_f4_off;
+                char * peer_df2 = st->p2p_f4_recv[1 - i] + df2_f4_off;
+                if (nt_df2 == 1) {
                     if (plan.df2_base_type == GGML_TYPE_F16) {
-                        k_ar1_f4_p2p_2rank_dflash2_conv_norm<half><<<(unsigned) nt_df2, 256, 0, stream>>>(
+                        k_ar1_f4_p2p_2rank_df2_1tok<half><<<1, 256, 0, stream>>>(
                             (const float *) plan.boundary_ptr,
                             my_df2, peer_df2,
-                            st->p2p_f4_flag[i] + 16, st->p2p_f4_flag[1 - i] + 16,
-                            st->p2p_f4_seq[i] + 64, i, nt_df2, plan.active, plan.pf,
+                            st->p2p_f4_flag[i] + 1, st->p2p_f4_flag[1 - i] + 1,
+                            st->p2p_f4_seq[i] + 2, i, plan.active, plan.pf,
                             plan.df2_proj, (const half *) plan.df2_base,
                             plan.df2_res_ptr, plan.df2_gam_ptr, plan.df2_add_ptr, plan.df2_mul_ptr,
-                            n_groups, plan.df2_side, group_size, plan.df2_block_sz, plan.df2_eps,
-                            my_plan.df2_write_add, my_plan.df2_needs_bar);
+                            n_groups, plan.df2_side, group_size, plan.df2_eps, my_plan.df2_write_add);
                     } else if (plan.df2_base_type == GGML_TYPE_BF16) {
-                        k_ar1_f4_p2p_2rank_dflash2_conv_norm<nv_bfloat16><<<(unsigned) nt_df2, 256, 0, stream>>>(
+                        k_ar1_f4_p2p_2rank_df2_1tok<nv_bfloat16><<<1, 256, 0, stream>>>(
                             (const float *) plan.boundary_ptr,
                             my_df2, peer_df2,
-                            st->p2p_f4_flag[i] + 16, st->p2p_f4_flag[1 - i] + 16,
-                            st->p2p_f4_seq[i] + 64, i, nt_df2, plan.active, plan.pf,
+                            st->p2p_f4_flag[i] + 1, st->p2p_f4_flag[1 - i] + 1,
+                            st->p2p_f4_seq[i] + 2, i, plan.active, plan.pf,
                             plan.df2_proj, (const nv_bfloat16 *) plan.df2_base,
                             plan.df2_res_ptr, plan.df2_gam_ptr, plan.df2_add_ptr, plan.df2_mul_ptr,
-                            n_groups, plan.df2_side, group_size, plan.df2_block_sz, plan.df2_eps,
-                            my_plan.df2_write_add, my_plan.df2_needs_bar);
+                            n_groups, plan.df2_side, group_size, plan.df2_eps, my_plan.df2_write_add);
                     } else {
-                        k_ar1_f4_p2p_2rank_dflash2_conv_norm<float><<<(unsigned) nt_df2, 256, 0, stream>>>(
+                        k_ar1_f4_p2p_2rank_df2_1tok<float><<<1, 256, 0, stream>>>(
                             (const float *) plan.boundary_ptr,
                             my_df2, peer_df2,
-                            st->p2p_f4_flag[i] + 16, st->p2p_f4_flag[1 - i] + 16,
-                            st->p2p_f4_seq[i] + 64, i, nt_df2, plan.active, plan.pf,
+                            st->p2p_f4_flag[i] + 1, st->p2p_f4_flag[1 - i] + 1,
+                            st->p2p_f4_seq[i] + 2, i, plan.active, plan.pf,
                             plan.df2_proj, (const float *) plan.df2_base,
                             plan.df2_res_ptr, plan.df2_gam_ptr, plan.df2_add_ptr, plan.df2_mul_ptr,
-                            n_groups, plan.df2_side, group_size, plan.df2_block_sz, plan.df2_eps,
-                            my_plan.df2_write_add, my_plan.df2_needs_bar);
+                            n_groups, plan.df2_side, group_size, plan.df2_eps, my_plan.df2_write_add);
                     }
                 } else {
-                    const int state_inc = AR1_MB_BLOCKS / 8;
+                    k_ar1_f4_p2p_2rank_df2_publish<<<(unsigned) nt_df2, 256, 0, stream>>>(
+                        (const float *) plan.boundary_ptr,
+                        peer_df2,
+                        st->p2p_df2_loc[i],
+                        st->p2p_df2_proj[i],
+                        st->p2p_f4_flag[1 - i] + 1,
+                        st->p2p_f4_seq[i] + 2,
+                        nt_df2, plan.active, plan.pf,
+                        plan.df2_proj, n_groups, plan.df2_side);
                     if (plan.df2_base_type == GGML_TYPE_F16) {
-                        k_ar1_ll_p2p_2rank_dflash2_conv_norm<half><<<8, 256, 0, stream>>>(
-                            (float *) plan.boundary_ptr, st->dev_state[i],
-                            st->p2p_recv[i], st->p2p_recv[1 - i],
-                            st->p2p_ll_bytes, i, nt_df2, state_inc, plan.active, plan.pf,
-                            plan.df2_proj, (const half *) plan.df2_base,
+                        k_ar1_f4_p2p_2rank_df2_consume<half><<<(unsigned) nt_df2, 256, 0, stream>>>(
+                            my_df2, st->p2p_df2_loc[i], st->p2p_df2_proj[i],
+                            st->p2p_f4_flag[i] + 1, st->p2p_f4_seq[i] + 2, i,
+                            (const half *) plan.df2_base,
                             plan.df2_res_ptr, plan.df2_gam_ptr, plan.df2_add_ptr, plan.df2_mul_ptr,
                             n_groups, plan.df2_side, group_size, plan.df2_block_sz, plan.df2_eps,
-                            my_plan.df2_write_add, my_plan.df2_needs_bar);
+                            my_plan.df2_write_add);
                     } else if (plan.df2_base_type == GGML_TYPE_BF16) {
-                        k_ar1_ll_p2p_2rank_dflash2_conv_norm<nv_bfloat16><<<8, 256, 0, stream>>>(
-                            (float *) plan.boundary_ptr, st->dev_state[i],
-                            st->p2p_recv[i], st->p2p_recv[1 - i],
-                            st->p2p_ll_bytes, i, nt_df2, state_inc, plan.active, plan.pf,
-                            plan.df2_proj, (const nv_bfloat16 *) plan.df2_base,
+                        k_ar1_f4_p2p_2rank_df2_consume<nv_bfloat16><<<(unsigned) nt_df2, 256, 0, stream>>>(
+                            my_df2, st->p2p_df2_loc[i], st->p2p_df2_proj[i],
+                            st->p2p_f4_flag[i] + 1, st->p2p_f4_seq[i] + 2, i,
+                            (const nv_bfloat16 *) plan.df2_base,
                             plan.df2_res_ptr, plan.df2_gam_ptr, plan.df2_add_ptr, plan.df2_mul_ptr,
                             n_groups, plan.df2_side, group_size, plan.df2_block_sz, plan.df2_eps,
-                            my_plan.df2_write_add, my_plan.df2_needs_bar);
+                            my_plan.df2_write_add);
                     } else {
-                        k_ar1_ll_p2p_2rank_dflash2_conv_norm<float><<<8, 256, 0, stream>>>(
-                            (float *) plan.boundary_ptr, st->dev_state[i],
-                            st->p2p_recv[i], st->p2p_recv[1 - i],
-                            st->p2p_ll_bytes, i, nt_df2, state_inc, plan.active, plan.pf,
-                            plan.df2_proj, (const float *) plan.df2_base,
+                        k_ar1_f4_p2p_2rank_df2_consume<float><<<(unsigned) nt_df2, 256, 0, stream>>>(
+                            my_df2, st->p2p_df2_loc[i], st->p2p_df2_proj[i],
+                            st->p2p_f4_flag[i] + 1, st->p2p_f4_seq[i] + 2, i,
+                            (const float *) plan.df2_base,
                             plan.df2_res_ptr, plan.df2_gam_ptr, plan.df2_add_ptr, plan.df2_mul_ptr,
                             n_groups, plan.df2_side, group_size, plan.df2_block_sz, plan.df2_eps,
-                            my_plan.df2_write_add, my_plan.df2_needs_bar);
+                            my_plan.df2_write_add);
                     }
                 }
                 ar1_hc_state->df2_conv = my_plan.matched_df2_conv;
@@ -3434,29 +2829,22 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                 ar1_hc_state->df2_rms  = my_plan.matched_df2_rms;
                 ar1_hc_state->df2_mul  = my_plan.matched_df2_mul;
             } else {
-                k_ar1_ll_p2p_2rank<<<AR1_LL_BLOCKS, AR1_LL_THREADS, 0, stream>>>(
-                    (float *) plan.boundary_ptr, st->dev_state[i],
+                k_ar1_f4_p2p_2rank<<<1, AR1_THREADS, 0, stream>>>(
+                    (float4 *) plan.boundary_ptr, st->dev_state[i],
                     st->p2p_recv[i], st->p2p_recv[1 - i],
-                    st->p2p_ll_bytes, i, plan.n, plan.active, plan.pf);
+                    st->p2p_flag[i] + (1 - i), st->p2p_flag[1 - i] + i,
+                    st->p2p_slice_bytes, i, plan.n4, plan.active, plan.pf);
             }
-        } else if (plan.use_p2p_nr) {
-            ar1_bases p2p = {};
-            for (int r = 0; r < st->n_ranks; r++) {
-                p2p.p[r] = st->p2p_recv[r];
-            }
-            k_ar1_ll_p2p<<<AR1_LL_BLOCKS, AR1_LL_THREADS, 0, stream>>>(
-                (float *) plan.boundary_ptr, st->dev_state[i], p2p, st->p2p_ll_bytes, st->n_ranks, i, plan.n, plan.active, plan.pf);
         } else {
-            // Dedicated Host LL region (offset by st->host_ll_offset) with independent 64-bit counter
-            // so raw Host SB F32 payloads can never impersonate an LL quiet-NaN tag.
-            ar1_bases ll_bases = {};
+            ar1_bases p2p = {};
+            ar1_flag_ptrs p2p_flags = {};
             for (int r = 0; r < st->n_ranks; r++) {
-                ll_bases.p[r] = st->dev_slices[i][r] + st->host_ll_offset;
+                p2p.p[r]       = st->p2p_recv[r];
+                p2p_flags.p[r] = st->p2p_flag[r];
             }
-            // EXP GGML_CUDA_AR1_LEAN_POLL=1: one polling lane per warp while waiting for a peer
-            static const int lean = getenv("GGML_CUDA_AR1_LEAN_POLL") != nullptr && atoi(getenv("GGML_CUDA_AR1_LEAN_POLL")) != 0;
-            k_ar1_ll<<<AR1_LL_BLOCKS, AR1_LL_THREADS, 0, stream>>>(
-                (float *) plan.boundary_ptr, st->dev_state[i], ll_bases, st->host_ll_bytes, st->n_ranks, i, plan.n, plan.active, plan.pf, lean);
+            k_ar1_f4_p2p_nrank<<<1, AR1_THREADS, 0, stream>>>(
+                (float4 *) plan.boundary_ptr, st->dev_state[i],
+                p2p, p2p_flags, st->p2p_slice_bytes, st->n_ranks, i, plan.n4, plan.active, plan.pf);
         }
     } else {
         k_ar1_allreduce<<<1, AR1_THREADS, 0, stream>>>(

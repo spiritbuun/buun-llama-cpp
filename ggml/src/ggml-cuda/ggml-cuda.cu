@@ -3718,7 +3718,20 @@ static void ggml_cuda_dispatch_pending_step_upload(ggml_backend_cuda_context * c
     }
 }
 
+// Legacy non-staging wait hook: immediately dispatches any pending scatter and fences
+// all thread-local uploads onto the backend's stream so older cores that never invoke
+// ggml_backend_step_drain_uploads_v2 can never orphan a staged scatter.
 static void ggml_backend_cuda_step_wait_uploads(ggml_backend_t backend) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_dispatch_pending_step_upload(cuda_ctx);
+    ggml_cuda_wait_uploads(cuda_ctx->stream(), /*known_not_capturing=*/true);
+}
+
+// Versioned v2 staging hook (paired with ggml_backend_step_drain_uploads_v2):
+// stages k_upload_scatter into pending_step_upload for parallel per-rank dispatch when safe,
+// or falls back to immediate stream-ordered submission.
+static void ggml_backend_cuda_step_stage_uploads_v2(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     const int dev  = cuda_ctx->device;
     const int phys = ggml_cuda_get_physical_device(dev);
@@ -3775,10 +3788,10 @@ static void ggml_backend_cuda_step_wait_uploads(ggml_backend_t backend) {
     ggml_cuda_wait_uploads(stream, /*known_not_capturing=*/true);
 }
 
-// Non-allocating, non-staging drain for any staged pending_step_upload on `backend`:
+// Non-allocating, non-staging drain for any scatter staged by ggml_backend_step_stage_uploads_v2:
 // launches k_upload_scatter and records ring.direct_event so upload-ring wraparound can never
 // reuse bytes referenced by an unsubmitted scatter after an aborted/failed step.
-static void ggml_backend_cuda_step_drain_uploads(ggml_backend_t backend) {
+static void ggml_backend_cuda_step_drain_uploads_v2(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     if (cuda_ctx->pending_step_upload.n_blocks > 0) {
         ggml_cuda_set_device(cuda_ctx->device);
@@ -24904,8 +24917,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_step_wait_uploads") == 0) {
         return (void *)ggml_backend_cuda_step_wait_uploads;
     }
-    if (strcmp(name, "ggml_backend_step_drain_uploads") == 0) {
-        return (void *)ggml_backend_cuda_step_drain_uploads;
+    if (strcmp(name, "ggml_backend_step_stage_uploads_v2") == 0) {
+        return (void *)ggml_backend_cuda_step_stage_uploads_v2;
+    }
+    if (strcmp(name, "ggml_backend_step_drain_uploads_v2") == 0) {
+        return (void *)ggml_backend_cuda_step_drain_uploads_v2;
     }
     if (strcmp(name, "ggml_backend_step_capture_begin") == 0) {
         return (void *)ggml_backend_cuda_step_capture_begin;
