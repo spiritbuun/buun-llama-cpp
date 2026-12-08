@@ -1,4 +1,5 @@
 #include "allreduce-oneshot.cuh"
+#include "gated_delta_net.cuh"
 
 #if defined(__linux__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
@@ -647,16 +648,29 @@ k_ar1_f4_p2p_2rank_hc_norm(
     }
 
     // Overlap local residual + gamma DRAM loads while peer's 8 KiB travels over NVLink.
+    auto ld_f4 = [](const float * p) -> float4 {
+        if ((((uintptr_t) p) & 15U) == 0U) {
+            return *reinterpret_cast<const float4 *>(p);
+        }
+        return make_float4(p[0], p[1], p[2], p[3]);
+    };
+    auto st_f4 = [](float * p, float4 v) {
+        if ((((uintptr_t) p) & 15U) == 0U) {
+            *reinterpret_cast<float4 *>(p) = v;
+        } else {
+            p[0] = v.x; p[1] = v.y; p[2] = v.z; p[3] = v.w;
+        }
+    };
     const int64_t tok_h_off = (int64_t) t * HC_DIM + (int64_t) h * N_EMBD;
-    const float4 * res4  = reinterpret_cast<const float4 *>(hp.res + tok_h_off);
-    float4       * pdst4 = reinterpret_cast<float4 *>(hp.dst + tok_h_off);
-    const float4 * g4    = reinterpret_cast<const float4 *>(gamma + (int64_t) h * N_EMBD);
-    uint2        * out   = reinterpret_cast<uint2 *>(reinterpret_cast<uint16_t *>(xn_16_ptr) + tok_h_off);
+    const float * res_p  = hp.res + tok_h_off;
+    float       * pdst_p = hp.dst + tok_h_off;
+    const float * g_p    = gamma + (int64_t) h * N_EMBD;
+    uint2       * out    = reinterpret_cast<uint2 *>(reinterpret_cast<uint16_t *>(xn_16_ptr) + tok_h_off);
 
-    const float4 rv0 = res4[tid];
-    const float4 rv1 = res4[tid + 256];
-    const float4 ga0 = g4[tid];
-    const float4 ga1 = g4[tid + 256];
+    const float4 rv0 = ld_f4(res_p + tid * 4);
+    const float4 rv1 = ld_f4(res_p + (tid + 256) * 4);
+    const float4 ga0 = ld_f4(g_p + tid * 4);
+    const float4 ga1 = ld_f4(g_p + (tid + 256) * 4);
 
     if (tid == 0) {
         while (ar1_ld_acq_sys(my_flag + t) < seq) {
@@ -682,8 +696,8 @@ k_ar1_f4_p2p_2rank_hc_norm(
     const float4 a1 = make_float4(
         __fadd_rn(__fmul_rn(b1.x, pv), rv1.x), __fadd_rn(__fmul_rn(b1.y, pv), rv1.y),
         __fadd_rn(__fmul_rn(b1.z, pv), rv1.z), __fadd_rn(__fmul_rn(b1.w, pv), rv1.w));
-    pdst4[tid]       = a0;
-    pdst4[tid + 256] = a1;
+    st_f4(pdst_p + tid * 4, a0);
+    st_f4(pdst_p + (tid + 256) * 4, a1);
 
     float sq = a0.x * a0.x + a0.y * a0.y + a0.z * a0.z + a0.w * a0.w +
                a1.x * a1.x + a1.y * a1.y + a1.z * a1.z + a1.w * a1.w;
@@ -734,6 +748,21 @@ k_ar1_f4_p2p_2rank_hc_norm(
 #endif
 }
 
+static __device__ __forceinline__ float4 ar1_ld_f4_maybe_unaligned(const float * p) {
+    if ((((uintptr_t) p) & 15U) == 0U) {
+        return *reinterpret_cast<const float4 *>(p);
+    }
+    return make_float4(p[0], p[1], p[2], p[3]);
+}
+
+static __device__ __forceinline__ void ar1_st_f4_maybe_unaligned(float * p, float4 v) {
+    if ((((uintptr_t) p) & 15U) == 0U) {
+        *reinterpret_cast<float4 *>(p) = v;
+    } else {
+        p[0] = v.x; p[1] = v.y; p[2] = v.z; p[3] = v.w;
+    }
+}
+
 template <typename BaseT>
 static __device__ __forceinline__ float4 ar1_df2_load_base4(const BaseT * p) {
     return make_float4((float) p[0], (float) p[1], (float) p[2], (float) p[3]);
@@ -741,18 +770,24 @@ static __device__ __forceinline__ float4 ar1_df2_load_base4(const BaseT * p) {
 
 template <>
 __device__ __forceinline__ float4 ar1_df2_load_base4<nv_bfloat16>(const nv_bfloat16 * p) {
-    const uint2 u = *reinterpret_cast<const uint2 *>(p);
-    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&u.x));
-    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&u.y));
-    return make_float4(f0.x, f0.y, f1.x, f1.y);
+    if ((((uintptr_t) p) & 7U) == 0U) {
+        const uint2 u = *reinterpret_cast<const uint2 *>(p);
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&u.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&u.y));
+        return make_float4(f0.x, f0.y, f1.x, f1.y);
+    }
+    return make_float4(__bfloat162float(p[0]), __bfloat162float(p[1]), __bfloat162float(p[2]), __bfloat162float(p[3]));
 }
 
 template <>
 __device__ __forceinline__ float4 ar1_df2_load_base4<half>(const half * p) {
-    const uint2 u = *reinterpret_cast<const uint2 *>(p);
-    const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&u.x));
-    const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&u.y));
-    return make_float4(f0.x, f0.y, f1.x, f1.y);
+    if ((((uintptr_t) p) & 7U) == 0U) {
+        const uint2 u = *reinterpret_cast<const uint2 *>(p);
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&u.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&u.y));
+        return make_float4(f0.x, f0.y, f1.x, f1.y);
+    }
+    return make_float4(__half2float(p[0]), __half2float(p[1]), __half2float(p[2]), __half2float(p[3]));
 }
 
 // Pure float4 P2P push + per-token single-flag sync + fused DFlash2 conv_finish + ADD + RMS_NORM + MUL(gamma).
@@ -833,10 +868,10 @@ k_ar1_f4_p2p_2rank_dflash2_conv_norm(
         lp1 = dst4_prev[tid + 256];
     }
     const int64_t row_off = (int64_t) t * N_EMBD;
-    const float4 rv0 = reinterpret_cast<const float4 *>(residual + row_off)[tid];
-    const float4 rv1 = reinterpret_cast<const float4 *>(residual + row_off)[tid + 256];
-    const float4 ga0 = reinterpret_cast<const float4 *>(gamma)[tid];
-    const float4 ga1 = reinterpret_cast<const float4 *>(gamma)[tid + 256];
+    const float4 rv0 = ar1_ld_f4_maybe_unaligned(residual + row_off + tid * 4);
+    const float4 rv1 = ar1_ld_f4_maybe_unaligned(residual + row_off + (tid + 256) * 4);
+    const float4 ga0 = ar1_ld_f4_maybe_unaligned(gamma + tid * 4);
+    const float4 ga1 = ar1_ld_f4_maybe_unaligned(gamma + (tid + 256) * 4);
     const BaseT * b_row = base + (int64_t) side * 2 * N_EMBD;
     const float4 bk00 = ar1_df2_load_base4(b_row + tid * 4);
     const float4 bk01 = ar1_df2_load_base4(b_row + (tid + 256) * 4);
@@ -915,9 +950,8 @@ k_ar1_f4_p2p_2rank_dflash2_conv_norm(
         __fadd_rn(__fmul_rn(__fadd_rn(bk01.w, p01), cur1.w), __fmul_rn(__fadd_rn(bk11.w, p11), prev1.w)) + rv1.w);
 
     if (write_add) {
-        float4 * a4 = reinterpret_cast<float4 *>(add_dst + row_off);
-        a4[tid]       = y0;
-        a4[tid + 256] = y1;
+        ar1_st_f4_maybe_unaligned(add_dst + row_off + tid * 4, y0);
+        ar1_st_f4_maybe_unaligned(add_dst + row_off + (tid + 256) * 4, y1);
     }
 
     float sq = y0.x * y0.x + y0.y * y0.y + y0.z * y0.z + y0.w * y0.w +
@@ -943,9 +977,10 @@ k_ar1_f4_p2p_2rank_dflash2_conv_norm(
     __syncthreads();
     const float inv = s_sq[0];
 
-    float4 * n4 = reinterpret_cast<float4 *>(norm_dst + row_off);
-    n4[tid] = make_float4(y0.x * inv * ga0.x, y0.y * inv * ga0.y, y0.z * inv * ga0.z, y0.w * inv * ga0.w);
-    n4[tid + 256] = make_float4(y1.x * inv * ga1.x, y1.y * inv * ga1.y, y1.z * inv * ga1.z, y1.w * inv * ga1.w);
+    ar1_st_f4_maybe_unaligned(norm_dst + row_off + tid * 4,
+        make_float4(y0.x * inv * ga0.x, y0.y * inv * ga0.y, y0.z * inv * ga0.z, y0.w * inv * ga0.w));
+    ar1_st_f4_maybe_unaligned(norm_dst + row_off + (tid + 256) * 4,
+        make_float4(y1.x * inv * ga1.x, y1.y * inv * ga1.y, y1.z * inv * ga1.z, y1.w * inv * ga1.w));
 #else
     GGML_UNUSED_VARS(dst, state, my_f4_base, peer_f4_base, my_flag, peer_flag, seq_base, rank, nt_tok, active,
         pf, projected, base, residual, gamma, add_dst, norm_dst, n_groups, side, group_size, block_size, eps, write_add, needs_barrier);
@@ -1025,14 +1060,14 @@ k_ar1_ll_p2p_2rank_hc_norm(float * __restrict__ dst, int * state,
 
     // Overlap local residual + gamma DRAM loads while peer writes travel over NVLink.
     const int64_t tok_h_off = (int64_t) t * HC_DIM + (int64_t) h * N_EMBD;
-    const float4 * res4  = reinterpret_cast<const float4 *>(hp.res + tok_h_off);
-    float4       * pdst4 = reinterpret_cast<float4 *>(hp.dst + tok_h_off);
-    const float4 * g4    = reinterpret_cast<const float4 *>(gamma + (int64_t) h * N_EMBD);
-    uint2        * out   = reinterpret_cast<uint2 *>(reinterpret_cast<uint16_t *>(xn_16_ptr) + tok_h_off);
-    const float4 rv0 = res4[tid];
-    const float4 rv1 = res4[tid + 256];
-    const float4 ga0 = g4[tid];
-    const float4 ga1 = g4[tid + 256];
+    const float * res_p  = hp.res + tok_h_off;
+    float       * pdst_p = hp.dst + tok_h_off;
+    const float * g_p    = gamma + (int64_t) h * N_EMBD;
+    uint2       * out    = reinterpret_cast<uint2 *>(reinterpret_cast<uint16_t *>(xn_16_ptr) + tok_h_off);
+    const float4 rv0 = ar1_ld_f4_maybe_unaligned(res_p + tid * 4);
+    const float4 rv1 = ar1_ld_f4_maybe_unaligned(res_p + (tid + 256) * 4);
+    const float4 ga0 = ar1_ld_f4_maybe_unaligned(g_p + tid * 4);
+    const float4 ga1 = ar1_ld_f4_maybe_unaligned(g_p + (tid + 256) * 4);
 
 #pragma unroll
     for (int it = 0; it < 3; ++it) {
@@ -1064,8 +1099,8 @@ k_ar1_ll_p2p_2rank_hc_norm(float * __restrict__ dst, int * state,
     const float4 a1 = make_float4(
         __fadd_rn(__fmul_rn(b1.x, pv), rv1.x), __fadd_rn(__fmul_rn(b1.y, pv), rv1.y),
         __fadd_rn(__fmul_rn(b1.z, pv), rv1.z), __fadd_rn(__fmul_rn(b1.w, pv), rv1.w));
-    pdst4[tid]       = a0;
-    pdst4[tid + 256] = a1;
+    ar1_st_f4_maybe_unaligned(pdst_p + tid * 4, a0);
+    ar1_st_f4_maybe_unaligned(pdst_p + (tid + 256) * 4, a1);
 
     float sq = a0.x * a0.x + a0.y * a0.y + a0.z * a0.z + a0.w * a0.w +
                a1.x * a1.x + a1.y * a1.y + a1.z * a1.z + a1.w * a1.w;
@@ -2248,6 +2283,7 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
         const int nrows = (int) (tensors[i]->ne[2] * tensors[i]->ne[3]);
         const int32_t rank_offset = (i == 0) ? 0 : (int32_t) tensors[0]->src[0]->ne[1];
 
+        ggml_cuda_gdn_deferred_materialize_node(st->devices[i], tensors[i], stream);
         k_ar1_ll_p2p_2rank_topk_merge<<<1, 256, 0, stream>>>(
             (float *) tensors[i]->data,
             (int32_t *) tensors[i]->src[1]->data,
@@ -2309,6 +2345,10 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
             const uintptr_t b_hi = b_lo + ggml_nbytes(b);
             return a_lo < b_hi && b_lo < a_hi;
         };
+
+        // Materialize any pending deferred GDN rollback planes overlapping the collective's
+        // reduced tensor (zero-cost atomic check when inactive; also collects capture leases).
+        ggml_cuda_gdn_deferred_materialize_node(st->devices[i], tensors[i], stream);
 
         if (multi_block) {
             // BF16 payload by default (GGML_CUDA_AR1_BF16=0 keeps F32): halves the host traffic of every
@@ -2373,7 +2413,7 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                                 pres->ne[0] == ne0 && pres->ne[1] == 4 && pres->ne[2] == ne1 && pres->ne[3] == 1 &&
                                 pinj->ne[0] == 4 && pinj->ne[1] == ne1 && pinj->ne[2] == 1 && pinj->ne[3] == 1 &&
                                 (pinj->nb[0] % sizeof(float)) == 0 && (pinj->nb[1] % sizeof(float)) == 0 &&
-                                (((uintptr_t(px->data) | uintptr_t(pres->data) | uintptr_t(post->data)) & 15) == 0) &&
+                                (((uintptr_t) px->data & 15) == 0) &&
                                 (post->data == pres->data || !ar1_ranges_overlap(post, pres)) &&
                                 !ar1_ranges_overlap(post, px) && !ar1_ranges_overlap(post, pinj)) {
                             matched_post    = post;
@@ -2426,8 +2466,7 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                                         mix->src[0] != nullptr && mix->src[0]->data == post->data &&
                                         mix->src[1] != nullptr && mix->src[1]->type == GGML_TYPE_F32 &&
                                         ggml_is_contiguous(mix->src[1]) &&
-                                        mix->src[1]->ne[0] == 2048 && mix->src[1]->ne[1] == 4 &&
-                                        (((uintptr_t) mix->src[1]->data & 15) == 0);
+                                        mix->src[1]->ne[0] == 2048 && mix->src[1]->ne[1] == 4;
                                     if (norm_ok) {
                                         matched_mix      = mix;
                                         matched_mix_bf16 = (mix->src[2]->type == GGML_TYPE_BF16);
@@ -2547,10 +2586,13 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                                          st->p2p_f4_flag[0] != nullptr && st->p2p_f4_flag[1] != nullptr &&
                                          st->p2p_f4_seq[0]  != nullptr && st->p2p_f4_seq[1]  != nullptr);
                 if (matched_mix != nullptr) {
+                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], matched_post, stream);
+                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], matched_mix, stream);
                     const float eps = ggml_get_op_params_f32(matched_mix, 0);
+                    // Protocol selection depends only on communicator capabilities and shared tensor shapes
+                    // (tensors[0..n_ranks-1] 16B alignment was already verified across all ranks in can_allreduce).
                     const bool use_f4_hc = use_f4_p2p &&
-                        (ar1_f4_mode > 0 ? (post_nt >= 1 && post_nt <= 16) : (post_nt == 1)) &&
-                        (((uintptr_t) tensors[i]->data & 15U) == 0U);
+                        (ar1_f4_mode > 0 ? (post_nt >= 1 && post_nt <= 16) : (post_nt == 1));
                     if (use_f4_hc) {
                         const dim3 grid_hc((unsigned) post_nt, 4, 1);
                         if (matched_mix_bf16) {
@@ -2595,12 +2637,17 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                     ar1_hc_state->rs      = st->p2p_rs[i];
                     ar1_hc_state->is_bf16 = matched_mix_bf16;
                 } else if (matched_post != nullptr) {
+                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], matched_post, stream);
                     k_ar1_ll_p2p_2rank_hc_post<<<AR1_LL_BLOCKS, AR1_LL_THREADS, 0, stream>>>(
                         (float *) tensors[i]->data, st->dev_state[i],
                         st->p2p_recv[i], st->p2p_recv[1 - i],
                         st->p2p_ll_bytes, i, post_n_embd, post_nt, active, pf, hp);
                     ar1_hc_state->hc_post = matched_post;
                 } else if (matched_df2_conv != nullptr) {
+                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], matched_df2_conv, stream);
+                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], matched_df2_add, stream);
+                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], matched_df2_rms, stream);
+                    ggml_cuda_gdn_deferred_materialize_node(st->devices[i], matched_df2_mul, stream);
                     const int nt_df2         = (int) matched_df2_conv->ne[1];
                     const int32_t side       = ggml_get_op_params_i32(matched_df2_conv, 0);
                     const int32_t group_size = ggml_get_op_params_i32(matched_df2_conv, 1);
@@ -2608,15 +2655,11 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                     const int64_t n_groups   = 2048 / group_size;
                     float eps = 0.0f;
                     memcpy(&eps, matched_df2_rms->op_params, sizeof(float));
+                    // Protocol selection depends strictly on communicator capabilities and shared
+                    // tensor shapes/op_params — never on local residual/gamma/output alignment.
                     const bool use_f4_df2 = use_f4_p2p &&
                         (ar1_f4_mode > 0 ? (nt_df2 >= 1 && nt_df2 <= 16) : (nt_df2 == 1)) &&
-                        (group_size % 4) == 0 &&
-                        (((uintptr_t) tensors[i]->data & 15U) == 0U) &&
-                        (((uintptr_t) df2_residual->data & 15U) == 0U) &&
-                        (((uintptr_t) df2_gamma->data & 15U) == 0U) &&
-                        (((uintptr_t) matched_df2_add->data & 15U) == 0U) &&
-                        (((uintptr_t) matched_df2_mul->data & 15U) == 0U) &&
-                        (((uintptr_t) matched_df2_conv->src[2]->data & 7U) == 0U);
+                        (group_size % 4) == 0;
                     if (use_f4_df2) {
                         const size_t df2_f4_off = (size_t) GGML_CUDA_AR1_SLOTS * 16 * 2048 * sizeof(float);
                         char * my_df2   = st->p2p_f4_recv[i]     + df2_f4_off;

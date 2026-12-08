@@ -3891,6 +3891,29 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                     pre_epochs[j] = backend_ctx->step_epoch(backend_ctx->backend_configs[j].backend);
                 }
                 size_t n_began = 0;
+                // Own every successfully started rank capture from the instant begin succeeds so
+                // a host allocation failure on a later rank, during run_subgraphs, or while
+                // spawning parallel end workers never strands an active stream capture.
+                struct step_capture_unwind_guard {
+                    ggml_backend_meta_context * ctx;
+                    size_t &                    n_began;
+                    bool                        ended[GGML_BACKEND_META_MAX_DEVICES] = {};
+                    bool                        armed = true;
+                    ~step_capture_unwind_guard() {
+                        if (!armed || n_began == 0) {
+                            return;
+                        }
+                        for (size_t j = 0; j < n_began; ++j) {
+                            if (j < GGML_BACKEND_META_MAX_DEVICES && ended[j]) {
+                                continue;
+                            }
+                            void * s = ctx->step_capture_end(ctx->backend_configs[j].backend);
+                            if (s != nullptr) {
+                                ctx->step_free(ctx->backend_configs[j].backend, s);
+                            }
+                        }
+                    }
+                } capture_unwind{ backend_ctx, n_began };
                 for (size_t j = 0; j < n_backends; j++) {
                     if (!backend_ctx->step_capture_begin(backend_ctx->backend_configs[j].backend)) {
                         break;
@@ -3905,17 +3928,37 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 // ending a capture instantiates and uploads a graph of thousands of nodes: do the devices in parallel
                 std::vector<void *> steps(n_backends, nullptr);
                 std::vector<std::thread> workers;
+                if (n_began > 1) {
+                    workers.reserve(n_began - 1);
+                }
+                struct worker_join_guard {
+                    std::vector<std::thread> & ws;
+                    ~worker_join_guard() {
+                        for (auto & w : ws) {
+                            if (w.joinable()) {
+                                w.join();
+                            }
+                        }
+                    }
+                } join_guard{ workers };
                 for (size_t j = 1; j < n_began; j++) {
                     workers.emplace_back([&, j]() {
                         steps[j] = backend_ctx->step_capture_end(backend_ctx->backend_configs[j].backend);
                     });
+                    if (j < GGML_BACKEND_META_MAX_DEVICES) {
+                        capture_unwind.ended[j] = true;
+                    }
                 }
                 if (n_began > 0) {
                     steps[0] = backend_ctx->step_capture_end(backend_ctx->backend_configs[0].backend);
+                    capture_unwind.ended[0] = true;
                 }
                 for (auto & w : workers) {
-                    w.join();
+                    if (w.joinable()) {
+                        w.join();
+                    }
                 }
+                capture_unwind.armed = false;
                 for (size_t j = 0; j < n_began; j++) {
                     capture_ok = capture_ok && steps[j] != nullptr;
                 }

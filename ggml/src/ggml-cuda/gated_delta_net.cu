@@ -787,7 +787,8 @@ struct gdn_deferred_rec_data {
 };
 
 struct gdn_deferred_graph_binding {
-    int device = -1;
+    int device      = -1;
+    int phys_device = -1;
     std::shared_ptr<gdn_deferred_event> done_event;
     std::vector<std::shared_ptr<gdn_deferred_rec_data>> recs;
 };
@@ -862,11 +863,11 @@ static int gdn_deferred_phys_dev(int device) {
     return (phys >= 0 && phys < GGML_CUDA_MAX_DEVICES) ? phys : -1;
 }
 
-static void gdn_deferred_recompute_bounds(int device, const gdn_deferred_device_state & ds) {
+static void gdn_deferred_recompute_bounds(int phys_dev, const gdn_deferred_device_state & ds) {
     if (ds.recs.empty()) {
-        g_gdn_deferred_min[device].store(std::numeric_limits<uintptr_t>::max(), std::memory_order_release);
-        g_gdn_deferred_max[device].store(0, std::memory_order_release);
-        g_gdn_deferred_any[device].store(false, std::memory_order_release);
+        g_gdn_deferred_min[phys_dev].store(std::numeric_limits<uintptr_t>::max(), std::memory_order_release);
+        g_gdn_deferred_max[phys_dev].store(0, std::memory_order_release);
+        g_gdn_deferred_any[phys_dev].store(false, std::memory_order_release);
         return;
     }
     uintptr_t lo = std::numeric_limits<uintptr_t>::max();
@@ -877,18 +878,19 @@ static void gdn_deferred_recompute_bounds(int device, const gdn_deferred_device_
         if (r0 < lo) { lo = r0; }
         if (r1 > hi) { hi = r1; }
     }
-    g_gdn_deferred_min[device].store(lo, std::memory_order_release);
-    g_gdn_deferred_max[device].store(hi, std::memory_order_release);
-    g_gdn_deferred_any[device].store(true, std::memory_order_release);
+    g_gdn_deferred_min[phys_dev].store(lo, std::memory_order_release);
+    g_gdn_deferred_max[phys_dev].store(hi, std::memory_order_release);
+    g_gdn_deferred_any[phys_dev].store(true, std::memory_order_release);
 }
 
 static bool gdn_deferred_bbox_overlaps(int device, const void * ptr, size_t nbytes) {
-    if (ptr == nullptr || device < 0 || device >= GGML_CUDA_MAX_DEVICES ||
-            !g_gdn_deferred_any[device].load(std::memory_order_acquire)) {
+    const int phys_dev = gdn_deferred_phys_dev(device);
+    if (ptr == nullptr || phys_dev < 0 ||
+            !g_gdn_deferred_any[phys_dev].load(std::memory_order_acquire)) {
         return false;
     }
-    const uintptr_t lo = g_gdn_deferred_min[device].load(std::memory_order_acquire);
-    const uintptr_t hi = g_gdn_deferred_max[device].load(std::memory_order_acquire);
+    const uintptr_t lo = g_gdn_deferred_min[phys_dev].load(std::memory_order_acquire);
+    const uintptr_t hi = g_gdn_deferred_max[phys_dev].load(std::memory_order_acquire);
     if (lo >= hi) {
         return false;
     }
@@ -1130,7 +1132,15 @@ gated_delta_net_cuda_ilp_deferred(
     const int  row_in          = input_rows[0];
     const int  cell_id_in      = row_in % n_cells;
     const int  rollback        = row_in / n_cells;
-    const bool use_deferred_in = (was_valid != 0 && prev_base == cell_id_in && prev_base == cell_id_out);
+    // Fast register-only fold is valid only when:
+    //  1) the selected input row belongs to the pending generation (0 <= rollback < prev_nt), AND
+    //  2) the current generation overwrites every slot of the pending generation on the same cell
+    //     (n_tokens >= prev_nt), so no older suffix slots [n_tokens .. prev_nt-1] would be lost.
+    // Otherwise materialize the entire previous generation into canonical planes before reading row_in.
+    const bool in_prev_gen     = (was_valid != 0 && prev_base == cell_id_in &&
+                                  rollback >= 0 && rollback < prev_nt);
+    const bool overwrites_all  = (prev_base == cell_id_out && (int) n_tokens >= prev_nt);
+    const bool use_deferred_in = (in_prev_gen && overwrites_all);
     const bool need_mat_prev   = (was_valid != 0 && !use_deferred_in);
 
     const int64_t v_off = (int64_t) GDN_DEFERRED_MAX_T * neqk1 * S_v;
@@ -1432,7 +1442,7 @@ static bool try_launch_gated_delta_net_deferred(
     std::shared_ptr<gdn_deferred_rec_data> rec;
     uint64_t capture_id = 0;
     const bool capturing = gdn_deferred_get_capture_id(stream, capture_id);
-    auto & ds = g_gdn_deferred[dev];
+    auto & ds = g_gdn_deferred[phys_dev];
     std::unique_lock<std::mutex> lock(ds.mtx);
     const size_t new_rec_span = (size_t) K * (size_t) state_slot_stride * sizeof(float);
     auto find_existing = [&]() -> int {
@@ -1521,10 +1531,10 @@ static bool try_launch_gated_delta_net_deferred(
             } catch (const std::bad_alloc &) {
                 return false;
             }
-            gdn_deferred_recompute_bounds(dev, ds);
+            gdn_deferred_recompute_bounds(phys_dev, ds);
             // Bump capture epoch under topo_wr so any graph captured without this record's fold
             // cannot pass epoch validation and submit concurrently.
-            g_gdn_deferred_reg_epoch[dev].fetch_add(1, std::memory_order_release);
+            g_gdn_deferred_reg_epoch[phys_dev].fetch_add(1, std::memory_order_release);
         }
     }
 
@@ -1562,9 +1572,13 @@ static bool try_launch_gated_delta_net_deferred(
 
 template <typename MatchFn>
 static void gdn_deferred_materialize_matching(int device, MatchFn && match_fn, cudaStream_t stream, bool sync) {
+    const int phys_dev = gdn_deferred_phys_dev(device);
+    if (phys_dev < 0) {
+        return;
+    }
     bool matched_any = false;
     {
-        auto & ds = g_gdn_deferred[device];
+        auto & ds = g_gdn_deferred[phys_dev];
         std::lock_guard<std::mutex> lock(ds.mtx);
         uint64_t capture_id = 0;
         const bool capturing = gdn_deferred_get_capture_id(stream, capture_id);
@@ -1639,8 +1653,9 @@ void ggml_cuda_gdn_deferred_materialize_ptr_2d(
 
 bool ggml_cuda_gdn_deferred_node_overlaps_any(int device, const ggml_tensor * node) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (node == nullptr || device < 0 || device >= GGML_CUDA_MAX_DEVICES ||
-            !g_gdn_deferred_any[device].load(std::memory_order_acquire)) {
+    const int phys_dev = gdn_deferred_phys_dev(device);
+    if (node == nullptr || phys_dev < 0 ||
+            !g_gdn_deferred_any[phys_dev].load(std::memory_order_acquire)) {
         return false;
     }
     bool bbox_hit = (node->data != nullptr &&
@@ -1655,7 +1670,7 @@ bool ggml_cuda_gdn_deferred_node_overlaps_any(int device, const ggml_tensor * no
     if (!bbox_hit) {
         return false;
     }
-    auto & ds = g_gdn_deferred[device];
+    auto & ds = g_gdn_deferred[phys_dev];
     std::lock_guard<std::mutex> lock(ds.mtx);
     auto exact_hit = [&](const ggml_tensor * t) -> bool {
         if (t == nullptr || t->data == nullptr) {
@@ -1705,12 +1720,13 @@ void ggml_cuda_gdn_deferred_materialize_node(int device, const ggml_tensor * nod
 
 void ggml_cuda_gdn_deferred_invalidate_ptr(int device, const void * ptr, size_t nbytes, cudaStream_t stream, bool sync) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (!gdn_deferred_bbox_overlaps(device, ptr, nbytes)) {
+    const int phys_dev = gdn_deferred_phys_dev(device);
+    if (phys_dev < 0 || !gdn_deferred_bbox_overlaps(device, ptr, nbytes)) {
         return;
     }
     bool matched_any = false;
     {
-        auto & ds = g_gdn_deferred[device];
+        auto & ds = g_gdn_deferred[phys_dev];
         std::lock_guard<std::mutex> lock(ds.mtx);
         uint64_t capture_id = 0;
         const bool capturing = gdn_deferred_get_capture_id(stream, capture_id);
@@ -1745,21 +1761,18 @@ void ggml_cuda_gdn_deferred_invalidate_ptr(int device, const void * ptr, size_t 
 void ggml_cuda_gdn_deferred_free_buffer(
         int device, ggml_backend_buffer_t buffer, const void * ptr, size_t nbytes, bool owned) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES ||
-        !g_gdn_deferred_any[device].load(std::memory_order_acquire)) {
+    const int phys_dev = gdn_deferred_phys_dev(device);
+    if (phys_dev < 0 ||
+        !g_gdn_deferred_any[phys_dev].load(std::memory_order_acquire)) {
         return;
     }
-    const int phys_dev = gdn_deferred_phys_dev(device);
-    auto & ds = g_gdn_deferred[device];
+    auto & ds = g_gdn_deferred[phys_dev];
     // Allocation-free retirement loop: never throws std::bad_alloc or leaves moved-from nulls in ds.recs.
     for (;;) {
         std::shared_ptr<gdn_deferred_rec_data> retired;
         std::shared_ptr<gdn_deferred_event>    ev_to_drain;
         {
-            std::unique_lock<std::shared_mutex> topo_wr;
-            if (phys_dev >= 0) {
-                topo_wr = std::unique_lock<std::shared_mutex>(g_gdn_deferred_topology_rwlock[phys_dev]);
-            }
+            std::unique_lock<std::shared_mutex> topo_wr(g_gdn_deferred_topology_rwlock[phys_dev]);
             std::lock_guard<std::mutex> lock(ds.mtx);
             size_t match_idx = ds.recs.size();
             bool   need_materialize = false;
@@ -1804,8 +1817,8 @@ void ggml_cuda_gdn_deferred_free_buffer(
             } else if (retired->last_event && retired->last_event->ev != nullptr) {
                 ev_to_drain = retired->last_event;
             }
-            gdn_deferred_recompute_bounds(device, ds);
-            g_gdn_deferred_reg_epoch[device].fetch_add(1, std::memory_order_release);
+            gdn_deferred_recompute_bounds(phys_dev, ds);
+            g_gdn_deferred_reg_epoch[phys_dev].fetch_add(1, std::memory_order_release);
         }
         // Drain the last GPU use of an owned retired record before returning to buffer teardown,
         // even if a cached graph lease still pins the record's private scratch.
@@ -1823,10 +1836,11 @@ void ggml_cuda_gdn_deferred_free_buffer(
 
 uint64_t ggml_cuda_gdn_deferred_epoch(int device) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+    const int phys_dev = gdn_deferred_phys_dev(device);
+    if (phys_dev < 0) {
         return 0;
     }
-    return g_gdn_deferred_reg_epoch[device].load(std::memory_order_acquire);
+    return g_gdn_deferred_reg_epoch[phys_dev].load(std::memory_order_acquire);
 #else
     GGML_UNUSED(device);
     return 0;
@@ -1835,7 +1849,8 @@ uint64_t ggml_cuda_gdn_deferred_epoch(int device) {
 
 bool ggml_cuda_gdn_deferred_graph_blocks_concurrent_events(int device, const ggml_cgraph * cgraph, bool is_capture) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (cgraph == nullptr || device < 0 || device >= GGML_CUDA_MAX_DEVICES || !gdn_deferred_fold_enabled()) {
+    const int phys_dev = gdn_deferred_phys_dev(device);
+    if (cgraph == nullptr || phys_dev < 0 || !gdn_deferred_fold_enabled()) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[device].cc;
@@ -1858,10 +1873,10 @@ bool ggml_cuda_gdn_deferred_graph_blocks_concurrent_events(int device, const ggm
             }
         }
     }
-    if (!g_gdn_deferred_any[device].load(std::memory_order_acquire)) {
+    if (!g_gdn_deferred_any[phys_dev].load(std::memory_order_acquire)) {
         return false;
     }
-    auto & ds = g_gdn_deferred[device];
+    auto & ds = g_gdn_deferred[phys_dev];
     std::lock_guard<std::mutex> lock(ds.mtx);
     if (ds.recs.empty()) {
         return false;
@@ -1961,14 +1976,15 @@ ggml_cuda_gdn_deferred_topology_lease::~ggml_cuda_gdn_deferred_topology_lease() 
 
 uint64_t ggml_cuda_gdn_deferred_capture_begin(int device, cudaStream_t stream) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+    const int phys_dev = gdn_deferred_phys_dev(device);
+    if (phys_dev < 0) {
         return 0;
     }
     uint64_t capture_id = 0;
     if (!gdn_deferred_get_capture_id(stream, capture_id)) {
         return 0;
     }
-    auto & ds = g_gdn_deferred[device];
+    auto & ds = g_gdn_deferred[phys_dev];
     std::lock_guard<std::mutex> lock(ds.mtx);
     ds.capturing_recs.erase(capture_id);
     return capture_id;
@@ -1984,13 +2000,14 @@ std::shared_ptr<void> ggml_cuda_gdn_deferred_capture_commit(
         *ok_out = true;
     }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || capture_ids == nullptr || n_capture_ids == 0) {
+    const int phys_dev = gdn_deferred_phys_dev(device);
+    if (phys_dev < 0 || capture_ids == nullptr || n_capture_ids == 0) {
         return nullptr;
     }
     try {
         std::vector<std::shared_ptr<gdn_deferred_rec_data>> touched;
         {
-            auto & ds = g_gdn_deferred[device];
+            auto & ds = g_gdn_deferred[phys_dev];
             std::lock_guard<std::mutex> lock(ds.mtx);
             for (size_t idx = 0; idx < n_capture_ids; ++idx) {
                 const uint64_t cid = capture_ids[idx];
@@ -2042,10 +2059,11 @@ std::shared_ptr<void> ggml_cuda_gdn_deferred_capture_commit(
         } ev_guard{ device, raw_ev };
         auto ev_sp = std::make_shared<gdn_deferred_event>(device, raw_ev);
         ev_guard.ev = nullptr;
-        auto b        = std::make_shared<gdn_deferred_graph_binding>();
-        b->device     = device;
-        b->done_event = std::move(ev_sp);
-        b->recs       = std::move(touched);
+        auto b         = std::make_shared<gdn_deferred_graph_binding>();
+        b->device      = device;
+        b->phys_device = phys_dev;
+        b->done_event  = std::move(ev_sp);
+        b->recs        = std::move(touched);
         return b;
     } catch (const std::bad_alloc &) {
         ggml_cuda_gdn_deferred_capture_abort(device, capture_ids, n_capture_ids);
@@ -2063,10 +2081,11 @@ std::shared_ptr<void> ggml_cuda_gdn_deferred_capture_commit(
 void ggml_cuda_gdn_deferred_capture_abort(
         int device, const uint64_t * capture_ids, size_t n_capture_ids) noexcept {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || capture_ids == nullptr || n_capture_ids == 0) {
+    const int phys_dev = gdn_deferred_phys_dev(device);
+    if (phys_dev < 0 || capture_ids == nullptr || n_capture_ids == 0) {
         return;
     }
-    auto & ds = g_gdn_deferred[device];
+    auto & ds = g_gdn_deferred[phys_dev];
     std::lock_guard<std::mutex> lock(ds.mtx);
     for (size_t idx = 0; idx < n_capture_ids; ++idx) {
         if (capture_ids[idx] != 0) {
@@ -2086,10 +2105,10 @@ ggml_cuda_gdn_deferred_graph_launch_guard::ggml_cuda_gdn_deferred_graph_launch_g
         return;
     }
     auto * b = static_cast<gdn_deferred_graph_binding *>(binding.get());
-    if (b->device < 0 || b->device >= GGML_CUDA_MAX_DEVICES || b->recs.empty()) {
+    if (b->phys_device < 0 || b->phys_device >= GGML_CUDA_MAX_DEVICES || b->recs.empty()) {
         return;
     }
-    auto & ds = g_gdn_deferred[b->device];
+    auto & ds = g_gdn_deferred[b->phys_device];
     ds.mtx.lock();
     active = true;
     // Wait ONLY on events of records actually touched by this graph (disjoint TP contexts never wait on each other).
@@ -2110,7 +2129,7 @@ ggml_cuda_gdn_deferred_graph_launch_guard::~ggml_cuda_gdn_deferred_graph_launch_
         return;
     }
     auto * b = static_cast<gdn_deferred_graph_binding *>(binding.get());
-    auto & ds = g_gdn_deferred[b->device];
+    auto & ds = g_gdn_deferred[b->phys_device];
     if (launched) {
         const cudaError_t ev_err = (b->done_event && b->done_event->ev != nullptr)
             ? cudaEventRecord(b->done_event->ev, stream)
