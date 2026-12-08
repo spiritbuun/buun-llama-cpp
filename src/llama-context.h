@@ -12,7 +12,10 @@
 #include "ggml-opt.h"
 
 #include <array>
+#include <condition_variable>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 struct llama_model;
@@ -898,15 +901,28 @@ public:
     ggml_backend_event_t       dflash_carry_event   = nullptr;
     std::vector<ggml_backend_event_t> dflash_carry_events_meta;
 
+    // Per-context lifetime token allowing a target context to borrow this context as a DFlash
+    // drafter without global static registries or teardown races. ~llama_context() clears `ctx`
+    // and drains `active_users` before freeing backends/events.
+    struct dflash_lifetime_state {
+        std::mutex              mtx;
+        std::condition_variable cv;
+        llama_context *         ctx          = nullptr;
+        int                     active_users = 0;
+        explicit dflash_lifetime_state(llama_context * c) : ctx(c) {}
+    };
+    std::shared_ptr<dflash_lifetime_state> dflash_lifetime;
+
     // DFlash deferred zero-copy carry: in steady-state n_seq==1, draft() reads directly from
     // dflash_stage_dft before the next target decode. If another target decode arrives first
     // (e.g. adaptive depth=0 probe), decode() flushes stage->carry automatically before overwriting.
     struct dflash_deferred_carry_state {
-        bool            armed    = false;
-        llama_context * ctx_dft  = nullptr;
-        int32_t         src_row0 = 0;
-        int32_t         n_rows   = 0;
-        int32_t         dst_row0 = 0;
+        bool                                 armed    = false;
+        bool                                 has_dft  = false;
+        std::weak_ptr<dflash_lifetime_state> dft_life;
+        int32_t                              src_row0 = 0;
+        int32_t                              n_rows   = 0;
+        int32_t                              dst_row0 = 0;
     } dflash_deferred_carry;
 
     // Inkling-2 DSpark persistent per-sequence f_rnn state (drafter ctx)

@@ -2107,7 +2107,13 @@ void * ggml_cuda_hc_mix_f16_acquire(
     const int64_t alloc_elems = std::max<int64_t>({ n_elems, 16LL * 6144LL, max_cap * 2 });
     bool has_graphs = false;
 #ifdef USE_CUDA_GRAPH
-    has_graphs = has_graphs || !ctx.cuda_graphs.empty();
+    for (const auto & kv : ctx.cuda_graphs) {
+        const auto * g = kv.second.get();
+        if (g != nullptr && (g->graph != nullptr || g->instance != nullptr || !g->head.empty())) {
+            has_graphs = true;
+            break;
+        }
+    }
 #endif
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     has_graphs = has_graphs || !ctx.step_graph_epoch_refs.empty();

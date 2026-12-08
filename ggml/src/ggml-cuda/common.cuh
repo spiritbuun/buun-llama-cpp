@@ -1773,6 +1773,8 @@ struct ggml_backend_cuda_context {
     // set while the meta backend records a whole tensor-parallel step on this context's stream:
     // graph_compute then launches plainly into that capture (no per-graph CUDA graph, no upload wait)
     bool external_capture = false;
+    // set while the meta backend holds a cross-rank NVFP4 layout lease covering preflight/capture/replay
+    bool external_layout_locked = false;
 
     // A split input uploaded on a side stream: the next graph waits on the event right before the
     // input's first consumer, so earlier independent nodes overlap the upload.

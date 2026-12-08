@@ -244,7 +244,8 @@ llama_context::llama_context(
     loras_ordered(std::make_unique<llama_adapter_loras_ordered>()),
     // MTP uses its embedding input for target hidden states, not media rows.
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
-                llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
+                llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)),
+    dflash_lifetime(std::make_shared<dflash_lifetime_state>(this)) {
     // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
@@ -932,64 +933,19 @@ struct dflash_crosskv_proj {
     }
 };
 
-namespace {
-
-struct dflash_deferred_borrow_entry {
-    llama_context * target  = nullptr;
-    llama_context * drafter = nullptr;
-};
-
-static std::mutex & dflash_borrow_mutex() {
-    static std::mutex m;
-    return m;
-}
-
-static std::vector<dflash_deferred_borrow_entry> & dflash_borrow_registry() {
-    static std::vector<dflash_deferred_borrow_entry> v;
-    return v;
-}
-
-static void dflash_borrow_register(llama_context * target, llama_context * drafter) {
-    std::lock_guard<std::mutex> lock(dflash_borrow_mutex());
-    auto & reg = dflash_borrow_registry();
-    for (auto it = reg.begin(); it != reg.end(); ++it) {
-        if (it->target == target) {
-            if (drafter == nullptr) {
-                reg.erase(it);
-            } else {
-                it->drafter = drafter;
-            }
-            return;
-        }
-    }
-    if (drafter != nullptr) {
-        reg.push_back({ target, drafter });
-    }
-}
-
-static void dflash_borrow_on_destroy(llama_context * ctx) {
-    std::lock_guard<std::mutex> lock(dflash_borrow_mutex());
-    auto & reg = dflash_borrow_registry();
-    for (auto it = reg.begin(); it != reg.end(); ) {
-        if (it->target == ctx) {
-            it = reg.erase(it);
-        } else if (it->drafter == ctx) {
-            it->target->dflash_deferred_carry = {};
-            it = reg.erase(it);
-        } else {
-            ++it;
-        }
-    }
-}
-
-} // namespace
-
 llama_context::~llama_context() {
+    // Disarm any target context borrowing this drafter and wait for any in-flight deferred
+    // carry to finish before draining or freeing this context's backends and events.
+    if (dflash_lifetime) {
+        std::unique_lock<std::mutex> lock(dflash_lifetime->mtx);
+        dflash_lifetime->ctx = nullptr;
+        dflash_lifetime->cv.wait(lock, [&]() { return dflash_lifetime->active_users == 0; });
+    }
+
     // Context teardown is a terminal lifecycle boundary. Drain pending decode work while both the
     // scheduler and memory tree are still alive, so deferred VBR work reaches its normal fence and
     // pending asynchronous copies into the output buffers finish before those buffers are freed.
     synchronize();
-    dflash_borrow_on_destroy(this);
 
     if (dflash_carry_event != nullptr) {
         ggml_backend_event_free(dflash_carry_event);
@@ -2834,18 +2790,18 @@ void llama_context::set_dflash_inject_rows(const int32_t * rows, int32_t n) {
 // caller must have fenced this context's in-flight compute after the capture decode
 // (common_speculative's process() synchronizes before its per-seq loop)
 void llama_context::dflash_draft_stage_defer_carry(llama_context * ctx_dft, int32_t src_row0, int32_t n_rows, int32_t dst_row0) {
-    if (dflash_deferred_carry.ctx_dft != ctx_dft) {
-        dflash_borrow_register(this, ctx_dft);
-    }
-    dflash_deferred_carry = { true, ctx_dft, src_row0, n_rows, dst_row0 };
+    dflash_deferred_carry.armed    = true;
+    dflash_deferred_carry.has_dft  = (ctx_dft != nullptr);
+    dflash_deferred_carry.dft_life = ctx_dft ? ctx_dft->dflash_lifetime : std::weak_ptr<dflash_lifetime_state>{};
+    dflash_deferred_carry.src_row0 = src_row0;
+    dflash_deferred_carry.n_rows   = n_rows;
+    dflash_deferred_carry.dst_row0 = dst_row0;
 }
 
 bool llama_context::dflash_draft_stage_consume_deferred() {
     if (!dflash_deferred_carry.armed) {
         return false;
     }
-    // Keep ctx_dft registered so steady-state rounds avoid mutex traffic; ~llama_context()
-    // automatically disarms and clears ctx_dft if the drafter is destroyed first.
     dflash_deferred_carry.armed = false;
     return true;
 }
@@ -5820,9 +5776,36 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
 
     // Flush any deferred DFlash zero-copy carry before this decode overwrites dflash_stage_dft.
     if (dflash_deferred_carry.armed) {
-        const auto dc = dflash_deferred_carry;
+        const bool    has_dft  = dflash_deferred_carry.has_dft;
+        auto          dft_life = dflash_deferred_carry.dft_life.lock();
+        const int32_t src_row0 = dflash_deferred_carry.src_row0;
+        const int32_t n_rows   = dflash_deferred_carry.n_rows;
+        const int32_t dst_row0 = dflash_deferred_carry.dst_row0;
         dflash_deferred_carry.armed = false;
-        (void) dflash_draft_stage_carry(dc.src_row0, dc.n_rows, dc.dst_row0, dc.ctx_dft);
+        if (!has_dft) {
+            (void) dflash_draft_stage_carry(src_row0, n_rows, dst_row0, nullptr);
+        } else if (dft_life) {
+            llama_context * dft_ptr = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(dft_life->mtx);
+                if (dft_life->ctx != nullptr) {
+                    dft_life->active_users++;
+                    dft_ptr = dft_life->ctx;
+                }
+            }
+            if (dft_ptr != nullptr) {
+                struct dflash_borrow_pin_guard {
+                    std::shared_ptr<dflash_lifetime_state> life;
+                    ~dflash_borrow_pin_guard() {
+                        std::lock_guard<std::mutex> lock(life->mtx);
+                        if (--life->active_users == 0) {
+                            life->cv.notify_all();
+                        }
+                    }
+                } pin_guard { dft_life };
+                (void) dflash_draft_stage_carry(src_row0, n_rows, dst_row0, dft_ptr);
+            }
+        }
     }
 
     // Results belong to exactly one decode. Retain vector capacity, but never

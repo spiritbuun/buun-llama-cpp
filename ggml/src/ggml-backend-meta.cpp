@@ -2578,6 +2578,10 @@ struct ggml_backend_meta_context {
     ggml_backend_step_capture_end_t   step_capture_end   = nullptr;
     ggml_backend_step_launch_t        step_launch        = nullptr;
     ggml_backend_step_free_t          step_free          = nullptr;
+    typedef void * (*step_layout_lock_t)(ggml_backend_t * backends, size_t n_backends);
+    typedef void   (*step_layout_unlock_t)(ggml_backend_t * backends, size_t n_backends, void * lease);
+    step_layout_lock_t                step_layout_lock   = nullptr;
+    step_layout_unlock_t              step_layout_unlock = nullptr;
     struct step_record {
         uint64_t              sig = 0;            // structural signature of the graph (0 = free slot)
         bool                  valid = false;      // false = this shape is known not to capture; don't retry
@@ -2690,6 +2694,8 @@ struct ggml_backend_meta_context {
             step_capture_end   = (ggml_backend_step_capture_end_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_capture_end");
             step_launch        = (ggml_backend_step_launch_t)        ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_launch");
             step_free          = (ggml_backend_step_free_t)          ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_free");
+            step_layout_lock   = (step_layout_lock_t)                ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_layout_lock");
+            step_layout_unlock = (step_layout_unlock_t)              ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_layout_unlock");
             step_graphs = step_capturable && step_epoch && step_wait_uploads && step_capture_begin &&
                           step_capture_end && step_launch && step_free && getenv("GGML_META_NO_STEP_GRAPHS") == nullptr;
         }
@@ -3026,6 +3032,33 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
         return n_launched == n_backends;
     };
 
+    struct step_layout_guard {
+        ggml_backend_meta_context * ctx = nullptr;
+        ggml_backend_t backends[GGML_BACKEND_META_MAX_DEVICES] = {};
+        size_t n = 0;
+        void * lease = nullptr;
+        bool active = false;
+        step_layout_guard(ggml_backend_meta_context * c, size_t n_b) : ctx(c), n(n_b) {
+            if (ctx->step_layout_lock != nullptr && ctx->step_layout_unlock != nullptr && n > 0) {
+                for (size_t j = 0; j < n; ++j) {
+                    backends[j] = ctx->backend_configs[j].backend;
+                }
+                lease = ctx->step_layout_lock(backends, n);
+                active = true;
+            }
+        }
+        void unlock() {
+            if (active) {
+                ctx->step_layout_unlock(backends, n, lease);
+                lease = nullptr;
+                active = false;
+            }
+        }
+        ~step_layout_guard() {
+            unlock();
+        }
+    };
+
     const bool step_graphs_possible = backend_ctx->step_graphs && n_backends > 1 && backend_ctx->comm_ctx != nullptr && cgraph->uid != 0;
     uint64_t step_sig = 0;
     if (step_graphs_possible) {
@@ -3042,19 +3075,23 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
             if (!rec.valid) {
                 break; // known not to capture: fall through to the normal path
             }
+            step_layout_guard layout_lease(backend_ctx, n_backends);
             bool stale = false;
             for (size_t j = 0; j < n_backends && !stale; j++) {
                 stale = backend_ctx->step_epoch(backend_ctx->backend_configs[j].backend) != rec.epochs[j];
             }
             if (stale) {
+                layout_lease.unlock();
                 backend_ctx->step_record_free(rec);
                 rec.sig = 0;
                 break;
             }
             if (launch_steps(rec.steps)) {
+                layout_lease.unlock();
                 rec.last_used = ggml_time_us();
                 return GGML_STATUS_SUCCESS;
             }
+            layout_lease.unlock();
             GGML_LOG_WARN("%s: step graph replay failed for signature %016" PRIx64 ", recording again\n", __func__, step_sig);
             rec.sig = 0;
             break;
@@ -3837,6 +3874,7 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
         const bool prompt_capture = !decode_class && backend_ctx->step_same_sig >= 2;
         const bool decode_seen_before = decode_class && backend_ctx->step_sightings[step_sig] >= 2;
         if ((backend_ctx->step_same_sig >= 1 || decode_seen_before) && !known_bad && (decode_class || prompt_capture)) {
+            step_layout_guard layout_lease(backend_ctx, n_backends);
             bool capturable = true;
             for (size_t j = 0; j < n_backends && capturable; j++) {
                 auto & bcj = backend_ctx->backend_configs[j];
@@ -3893,6 +3931,7 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 ggml_backend_meta_context::step_record rec;
                 rec.steps = steps;
                 if (status != GGML_STATUS_SUCCESS) {
+                    layout_lease.unlock();
                     backend_ctx->step_record_free(rec);
                     return status;
                 }
@@ -3910,14 +3949,17 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                     }
                     // capture recorded the work without executing it: run this compute via replay
                     if (launch_steps(steps)) {
+                        layout_lease.unlock();
                         return GGML_STATUS_SUCCESS;
                     }
+                    layout_lease.unlock();
                     if (getenv("GGML_META_DEBUG") != nullptr) {
                         fprintf(stderr, "ggml_backend_meta: step graph launch FAILED for signature %016" PRIx64 " (running uncaptured from now on)\n", step_sig);
                     }
                     backend_ctx->step_records.back().sig = 0;
                     // fall through: execute uncaptured
                 } else {
+                    layout_lease.unlock();
                     backend_ctx->step_record_free(rec);
                     if (!epoch_moved) {
                         ggml_backend_meta_context::step_record bad;

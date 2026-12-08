@@ -62,22 +62,25 @@ static __device__ __forceinline__ __half2 nvfp4_split_fp8_scales_x128_half2(uint
 }
 
 static __device__ __noinline__ float nvfp4_split_dot32_f32_cold(uint4 q, uint16_t s, const float * __restrict__ xf) {
-    // Full FP32 dot fallback taken ONLY when amax(x) > 1024: preserves both arbitrarily large
-    // inputs (no FP16 overflow) and tiny elements (no FP16 rescaling underflow).
+    // Full FP32 dot fallback taken ONLY when amax(x) > 1024: accumulates directly in physical
+    // FP32 units (both decoded E2M1 weights and FP8 block scales) so arbitrarily large inputs
+    // with representable results cannot overflow and tiny elements cannot underflow.
     const __half2 sc = nvfp4_split_fp8_scales_x128_half2((uint8_t) (s & 0xFFU), (uint8_t) (s >> 8));
     const float2 sc_f = __half22float2(sc);
+    const float sc0 = sc_f.x * (1.0f / 128.0f);
+    const float sc1 = sc_f.y * (1.0f / 128.0f);
     const float4 * x4 = reinterpret_cast<const float4 *>(xf);
     auto acc_u32 = [&](uint32_t qw, int idx, float & acc) {
         const float4 xv0 = x4[idx];
         const float2 w0  = __half22float2(nvfp4_split_e2m1x2_raw_half2(qw      ));
         const float2 w1  = __half22float2(nvfp4_split_e2m1x2_raw_half2(qw >>  8));
-        acc = fmaf(w0.x, xv0.x, acc); acc = fmaf(w0.y, xv0.y, acc);
-        acc = fmaf(w1.x, xv0.z, acc); acc = fmaf(w1.y, xv0.w, acc);
+        acc = fmaf(w0.x * 16384.0f, xv0.x, acc); acc = fmaf(w0.y * 16384.0f, xv0.y, acc);
+        acc = fmaf(w1.x * 16384.0f, xv0.z, acc); acc = fmaf(w1.y * 16384.0f, xv0.w, acc);
         const float4 xv1 = x4[idx + 1];
         const float2 w2  = __half22float2(nvfp4_split_e2m1x2_raw_half2(qw >> 16));
         const float2 w3  = __half22float2(nvfp4_split_e2m1x2_raw_half2(qw >> 24));
-        acc = fmaf(w2.x, xv1.x, acc); acc = fmaf(w2.y, xv1.y, acc);
-        acc = fmaf(w3.x, xv1.z, acc); acc = fmaf(w3.y, xv1.w, acc);
+        acc = fmaf(w2.x * 16384.0f, xv1.x, acc); acc = fmaf(w2.y * 16384.0f, xv1.y, acc);
+        acc = fmaf(w3.x * 16384.0f, xv1.z, acc); acc = fmaf(w3.y * 16384.0f, xv1.w, acc);
     };
     float acc0 = 0.0f;
     acc_u32(q.x, 0, acc0);
@@ -85,7 +88,7 @@ static __device__ __noinline__ float nvfp4_split_dot32_f32_cold(uint4 q, uint16_
     float acc1 = 0.0f;
     acc_u32(q.z, 4, acc1);
     acc_u32(q.w, 6, acc1);
-    return fmaf(sc_f.x * 16384.0f, acc0, (sc_f.y * 16384.0f) * acc1);
+    return fmaf(sc0, acc0, sc1 * acc1);
 }
 
 static __device__ __forceinline__ float nvfp4_split_dot32_hfma2(uint4 q, uint16_t s, const __half2 * __restrict__ xh) {
@@ -629,10 +632,11 @@ static __global__ __launch_bounds__(128, SBUF ? 6 : 4) void nvfp4_split_moe_gemv
     }
 
     if (lane == 0) {
-        const float xsc = (up_scale_ptr ? up_scale_ptr[expert] : 1.0f) * (1.0f / 128.0f);
+        const float inv_scale = use_f32_cold ? 1.0f : (1.0f / 128.0f);
+        const float xsc = (up_scale_ptr ? up_scale_ptr[expert] : 1.0f) * inv_scale;
         float res = acc_up * xsc;
         if constexpr (HAS_GATE) {
-            const float gsc = (gate_scale_ptr ? gate_scale_ptr[expert] : 1.0f) * (1.0f / 128.0f);
+            const float gsc = (gate_scale_ptr ? gate_scale_ptr[expert] : 1.0f) * inv_scale;
             res *= ggml_cuda_op_silu_single(acc_gate * gsc);
         }
         dst_ptr[(int64_t) col * stride_col_dst + (int64_t) ch * stride_channel_dst + row] = res;
@@ -821,7 +825,7 @@ static __global__ __launch_bounds__(256, SBUF ? 4 : 3) void nvfp4_split_moe_down
             }
         }
     } else {
-        const float es = (x_scale_ptr ? x_scale_ptr[expert] : 1.0f) * (1.0f / 128.0f);
+        const float es = (x_scale_ptr ? x_scale_ptr[expert] : 1.0f) * (use_f32_cold ? 1.0f : (1.0f / 128.0f));
         float acc_a = 0.0f;
         float acc_b = 0.0f;
         if (use_f32_cold) {
@@ -1913,14 +1917,32 @@ bool ggml_cuda_nvfp4_split_moe_down_reduce(
             shexp_gate_x->type != GGML_TYPE_F32 || shexp_out->type != GGML_TYPE_F32 ||
             shexp_k <= 0 || shexp_gate_w->ne[1] != 1 || shexp_gate_w->ne[2] != 1 || shexp_gate_w->ne[3] != 1 ||
             !ggml_is_contiguous(shexp_gate_w) ||
-            shexp_gate_x->ne[0] != shexp_k || shexp_gate_x->ne[1] < n_tokens ||
+            shexp_gate_x->ne[0] != shexp_k || shexp_gate_x->ne[1] != n_tokens ||
+            shexp_gate_x->ne[2] != 1 || shexp_gate_x->ne[3] != 1 ||
             shexp_gate_x->nb[0] != sizeof(float) || (shexp_gate_x->nb[1] % sizeof(float)) != 0 ||
-            shexp_out->ne[0] != M || shexp_out->ne[1] < n_tokens ||
+            shexp_out->ne[0] != M || shexp_out->ne[1] != n_tokens ||
+            shexp_out->ne[2] != 1 || shexp_out->ne[3] != 1 ||
             shexp_out->nb[0] != sizeof(float) || (shexp_out->nb[1] % sizeof(float)) != 0)) {
         return false;
     }
-    if (has_hc_post && (!hc_inject || dst->ne[0] != M || dst->ne[1] != 4 || dst->ne[2] != n_tokens)) {
-        return false;
+    if (has_hc_post) {
+        if (!hc_inject ||
+                hc_residual->type != GGML_TYPE_F32 || !ggml_is_contiguous(hc_residual) ||
+                hc_residual->ne[0] != M || hc_residual->ne[1] != 4 ||
+                hc_residual->ne[2] != n_tokens || hc_residual->ne[3] != 1 ||
+                hc_inject->type != GGML_TYPE_F32 || hc_inject->ne[0] != 4 ||
+                hc_inject->ne[1] != n_tokens || hc_inject->ne[2] != 1 || hc_inject->ne[3] != 1 ||
+                hc_inject->nb[0] != sizeof(float) || (hc_inject->nb[1] % sizeof(float)) != 0 ||
+                !ggml_is_contiguous(dst) ||
+                dst->ne[0] != M || dst->ne[1] != 4 || dst->ne[2] != n_tokens || dst->ne[3] != 1) {
+            return false;
+        }
+    } else {
+        if (!ggml_is_contiguous(dst) || dst->ne[0] != M || dst->ne[3] != 1 ||
+                ggml_nelements(dst) != M * n_tokens ||
+                !(dst->ne[1] == n_tokens || (dst->ne[1] == 1 && dst->ne[2] == n_tokens))) {
+            return false;
+        }
     }
 
     ggml_cuda_q8_cache_invalidate_range(ctx, dst->data, ggml_cuda_tensor_span_bytes(dst));
