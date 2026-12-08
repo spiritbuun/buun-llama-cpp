@@ -2450,23 +2450,24 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     const int cc = ggml_cuda_info().devices[ctx->device].cc;
     const bool full_owner  = tensor == owner && offset == 0 && size == ggml_nbytes(owner);
     const bool full_tensor = offset == 0 && size == ggml_nbytes(tensor);
+    const bool immutable_weights = ggml_cuda_tensor_is_immutable_weights(tensor);
     const bool do_humming_fp8 = ggml_cuda_humming_fp8_enabled() && full_tensor &&
+        immutable_weights &&
         tensor->type == GGML_TYPE_F8_E4M3 &&
         (tensor->flags & GGML_TENSOR_FLAG_BLOCK_FP8) != 0 &&
-        tensor->view_src == nullptr && ggml_is_contiguous(tensor) &&
-        ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+        ggml_is_contiguous(tensor) &&
         tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
         ggml_cuda_humming_fp8_block_supports_shape(tensor->ne[1], tensor->ne[0], 1, cc);
     const bool do_marlin_q4 = ggml_cuda_marlin_q4_a32_enabled() && full_tensor &&
+        immutable_weights &&
         tensor->type == GGML_TYPE_Q4_A32 &&
-        tensor->view_src == nullptr && ggml_is_contiguous(tensor) &&
-        ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+        ggml_is_contiguous(tensor) &&
         tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
         ggml_cuda_marlin_q4_a32_supports_shape(tensor->ne[1], tensor->ne[0], 1, cc);
     const bool do_marlin_q8 = ggml_cuda_marlin_q8_g128_enabled() && full_tensor &&
+        immutable_weights &&
         tensor->type == GGML_TYPE_Q8_0_G128 &&
-        tensor->view_src == nullptr && ggml_is_contiguous(tensor) &&
-        ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+        ggml_is_contiguous(tensor) &&
         tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
         ggml_cuda_marlin_q8_g128_supports_shape(tensor->ne[1], tensor->ne[0], 1, cc);
     // Perform pure host-side FP8 repacking before acquiring the device layout lock so
@@ -4013,10 +4014,35 @@ static bool ggml_backend_cuda_comm_allreduce_tensor_rank(void * comm_ctx_v, stru
     if (comm_ctx->oneshot == nullptr || !ggml_cuda_ar_oneshot_eligible(comm_ctx->oneshot, tensors)) {
         return false;
     }
-    return ggml_cuda_ar_oneshot_allreduce_rank(comm_ctx->oneshot, comm_ctx->backends[rank], tensors, rank, next, nullptr, nullptr);
+    return ggml_cuda_ar_oneshot_allreduce_rank(comm_ctx->oneshot, comm_ctx->backends[rank], tensors, rank, next, nullptr, nullptr, false);
 }
 
 static bool ggml_backend_cuda_comm_allreduce_tensor_rank_v3(void * comm_ctx_v, struct ggml_tensor ** tensors, int rank,
+        const struct ggml_cgraph * next, const struct ggml_cgraph * const * next_all) {
+    if (comm_ctx_v == nullptr) {
+        return false;
+    }
+    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    if (comm_ctx->oneshot == nullptr || !ggml_cuda_ar_oneshot_eligible(comm_ctx->oneshot, tensors)) {
+        return false;
+    }
+    return ggml_cuda_ar_oneshot_allreduce_rank(comm_ctx->oneshot, comm_ctx->backends[rank], tensors, rank, next, next_all, nullptr, false);
+}
+
+static bool ggml_backend_cuda_comm_allreduce_prepare_rank_v4(void * comm_ctx_v, struct ggml_tensor ** tensors, int rank,
+        const struct ggml_cgraph * next, const struct ggml_cgraph * const * next_all,
+        const struct ggml_cgraph * const * cur_all) {
+    if (comm_ctx_v == nullptr) {
+        return true;
+    }
+    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    if (comm_ctx->oneshot == nullptr || !ggml_cuda_ar_oneshot_eligible(comm_ctx->oneshot, tensors)) {
+        return true;
+    }
+    return ggml_cuda_ar_oneshot_prepare_rank(comm_ctx->oneshot, comm_ctx->backends[rank], tensors, rank, next, next_all, cur_all);
+}
+
+static bool ggml_backend_cuda_comm_allreduce_tensor_rank_v4(void * comm_ctx_v, struct ggml_tensor ** tensors, int rank,
         const struct ggml_cgraph * next, const struct ggml_cgraph * const * next_all,
         const struct ggml_cgraph * const * cur_all) {
     if (comm_ctx_v == nullptr) {
@@ -4026,7 +4052,7 @@ static bool ggml_backend_cuda_comm_allreduce_tensor_rank_v3(void * comm_ctx_v, s
     if (comm_ctx->oneshot == nullptr || !ggml_cuda_ar_oneshot_eligible(comm_ctx->oneshot, tensors)) {
         return false;
     }
-    return ggml_cuda_ar_oneshot_allreduce_rank(comm_ctx->oneshot, comm_ctx->backends[rank], tensors, rank, next, next_all, cur_all);
+    return ggml_cuda_ar_oneshot_allreduce_rank(comm_ctx->oneshot, comm_ctx->backends[rank], tensors, rank, next, next_all, cur_all, false);
 }
 
 // host buffer type
@@ -7734,6 +7760,22 @@ static int ggml_cuda_try_gdn_cache_fusion(
 
     const ggml_tensor * src = cpy->src[0]; // view of the gdn snapshot tail
     const ggml_tensor * dst = cpy->src[1]; // cache view the kernel writes to
+
+#if !defined(GGML_USE_HIP)
+    // When Q/K normalization is deferred into the GDN kernel, the kernel reads the raw pre-norm
+    // Q/K inputs rather than gdn->src[0]/src[1]; reject snapshot fusion if dst overlaps them.
+    if (cuda_ctx != nullptr && gdn->src[0] != nullptr && gdn->src[1] != nullptr &&
+        (cuda_ctx->gdn_deferred_l2.count(gdn->src[0]->data) != 0 ||
+         cuda_ctx->gdn_deferred_l2.count(gdn->src[1]->data) != 0)) {
+        ggml_cuda_gdn_norm qp, kp;
+        const ggml_tensor * q_raw = ggml_cuda_gdn_norm_input(gdn->src[0], qp);
+        const ggml_tensor * k_raw = ggml_cuda_gdn_norm_input(gdn->src[1], kp);
+        if (q_raw == nullptr || k_raw == nullptr ||
+            ggml_cuda_tensors_overlap(dst, q_raw) || ggml_cuda_tensors_overlap(dst, k_raw)) {
+            return 0;
+        }
+    }
+#endif
 
     fused_state_cpy.data            = (float *) dst->data; // rollback group 0 (newest)
     fused_state_cpy.slot_stride     = K > 1 ? (int64_t) (dst->nb[2] / sizeof(float)) : 0;
@@ -16992,7 +17034,9 @@ static int ggml_cuda_try_fuse_gdn_indexed_or_cache(
             gdn->src[2]->ne[2] >= 2 && gdn->src[2]->ne[2] <= 16 &&
             ggml_get_op_params_i32(gdn, 0) > 1 &&
             node->src[0]->ne[0] == ggml_nelements(reshape) &&
-            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, outputs, 1)) {
+            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, outputs, 1) &&
+            !ggml_cuda_tensors_overlap(gdn, node->src[0]) &&
+            !ggml_cuda_tensors_overlap(gdn, node->src[1])) {
             ggml_cuda_gated_delta_net_fused_cache cache{};
             int skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i + 2, cuda_ctx, cache, fuse_end);
             if (skip > 0) {
@@ -17630,6 +17674,23 @@ static int ggml_cuda_try_fuse(
                                 live = false;
                                 break;
                             }
+                        }
+                    }
+                    // If the GDN has a fusable snapshot CPY right after it whose destination overlaps
+                    // raw q_view or k_view, do not defer L2 norm so the kernel reads normalized q_norm/k_norm.
+                    if (live) {
+                        for (int cpy_j = j + 1; cpy_j < cgraph->n_nodes; ++cpy_j) {
+                            const ggml_tensor * cn = cgraph->nodes[cpy_j];
+                            if (ggml_cuda_is_view_or_noop(cn)) {
+                                continue;
+                            }
+                            if (cn->op == GGML_OP_CPY && ggml_cuda_is_gdn_snapshot_cpy(cgraph, j, cpy_j) &&
+                                    cn->src[1] != nullptr &&
+                                    (ggml_cuda_tensors_overlap(cn->src[1], q_view) ||
+                                     ggml_cuda_tensors_overlap(cn->src[1], k_view))) {
+                                live = false;
+                            }
+                            break;
                         }
                     }
                     const bool supported = live &&
@@ -22553,112 +22614,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             abort_now();
         }
     } capture_guard{ cuda_ctx, capture_origin_stream, capture_active, capture_lock_held, gdn_capture_ids, graph_key, false };
-#ifdef USE_CUDA_GRAPH
-    bool prefill = false;
-    graph_key = ggml_cuda_graph_has_legacy_pool_humming(cuda_ctx, cgraph)
-        ? ggml_cuda_graph_uncapturable_key
-        : ggml_cuda_graph_get_key(cgraph, cuda_ctx->device, &prefill);
-
-    ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
-
-    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    active_graph = graph;
-    if (graph->is_enabled()) {
-        if (graph_key != ggml_cuda_graph_uncapturable_key) {
-            if (prefill) {
-                // no warmup runs ahead of a prefill capture: grow its lazy scratch now, so no node
-                // frees an address an earlier node of the same capture recorded
-                ggml_cuda_fattn_scratch_reserve(*cuda_ctx, cgraph);
-            }
-            // Arm cache invalidation BEFORE ggml_cuda_graph_update_required mutates epoch/uid/node_props
-            // so any subsequent exception (e.g. in Humming init or capture prep) erases stale metadata.
-            capture_guard.invalidate_graph = true;
-            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph, graph_key);
-
-            if (prefill) {
-                // A pipelined prefill split keeps its shape for the rest of the batch and changes with the next
-                // one, so a warmup would run exactly the calls a capture serves eagerly. One launch per split keeps
-                // the host ahead of every device in the pipeline instead of stalling on one device's queue.
-                use_cuda_graph = true;
-                cuda_graph_update_required = properties_changed || graph->instance == nullptr;
-            } else if (!graph->warmup_complete) {
-                // Warmup: need at least 2 calls with no property change on the 2nd call
-                if (!properties_changed) {
-                    graph->warmup_complete = true;
-                    GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
-                    use_cuda_graph = true;
-                    cuda_graph_update_required = true;
-                }
-                // else: properties changed or first call - execute directly (use_cuda_graph stays false)
-            } else {
-                // Post-warmup: normal CUDA graph operation
-                if (properties_changed) {
-                    // Properties changed - reset warmup, execute directly until stable again
-                    cuda_ctx->graph_stats.n_resets++;
-                    graph->warmup_complete = false;
-                    GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
-                } else {
-                    use_cuda_graph = true;
-                    cuda_graph_update_required = graph->instance == nullptr;
-                }
-            }
-        } else {
-            // graph incompatible (e.g. a bounded fattn prefill node, which asserts it is not
-            // captured): fall through to the eager path with the same result.
-            GGML_LOG_DEBUG("%s: CUDA graph incompatible with this batch; running eagerly\n", __func__);
-        }
-    }
-    // A captured graph can only be replayed when the baked-in deferred wait matches
-    // the exact required wait position and event (preserving late-wait replay for
-    // unchanged dependencies while recapturing on B-to-A, event, or mode switches).
-    const int req_deferred_at = cuda_ctx->deferred_input
-        ? ggml_cuda_find_deferred_at(cgraph, cuda_ctx->deferred_input)
-        : -1;
-    const cudaEvent_t req_deferred_event = (req_deferred_at >= 0)
-        ? cuda_ctx->deferred_input_event
-        : nullptr;
-    if (use_cuda_graph && !cuda_graph_update_required &&
-            (graph->deferred_input_at != req_deferred_at ||
-             graph->deferred_input_event != req_deferred_event)) {
-        cuda_graph_update_required = true;
-    }
-    if (use_cuda_graph && cuda_graph_update_required && ggml_cuda_graph_needs_humming_init(cuda_ctx, cgraph)) {
-        // Property tracking above already overwrote cached node_props for this key; erase the
-        // stale entry so the next identical call recaptures instead of replaying an old executable.
-        cuda_ctx->cuda_graphs.erase(graph_key);
-        active_graph               = nullptr;
-        graph                      = nullptr;
-        use_cuda_graph             = false;
-        cuda_graph_update_required = false;
-    }
-    if (graph && graph->is_enabled()) {
-        stats_outcome = graph_key == ggml_cuda_graph_uncapturable_key ? 3 : !use_cuda_graph ? 2 : cuda_graph_update_required ? 1 : 0;
-    }
-#endif // USE_CUDA_GRAPH
-
     ggml_cuda_gdn_deferred_topology_lease slow_gdn_topo_lease;
-#ifdef USE_CUDA_GRAPH
-    // Hold the dedicated GDN topology reader lease across slow-path replay (independent of
-    // NVFP4's CUDART_VERSION >= 12080 guard) and re-validate epoch_at_capture under the lease.
-    if (use_cuda_graph && !cuda_graph_update_required && !cuda_ctx->external_layout_locked) {
-        slow_gdn_topo_lease.lock_shared(cuda_ctx->device);
-        if (graph->epoch_at_capture != ggml_cuda_capture_epoch(cuda_ctx)) {
-            slow_gdn_topo_lease.unlock();
-            cuda_graph_update_required = true;
-            if (ggml_cuda_graph_needs_humming_init(cuda_ctx, cgraph)) {
-                cuda_ctx->cuda_graphs.erase(graph_key);
-                active_graph               = nullptr;
-                graph                      = nullptr;
-                use_cuda_graph             = false;
-                cuda_graph_update_required = false;
-            }
-            if (graph && graph->is_enabled()) {
-                stats_outcome = graph_key == ggml_cuda_graph_uncapturable_key ? 3 : !use_cuda_graph ? 2 : cuda_graph_update_required ? 1 : 0;
-            }
-        }
-    }
-#endif
-    capture_guard.invalidate_graph = (use_cuda_graph && cuda_graph_update_required);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     std::unordered_set<const void *> pre_capture_fp8_keys;
     int32_t * pre_capture_lock_ptrs[GGML_CUDA_MAX_STREAMS] = {};
@@ -22667,10 +22623,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     bool      humming_snapshot_ready = false;
 #endif
 
-    // Shared per-evaluation rollback for BOTH device pool OOM and host std::bad_alloc (or any
-    // unexpected exception): releases topology lease, clears deferred_input/curr_stream_no,
-    // aborts any active stream capture / erases stale graph entry, and restores Humming entries
-    // whose device initialization was only recorded into an abandoned capture.
+    // Shared per-evaluation rollback covering local graph preflight, capture setup, and evaluation
+    // for BOTH device pool OOM and host std::bad_alloc (or any unexpected exception).
     auto rollback_eval = [&]() noexcept {
         slow_gdn_topo_lease.unlock();
         cuda_ctx->deferred_input = nullptr;
@@ -22712,6 +22666,105 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     };
 
     try {
+#ifdef USE_CUDA_GRAPH
+        bool prefill = false;
+        graph_key = ggml_cuda_graph_has_legacy_pool_humming(cuda_ctx, cgraph)
+            ? ggml_cuda_graph_uncapturable_key
+            : ggml_cuda_graph_get_key(cgraph, cuda_ctx->device, &prefill);
+
+        ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+
+        ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+        active_graph = graph;
+        if (graph->is_enabled()) {
+            if (graph_key != ggml_cuda_graph_uncapturable_key) {
+                if (prefill) {
+                    // no warmup runs ahead of a prefill capture: grow its lazy scratch now, so no node
+                    // frees an address an earlier node of the same capture recorded
+                    ggml_cuda_fattn_scratch_reserve(*cuda_ctx, cgraph);
+                }
+                // Arm cache invalidation BEFORE ggml_cuda_graph_update_required mutates epoch/uid/node_props
+                // so any subsequent exception (e.g. in metadata resize, Humming init, or capture prep) erases stale metadata.
+                capture_guard.invalidate_graph = true;
+                const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph, graph_key);
+
+                if (prefill) {
+                    use_cuda_graph = true;
+                    cuda_graph_update_required = properties_changed || graph->instance == nullptr;
+                } else if (!graph->warmup_complete) {
+                    // Warmup: need at least 2 calls with no property change on the 2nd call
+                    if (!properties_changed) {
+                        graph->warmup_complete = true;
+                        GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
+                        use_cuda_graph = true;
+                        cuda_graph_update_required = true;
+                    }
+                    // else: properties changed or first call - execute directly (use_cuda_graph stays false)
+                } else {
+                    // Post-warmup: normal CUDA graph operation
+                    if (properties_changed) {
+                        // Properties changed - reset warmup, execute directly until stable again
+                        cuda_ctx->graph_stats.n_resets++;
+                        graph->warmup_complete = false;
+                        GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+                    } else {
+                        use_cuda_graph = true;
+                        cuda_graph_update_required = graph->instance == nullptr;
+                    }
+                }
+            } else {
+                // graph incompatible (e.g. a bounded fattn prefill node, which asserts it is not
+                // captured): fall through to the eager path with the same result.
+                GGML_LOG_DEBUG("%s: CUDA graph incompatible with this batch; running eagerly\n", __func__);
+            }
+        }
+        // A captured graph can only be replayed when the baked-in deferred wait matches
+        // the exact required wait position and event (preserving late-wait replay for
+        // unchanged dependencies while recapturing on B-to-A, event, or mode switches).
+        const int req_deferred_at = cuda_ctx->deferred_input
+            ? ggml_cuda_find_deferred_at(cgraph, cuda_ctx->deferred_input)
+            : -1;
+        const cudaEvent_t req_deferred_event = (req_deferred_at >= 0)
+            ? cuda_ctx->deferred_input_event
+            : nullptr;
+        if (use_cuda_graph && !cuda_graph_update_required &&
+                (graph->deferred_input_at != req_deferred_at ||
+                 graph->deferred_input_event != req_deferred_event)) {
+            cuda_graph_update_required = true;
+        }
+        if (use_cuda_graph && cuda_graph_update_required && ggml_cuda_graph_needs_humming_init(cuda_ctx, cgraph)) {
+            // Property tracking above already overwrote cached node_props for this key; erase the
+            // stale entry so the next identical call recaptures instead of replaying an old executable.
+            cuda_ctx->cuda_graphs.erase(graph_key);
+            active_graph               = nullptr;
+            graph                      = nullptr;
+            use_cuda_graph             = false;
+            cuda_graph_update_required = false;
+        }
+        if (graph && graph->is_enabled()) {
+            stats_outcome = graph_key == ggml_cuda_graph_uncapturable_key ? 3 : !use_cuda_graph ? 2 : cuda_graph_update_required ? 1 : 0;
+        }
+        // Hold the dedicated GDN topology reader lease across slow-path replay (independent of
+        // NVFP4's CUDART_VERSION >= 12080 guard) and re-validate epoch_at_capture under the lease.
+        if (use_cuda_graph && !cuda_graph_update_required && !cuda_ctx->external_layout_locked) {
+            slow_gdn_topo_lease.lock_shared(cuda_ctx->device);
+            if (graph->epoch_at_capture != ggml_cuda_capture_epoch(cuda_ctx)) {
+                slow_gdn_topo_lease.unlock();
+                cuda_graph_update_required = true;
+                if (ggml_cuda_graph_needs_humming_init(cuda_ctx, cgraph)) {
+                    cuda_ctx->cuda_graphs.erase(graph_key);
+                    active_graph               = nullptr;
+                    graph                      = nullptr;
+                    use_cuda_graph             = false;
+                    cuda_graph_update_required = false;
+                }
+                if (graph && graph->is_enabled()) {
+                    stats_outcome = graph_key == ggml_cuda_graph_uncapturable_key ? 3 : !use_cuda_graph ? 2 : cuda_graph_update_required ? 1 : 0;
+                }
+            }
+        }
+#endif // USE_CUDA_GRAPH
+        capture_guard.invalidate_graph = (use_cuda_graph && cuda_graph_update_required);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         if (use_cuda_graph && cuda_graph_update_required) {
             for (const auto & kv : cuda_ctx->humming_fp8_cache) {
@@ -24772,6 +24825,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_tensor;
+    }
+    if (strcmp(name, "ggml_backend_comm_allreduce_tensor_rank_v4") == 0) {
+        return (void *)ggml_backend_cuda_comm_allreduce_tensor_rank_v4;
+    }
+    if (strcmp(name, "ggml_backend_comm_allreduce_prepare_rank_v4") == 0) {
+        return (void *)ggml_backend_cuda_comm_allreduce_prepare_rank_v4;
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor_rank_v3") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_tensor_rank_v3;
