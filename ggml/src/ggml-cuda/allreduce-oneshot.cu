@@ -158,6 +158,9 @@ struct ggml_cuda_ar_oneshot {
 
     bool       all_ampere  = false; // true iff every participating rank has >= sm_80 hardware AND compiled Ampere kernel code
     bool       mb_resident = false; // true iff all ranks map to distinct physical GPUs that can co-reside AR1_MB_BLOCKS of AR1_THREADS
+    int        ll_max_resident_ctas     = 0; // min across ranks of resident 192-thread CTAs for 8-block LL kernels
+    int        hc_f4_max_resident_ctas  = 0; // min across ranks of resident 256-thread CTAs for HC_NORM F4 kernels
+    int        hc_ll_max_resident_ctas  = 0; // min across ranks of resident 256-thread CTAs for HC_NORM LL kernels
     int        df2_f4_max_resident_ctas = 0; // min across ranks of resident 256-thread CTAs for DF2 F4 kernels
     int        df2_ll_max_resident_ctas = 0; // min across ranks of resident 256-thread CTAs for DF2 LL kernels
     ar1_prepared_plan prepared[GGML_CUDA_AR1_MAX_RANKS] = {}; // frozen by prepare_rank, consumed by prepared v5 submit or cleared by cancel_rank
@@ -2365,6 +2368,9 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
     st->slice_bytes    = slice_bytes;
     st->all_ampere     = true;
     st->mb_resident    = true;
+    st->ll_max_resident_ctas     = INT_MAX;
+    st->hc_f4_max_resident_ctas  = INT_MAX;
+    st->hc_ll_max_resident_ctas  = INT_MAX;
     st->df2_f4_max_resident_ctas = INT_MAX;
     st->df2_ll_max_resident_ctas = INT_MAX;
     for (size_t i = 0; i < n_devices; i++) {
@@ -2440,13 +2446,46 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
         }
         const int cc  = ggml_cuda_info().devices[devices[i]].cc;
         const int nsm = ggml_cuda_info().devices[devices[i]].nsm;
+        {
+            // Multi-CTA LL kernels (AR1_LL_BLOCKS = 8 CTAs x 192 threads) spin on matching peer CTAs;
+            // verify full-grid CTA co-residency on every distinct physical GPU or fall back to 1-CTA SB.
+            int ll_h = 0, ll_p2p_nr = 0, ll_p2p_2r = 0, ll_hc_post = 0;
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ll_h,       k_ar1_ll,                   AR1_LL_THREADS, 0) != cudaSuccess ||
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ll_p2p_nr,  k_ar1_ll_p2p,               AR1_LL_THREADS, 0) != cudaSuccess ||
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ll_p2p_2r,  k_ar1_ll_p2p_2rank,         AR1_LL_THREADS, 0) != cudaSuccess ||
+                    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ll_hc_post, k_ar1_ll_p2p_2rank_hc_post, AR1_LL_THREADS, 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                st->ll_max_resident_ctas = 0;
+            } else {
+                const int min_ll_blk = std::min(std::min(ll_h, ll_p2p_nr), std::min(ll_p2p_2r, ll_hc_post));
+                st->ll_max_resident_ctas = std::min(st->ll_max_resident_ctas, nsm * min_ll_blk);
+            }
+        }
         if (st->all_ampere) {
             if (!ar1_kernel_compiled_arch_at_least(cc, GGML_CUDA_CC_AMPERE, k_ar1_ll_p2p_2rank_hc_norm<true>) ||
                     !ar1_kernel_compiled_arch_at_least(cc, GGML_CUDA_CC_AMPERE, k_ar1_ll_p2p_2rank_dflash2_conv_norm<float>)) {
                 st->all_ampere = false;
+                st->hc_f4_max_resident_ctas  = 0;
+                st->hc_ll_max_resident_ctas  = 0;
                 st->df2_f4_max_resident_ctas = 0;
                 st->df2_ll_max_resident_ctas = 0;
             } else {
+                int hc_f4_f16 = 0, hc_f4_bf16 = 0, hc_ll_f16 = 0, hc_ll_bf16 = 0;
+                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&hc_f4_f16,  k_ar1_f4_p2p_2rank_hc_norm<false>, 256, 0) != cudaSuccess ||
+                        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&hc_f4_bf16, k_ar1_f4_p2p_2rank_hc_norm<true>,  256, 0) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    st->hc_f4_max_resident_ctas = 0;
+                } else {
+                    st->hc_f4_max_resident_ctas = std::min(st->hc_f4_max_resident_ctas, nsm * std::min(hc_f4_f16, hc_f4_bf16));
+                }
+                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&hc_ll_f16,  k_ar1_ll_p2p_2rank_hc_norm<false>, 256, 0) != cudaSuccess ||
+                        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&hc_ll_bf16, k_ar1_ll_p2p_2rank_hc_norm<true>,  256, 0) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    st->hc_ll_max_resident_ctas = 0;
+                } else {
+                    st->hc_ll_max_resident_ctas = std::min(st->hc_ll_max_resident_ctas, nsm * std::min(hc_ll_f16, hc_ll_bf16));
+                }
+
                 int f4_f16 = 0, f4_bf16 = 0, f4_f32 = 0;
                 int ll_f16 = 0, ll_bf16 = 0, ll_f32 = 0;
                 if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&f4_f16,  k_ar1_f4_p2p_2rank_dflash2_conv_norm<half>,        256, 0) != cudaSuccess ||
@@ -3018,29 +3057,35 @@ static ar1_epi_kind ar1_negotiate_2rank_epilogue(
             plan0.post_nt == plan1.post_nt) {
         const bool hc_uses_f4 = use_f4_p2p &&
             (ar1_f4_mode > 0 ? (plan0.post_nt >= 1 && plan0.post_nt <= 16) : (plan0.post_nt == 1));
-        if (hc_uses_f4 || (size_t) plan0.post_nt * AR1_LL_2048_TOK_BYTES <= st->p2p_ll_bytes) {
-            return AR1_EPI_HC_NORM;
+        if (hc_uses_f4) {
+            if (st->hc_f4_max_resident_ctas >= 4 * plan0.post_nt) {
+                return AR1_EPI_HC_NORM;
+            }
+        } else if ((size_t) plan0.post_nt * AR1_LL_2048_TOK_BYTES <= st->p2p_ll_bytes) {
+            if (st->hc_ll_max_resident_ctas >= 32) {
+                return AR1_EPI_HC_NORM;
+            }
         }
-        return AR1_EPI_HC_POST;
+        return (st->ll_max_resident_ctas >= AR1_LL_BLOCKS) ? AR1_EPI_HC_POST : AR1_EPI_NONE;
     }
     if (plan0.matched_post != nullptr && plan1.matched_post != nullptr &&
             plan0.post_n_embd == plan1.post_n_embd && plan0.post_nt == plan1.post_nt) {
-        return AR1_EPI_HC_POST;
+        return (st->ll_max_resident_ctas >= AR1_LL_BLOCKS) ? AR1_EPI_HC_POST : AR1_EPI_NONE;
     }
     if (st->all_ampere && plan0.kind == AR1_EPI_DF2_CONV_NORM && plan1.kind == AR1_EPI_DF2_CONV_NORM &&
             plan0.df2_nt == plan1.df2_nt && plan0.df2_group_size == plan1.df2_group_size) {
         const bool df2_uses_f4 = use_f4_p2p &&
             (ar1_f4_mode > 0 ? (plan0.df2_nt >= 1 && plan0.df2_nt <= 16) : (plan0.df2_nt == 1)) &&
             (plan0.df2_group_size % 4) == 0;
-        // Multi-token aliasing DF2 runs an in-kernel grid-wide CTA barrier; symmetrically require
-        // proven full-grid CTA co-residency on every rank before admitting the aliased epilogue.
-        const bool any_needs_bar = (plan0.df2_needs_bar || plan1.df2_needs_bar) && plan0.df2_nt > 1;
+        // Both disjoint and aliased multi-token DF2 kernels wait on peer/predecessor token CTAs
+        // (and LL DF2 launches an 8-CTA grid with CTA-0 scrub + predecessor polling); symmetrically
+        // require full-grid CTA co-residency on every rank before admitting the epilogue.
         if (df2_uses_f4) {
-            if (!any_needs_bar || st->df2_f4_max_resident_ctas >= plan0.df2_nt) {
+            if (st->df2_f4_max_resident_ctas >= plan0.df2_nt) {
                 return AR1_EPI_DF2_CONV_NORM;
             }
         } else if ((size_t) plan0.df2_nt * AR1_LL_2048_TOK_BYTES <= st->p2p_ll_bytes) {
-            if (!any_needs_bar || st->df2_ll_max_resident_ctas >= 8) {
+            if (st->df2_ll_max_resident_ctas >= 8) {
                 return AR1_EPI_DF2_CONV_NORM;
             }
         }
@@ -3084,9 +3129,10 @@ static ar1_prepared_plan ar1_build_rank_plan(
     plan.multi_block = st->mb_resident && msg_bytes > mb_from && plan.n4 >= st->n_ranks * AR1_MB_BLOCKS;
 
     const size_t ll_need     = (size_t) ((plan.n + 2) / 3) * 16;
+    const bool   ll_8cta_ok  = (st->ll_max_resident_ctas >= AR1_LL_BLOCKS);
     const bool   can_p2p_2r  = st->use_p2p && st->n_ranks == 2 && ll_need <= st->p2p_ll_bytes;
-    const bool   can_p2p_nr  = st->use_p2p && !can_p2p_2r && ll_need <= st->p2p_ll_bytes;
-    const bool   can_host_ll = ll_need <= st->host_ll_bytes;
+    const bool   can_p2p_nr  = st->use_p2p && !can_p2p_2r && ll_need <= st->p2p_ll_bytes && ll_8cta_ok;
+    const bool   can_host_ll = ll_need <= st->host_ll_bytes && ll_8cta_ok;
     plan.ll = !plan.multi_block && msg_bytes <= ar1_ll_max_bytes() &&
               st->n_ranks <= AR1_LL_MAX_RANKS && (can_p2p_2r || can_p2p_nr || can_host_ll);
     if (plan.ll) {
@@ -3095,21 +3141,29 @@ static ar1_prepared_plan ar1_build_rank_plan(
         plan.use_p2p_nr = can_p2p_nr;
         if (plan.use_p2p_2r) {
             plan.agreed_kind = ar1_negotiate_2rank_epilogue(st, tensors, rank, next_all, cur_all, plan.epi);
-            plan.use_f4_p2p  = ar1_use_f4_mode_enabled(st, plan.ar1_f4_mode);
-            if (plan.agreed_kind == AR1_EPI_HC_NORM) {
-                plan.hc_mix_gamma = (const float *) plan.epi.matched_mix->src[1]->data;
-                plan.hc_mix_eps   = ggml_get_op_params_f32(plan.epi.matched_mix, 0);
-            } else if (plan.agreed_kind == AR1_EPI_DF2_CONV_NORM) {
-                plan.df2_proj      = (const float *) plan.epi.matched_df2_conv->src[1]->data;
-                plan.df2_base      = plan.epi.matched_df2_conv->src[2]->data;
-                plan.df2_base_type = plan.epi.matched_df2_conv->src[2]->type;
-                plan.df2_res_ptr   = (const float *) plan.epi.df2_residual->data;
-                plan.df2_gam_ptr   = (const float *) plan.epi.df2_gamma->data;
-                plan.df2_add_ptr   = (float *) plan.epi.matched_df2_add->data;
-                plan.df2_mul_ptr   = (float *) plan.epi.matched_df2_mul->data;
-                plan.df2_side      = ggml_get_op_params_i32(plan.epi.matched_df2_conv, 0);
-                plan.df2_block_sz  = ggml_get_op_params_i32(plan.epi.matched_df2_conv, 2);
-                memcpy(&plan.df2_eps, plan.epi.matched_df2_rms->op_params, sizeof(float));
+            if (plan.agreed_kind == AR1_EPI_NONE && !ll_8cta_ok) {
+                // Multi-CTA LL fallback (k_ar1_ll_p2p_2rank / k_ar1_ll) cannot co-reside all 8 CTAs;
+                // decline LL completely so both ranks take the 1-CTA-per-GPU Host SB fallback.
+                plan.ll          = 0;
+                plan.use_p2p_2r  = false;
+                plan.use_p2p_nr  = false;
+            } else {
+                plan.use_f4_p2p  = ar1_use_f4_mode_enabled(st, plan.ar1_f4_mode);
+                if (plan.agreed_kind == AR1_EPI_HC_NORM) {
+                    plan.hc_mix_gamma = (const float *) plan.epi.matched_mix->src[1]->data;
+                    plan.hc_mix_eps   = ggml_get_op_params_f32(plan.epi.matched_mix, 0);
+                } else if (plan.agreed_kind == AR1_EPI_DF2_CONV_NORM) {
+                    plan.df2_proj      = (const float *) plan.epi.matched_df2_conv->src[1]->data;
+                    plan.df2_base      = plan.epi.matched_df2_conv->src[2]->data;
+                    plan.df2_base_type = plan.epi.matched_df2_conv->src[2]->type;
+                    plan.df2_res_ptr   = (const float *) plan.epi.df2_residual->data;
+                    plan.df2_gam_ptr   = (const float *) plan.epi.df2_gamma->data;
+                    plan.df2_add_ptr   = (float *) plan.epi.matched_df2_add->data;
+                    plan.df2_mul_ptr   = (float *) plan.epi.matched_df2_mul->data;
+                    plan.df2_side      = ggml_get_op_params_i32(plan.epi.matched_df2_conv, 0);
+                    plan.df2_block_sz  = ggml_get_op_params_i32(plan.epi.matched_df2_conv, 2);
+                    memcpy(&plan.df2_eps, plan.epi.matched_df2_rms->op_params, sizeof(float));
+                }
             }
         }
     }

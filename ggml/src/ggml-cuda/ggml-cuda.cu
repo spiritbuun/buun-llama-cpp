@@ -2364,8 +2364,16 @@ static bool ggml_cuda_upload_async(void * dst, const void * data, size_t size, b
     }
     if (n_chunks > 0) {
         // Reserve the entire descriptor batch BEFORE memcpy/push_back so a host std::bad_alloc
-        // cannot leave partial descriptors pointing into unadvanced ring bytes.
-        ring.pending.reserve(ring.pending.size() + n_chunks);
+        // cannot leave partial descriptors pointing into unadvanced ring bytes. On reserve failure,
+        // flush any earlier pending descriptors onto cudaStreamPerThread and return false so the
+        // public tensor-set caller falls back cleanly to a stream-ordered ordinary H2D copy.
+        try {
+            ring.pending.reserve(ring.pending.size() + n_chunks);
+        } catch (const std::bad_alloc &) {
+            ggml_cuda_flush_uploads(ring, cudaStreamPerThread);
+            ggml_cuda_order_per_thread_after_direct(ring);
+            return false;
+        }
     }
     memcpy(ring.host + ring.offset, data, size);
     if (n_chunks > 0) {
@@ -3765,6 +3773,17 @@ static void ggml_backend_cuda_step_wait_uploads(ggml_backend_t backend) {
     ggml_cuda_set_device(dev);
     ggml_cuda_dispatch_pending_step_upload(cuda_ctx);
     ggml_cuda_wait_uploads(stream, /*known_not_capturing=*/true);
+}
+
+// Non-allocating, non-staging drain for any staged pending_step_upload on `backend`:
+// launches k_upload_scatter and records ring.direct_event so upload-ring wraparound can never
+// reuse bytes referenced by an unsubmitted scatter after an aborted/failed step.
+static void ggml_backend_cuda_step_drain_uploads(ggml_backend_t backend) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    if (cuda_ctx->pending_step_upload.n_blocks > 0) {
+        ggml_cuda_set_device(cuda_ctx->device);
+        ggml_cuda_dispatch_pending_step_upload(cuda_ctx);
+    }
 }
 
 static std::mutex                                                 g_step_capture_ids_mtx;
@@ -24884,6 +24903,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_step_wait_uploads") == 0) {
         return (void *)ggml_backend_cuda_step_wait_uploads;
+    }
+    if (strcmp(name, "ggml_backend_step_drain_uploads") == 0) {
+        return (void *)ggml_backend_cuda_step_drain_uploads;
     }
     if (strcmp(name, "ggml_backend_step_capture_begin") == 0) {
         return (void *)ggml_backend_cuda_step_capture_begin;

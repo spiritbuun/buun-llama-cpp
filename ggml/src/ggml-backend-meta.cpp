@@ -2584,6 +2584,7 @@ struct ggml_backend_meta_context {
     ggml_backend_step_capturable_t    step_capturable    = nullptr;
     ggml_backend_step_epoch_t         step_epoch         = nullptr;
     ggml_backend_step_wait_uploads_t  step_wait_uploads  = nullptr;
+    ggml_backend_step_wait_uploads_t  step_drain_uploads = nullptr;
     ggml_backend_step_capture_begin_t step_capture_begin = nullptr;
     ggml_backend_step_capture_end_t   step_capture_end   = nullptr;
     ggml_backend_step_launch_t        step_launch        = nullptr;
@@ -2734,6 +2735,7 @@ struct ggml_backend_meta_context {
             step_capturable    = (ggml_backend_step_capturable_t)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_capturable");
             step_epoch         = (ggml_backend_step_epoch_t)         ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_epoch");
             step_wait_uploads  = (ggml_backend_step_wait_uploads_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_wait_uploads");
+            step_drain_uploads = (ggml_backend_step_wait_uploads_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_drain_uploads");
             step_capture_begin = (ggml_backend_step_capture_begin_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_capture_begin");
             step_capture_end   = (ggml_backend_step_capture_end_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_capture_end");
             step_launch        = (ggml_backend_step_launch_t)        ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_launch");
@@ -3036,22 +3038,50 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
 
-    // Stage/wait pending uploads across all ranks atomically wrt host OOM: if any rank throws
-    // std::bad_alloc during bookkeeping growth, drain already-staged earlier ranks (non-allocating,
-    // launching their scatter kernel + recording direct_event) before returning false.
-    auto stage_uploads_all = [&]() -> bool {
-        size_t staged = 0;
-        try {
-            for (size_t j = 0; j < n_backends; j++) {
-                backend_ctx->step_wait_uploads(backend_ctx->backend_configs[j].backend);
-                staged = j + 1;
+    // RAII owner for staged TP uploads across recording, replay, and eager execution:
+    // stays alive until every staged rank's scatter has been submitted, and on ANY early exit
+    // (nonthrowing error status, skipped rank after peer failure, or exception) drains remaining
+    // staged scatters without allocating or staging new work so upload-ring wraparound always
+    // sees the recorded completion event.
+    struct staged_uploads_guard {
+        ggml_backend_meta_context * ctx      = nullptr;
+        size_t                      n_staged = 0;
+
+        void drain_all() noexcept {
+            if (ctx == nullptr) {
+                return;
             }
-            return true;
-        } catch (const std::bad_alloc &) {
-            for (size_t k = 0; k < staged; k++) {
-                backend_ctx->step_wait_uploads(backend_ctx->backend_configs[k].backend);
+            for (size_t k = 0; k < n_staged; k++) {
+                if (ctx->step_drain_uploads != nullptr) {
+                    ctx->step_drain_uploads(ctx->backend_configs[k].backend);
+                } else if (ctx->step_wait_uploads != nullptr) {
+                    try {
+                        ctx->step_wait_uploads(ctx->backend_configs[k].backend);
+                    } catch (...) {
+                    }
+                }
             }
-            return false;
+            n_staged = 0;
+        }
+
+        bool stage_all(size_t n) {
+            try {
+                for (size_t j = 0; j < n; j++) {
+                    ctx->step_wait_uploads(ctx->backend_configs[j].backend);
+                    n_staged = j + 1;
+                }
+                return true;
+            } catch (const std::bad_alloc &) {
+                drain_all();
+                return false;
+            } catch (...) {
+                drain_all();
+                throw;
+            }
+        }
+
+        ~staged_uploads_guard() {
+            drain_all();
         }
     };
 
@@ -3065,7 +3095,8 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
         for (size_t j = 0; j < n_backends; j++) {
             launched_j[j] = 1;
         }
-        if (!stage_uploads_all()) {
+        staged_uploads_guard upload_guard{ backend_ctx, 0 };
+        if (!upload_guard.stage_all(n_backends)) {
             alloc_failed = true;
             return false;
         }
@@ -3748,8 +3779,11 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
 
         // A backend's compute only waits on the async input uploads of its calling thread, and the inputs
         // were uploaded from this one; a capture already ordered them before it began.
+        // Keep `upload_guard` alive across the entire eager evaluation so any early/partial rank failure
+        // drains unsubmitted staged scatters on skipped ranks before returning.
+        staged_uploads_guard upload_guard{ backend_ctx, 0 };
         if (!capturing && backend_ctx->step_wait_uploads != nullptr) {
-            if (!stage_uploads_all()) {
+            if (!upload_guard.stage_all(n_backends)) {
                 return GGML_STATUS_ALLOC_FAILED;
             }
         }
@@ -4121,11 +4155,19 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 }
             }
             if (capturable) {
+                try {
+                // Own staged uploads across epoch snapshot, steps allocation, and capture setup so any
+                // failure/OOM drains unsubmitted scatters on non-capturing streams (declared BEFORE
+                // capture_unwind so active captures end first on unwind).
+                staged_uploads_guard rec_upload_guard{ backend_ctx, 0 };
+                if (!rec_upload_guard.stage_all(n_backends)) {
+                    layout_lease.unlock();
+                    return GGML_STATUS_ALLOC_FAILED;
+                }
                 // Snapshot each rank's epoch before any rank begins capture so a concurrent
                 // weight-buffer upload between ranks cannot yield mismatched per-rank step graphs.
                 std::vector<uint64_t> pre_epochs(n_backends, 0);
                 for (size_t j = 0; j < n_backends; j++) {
-                    backend_ctx->step_wait_uploads(backend_ctx->backend_configs[j].backend);
                     pre_epochs[j] = backend_ctx->step_epoch(backend_ctx->backend_configs[j].backend);
                 }
                 size_t n_began = 0;
@@ -4272,6 +4314,10 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                                 step_sig, epoch_moved ? "epoch changed during capture" : "fallback all-reduce or capture error");
                     }
                     // the captured attempt executed nothing: run for real below
+                }
+                } catch (const std::bad_alloc &) {
+                    layout_lease.unlock();
+                    return GGML_STATUS_ALLOC_FAILED;
                 }
             }
         }
