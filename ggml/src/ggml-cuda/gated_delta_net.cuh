@@ -37,3 +37,17 @@ void ggml_cuda_gdn_deferred_materialize_ptr_2d(int device, const void * ptr, siz
 void ggml_cuda_gdn_deferred_invalidate_ptr(int device, const void * ptr, size_t nbytes, cudaStream_t stream, bool sync);
 void ggml_cuda_gdn_deferred_free_range(int device, const void * ptr, size_t nbytes);
 uint64_t ggml_cuda_gdn_deferred_epoch(int device);
+
+// Brackets a CUDA graph replay on `device`/`stream` when deferred GDN records exist on `device`,
+// ordering the graph after prior off-stream/PTDS materializations and publishing a device-wide
+// graph completion event for subsequent off-stream readers. Zero-cost (~1 ns atomic check) when
+// no deferred GDN records are registered on `device`.
+struct ggml_cuda_gdn_deferred_graph_launch_guard {
+    int          device = -1;
+    cudaStream_t stream = nullptr;
+    bool         active = false;
+    ggml_cuda_gdn_deferred_graph_launch_guard(int device, cudaStream_t stream);
+    ggml_cuda_gdn_deferred_graph_launch_guard(const ggml_cuda_gdn_deferred_graph_launch_guard &) = delete;
+    ggml_cuda_gdn_deferred_graph_launch_guard & operator=(const ggml_cuda_gdn_deferred_graph_launch_guard &) = delete;
+    ~ggml_cuda_gdn_deferred_graph_launch_guard();
+};

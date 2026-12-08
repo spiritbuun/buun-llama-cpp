@@ -2803,7 +2803,15 @@ bool llama_context::dflash_draft_stage_consume_deferred() {
         return false;
     }
     dflash_deferred_carry.armed = false;
-    return true;
+    if (!dflash_deferred_carry.has_dft) {
+        return true;
+    }
+    auto dft_life = dflash_deferred_carry.dft_life.lock();
+    if (!dft_life) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(dft_life->mtx);
+    return dft_life->ctx != nullptr;
 }
 
 bool llama_context::dflash_draft_stage_carry(int32_t src_row0, int32_t n_rows, int32_t dst_row0, llama_context * ctx_dft) {

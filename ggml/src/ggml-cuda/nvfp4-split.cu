@@ -62,33 +62,37 @@ static __device__ __forceinline__ __half2 nvfp4_split_fp8_scales_x128_half2(uint
 }
 
 static __device__ __noinline__ float nvfp4_split_dot32_f32_cold(uint4 q, uint16_t s, const float * __restrict__ xf) {
-    // Full FP32 dot fallback taken ONLY when amax(x) > 1024: accumulates directly in physical
-    // FP32 units (both decoded E2M1 weights and FP8 block scales) so arbitrarily large inputs
-    // with representable results cannot overflow and tiny elements cannot underflow.
+    // Full FP64-accumulated dot fallback taken ONLY when amax(x) > 1024: preserves exact
+    // physical scaling across the entire finite FP32 dynamic range (neither w*x overflow before
+    // applying small E4M3 block scales nor tiny-term underflow is possible in IEEE double).
     const __half2 sc = nvfp4_split_fp8_scales_x128_half2((uint8_t) (s & 0xFFU), (uint8_t) (s >> 8));
     const float2 sc_f = __half22float2(sc);
-    const float sc0 = sc_f.x * (1.0f / 128.0f);
-    const float sc1 = sc_f.y * (1.0f / 128.0f);
+    const double sc0 = (double) sc_f.x * (1.0 / 128.0);
+    const double sc1 = (double) sc_f.y * (1.0 / 128.0);
     const float4 * x4 = reinterpret_cast<const float4 *>(xf);
-    auto acc_u32 = [&](uint32_t qw, int idx, float & acc) {
+    auto acc_u32 = [&](uint32_t qw, int idx, double & acc) {
         const float4 xv0 = x4[idx];
         const float2 w0  = __half22float2(nvfp4_split_e2m1x2_raw_half2(qw      ));
         const float2 w1  = __half22float2(nvfp4_split_e2m1x2_raw_half2(qw >>  8));
-        acc = fmaf(w0.x * 16384.0f, xv0.x, acc); acc = fmaf(w0.y * 16384.0f, xv0.y, acc);
-        acc = fmaf(w1.x * 16384.0f, xv0.z, acc); acc = fmaf(w1.y * 16384.0f, xv0.w, acc);
+        acc = fma((double) w0.x * 16384.0, (double) xv0.x, acc);
+        acc = fma((double) w0.y * 16384.0, (double) xv0.y, acc);
+        acc = fma((double) w1.x * 16384.0, (double) xv0.z, acc);
+        acc = fma((double) w1.y * 16384.0, (double) xv0.w, acc);
         const float4 xv1 = x4[idx + 1];
         const float2 w2  = __half22float2(nvfp4_split_e2m1x2_raw_half2(qw >> 16));
         const float2 w3  = __half22float2(nvfp4_split_e2m1x2_raw_half2(qw >> 24));
-        acc = fmaf(w2.x * 16384.0f, xv1.x, acc); acc = fmaf(w2.y * 16384.0f, xv1.y, acc);
-        acc = fmaf(w3.x * 16384.0f, xv1.z, acc); acc = fmaf(w3.y * 16384.0f, xv1.w, acc);
+        acc = fma((double) w2.x * 16384.0, (double) xv1.x, acc);
+        acc = fma((double) w2.y * 16384.0, (double) xv1.y, acc);
+        acc = fma((double) w3.x * 16384.0, (double) xv1.z, acc);
+        acc = fma((double) w3.y * 16384.0, (double) xv1.w, acc);
     };
-    float acc0 = 0.0f;
+    double acc0 = 0.0;
     acc_u32(q.x, 0, acc0);
     acc_u32(q.y, 2, acc0);
-    float acc1 = 0.0f;
+    double acc1 = 0.0;
     acc_u32(q.z, 4, acc1);
     acc_u32(q.w, 6, acc1);
-    return fmaf(sc0, acc0, sc1 * acc1);
+    return (float) fma(sc0, acc0, sc1 * acc1);
 }
 
 static __device__ __forceinline__ float nvfp4_split_dot32_hfma2(uint4 q, uint16_t s, const __half2 * __restrict__ xh) {
