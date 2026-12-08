@@ -1694,7 +1694,8 @@ static bool ar1_first_touch_on_node(void * p, size_t bytes, int node) {
     cpu_set_t set;
     CPU_ZERO(&set);
     int n_cpus = 0;
-    for (char * tok = strtok(list, ",\n"); tok != nullptr; tok = strtok(nullptr, ",\n")) {
+    char * saveptr = nullptr;
+    for (char * tok = strtok_r(list, ",\n", &saveptr); tok != nullptr; tok = strtok_r(nullptr, ",\n", &saveptr)) {
         int a = 0, b = 0;
         if (sscanf(tok, "%d-%d", &a, &b) == 2) {
             for (int c = a; c <= b && c < CPU_SETSIZE; c++) { CPU_SET(c, &set); n_cpus++; }

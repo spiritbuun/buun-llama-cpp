@@ -1996,7 +1996,7 @@ static inline bool ggml_can_repeat_rows(const struct ggml_tensor * t0, const str
 
 ////////////////////////////////////////////////////////////////////////////////
 
-struct ggml_context * ggml_init(struct ggml_init_params params) {
+static struct ggml_context * ggml_init_impl(struct ggml_init_params params, bool abort_on_oom) {
     static bool is_first_call = true;
 
     ggml_critical_section_start();
@@ -2010,18 +2010,39 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
 
     ggml_critical_section_end();
 
-    struct ggml_context * ctx = GGML_MALLOC(sizeof(struct ggml_context));
+    struct ggml_context * ctx = abort_on_oom
+        ? (struct ggml_context *) GGML_MALLOC(sizeof(struct ggml_context))
+        : (struct ggml_context *) malloc(sizeof(struct ggml_context));
+    if (ctx == NULL) {
+        return NULL;
+    }
 
     // allow to call ggml_init with 0 size
     if (params.mem_size == 0) {
         params.mem_size = GGML_MEM_ALIGN;
     }
 
+    if (!params.mem_buffer && params.mem_size > SIZE_MAX - (GGML_MEM_ALIGN - 1)) {
+        GGML_FREE(ctx);
+        if (abort_on_oom) {
+            GGML_ABORT("ggml_init: mem_size overflow");
+        }
+        return NULL;
+    }
+
     const size_t mem_size = params.mem_buffer ? params.mem_size : GGML_PAD(params.mem_size, GGML_MEM_ALIGN);
+    void * mem_buffer = params.mem_buffer ? params.mem_buffer : ggml_aligned_malloc(mem_size);
+    if (mem_buffer == NULL) {
+        GGML_FREE(ctx);
+        if (abort_on_oom) {
+            GGML_ASSERT(mem_buffer != NULL);
+        }
+        return NULL;
+    }
 
     *ctx = (struct ggml_context) {
         /*.mem_size           =*/ mem_size,
-        /*.mem_buffer         =*/ params.mem_buffer ? params.mem_buffer : ggml_aligned_malloc(mem_size),
+        /*.mem_buffer         =*/ mem_buffer,
         /*.mem_buffer_owned   =*/ params.mem_buffer ? false : true,
         /*.no_alloc           =*/ params.no_alloc,
         /*.n_objects          =*/ 0,
@@ -2029,13 +2050,19 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
         /*.objects_end        =*/ NULL,
     };
 
-    GGML_ASSERT(ctx->mem_buffer != NULL);
-
     GGML_ASSERT_ALIGNED(ctx->mem_buffer);
 
     GGML_PRINT_DEBUG("%s: context initialized\n", __func__);
 
     return ctx;
+}
+
+struct ggml_context * ggml_init(struct ggml_init_params params) {
+    return ggml_init_impl(params, true);
+}
+
+struct ggml_context * ggml_init_fallible(struct ggml_init_params params) {
+    return ggml_init_impl(params, false);
 }
 
 void ggml_reset(struct ggml_context * ctx) {

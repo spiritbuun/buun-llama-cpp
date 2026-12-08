@@ -2391,7 +2391,10 @@ static bool ggml_cuda_upload_async(void * dst, const void * data, size_t size, b
 }
 
 // Order a compute stream after every upload this thread has issued.
-static void ggml_cuda_wait_uploads(cudaStream_t stream, bool known_not_capturing = false) {
+// When `sync_fallback_on_oom` is true, a host std::bad_alloc while growing `ring.waited`
+// falls back to an allocation-free, stream-ordered synchronous flush so already-queued
+// pending uploads are always submitted and cleared instead of throwing or remaining stranded.
+static void ggml_cuda_wait_uploads(cudaStream_t stream, bool known_not_capturing = false, bool sync_fallback_on_oom = false) {
     auto & ring = ggml_cuda_uploads[ggml_cuda_get_device()];
     if (ring.host == nullptr) {
         return;
@@ -2432,18 +2435,32 @@ static void ggml_cuda_wait_uploads(cudaStream_t stream, bool known_not_capturing
     if (capture == cudaStreamCaptureStatusNone) {
         const bool   found_waited = (waited != ring.waited.end());
         const size_t waited_idx   = found_waited ? (size_t) (waited - ring.waited.begin()) : 0;
+        bool         track_stream = true;
         if (!found_waited) {
-            // Reserve stream-tracking slot BEFORE flushing uploads so a host std::bad_alloc leaves
-            // pending deferred uploads intact and lets graph_compute unwind cleanly.
-            ring.waited.reserve(ring.waited.size() + 1);
+            if (sync_fallback_on_oom) {
+                try {
+                    ring.waited.reserve(ring.waited.size() + 1);
+                } catch (const std::bad_alloc &) {
+                    track_stream = false;
+                }
+            } else {
+                // Reserve stream-tracking slot BEFORE flushing uploads so a host std::bad_alloc leaves
+                // pending deferred uploads intact and lets graph_compute unwind cleanly.
+                ring.waited.reserve(ring.waited.size() + 1);
+            }
         }
         // Flush deferred k_upload_scatter directly onto `stream` now that all prior writes precede it.
         ggml_cuda_flush_uploads(ring, stream);
         if (found_waited) {
             ring.waited[waited_idx].per_thread = ring.n_per_thread_uploads;
             ring.waited[waited_idx].direct     = ring.n_direct_flushes;
-        } else {
+        } else if (track_stream) {
             ring.waited.push_back({ stream, ring.n_per_thread_uploads, ring.n_direct_flushes });
+        } else {
+            // Host OOM while growing `ring.waited`: `stream` is already ordered after all prior
+            // uploads and `ring.pending` is now submitted and cleared; synchronize `stream` so the
+            // handoff completes without throwing or leaving queued writes behind.
+            CUDA_CHECK(cudaStreamSynchronize(stream));
         }
     }
 }
@@ -3720,12 +3737,13 @@ static void ggml_cuda_dispatch_pending_step_upload(ggml_backend_cuda_context * c
 
 // Legacy non-staging wait hook: immediately dispatches any pending scatter and fences
 // all thread-local uploads onto the backend's stream so older cores that never invoke
-// ggml_backend_step_drain_uploads_v2 can never orphan a staged scatter.
+// ggml_backend_step_drain_uploads_v2 can never orphan a staged scatter. Uses a synchronous
+// OOM fallback so post-write handoffs never throw or strand pending ring descriptors.
 static void ggml_backend_cuda_step_wait_uploads(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_dispatch_pending_step_upload(cuda_ctx);
-    ggml_cuda_wait_uploads(cuda_ctx->stream(), /*known_not_capturing=*/true);
+    ggml_cuda_wait_uploads(cuda_ctx->stream(), /*known_not_capturing=*/true, /*sync_fallback_on_oom=*/true);
 }
 
 // Versioned v2 staging hook (paired with ggml_backend_step_drain_uploads_v2):

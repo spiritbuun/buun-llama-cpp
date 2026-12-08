@@ -32,6 +32,8 @@ void ggml_print_backtrace(void);
 
 uint64_t ggml_graph_next_uid(void);
 
+GGML_API struct ggml_context * ggml_init_fallible(struct ggml_init_params params);
+
 #ifndef MIN
 #    define MIN(a, b) ((a) < (b) ? (a) : (b))
 #endif
