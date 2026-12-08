@@ -18,11 +18,13 @@ bool                   ggml_cuda_ar_oneshot_eligible(const ggml_cuda_ar_oneshot 
 bool                   ggml_cuda_ar_oneshot_allreduce(ggml_cuda_ar_oneshot * st, ggml_backend_t * backends, ggml_tensor ** tensors);
 // enqueue only this rank's part (callable concurrently from one thread per rank); `next` (nullable) is the
 // rank's subgraph that follows the reduce, whose first small weights are prefetched into L2 meanwhile.
-// `next_all` (nullable array of length n_ranks) exposes all ranks' next subgraphs (read-only) so
-// every rank independently computes the exact same negotiated epilogue/wire protocol.
+// `cur_all` and `next_all` (nullable arrays of length n_ranks) expose all ranks' current and next subgraphs
+// (read-only, carrying whole-graph use_counts) so every rank independently negotiates the exact same
+// epilogue/wire protocol and proves whole-graph deadness before eliding writes to the reduced tensor.
 bool                   ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend_t backend, ggml_tensor ** tensors, int rank,
                                                            const ggml_cgraph * next,
-                                                           const ggml_cgraph * const * next_all = nullptr);
+                                                           const ggml_cgraph * const * next_all = nullptr,
+                                                           const ggml_cgraph * const * cur_all = nullptr);
 
 // Per-context handoff when the 2-rank P2P LL AllReduce fuses the leading DSV4_HC_POST (and optional
 // DSV4_HC_MIX RMSNorm into FP16/BF16) of `next`. Owned by ggml_backend_cuda_context so sibling

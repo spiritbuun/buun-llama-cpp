@@ -46,9 +46,10 @@ struct ggml_cuda_ar_oneshot {
 
     // device-visible pointers to the flag block, per rank (mapped memory may map differently per device)
     char * dev_base[GGML_CUDA_AR1_MAX_RANKS] = {};
-    // device-side per-rank state: [0] launch counter (token x blocks), [1..3] large-message phase counters,
-    // [4] current large token, [5] previous large token, [6 + slot] last token that used each small slot
-    int  * dev_state[GGML_CUDA_AR1_MAX_RANKS] = {};
+    // device-side per-rank state (uint32_t): [0..1] uint64 launch counter (token x blocks),
+    // [2..3] large-message phase counters, [4] current large token, [5] previous large token,
+    // [6 + slot] last token that used each small slot, [6 + SLOTS + 0..15] LL DF2 CTA barrier
+    uint32_t * dev_state[GGML_CUDA_AR1_MAX_RANKS] = {};
 
     // direct P2P VRAM push-to-peer buffers for LL decode AllReduce (allocated when full P2P mesh is available)
     bool       use_p2p      = false;
@@ -63,17 +64,17 @@ struct ggml_cuda_ar_oneshot {
 };
 // flags live in mapped host memory: system-scope acquire loads and release stores, with a system fence after
 // each store so the flag is pushed out while the same thread keeps polling
-static __device__ __forceinline__ int ar1_load_flag(const int * p) {
+static __device__ __forceinline__ uint32_t ar1_load_flag(const uint32_t * p) {
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    int v;
+    uint32_t v;
     asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
 #else
     NO_DEVICE_CODE;
-    return 0;
+    return 0u;
 #endif
 }
-static __device__ __forceinline__ void ar1_store_flag(int * p, int v) {
+static __device__ __forceinline__ void ar1_store_flag(uint32_t * p, uint32_t v) {
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
     __threadfence_system();
@@ -85,13 +86,13 @@ static __device__ __forceinline__ void ar1_store_flag(int * p, int v) {
 // flag address of (slot, rank, which) inside the host block: 0 = slice published, 1 = done reading, 2 = own
 // chunk reduced (scatter mode)
 static constexpr int AR1_FLAGS_PER_RANK = 3;
-static __device__ __forceinline__ int * ar1_flag(char * base, size_t data_bytes, int n_ranks, int slot, int rank, int which) {
-    return (int *) (base + data_bytes + ((size_t) (slot * n_ranks + rank) * AR1_FLAGS_PER_RANK + which) * GGML_CUDA_AR1_LINE);
+static __device__ __forceinline__ uint32_t * ar1_flag(char * base, size_t data_bytes, int n_ranks, uint32_t slot, int rank, int which) {
+    return (uint32_t *) (base + data_bytes + ((size_t) (slot * (uint32_t) n_ranks + (uint32_t) rank) * AR1_FLAGS_PER_RANK + (size_t) which) * GGML_CUDA_AR1_LINE);
 }
-// Wait for the peer before using its slice. Never continue with incomplete data.
-static __device__ __forceinline__ void ar1_spin(const int * f, int value) {
+// Wait for the peer before using its slice. Wrap-safe unsigned generation comparison.
+static __device__ __forceinline__ void ar1_spin(const uint32_t * f, uint32_t value) {
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    while (ar1_load_flag(f) < value) {
+    while ((int32_t) (ar1_load_flag(f) - value) < 0) {
         __nanosleep(100);
     }
 #else
@@ -103,7 +104,7 @@ static __device__ __forceinline__ void ar1_spin(const int * f, int value) {
 struct ar1_bases {
     char * p[GGML_CUDA_AR1_MAX_RANKS];
 };
-static __device__ __forceinline__ float4 * ar1_slice(const ar1_bases & b, size_t max_bytes, int slot, int rank) {
+static __device__ __forceinline__ float4 * ar1_slice(const ar1_bases & b, size_t max_bytes, uint32_t slot, int rank) {
     return (float4 *) (b.p[rank] + (size_t) slot * max_bytes);
 }
 
@@ -116,28 +117,35 @@ static constexpr int AR1_THREADS = 1024;
 // tokens (and slots) stay consistent when small and large reduces alternate
 static constexpr int AR1_MB_BLOCKS = 32;
 
+// 64-bit unsigned launch counter stored at state[0..1] (8-byte aligned from cudaMalloc):
+// immune to 32-bit sign/wrap overflow so generation tokens and ring slots stay non-negative and monotonic.
+static __device__ __forceinline__ uint32_t ar1_next_token(uint32_t * state, uint32_t inc) {
+    const unsigned long long old = atomicAdd(reinterpret_cast<unsigned long long *>(&state[0]), (unsigned long long) inc);
+    return (uint32_t) (old / (unsigned long long) AR1_MB_BLOCKS) + 1u;
+}
+
 static __global__ void __launch_bounds__(AR1_THREADS)
-k_ar1_allreduce(float4 * __restrict__ dst, char * base, const ar1_bases bases, int * state,
+k_ar1_allreduce(float4 * __restrict__ dst, char * base, const ar1_bases bases, uint32_t * state,
         const size_t data_bytes, const size_t max_bytes,
         const int n_ranks, const int rank, const int n4, const int active,
         const int scatter) {
-    __shared__ int s_token;
+    __shared__ uint32_t s_token;
     if (threadIdx.x == 0) {
-        s_token = atomicAdd(&state[0], AR1_MB_BLOCKS) / AR1_MB_BLOCKS + 1;
+        s_token = ar1_next_token(state, (uint32_t) AR1_MB_BLOCKS);
     }
     __syncthreads();
-    const int token = s_token;
-    const int slot  = token % GGML_CUDA_AR1_SLOTS;
+    const uint32_t token = s_token;
+    const uint32_t slot  = token % (uint32_t) GGML_CUDA_AR1_SLOTS;
 
     // slot reuse: every peer must have finished reading the launch that used this slot last time. That token
     // is tracked per slot (state[6 + slot]); it is not token - n_slots when large messages, which use their
     // own slot, were interleaved. Every rank runs the same sequence, so the peers' done flags reach it.
     if (threadIdx.x == 0) {
-        const int need = state[6 + slot];
+        const uint32_t need = state[6 + slot];
         state[6 + slot] = token;
-        for (int r = 0; need > 0 && r < n_ranks; r++) {
+        for (int r = 0; need != 0u && r < n_ranks; r++) {
             if (r == rank) continue;
-            const int * f = ar1_flag(base, data_bytes, n_ranks, slot, r, 1);
+            const uint32_t * f = ar1_flag(base, data_bytes, n_ranks, slot, r, 1);
             ar1_spin(f, need);
         }
     }
@@ -155,7 +163,7 @@ k_ar1_allreduce(float4 * __restrict__ dst, char * base, const ar1_bases bases, i
         // phase 2: wait for every peer's slice
         for (int r = 0; r < n_ranks; r++) {
             if (r == rank) continue;
-            const int * f = ar1_flag(base, data_bytes, n_ranks, slot, r, 0);
+            const uint32_t * f = ar1_flag(base, data_bytes, n_ranks, slot, r, 0);
             ar1_spin(f, token);
         }
         __threadfence();
@@ -183,7 +191,7 @@ k_ar1_allreduce(float4 * __restrict__ dst, char * base, const ar1_bases bases, i
             ar1_store_flag(ar1_flag(base, data_bytes, n_ranks, slot, rank, 2), token);
             for (int r = 0; r < n_ranks; r++) {
                 if (r == rank) continue;
-                const int * f = ar1_flag(base, data_bytes, n_ranks, slot, r, 2);
+                const uint32_t * f = ar1_flag(base, data_bytes, n_ranks, slot, r, 2);
                 ar1_spin(f, token);
             }
             __threadfence();
@@ -271,8 +279,8 @@ static ar1_prefetch ar1_prefetch_plan(const ggml_cgraph * next, size_t budget) {
 }
 
 static __device__ __forceinline__ float4 * ar1_p2p_slot_slice(
-        char * rank_buf, size_t slice_bytes, int n_ranks, int slot, int sender) {
-    return (float4 *) (rank_buf + ((size_t) slot * n_ranks + sender) * slice_bytes);
+        char * rank_buf, size_t slice_bytes, int n_ranks, uint32_t slot, int sender) {
+    return (float4 *) (rank_buf + ((size_t) slot * (size_t) n_ranks + (size_t) sender) * slice_bytes);
 }
 
 struct ar1_hc_post_args {
@@ -297,15 +305,15 @@ static __device__ __forceinline__ float ar1_hc_post_pv(const ar1_hc_post_args & 
 // Zero-fence 2-rank P2P LL AllReduce fused with leading identity-comb DSV4_HC_POST.
 // Eliminates standalone dsv4_hc_post_vec4_f32 kernel launch and global re-read of reduced x.
 static __global__ void __launch_bounds__(AR1_LL_THREADS)
-k_ar1_ll_p2p_2rank_hc_post(float * __restrict__ dst, int * state,
+k_ar1_ll_p2p_2rank_hc_post(float * __restrict__ dst, uint32_t * state,
         char * my_recv_base, char * peer_recv_base,
         const size_t slice_bytes, const int rank, const int n_embd, const int nt_tok, const int active,
         const ar1_prefetch pf, const ar1_hc_post_args hp) {
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    __shared__ int   s_token;
-    __shared__ float s_pv[16][4];
+    __shared__ uint32_t s_token;
+    __shared__ float    s_pv[16][4];
     if (threadIdx.x == 0) {
-        s_token = atomicAdd(&state[0], AR1_MB_BLOCKS / AR1_LL_BLOCKS) / AR1_MB_BLOCKS + 1;
+        s_token = ar1_next_token(state, (uint32_t) (AR1_MB_BLOCKS / AR1_LL_BLOCKS));
     }
     if ((int) threadIdx.x < nt_tok * 4) {
         const int t = (int) threadIdx.x >> 2;
@@ -313,12 +321,12 @@ k_ar1_ll_p2p_2rank_hc_post(float * __restrict__ dst, int * state,
         s_pv[t][h] = ar1_hc_post_pv(hp, h, t);
     }
     __syncthreads();
-    const int token = s_token;
-    const int slot  = token % GGML_CUDA_AR1_SLOTS;
+    const uint32_t token = s_token;
+    const uint32_t slot  = token % (uint32_t) GGML_CUDA_AR1_SLOTS;
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-        state[6 + slot] = 0;
+        state[6 + slot] = 0u;
     }
-    const float tag = __int_as_float(0x7FC00000 | (token & 0x3FFFFF));
+    const float tag = __uint_as_float(0x7FC00000u | (token & 0x3FFFFFu));
     const int   n   = n_embd * nt_tok;
     const int   nl  = (n + 2) / 3;
     const int   t0  = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
@@ -998,7 +1006,7 @@ k_ar1_f4_p2p_2rank_dflash2_conv_norm(
 // (n_embd == 2048, 2 <= nt <= 8, dead px after post). 100% bit-exact FP32 LL wire!
 template <bool IS_BF16>
 static __global__ void __launch_bounds__(256)
-k_ar1_ll_p2p_2rank_hc_norm(float * __restrict__ dst, int * state,
+k_ar1_ll_p2p_2rank_hc_norm(float * __restrict__ dst, uint32_t * state,
         char * my_recv_base, char * peer_recv_base,
         const size_t slice_bytes, const int rank, const int nt_tok, const int state_inc, const int active,
         const ar1_prefetch pf, const ar1_hc_post_args hp,
@@ -1014,22 +1022,22 @@ k_ar1_ll_p2p_2rank_hc_norm(float * __restrict__ dst, int * state,
     const int t   = (int) blockIdx.x;
     const int h   = (int) blockIdx.y;
 
-    __shared__ int   s_token;
-    __shared__ float s_pv;
-    __shared__ float s_sq[8];
+    __shared__ uint32_t s_token;
+    __shared__ float    s_pv;
+    __shared__ float    s_sq[8];
     __shared__ __align__(16) float s_ar[N_EMBD];
 
     if (tid == 0) {
-        s_token = atomicAdd(&state[0], state_inc) / AR1_MB_BLOCKS + 1;
+        s_token = ar1_next_token(state, (uint32_t) state_inc);
         if (t < nt_tok) {
             s_pv = ar1_hc_post_pv(hp, h, t);
         }
     }
     __syncthreads();
-    const int token = s_token;
-    const int slot  = token % GGML_CUDA_AR1_SLOTS;
+    const uint32_t token = s_token;
+    const uint32_t slot  = token % (uint32_t) GGML_CUDA_AR1_SLOTS;
     if (blockIdx.x == 0 && blockIdx.y == 0 && tid == 0) {
-        state[6 + slot] = 0;
+        state[6 + slot] = 0u;
     }
     if (t >= nt_tok) {
         return;
@@ -1037,7 +1045,7 @@ k_ar1_ll_p2p_2rank_hc_norm(float * __restrict__ dst, int * state,
 
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const float tag = __int_as_float(0x7FC00000 | (token & 0x3FFFFF));
+    const float tag = __uint_as_float(0x7FC00000u | (token & 0x3FFFFFu));
     const float * dst_t = dst + (size_t) t * N_EMBD;
     float4 * peer_tok     = (float4 *) (peer_recv_base + ((size_t) slot * 2 + (size_t) rank) * slice_bytes) + (size_t) t * NL_TOK;
     const float4 * my_tok = (const float4 *) (my_recv_base + ((size_t) slot * 2 + (size_t) (1 - rank)) * slice_bytes) + (size_t) t * NL_TOK;
@@ -1166,7 +1174,7 @@ __device__ __forceinline__ float ar1_df2_base_to_f32<nv_bfloat16>(nv_bfloat16 v)
 template <typename BaseT>
 static __global__ void __launch_bounds__(256)
 k_ar1_ll_p2p_2rank_dflash2_conv_norm(
-        float * __restrict__ dst, int * state,
+        float * __restrict__ dst, uint32_t * state,
         char * my_recv_base, char * peer_recv_base,
         const size_t slice_bytes, const int rank, const int nt_tok, const int state_inc, const int active,
         const ar1_prefetch pf,
@@ -1192,20 +1200,20 @@ k_ar1_ll_p2p_2rank_dflash2_conv_norm(
     const int lane = tid & 31;
     const int t    = (int) blockIdx.x;
 
-    __shared__ int   s_token;
-    __shared__ float s_sq[8];
-    __shared__ float s_p[256];
+    __shared__ uint32_t s_token;
+    __shared__ float    s_sq[8];
+    __shared__ float    s_p[256];
     __shared__ __align__(16) float s_cur[N_EMBD];
     __shared__ __align__(16) float s_prev[N_EMBD];
 
     if (tid == 0) {
-        s_token = atomicAdd(&state[0], state_inc) / AR1_MB_BLOCKS + 1;
+        s_token = ar1_next_token(state, (uint32_t) state_inc);
     }
     __syncthreads();
-    const int token = s_token;
-    const int slot  = token % GGML_CUDA_AR1_SLOTS;
+    const uint32_t token = s_token;
+    const uint32_t slot  = token % (uint32_t) GGML_CUDA_AR1_SLOTS;
     if (t == 0 && tid == 0) {
-        state[6 + slot] = 0;
+        state[6 + slot] = 0u;
     }
     if (t >= nt_tok) {
         return;
@@ -1216,7 +1224,7 @@ k_ar1_ll_p2p_2rank_dflash2_conv_norm(
         s_p[tid] = p_row[tid];
     }
 
-    const float tag = __int_as_float(0x7FC00000 | (token & 0x3FFFFF));
+    const float tag = __uint_as_float(0x7FC00000u | (token & 0x3FFFFFu));
     const float * dst_t = dst + (size_t) t * N_EMBD;
     float4 * peer_send = (float4 *) (peer_recv_base + ((size_t) slot * 2 + (size_t) rank) * slice_bytes) + (size_t) t * NL_TOK;
     float4 * my_loc_w  = (float4 *) (my_recv_base   + ((size_t) slot * 2 + (size_t) rank) * slice_bytes) + (size_t) t * NL_TOK;
@@ -1292,7 +1300,7 @@ k_ar1_ll_p2p_2rank_dflash2_conv_norm(
                 :: "l"(&state[6 + GGML_CUDA_AR1_SLOTS + t]), "r"(token) : "memory");
         }
         if (tid < nt_tok) {
-            int v = 0;
+            uint32_t v = 0u;
             do {
                 asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
                     : "=r"(v) : "l"(&state[6 + GGML_CUDA_AR1_SLOTS + tid]) : "memory");
@@ -1354,22 +1362,22 @@ k_ar1_ll_p2p_2rank_dflash2_conv_norm(
 // register-cached local values (<= 64 KiB) so Phase 2 never re-reads dst from DRAM/L2.
 // Accumulates in strict rank order (rank 0 + rank 1) for 100% bit-exact FP32 parity.
 static __global__ void __launch_bounds__(AR1_LL_THREADS)
-k_ar1_ll_p2p_2rank(float * __restrict__ dst, int * state,
+k_ar1_ll_p2p_2rank(float * __restrict__ dst, uint32_t * state,
         char * my_recv_base, char * peer_recv_base,
         const size_t slice_bytes, const int rank, const int n, const int active,
         const ar1_prefetch pf) {
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    __shared__ int s_token;
+    __shared__ uint32_t s_token;
     if (threadIdx.x == 0) {
-        s_token = atomicAdd(&state[0], AR1_MB_BLOCKS / AR1_LL_BLOCKS) / AR1_MB_BLOCKS + 1;
+        s_token = ar1_next_token(state, (uint32_t) (AR1_MB_BLOCKS / AR1_LL_BLOCKS));
     }
     __syncthreads();
-    const int token = s_token;
-    const int slot  = token % GGML_CUDA_AR1_SLOTS;
+    const uint32_t token = s_token;
+    const uint32_t slot  = token % (uint32_t) GGML_CUDA_AR1_SLOTS;
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-        state[6 + slot] = 0;
+        state[6 + slot] = 0u;
     }
-    const float tag = __int_as_float(0x7FC00000 | (token & 0x3FFFFF));
+    const float tag = __uint_as_float(0x7FC00000u | (token & 0x3FFFFFu));
     const int   nl  = (n + 2) / 3;
     const int   t0  = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
     const int   nt  = (int) gridDim.x * (int) blockDim.x;
@@ -1448,20 +1456,20 @@ k_ar1_ll_p2p_2rank(float * __restrict__ dst, int * state,
 // directly into every peer's local VRAM via NVLink/PCIe P2P posted writes, then polls its own local VRAM
 // and sums in strict rank order (0..n_ranks-1) for 100% bit-exact FP32 results across all ranks.
 static __global__ void __launch_bounds__(AR1_LL_THREADS)
-k_ar1_ll_p2p(float * __restrict__ dst, int * state, const ar1_bases p2p, const size_t slice_bytes,
+k_ar1_ll_p2p(float * __restrict__ dst, uint32_t * state, const ar1_bases p2p, const size_t slice_bytes,
         const int n_ranks, const int rank, const int n, const int active, const ar1_prefetch pf) {
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    __shared__ int s_token;
+    __shared__ uint32_t s_token;
     if (threadIdx.x == 0) {
-        s_token = atomicAdd(&state[0], AR1_MB_BLOCKS / AR1_LL_BLOCKS) / AR1_MB_BLOCKS + 1;
+        s_token = ar1_next_token(state, (uint32_t) (AR1_MB_BLOCKS / AR1_LL_BLOCKS));
     }
     __syncthreads();
-    const int token = s_token;
-    const int slot  = token % GGML_CUDA_AR1_SLOTS;
+    const uint32_t token = s_token;
+    const uint32_t slot  = token % (uint32_t) GGML_CUDA_AR1_SLOTS;
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-        state[6 + slot] = 0;
+        state[6 + slot] = 0u;
     }
-    const float tag = __int_as_float(0x7FC00000 | (token & 0x3FFFFF));
+    const float tag = __uint_as_float(0x7FC00000u | (token & 0x3FFFFFu));
     const int   nl  = (n + 2) / 3;
     const int   t0  = blockIdx.x * blockDim.x + threadIdx.x;
     const int   nt  = gridDim.x * blockDim.x;
@@ -1529,7 +1537,7 @@ static __global__ void __launch_bounds__(256)
 k_ar1_ll_p2p_2rank_topk_merge(
         float   * __restrict__ unary,
         int32_t * __restrict__ cands,
-        int     * state,
+        uint32_t * state,
         char    * my_recv_base,
         char    * peer_recv_base,
         const size_t slice_bytes,
@@ -1543,17 +1551,17 @@ k_ar1_ll_p2p_2rank_topk_merge(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ int s_token;
+    __shared__ uint32_t s_token;
     if (tid == 0) {
-        s_token = atomicAdd(&state[0], AR1_MB_BLOCKS) / AR1_MB_BLOCKS + 1;
+        s_token = ar1_next_token(state, (uint32_t) AR1_MB_BLOCKS);
     }
     __syncthreads();
-    const int token = s_token;
-    const int slot  = token % GGML_CUDA_AR1_SLOTS;
+    const uint32_t token = s_token;
+    const uint32_t slot  = token % (uint32_t) GGML_CUDA_AR1_SLOTS;
     if (tid == 0) {
-        state[6 + slot] = 0;
+        state[6 + slot] = 0u;
     }
-    const float tag = __int_as_float(0x7FC00000 | (token & 0x3FFFFF));
+    const float tag = __uint_as_float(0x7FC00000u | (token & 0x3FFFFFu));
 
     float4       * peer_lines = (float4 *)       (peer_recv_base + ((size_t) slot * 2 + (size_t) rank) * slice_bytes);
     const float4 * my_lines   = (const float4 *) (my_recv_base   + ((size_t) slot * 2 + (size_t) (1 - rank)) * slice_bytes);
@@ -1635,21 +1643,21 @@ k_ar1_ll_p2p_2rank_topk_merge(
 // grid-strided over lines: a thread owns the floats of its lines, so it publishes, reduces and overwrites them
 // without any barrier
 static __global__ void __launch_bounds__(AR1_LL_THREADS)
-k_ar1_ll(float * __restrict__ dst, int * state, const ar1_bases bases, const size_t max_bytes,
+k_ar1_ll(float * __restrict__ dst, uint32_t * state, const ar1_bases bases, const size_t max_bytes,
         const int n_ranks, const int rank, const int n, const int active, const ar1_prefetch pf, const int lean) {
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    __shared__ int s_token;
+    __shared__ uint32_t s_token;
     if (threadIdx.x == 0) {
-        s_token = atomicAdd(&state[0], AR1_MB_BLOCKS / AR1_LL_BLOCKS) / AR1_MB_BLOCKS + 1;
+        s_token = ar1_next_token(state, (uint32_t) (AR1_MB_BLOCKS / AR1_LL_BLOCKS));
     }
     __syncthreads();
-    const int token = s_token;
-    const int slot  = token % GGML_CUDA_AR1_SLOTS;
+    const uint32_t token = s_token;
+    const uint32_t slot  = token % (uint32_t) GGML_CUDA_AR1_SLOTS;
     // the flag-based kernel must not wait for done flags of this launch, which never come
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-        state[6 + slot] = 0;
+        state[6 + slot] = 0u;
     }
-    const float tag = __int_as_float(0x7FC00000 | (token & 0x3FFFFF));
+    const float tag = __uint_as_float(0x7FC00000u | (token & 0x3FFFFFu));
     const int   nl  = (n + 2) / 3;
     const int   t0  = blockIdx.x * blockDim.x + threadIdx.x;
     const int   nt  = gridDim.x * blockDim.x;
@@ -1740,18 +1748,18 @@ k_ar1_ll(float * __restrict__ dst, int * state, const ar1_bases bases, const siz
 // Large messages use their own slot (index GGML_CUDA_AR1_SLOTS) so they never share memory with the small
 // pipelined ones, and the host cannot know a token under graph replay, so there is exactly one such slot:
 // consecutive large reduces are serialized by the begin kernel's wait. All blocks must be co-resident.
-static constexpr int AR1_MB_SLOT = GGML_CUDA_AR1_SLOTS;
+static constexpr uint32_t AR1_MB_SLOT = (uint32_t) GGML_CUDA_AR1_SLOTS;
 
-static __global__ void k_ar1_mb_begin(char * base, int * state, const size_t data_bytes,
+static __global__ void k_ar1_mb_begin(char * base, uint32_t * state, const size_t data_bytes,
         const int n_ranks, const int rank) {
     if (threadIdx.x != 0) {
         return;
     }
-    const int token = atomicAdd(&state[0], AR1_MB_BLOCKS) / AR1_MB_BLOCKS + 1;
+    const uint32_t token = ar1_next_token(state, (uint32_t) AR1_MB_BLOCKS);
     state[4] = token;
-    const int prev = state[5]; // this rank's previous large-message token; every rank runs the same sequence
+    const uint32_t prev = state[5]; // this rank's previous large-message token; every rank runs the same sequence
     state[5] = token;
-    if (prev > 0) {
+    if (prev != 0u) {
         for (int r = 0; r < n_ranks; r++) {
             if (r == rank) continue;
             ar1_spin(ar1_flag(base, data_bytes, n_ranks, AR1_MB_SLOT, r, 1), prev);
@@ -1783,11 +1791,11 @@ static __global__ void k_ar1_f32_to_bf16(const float4 * __restrict__ src, uint2 
 }
 
 static __global__ void __launch_bounds__(AR1_THREADS)
-k_ar1_mb_reduce_bf16(float4 * __restrict__ dst, char * base, const ar1_bases bases, int * state,
+k_ar1_mb_reduce_bf16(float4 * __restrict__ dst, char * base, const ar1_bases bases, uint32_t * state,
         const size_t data_bytes, const size_t max_bytes,
         const int n_ranks, const int rank, const int n4) {
-    const int token = state[4];
-    const int slot  = AR1_MB_SLOT;
+    const uint32_t token = state[4];
+    const uint32_t slot  = AR1_MB_SLOT;
     const int nb    = gridDim.x;
     const int b     = blockIdx.x;
 
@@ -1817,7 +1825,7 @@ k_ar1_mb_reduce_bf16(float4 * __restrict__ dst, char * base, const ar1_bases bas
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
-        if (atomicAdd(&state[2], 1) % nb == nb - 1) {
+        if (atomicAdd(&state[2], 1u) % (uint32_t) nb == (uint32_t) (nb - 1)) {
             ar1_store_flag(ar1_flag(base, data_bytes, n_ranks, slot, rank, 2), token);
         }
         for (int r = 0; r < n_ranks; r++) {
@@ -1833,18 +1841,18 @@ k_ar1_mb_reduce_bf16(float4 * __restrict__ dst, char * base, const ar1_bases bas
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence_system();
-        if (atomicAdd(&state[3], 1) % nb == nb - 1) {
+        if (atomicAdd(&state[3], 1u) % (uint32_t) nb == (uint32_t) (nb - 1)) {
             ar1_store_flag(ar1_flag(base, data_bytes, n_ranks, slot, rank, 1), token);
         }
     }
 }
 
 static __global__ void __launch_bounds__(AR1_THREADS)
-k_ar1_mb_reduce(float4 * __restrict__ dst, char * base, const ar1_bases bases, int * state,
+k_ar1_mb_reduce(float4 * __restrict__ dst, char * base, const ar1_bases bases, uint32_t * state,
         const size_t data_bytes, const size_t max_bytes,
         const int n_ranks, const int rank, const int n4) {
-    const int token = state[4];
-    const int slot  = AR1_MB_SLOT;
+    const uint32_t token = state[4];
+    const uint32_t slot  = AR1_MB_SLOT;
     const int nb    = gridDim.x;
     const int b     = blockIdx.x;
 
@@ -1878,7 +1886,7 @@ k_ar1_mb_reduce(float4 * __restrict__ dst, char * base, const ar1_bases bases, i
     if (threadIdx.x == 0) {
         // per-launch counter: every launch adds exactly nb, so the block that brings the count to a multiple
         // of nb is this launch's last
-        if (atomicAdd(&state[2], 1) % nb == nb - 1) {
+        if (atomicAdd(&state[2], 1u) % (uint32_t) nb == (uint32_t) (nb - 1)) {
             ar1_store_flag(ar1_flag(base, data_bytes, n_ranks, slot, rank, 2), token);
         }
         for (int r = 0; r < n_ranks; r++) {
@@ -1895,7 +1903,7 @@ k_ar1_mb_reduce(float4 * __restrict__ dst, char * base, const ar1_bases bases, i
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence_system();
-        if (atomicAdd(&state[3], 1) % nb == nb - 1) {
+        if (atomicAdd(&state[3], 1u) % (uint32_t) nb == (uint32_t) (nb - 1)) {
             ar1_store_flag(ar1_flag(base, data_bytes, n_ranks, slot, rank, 1), token);
         }
     }
@@ -2043,8 +2051,8 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
         ggml_cuda_set_device(devices[i]);
         void * dptr = nullptr;
         if (cudaHostGetDevicePointer(&dptr, st->host_base, 0) != cudaSuccess ||
-                cudaMalloc(&st->dev_state[i], (6 + GGML_CUDA_AR1_SLOTS + 16) * sizeof(int)) != cudaSuccess ||
-                cudaMemset(st->dev_state[i], 0, (6 + GGML_CUDA_AR1_SLOTS + 16) * sizeof(int)) != cudaSuccess) {
+                cudaMalloc(&st->dev_state[i], (6 + GGML_CUDA_AR1_SLOTS + 16) * sizeof(uint32_t)) != cudaSuccess ||
+                cudaMemset(st->dev_state[i], 0, (6 + GGML_CUDA_AR1_SLOTS + 16) * sizeof(uint32_t)) != cudaSuccess) {
             (void) cudaGetLastError();
             ggml_cuda_ar_oneshot_free(st);
             return nullptr;
@@ -2283,10 +2291,11 @@ bool ggml_cuda_ar_oneshot_eligible(const ggml_cuda_ar_oneshot * st, ggml_tensor 
 }
 
 // Every rank's launches go to that rank's own stream and the mode/epilogue decisions are computed
-// symmetrically from both ranks' tensors and `next_all[0..n_ranks-1]`, so the ranks can be enqueued
-// independently (one issuer thread per device) while always agreeing on the exact wire protocol.
+// symmetrically from both ranks' tensors, `cur_all[0..n_ranks-1]`, and `next_all[0..n_ranks-1]`, so
+// the ranks can be enqueued independently (one issuer thread per device) while always agreeing on
+// the exact wire protocol and proving whole-graph deadness before eliding writes to the reduced tensor.
 bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend_t backend, ggml_tensor ** tensors, int rank,
-        const ggml_cgraph * next, const ggml_cgraph * const * next_all) {
+        const ggml_cgraph * next, const ggml_cgraph * const * next_all, const ggml_cgraph * const * cur_all) {
     if (tensors[0] != nullptr && tensors[0]->op == GGML_OP_GET_ROWS) {
         const int i = rank;
         auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
@@ -2429,7 +2438,50 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                     int32_t             df2_group_size   = 0;
                 };
 
-                auto match_rank_epilogue = [&](int r, const ggml_tensor * tensor_r, const ggml_cgraph * next_r) -> ar1_rank_epilogue_plan {
+                auto whole_graph_use_count = [](const ggml_cgraph * cur_r, const ggml_cgraph * next_r, const ggml_tensor * t) -> int {
+                    if (t == nullptr) {
+                        return -1;
+                    }
+                    if (next_r != nullptr && next_r->use_counts != nullptr) {
+                        const size_t pos = ggml_hash_find(&next_r->visited_hash_set, t);
+                        if (pos != GGML_HASHSET_FULL && ggml_bitset_get(next_r->visited_hash_set.used, pos)) {
+                            return next_r->use_counts[pos];
+                        }
+                    }
+                    if (cur_r != nullptr && cur_r->use_counts != nullptr) {
+                        const size_t pos = ggml_hash_find(&cur_r->visited_hash_set, t);
+                        if (pos != GGML_HASHSET_FULL && ggml_bitset_get(cur_r->visited_hash_set.used, pos)) {
+                            return cur_r->use_counts[pos];
+                        }
+                    }
+                    return -1;
+                };
+                auto sole_chain_to_boundary = [&](const ggml_cgraph * cur_r, const ggml_cgraph * next_r,
+                                                  const ggml_tensor * leaf, const ggml_tensor * boundary) -> bool {
+                    if (leaf == nullptr || boundary == nullptr || boundary->view_src != nullptr) {
+                        return false;
+                    }
+                    const ggml_tensor * t = leaf;
+                    for (int hop = 0; hop < 8 && t != nullptr; ++hop) {
+                        if ((t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                            return false;
+                        }
+                        if (whole_graph_use_count(cur_r, next_r, t) != 1) {
+                            return false;
+                        }
+                        if (t == boundary) {
+                            return true;
+                        }
+                        if (!ar1_is_view(t) || t->view_src == nullptr || t->src[0] == nullptr) {
+                            return false;
+                        }
+                        t = t->src[0];
+                    }
+                    return false;
+                };
+
+                auto match_rank_epilogue = [&](int r, const ggml_tensor * tensor_r,
+                                               const ggml_cgraph * cur_r, const ggml_cgraph * next_r) -> ar1_rank_epilogue_plan {
                     ar1_rank_epilogue_plan p;
                     if (!fuse_hc || tensor_r == nullptr || next_r == nullptr || next_r->n_nodes <= 0) {
                         return p;
@@ -2457,7 +2509,8 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                                 (pinj->nb[0] % sizeof(float)) == 0 && (pinj->nb[1] % sizeof(float)) == 0 &&
                                 (((uintptr_t) px->data & 15) == 0) &&
                                 (post->data == pres->data || !ar1_ranges_overlap(post, pres)) &&
-                                !ar1_ranges_overlap(post, px) && !ar1_ranges_overlap(post, pinj)) {
+                                !ar1_ranges_overlap(post, px) && !ar1_ranges_overlap(post, pinj) &&
+                                !ar1_ranges_overlap(pinj, tensor_r) && !ar1_ranges_overlap(pres, tensor_r)) {
                             p.matched_post    = post;
                             p.post_n_embd     = (int) ne0;
                             p.post_nt         = (int) ne1;
@@ -2471,7 +2524,8 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                             p.kind            = AR1_EPI_HC_POST;
 
                             // Fuse AR + hc_post + 32-CTA hc_mix RMSNorm on T in [2..8], n_embd == 2048 when
-                            // px has no other consumers after post (zero race across the 4 stream CTAs!).
+                            // px/tensor_r has no other consumers in the ENTIRE parent graph (zero race across
+                            // the 4 stream CTAs and safe to skip writing reduced values back to tensor_r).
                             if (p.post_nt >= 2) {
                                 const int mix_idx = ar1_next_non_view(next_r, post_idx + 1);
                                 const ggml_tensor * mix = (mix_idx < next_r->n_nodes) ? next_r->nodes[mix_idx] : nullptr;
@@ -2479,7 +2533,7 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                                         (mix->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
                                         mix->src[2] != nullptr &&
                                         (mix->src[2]->type == GGML_TYPE_F8_E4M3 || mix->src[2]->type == GGML_TYPE_BF16)) {
-                                    bool px_dead_after_post = ((tensor_r->flags & GGML_TENSOR_FLAG_OUTPUT) == 0);
+                                    bool px_dead_after_post = sole_chain_to_boundary(cur_r, next_r, px, tensor_r);
                                     if (px_dead_after_post) {
                                         auto ar1_aliases_px = [&](const ggml_tensor * t) -> bool {
                                             while (t != nullptr) {
@@ -2507,7 +2561,9 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                                         mix->src[0] != nullptr && mix->src[0]->data == post->data &&
                                         mix->src[1] != nullptr && mix->src[1]->type == GGML_TYPE_F32 &&
                                         ggml_is_contiguous(mix->src[1]) &&
-                                        mix->src[1]->ne[0] == 2048 && mix->src[1]->ne[1] == 4;
+                                        mix->src[1]->ne[0] == 2048 && mix->src[1]->ne[1] == 4 &&
+                                        !ar1_ranges_overlap(mix->src[1], tensor_r) &&
+                                        !ar1_ranges_overlap(mix->src[1], post);
                                     if (norm_ok) {
                                         p.matched_mix      = mix;
                                         p.matched_mix_bf16 = (mix->src[2]->type == GGML_TYPE_BF16);
@@ -2544,14 +2600,20 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                                 const ggml_tensor * rms = next_r->nodes[r_idx];
                                 const ggml_tensor * mul = next_r->nodes[m_idx];
                                 if (add->op == GGML_OP_ADD && rms->op == GGML_OP_RMS_NORM && mul->op == GGML_OP_MUL &&
+                                        (add->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                                        (rms->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                                        (mul->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
                                         (rms->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
                                         (add->src[0] == conv || add->src[1] == conv) &&
                                         rms->src[0] == add &&
                                         (mul->src[0] == rms || mul->src[1] == rms)) {
                                     const ggml_tensor * res = (add->src[0] == conv) ? add->src[1] : add->src[0];
                                     const ggml_tensor * gam = (mul->src[0] == rms)  ? mul->src[1] : mul->src[0];
-                                    bool dead_ok = ((tensor_r->flags & GGML_TENSOR_FLAG_OUTPUT) == 0);
-                                    bool add_dead_in_next = ((add->flags & GGML_TENSOR_FLAG_OUTPUT) == 0);
+                                    bool dead_ok = sole_chain_to_boundary(cur_r, next_r, conv->src[0], tensor_r) &&
+                                                   whole_graph_use_count(cur_r, next_r, conv) == 1 &&
+                                                   whole_graph_use_count(cur_r, next_r, rms) == 1;
+                                    bool add_dead_in_graph = ((add->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) &&
+                                                             whole_graph_use_count(cur_r, next_r, add) == 1;
                                     auto aliases_any = [&](const ggml_tensor * t, const ggml_tensor * target) -> bool {
                                         while (t != nullptr) {
                                             if (t == target) { return true; }
@@ -2572,11 +2634,11 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                                                 dead_ok = false; break;
                                             }
                                             if (k != r_idx && aliases_any(kn->src[s], add)) {
-                                                add_dead_in_next = false;
+                                                add_dead_in_graph = false;
                                             }
                                         }
                                     }
-                                    const bool add_aliased_to_mul = (add->data == mul->data && add_dead_in_next);
+                                    const bool add_aliased_to_mul = (add->data == mul->data && add_dead_in_graph);
                                     const bool am_ok = !ar1_ranges_overlap(add, mul) || add_aliased_to_mul;
                                     if (dead_ok && am_ok && res != nullptr && gam != nullptr &&
                                             add->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32 &&
@@ -2586,6 +2648,10 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                                             ggml_are_same_shape(conv, res) && ggml_are_same_shape(conv, add) &&
                                             ggml_are_same_shape(conv, mul) &&
                                             gam->ne[0] == 2048 && gam->ne[1] == 1 && gam->ne[2] == 1 && gam->ne[3] == 1 &&
+                                            !ar1_ranges_overlap(conv->src[1], tensor_r) &&
+                                            !ar1_ranges_overlap(conv->src[2], tensor_r) &&
+                                            !ar1_ranges_overlap(res, tensor_r) &&
+                                            !ar1_ranges_overlap(gam, tensor_r) &&
                                             !ar1_ranges_overlap(add, conv->src[2]) &&
                                             !ar1_ranges_overlap(add, gam) &&
                                             (add->data == res->data || !ar1_ranges_overlap(add, res)) &&
@@ -2614,27 +2680,6 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                     return p;
                 };
 
-                // Negotiate epilogue/protocol symmetrically across both ranks from the immutable
-                // per-rank next subgraphs so one rank declining an epilogue (e.g. local buffer
-                // overlap) forces both ranks onto the exact same wire protocol (no F4/LL mismatch).
-                ar1_rank_epilogue_plan my_plan;
-                ar1_epi_kind agreed_kind = AR1_EPI_NONE;
-                if (fuse_hc && next_all != nullptr && next_all[0] != nullptr && next_all[1] != nullptr) {
-                    const ar1_rank_epilogue_plan plan0 = match_rank_epilogue(0, tensors[0], next_all[0]);
-                    const ar1_rank_epilogue_plan plan1 = match_rank_epilogue(1, tensors[1], next_all[1]);
-                    my_plan = (i == 0) ? plan0 : plan1;
-                    if (plan0.kind == AR1_EPI_HC_NORM && plan1.kind == AR1_EPI_HC_NORM &&
-                            plan0.post_nt == plan1.post_nt) {
-                        agreed_kind = AR1_EPI_HC_NORM;
-                    } else if (plan0.matched_post != nullptr && plan1.matched_post != nullptr &&
-                            plan0.post_n_embd == plan1.post_n_embd && plan0.post_nt == plan1.post_nt) {
-                        agreed_kind = AR1_EPI_HC_POST;
-                    } else if (plan0.kind == AR1_EPI_DF2_CONV_NORM && plan1.kind == AR1_EPI_DF2_CONV_NORM &&
-                            plan0.df2_nt == plan1.df2_nt && plan0.df2_group_size == plan1.df2_group_size) {
-                        agreed_kind = AR1_EPI_DF2_CONV_NORM;
-                    }
-                }
-
                 static const int ar1_f4_mode = []() {
                     const char * e = getenv("GGML_CUDA_AR1_F4");
                     return e ? atoi(e) : 0; // 0: f4 on T==1 only, 1: f4 on all T<=16, -1: disable f4
@@ -2643,6 +2688,43 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
                                          st->p2p_f4_recv[0] != nullptr && st->p2p_f4_recv[1] != nullptr &&
                                          st->p2p_f4_flag[0] != nullptr && st->p2p_f4_flag[1] != nullptr &&
                                          st->p2p_f4_seq[0]  != nullptr && st->p2p_f4_seq[1]  != nullptr);
+                // Fused HC_NORM and DF2_CONV_NORM LL kernels pitch by 683 x 16B packets PER TOKEN
+                // (not flat ceil(n/3) x 16B), so verify per-token padded footprint fits p2p_ll_bytes.
+                constexpr size_t AR1_LL_2048_TOK_BYTES = (size_t) ((2048 + 2) / 3) * 16;
+
+                // Negotiate epilogue/protocol symmetrically across both ranks from the immutable
+                // per-rank current & next subgraphs so one rank declining an epilogue (e.g. local buffer
+                // overlap or live consumer) forces both ranks onto the exact same wire protocol.
+                ar1_rank_epilogue_plan my_plan;
+                ar1_epi_kind agreed_kind = AR1_EPI_NONE;
+                if (fuse_hc && next_all != nullptr && next_all[0] != nullptr && next_all[1] != nullptr) {
+                    const ggml_cgraph * cur0 = (cur_all != nullptr) ? cur_all[0] : nullptr;
+                    const ggml_cgraph * cur1 = (cur_all != nullptr) ? cur_all[1] : nullptr;
+                    const ar1_rank_epilogue_plan plan0 = match_rank_epilogue(0, tensors[0], cur0, next_all[0]);
+                    const ar1_rank_epilogue_plan plan1 = match_rank_epilogue(1, tensors[1], cur1, next_all[1]);
+                    my_plan = (i == 0) ? plan0 : plan1;
+                    if (plan0.kind == AR1_EPI_HC_NORM && plan1.kind == AR1_EPI_HC_NORM &&
+                            plan0.post_nt == plan1.post_nt) {
+                        const bool hc_uses_f4 = use_f4_p2p &&
+                            (ar1_f4_mode > 0 ? (plan0.post_nt >= 1 && plan0.post_nt <= 16) : (plan0.post_nt == 1));
+                        if (hc_uses_f4 || (size_t) plan0.post_nt * AR1_LL_2048_TOK_BYTES <= st->p2p_ll_bytes) {
+                            agreed_kind = AR1_EPI_HC_NORM;
+                        } else {
+                            agreed_kind = AR1_EPI_HC_POST;
+                        }
+                    } else if (plan0.matched_post != nullptr && plan1.matched_post != nullptr &&
+                            plan0.post_n_embd == plan1.post_n_embd && plan0.post_nt == plan1.post_nt) {
+                        agreed_kind = AR1_EPI_HC_POST;
+                    } else if (plan0.kind == AR1_EPI_DF2_CONV_NORM && plan1.kind == AR1_EPI_DF2_CONV_NORM &&
+                            plan0.df2_nt == plan1.df2_nt && plan0.df2_group_size == plan1.df2_group_size) {
+                        const bool df2_uses_f4 = use_f4_p2p &&
+                            (ar1_f4_mode > 0 ? (plan0.df2_nt >= 1 && plan0.df2_nt <= 16) : (plan0.df2_nt == 1)) &&
+                            (plan0.df2_group_size % 4) == 0;
+                        if (df2_uses_f4 || (size_t) plan0.df2_nt * AR1_LL_2048_TOK_BYTES <= st->p2p_ll_bytes) {
+                            agreed_kind = AR1_EPI_DF2_CONV_NORM;
+                        }
+                    }
+                }
                 if (agreed_kind == AR1_EPI_HC_NORM) {
                     GGML_ASSERT(cuda_ctx->curr_stream_no == 0);
                     ggml_cuda_gdn_deferred_materialize_node(st->devices[i], my_plan.matched_post, stream);
@@ -2847,6 +2929,6 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int *, size_t, size_t) { 
 void ggml_cuda_ar_oneshot_free(ggml_cuda_ar_oneshot *) {}
 bool ggml_cuda_ar_oneshot_eligible(const ggml_cuda_ar_oneshot *, ggml_tensor **) { return false; }
 bool ggml_cuda_ar_oneshot_allreduce(ggml_cuda_ar_oneshot *, ggml_backend_t *, ggml_tensor **) { return false; }
-bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot *, ggml_backend_t, ggml_tensor **, int, const ggml_cgraph *) { return false; }
+bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot *, ggml_backend_t, ggml_tensor **, int, const ggml_cgraph *, const ggml_cgraph * const *, const ggml_cgraph * const *) { return false; }
 
 #endif
