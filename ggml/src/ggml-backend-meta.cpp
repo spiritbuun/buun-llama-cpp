@@ -19,7 +19,9 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <system_error>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -2455,7 +2457,8 @@ struct ggml_backend_meta_thread_pool {
     std::vector<std::thread>             threads;
     std::mutex                           m;
     std::condition_variable              cv;
-    const std::function<void(size_t)> * job = nullptr;
+    void (*job_fn)(void *, size_t)       = nullptr;
+    void * job_ctx                       = nullptr;
     std::atomic<size_t>                  generation{0};
     std::atomic<size_t>                  done{0};
     std::atomic<size_t>                  active_workers{0};
@@ -2475,47 +2478,67 @@ struct ggml_backend_meta_thread_pool {
         }
     }
 
-    // runs fn(j) for j = 1..n-1 on the workers and fn(0) on the caller; returns when all are done
-    void run(size_t n, const std::function<void(size_t)> & fn) {
-        while (threads.size() + 1 < n) {
-            const size_t j = threads.size() + 1;
-            threads.emplace_back([this, j]() {
-                size_t seen = 0;
-                int64_t last_active = ggml_time_us();
-                for (;;) {
-                    size_t g = generation.load(std::memory_order_acquire);
-                    while (g == seen) {
+    // Pre-allocate and spawn worker threads for `n` participants BEFORE publishing any job
+    // so host OOM or thread-creation failure can be translated to GGML_STATUS_ALLOC_FAILED
+    // before any rank submits work.
+    bool prepare(size_t n) {
+        try {
+            if (n > 1) {
+                threads.reserve(n - 1);
+            }
+            while (threads.size() + 1 < n) {
+                const size_t j = threads.size() + 1;
+                threads.emplace_back([this, j]() {
+                    size_t seen = 0;
+                    int64_t last_active = ggml_time_us();
+                    for (;;) {
+                        size_t g = generation.load(std::memory_order_acquire);
+                        while (g == seen) {
+                            if (stop.load(std::memory_order_relaxed)) {
+                                return;
+                            }
+                            if (ggml_time_us() - last_active < 15000) {
+                                for (int p = 0; p < 32; ++p) {
+                                    ggml_meta_cpu_pause();
+                                }
+                                g = generation.load(std::memory_order_acquire);
+                                continue;
+                            }
+                            sleeping.fetch_add(1, std::memory_order_seq_cst);
+                            {
+                                std::unique_lock<std::mutex> lock(m);
+                                cv.wait(lock, [&] { return stop.load(std::memory_order_relaxed) || generation.load(std::memory_order_seq_cst) != seen; });
+                            }
+                            sleeping.fetch_sub(1, std::memory_order_seq_cst);
+                            g = generation.load(std::memory_order_acquire);
+                        }
                         if (stop.load(std::memory_order_relaxed)) {
                             return;
                         }
-                        if (ggml_time_us() - last_active < 15000) {
-                            for (int p = 0; p < 32; ++p) {
-                                ggml_meta_cpu_pause();
-                            }
-                            g = generation.load(std::memory_order_acquire);
-                            continue;
+                        seen = g;
+                        if (j <= active_workers.load(std::memory_order_relaxed)) {
+                            job_fn(job_ctx, j);
+                            done.fetch_add(1, std::memory_order_release);
                         }
-                        sleeping.fetch_add(1, std::memory_order_seq_cst);
-                        {
-                            std::unique_lock<std::mutex> lock(m);
-                            cv.wait(lock, [&] { return stop.load(std::memory_order_relaxed) || generation.load(std::memory_order_seq_cst) != seen; });
-                        }
-                        sleeping.fetch_sub(1, std::memory_order_seq_cst);
-                        g = generation.load(std::memory_order_acquire);
+                        last_active = ggml_time_us();
                     }
-                    if (stop.load(std::memory_order_relaxed)) {
-                        return;
-                    }
-                    seen = g;
-                    if (j <= active_workers.load(std::memory_order_relaxed)) {
-                        (*job)(j);
-                        done.fetch_add(1, std::memory_order_release);
-                    }
-                    last_active = ggml_time_us();
-                }
-            });
+                });
+            }
+            return true;
+        } catch (const std::bad_alloc &) {
+            return false;
+        } catch (const std::system_error &) {
+            return false;
         }
-        job = &fn;
+    }
+
+    // Allocation-free dispatch of `fn(j)` for j = 1..n-1 on pre-spawned workers and fn(0) on caller.
+    // Caller must have ensured `prepare(n)` returned true before invoking `run_prepared`.
+    template <typename Fn>
+    void run_prepared(size_t n, Fn && fn) {
+        using FnT = typename std::remove_reference<Fn>::type;
+        job_fn  = [](void * ctx, size_t j) { (*static_cast<FnT *>(ctx))(j); };
+        job_ctx = static_cast<void *>(&fn);
         active_workers.store(n - 1, std::memory_order_relaxed);
         done.store(0, std::memory_order_relaxed);
         generation.fetch_add(1, std::memory_order_seq_cst);
@@ -2543,6 +2566,13 @@ struct ggml_backend_meta_context {
         std::vector<cgraph_config>           cgraphs;
         std::vector<ggml_tensor *>           nodes;
         std::vector<ggml_backend_buffer_ptr> bufs;
+
+        // Per-backend upload handoff hooks negotiated unconditionally (even when comm_ctx == nullptr
+        // for heterogeneous backend sets): stage+drain v2 are paired strictly, and flush_uploads is
+        // populated only when v2 is present (guaranteeing the legacy wait entry point is non-staging).
+        ggml_backend_step_wait_uploads_t step_stage_uploads = nullptr;
+        ggml_backend_step_wait_uploads_t step_drain_uploads = nullptr;
+        ggml_backend_step_wait_uploads_t step_flush_uploads = nullptr;
 
         backend_config(ggml_backend_t backend, const size_t n_reduce_steps) : backend(backend) {
             bufs.resize(n_reduce_steps);
@@ -2581,11 +2611,9 @@ struct ggml_backend_meta_context {
     // whole-step capture (see ggml_backend_step_*_t): one recorded device graph per backend per
     // ggml graph uid, replayed with a single launch per device instead of a host-driven fan-out
     // of every subgraph and all-reduce
-    ggml_backend_step_capturable_t    step_capturable      = nullptr;
-    ggml_backend_step_epoch_t         step_epoch           = nullptr;
-    ggml_backend_step_wait_uploads_t  step_stage_uploads   = nullptr;
-    ggml_backend_step_wait_uploads_t  step_drain_uploads   = nullptr;
-    bool                              legacy_step_wait_only = false;
+    ggml_backend_step_capturable_t    step_capturable       = nullptr;
+    ggml_backend_step_epoch_t         step_epoch            = nullptr;
+    bool                              has_unhandled_uploads = false; // true if any backend exports legacy wait without v2 stage+drain
     ggml_backend_step_capture_begin_t step_capture_begin = nullptr;
     ggml_backend_step_capture_end_t   step_capture_end   = nullptr;
     ggml_backend_step_launch_t        step_launch        = nullptr;
@@ -2703,6 +2731,28 @@ struct ggml_backend_meta_context {
         }
         name += ")";
 
+        // Negotiate per-backend upload handoff hooks unconditionally (outside `if (comm_ctx != nullptr)`)
+        // so heterogeneous sets with a null communicator still hand off CUDA thread-local uploads cleanly,
+        // and any legacy plugin exporting only unversioned step_wait_uploads without v2 drain disables
+        // cross-thread worker dispatch and step graphs cleanly.
+        bool all_have_v2_uploads = (n_devs > 0);
+        for (size_t i = 0; i < n_devs; i++) {
+            ggml_backend_reg_t reg_i = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[i]));
+            auto stage_v2 = (ggml_backend_step_wait_uploads_t) ggml_backend_reg_get_proc_address(reg_i, "ggml_backend_step_stage_uploads_v2");
+            auto drain_v2 = (ggml_backend_step_wait_uploads_t) ggml_backend_reg_get_proc_address(reg_i, "ggml_backend_step_drain_uploads_v2");
+            auto wait_imm = (ggml_backend_step_wait_uploads_t) ggml_backend_reg_get_proc_address(reg_i, "ggml_backend_step_wait_uploads");
+            if (stage_v2 != nullptr && drain_v2 != nullptr) {
+                backend_configs[i].step_stage_uploads = stage_v2;
+                backend_configs[i].step_drain_uploads = drain_v2;
+                backend_configs[i].step_flush_uploads = wait_imm; // guaranteed non-staging when v2 pair is exported
+            } else {
+                all_have_v2_uploads = false;
+                if (wait_imm != nullptr) {
+                    has_unhandled_uploads = true;
+                }
+            }
+        }
+
         if (n_devs > 1) {
             ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
                 ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_init");
@@ -2735,23 +2785,13 @@ struct ggml_backend_meta_context {
 
             step_capturable    = (ggml_backend_step_capturable_t)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_capturable");
             step_epoch         = (ggml_backend_step_epoch_t)         ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_epoch");
-            // Negotiate deferred upload staging + non-allocating drain strictly as a versioned v2 pair.
-            // If an older plugin exports only the unversioned legacy wait hook without v2 drain,
-            // reject step graphs and never call the legacy hook (which may stage without a drain).
-            step_stage_uploads = (ggml_backend_step_wait_uploads_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_stage_uploads_v2");
-            step_drain_uploads = (ggml_backend_step_wait_uploads_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_drain_uploads_v2");
-            if (step_stage_uploads == nullptr || step_drain_uploads == nullptr) {
-                step_stage_uploads    = nullptr;
-                step_drain_uploads    = nullptr;
-                legacy_step_wait_only = ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_wait_uploads") != nullptr;
-            }
             step_capture_begin = (ggml_backend_step_capture_begin_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_capture_begin");
             step_capture_end   = (ggml_backend_step_capture_end_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_capture_end");
             step_launch        = (ggml_backend_step_launch_t)        ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_launch");
             step_free          = (ggml_backend_step_free_t)          ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_free");
             step_layout_lock   = (step_layout_lock_t)                ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_layout_lock");
             step_layout_unlock = (step_layout_unlock_t)              ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_layout_unlock");
-            step_graphs = step_capturable && step_epoch && step_stage_uploads && step_drain_uploads &&
+            step_graphs = step_capturable && step_epoch && all_have_v2_uploads &&
                           step_capture_begin && step_capture_end && step_launch && step_free &&
                           getenv("GGML_META_NO_STEP_GRAPHS") == nullptr;
         }
@@ -3058,24 +3098,30 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
         size_t                      n_staged = 0;
 
         void drain_all() noexcept {
-            if (ctx == nullptr || ctx->step_drain_uploads == nullptr) {
+            if (ctx == nullptr) {
                 n_staged = 0;
                 return;
             }
             for (size_t k = 0; k < n_staged; k++) {
-                ctx->step_drain_uploads(ctx->backend_configs[k].backend);
+                auto & bck = ctx->backend_configs[k];
+                if (bck.step_drain_uploads != nullptr) {
+                    bck.step_drain_uploads(bck.backend);
+                }
             }
             n_staged = 0;
         }
 
         bool stage_all(size_t n) {
-            if (ctx == nullptr || ctx->step_stage_uploads == nullptr || ctx->step_drain_uploads == nullptr) {
+            if (ctx == nullptr) {
                 return true;
             }
             try {
                 for (size_t j = 0; j < n; j++) {
-                    ctx->step_stage_uploads(ctx->backend_configs[j].backend);
-                    n_staged = j + 1;
+                    auto & bcj = ctx->backend_configs[j];
+                    if (bcj.step_stage_uploads != nullptr && bcj.step_drain_uploads != nullptr) {
+                        bcj.step_stage_uploads(bcj.backend);
+                        n_staged = j + 1;
+                    }
                 }
                 return true;
             } catch (const std::bad_alloc &) {
@@ -3119,7 +3165,11 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
         }();
         const bool use_parallel = n_backends >= 2 && (seq_launch_env == 0 || (seq_launch_env < 0 && cgraph->n_nodes >= 256));
         if (use_parallel) {
-            backend_ctx->pool.run(n_backends, launch_one);
+            if (!backend_ctx->pool.prepare(n_backends)) {
+                alloc_failed = true;
+                return false;
+            }
+            backend_ctx->pool.run_prepared(n_backends, launch_one);
         } else {
             for (size_t j = 0; j < n_backends; j++) {
                 launch_one(j);
@@ -3227,26 +3277,29 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
     }
 
     // If the previous cgraph had a defined UID it can be used to skip rebuilding the subgraphs per simple backend.
-    const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid);
+    const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid) ||
+                               (backend_ctx->ctx == nullptr) || (backend_ctx->n_subgraphs == 0);
 
-    bool max_nnodes_raised = false;
-    if (cgraph->n_nodes > backend_ctx->max_nnodes) {
+    const bool max_nnodes_raised = (cgraph->n_nodes > backend_ctx->max_nnodes);
+    const int  new_max_nnodes    = std::max(backend_ctx->max_nnodes, cgraph->n_nodes);
+    if (max_nnodes_raised) {
         try {
             for (size_t j = 0; j < n_backends; j++) {
                 auto & bcj = backend_ctx->backend_configs[j];
-                bcj.nodes.resize(cgraph->n_nodes);
-                bcj.cgraphs.resize(cgraph->n_nodes);
+                bcj.nodes.resize(new_max_nnodes);
+                bcj.cgraphs.resize(new_max_nnodes);
             }
         } catch (const std::bad_alloc &) {
+            backend_ctx->uid = 0;
+            backend_ctx->n_subgraphs = 0;
             return GGML_STATUS_ALLOC_FAILED;
         }
-        backend_ctx->max_nnodes = cgraph->n_nodes;
-        max_nnodes_raised = true;
         assert(needs_rebuild);
     }
 
     const int64_t t_rebuild = ggml_time_us();
     if (needs_rebuild) {
+        try {
         backend_ctx->stats_rebuilds++;
         size_t n_subgraphs  = 0;
         size_t max_tmp_size = 0;
@@ -3512,8 +3565,6 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
             GGML_ASSERT(i_start == cgraph->n_nodes);
         }
 
-        backend_ctx->uid         = cgraph->uid;
-        backend_ctx->n_subgraphs = n_subgraphs;
         if (getenv("GGML_META_DEBUG") != nullptr) {
             // one all-reduce (and one launch fan-out over every device) per subgraph — the number that
             // decides tensor-split decode latency
@@ -3521,47 +3572,70 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                     cgraph->n_nodes, n_subgraphs, n_subgraphs > 0 ? n_subgraphs - 1 : 0, n_backends);
         }
 
-        backend_ctx->cur_min_reduce = min_reduce == SIZE_MAX ? 0 : min_reduce;
         if (max_tmp_size > backend_ctx->max_tmp_size) {
             for (size_t j = 0; j < n_backends; j++) {
                 auto & bcj = backend_ctx->backend_configs[j];
                 for (size_t i = 0; i < backend_ctx->n_reduce_steps; i++) {
-                    bcj.bufs[i].reset(ggml_backend_alloc_buffer(bcj.backend, max_tmp_size));
+                    ggml_backend_buffer_t tmp_buf = ggml_backend_alloc_buffer(bcj.backend, max_tmp_size);
+                    if (tmp_buf == nullptr) {
+                        backend_ctx->uid = 0;
+                        backend_ctx->n_subgraphs = 0;
+                        return GGML_STATUS_ALLOC_FAILED;
+                    }
+                    bcj.bufs[i].reset(tmp_buf);
                 }
             }
             backend_ctx->max_tmp_size = max_tmp_size;
         }
 
-        if (max_nnodes_raised || n_subgraphs > backend_ctx->max_subgraphs) {
-            backend_ctx->max_subgraphs = std::max(backend_ctx->max_subgraphs, n_subgraphs);
+        if (max_nnodes_raised || n_subgraphs > backend_ctx->max_subgraphs || backend_ctx->ctx == nullptr) {
+            const size_t new_max_subgraphs = std::max(backend_ctx->max_subgraphs, n_subgraphs);
             const size_t n_nodes_per_device = 3 * backend_ctx->n_reduce_steps; // tmp + ADD (+zeroing) graph per step and device
             const size_t n_cgraphs_per_device = 2 * backend_ctx->n_reduce_steps; // ADD ( + zeroing) graph per step and device
-            const size_t mem_per_device_graphs_main = backend_ctx->max_subgraphs*ggml_graph_overhead_custom(backend_ctx->max_nnodes, cgraph->grads);
-            const size_t mem_per_device_graphs_aux = n_cgraphs_per_device*backend_ctx->max_subgraphs*ggml_graph_overhead_custom(1, cgraph->grads);
-            const size_t mem_per_device_nodes_aux = n_nodes_per_device*backend_ctx->max_subgraphs*ggml_tensor_overhead();
+            const size_t mem_per_device_graphs_main = new_max_subgraphs * ggml_graph_overhead_custom(new_max_nnodes, cgraph->grads);
+            const size_t mem_per_device_graphs_aux = n_cgraphs_per_device * new_max_subgraphs * ggml_graph_overhead_custom(1, cgraph->grads);
+            const size_t mem_per_device_nodes_aux = n_nodes_per_device * new_max_subgraphs * ggml_tensor_overhead();
             const ggml_init_params params = {
                 /*.mem_size   =*/ n_backends * (mem_per_device_graphs_main + mem_per_device_graphs_aux + mem_per_device_nodes_aux),
                 /*.mem_buffer =*/ nullptr,
                 /*.no_alloc   =*/ true,
             };
-            backend_ctx->ctx.reset(ggml_init(params));
-            // every slot up to the tracked maximum, sized for the largest graph seen: the old context is gone,
-            // so a slot left over from a previous graph with more subgraphs would otherwise dangle until the
-            // next graph of that shape (e.g. a decode graph after a larger prompt graph rebuilt the context)
+            // Allocate auxiliary pointer tables and new arena BEFORE mutating backend_ctx state
+            // so any OOM leaves uid=0/n_subgraphs=0 and forces full reconstruction on retry.
+            std::vector<ggml_cgraph *> new_cgraphs_aux;
+            std::vector<ggml_tensor *> new_nodes_aux;
+            try {
+                new_cgraphs_aux.resize(n_backends * n_cgraphs_per_device * new_max_subgraphs);
+                new_nodes_aux.resize(n_backends * n_nodes_per_device * new_max_subgraphs);
+            } catch (const std::bad_alloc &) {
+                backend_ctx->uid = 0;
+                backend_ctx->n_subgraphs = 0;
+                return GGML_STATUS_ALLOC_FAILED;
+            }
+            ggml_context_ptr new_ctx(ggml_init(params));
+            if (!new_ctx) {
+                backend_ctx->uid = 0;
+                backend_ctx->n_subgraphs = 0;
+                return GGML_STATUS_ALLOC_FAILED;
+            }
+            // All fallible allocations succeeded; populate new arena and commit atomically.
             for (size_t j = 0; j < n_backends; j++) {
                 auto & bcj = backend_ctx->backend_configs[j];
-                for (size_t i = 0; i < backend_ctx->max_subgraphs; i++) {
-                    bcj.cgraphs[i].cgraph_main = ggml_new_graph_custom(backend_ctx->ctx.get(), backend_ctx->max_nnodes, /*grads =*/ false);
+                for (size_t i = 0; i < new_max_subgraphs; i++) {
+                    bcj.cgraphs[i].cgraph_main = ggml_new_graph_custom(new_ctx.get(), new_max_nnodes, /*grads =*/ false);
                 }
             }
-            backend_ctx->cgraphs_aux.resize(n_backends*n_cgraphs_per_device*backend_ctx->max_subgraphs);
-            for (size_t k = 0; k < backend_ctx->cgraphs_aux.size(); k++) {
-                backend_ctx->cgraphs_aux[k] = ggml_new_graph_custom(backend_ctx->ctx.get(), 1, cgraph->grads);
+            for (size_t k = 0; k < new_cgraphs_aux.size(); k++) {
+                new_cgraphs_aux[k] = ggml_new_graph_custom(new_ctx.get(), 1, cgraph->grads);
             }
-            backend_ctx->nodes_aux.resize(n_backends*n_nodes_per_device*backend_ctx->max_subgraphs);
-            for (size_t k = 0; k < backend_ctx->nodes_aux.size(); k++) {
-                backend_ctx->nodes_aux[k] = ggml_new_tensor_1d(backend_ctx->ctx.get(), GGML_TYPE_F32, 1);
+            for (size_t k = 0; k < new_nodes_aux.size(); k++) {
+                new_nodes_aux[k] = ggml_new_tensor_1d(new_ctx.get(), GGML_TYPE_F32, 1);
             }
+            backend_ctx->ctx           = std::move(new_ctx);
+            backend_ctx->cgraphs_aux   = std::move(new_cgraphs_aux);
+            backend_ctx->nodes_aux     = std::move(new_nodes_aux);
+            backend_ctx->max_nnodes    = new_max_nnodes;
+            backend_ctx->max_subgraphs = new_max_subgraphs;
         }
 
         for (size_t j = 0; j < n_backends; j++) {
@@ -3582,7 +3656,16 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 cgraph_ij->uid = ggml_graph_next_uid();
             }
         }
+        backend_ctx->cur_min_reduce = min_reduce == SIZE_MAX ? 0 : min_reduce;
+        backend_ctx->max_nnodes     = new_max_nnodes;
+        backend_ctx->n_subgraphs    = n_subgraphs;
+        backend_ctx->uid            = cgraph->uid;
         backend_ctx->stats_us_rebuild += ggml_time_us() - t_rebuild;
+        } catch (const std::bad_alloc &) {
+            backend_ctx->uid = 0;
+            backend_ctx->n_subgraphs = 0;
+            return GGML_STATUS_ALLOC_FAILED;
+        }
     }
 
     size_t iga = 0; // i graph aux
@@ -3648,7 +3731,12 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                         const float   * vj = all_vals.data() + j * n_el + (size_t) (r * top_k);
                         const int32_t * ij = all_ids.data()  + j * n_el + (size_t) (r * top_k);
                         for (int64_t k = 0; k < top_k; ++k) {
-                            row_items[p++] = { vj[k], ij[k] + rank_off[j] };
+                            // Normalize NaN to -INFINITY to match the GPU merge and preserve strict weak ordering.
+                            float v = vj[k];
+                            if (std::isnan(v)) {
+                                v = -INFINITY;
+                            }
+                            row_items[p++] = { v, ij[k] + rank_off[j] };
                         }
                     }
                     auto cmp = [](const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) {
@@ -3666,6 +3754,11 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                     ggml_tensor * bj = bcj.cgraphs[i].cgraph_main->nodes[bcj.cgraphs[i].cgraph_main->n_nodes - 1];
                     ggml_backend_tensor_set(bj,         merged_vals.data(), 0, n_el * sizeof(float));
                     ggml_backend_tensor_set(bj->src[1], merged_ids.data(),  0, n_el * sizeof(int32_t));
+                    // Hand off thread-local deferred uploads to rank j's stream from the writing thread
+                    // BEFORE releasing rendezvous peers so consuming worker threads see the merged values.
+                    if (bcj.step_flush_uploads != nullptr) {
+                        bcj.step_flush_uploads(bcj.backend);
+                    }
                 }
                 return GGML_STATUS_SUCCESS;
             }
@@ -3804,7 +3897,7 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
         // Keep `upload_guard` alive across the entire eager evaluation so any early/partial rank failure
         // or pre-submission host OOM drains unsubmitted staged scatters before returning.
         staged_uploads_guard upload_guard{ backend_ctx, 0 };
-        if (!capturing && backend_ctx->step_stage_uploads != nullptr) {
+        if (!capturing) {
             if (!upload_guard.stage_all(n_backends)) {
                 return GGML_STATUS_ALLOC_FAILED;
             }
@@ -3820,7 +3913,7 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
         // EXP GGML_META_PAIR_THREADS=1: two devices get issuer threads too (the EXL3 peer lane has each device's
         // stream wait on the other's launch, which one sequential issuer can deadlock on a host sync)
         static const size_t thread_min = getenv("GGML_META_PAIR_THREADS") && atoi(getenv("GGML_META_PAIR_THREADS")) != 0 ? 1 : 2;
-        if (!backend_ctx->legacy_step_wait_only &&
+        if (!backend_ctx->has_unhandled_uploads &&
                 n_backends > thread_min &&
                 backend_ctx->comm_ctx != nullptr &&
                 (backend_ctx->comm_allreduce_rank_v4 != nullptr ||
@@ -4005,7 +4098,12 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                     }
                 }
             };
-            backend_ctx->pool.run(n_backends, worker);
+            if (!backend_ctx->pool.prepare(n_backends)) {
+                // Pre-submission pool allocation/thread-spawn failure: no rank has submitted work yet;
+                // upload_guard drains staged uploads on return.
+                return GGML_STATUS_ALLOC_FAILED;
+            }
+            backend_ctx->pool.run_prepared(n_backends, worker);
             if (first_exc) {
                 std::rethrow_exception(first_exc);
             }
@@ -4022,59 +4120,29 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
             }
             return collective_status;
         }
+        const bool fallback_parallel = !backend_ctx->has_unhandled_uploads && n_backends > thread_min;
+        if (fallback_parallel && !backend_ctx->pool.prepare(n_backends)) {
+            return GGML_STATUS_ALLOC_FAILED;
+        }
         for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
-            if (!backend_ctx->legacy_step_wait_only && n_backends > thread_min) {
+            if (fallback_parallel) {
                 std::mutex exc_mu;
                 std::exception_ptr first_exc;
-                {
-                    std::vector<std::thread> workers;
-                    if (i == 0) {
-                        try {
-                            workers.reserve(n_backends - 1);
-                        } catch (const std::bad_alloc &) {
-                            return GGML_STATUS_ALLOC_FAILED;
-                        }
-                    } else {
-                        workers.reserve(n_backends - 1);
-                    }
-                    struct eval_join_guard {
-                        std::vector<std::thread> & ws;
-                        ~eval_join_guard() {
-                            for (auto & w : ws) {
-                                if (w.joinable()) {
-                                    w.join();
-                                }
-                            }
-                        }
-                    } join_guard{ workers };
-                    for (size_t j = 1; j < n_backends; j++) {
-                        workers.emplace_back([&, i, j]() {
-                            try {
-                                auto & bcj = backend_ctx->backend_configs[j];
-                                status_j[j] = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
-                            } catch (const std::bad_alloc &) {
-                                status_j[j] = GGML_STATUS_ALLOC_FAILED;
-                            } catch (...) {
-                                std::lock_guard<std::mutex> lock(exc_mu);
-                                if (!first_exc) {
-                                    first_exc = std::current_exception();
-                                }
-                                status_j[j] = GGML_STATUS_ALLOC_FAILED;
-                            }
-                        });
-                    }
+                auto run_rank = [&](size_t j) {
                     try {
-                        status_j[0] = ggml_backend_graph_compute_async(backend_ctx->backend_configs[0].backend, backend_ctx->backend_configs[0].cgraphs[i].cgraph_main);
+                        auto & bcj = backend_ctx->backend_configs[j];
+                        status_j[j] = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
                     } catch (const std::bad_alloc &) {
-                        status_j[0] = GGML_STATUS_ALLOC_FAILED;
+                        status_j[j] = GGML_STATUS_ALLOC_FAILED;
                     } catch (...) {
                         std::lock_guard<std::mutex> lock(exc_mu);
                         if (!first_exc) {
                             first_exc = std::current_exception();
                         }
-                        status_j[0] = GGML_STATUS_ALLOC_FAILED;
+                        status_j[j] = GGML_STATUS_ALLOC_FAILED;
                     }
-                }
+                };
+                backend_ctx->pool.run_prepared(n_backends, run_rank);
                 if (first_exc) {
                     std::rethrow_exception(first_exc);
                 }

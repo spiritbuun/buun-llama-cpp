@@ -20,12 +20,13 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <unordered_set>
 
 // Execution and progress contract for oneshot collectives:
-//   1. Physical-device exclusivity: ggml_cuda_ar_oneshot_init requires distinct physical GPUs
-//      within a communicator AND enforces process-wide exclusivity across active communicators
-//      (any overlapping second communicator declines and uses the non-spinning fallback).
+//   1. Physical-device exclusivity among oneshot communicators: ggml_cuda_ar_oneshot_init requires
+//      distinct physical GPUs within a communicator AND enforces process-wide exclusivity across
+//      active oneshot communicators (any overlapping second oneshot communicator declines and falls
+//      back to the communicator's alternate collective path, e.g. NCCL or host copy+add). Note that
+//      this does not exclude non-oneshot GPU work (such as NCCL on a declined communicator).
 //   2. No intra-grid CTA waiting: every spinning kernel is either single-CTA (grid == 1) or the
 //      consumption phase of a 2-phase stream-ordered split whose publication phase is strictly
 //      non-spinning and whose consumption CTAs have zero intra-grid dependencies. Thus no resident
@@ -33,12 +34,51 @@
 //   3. Separate release/acquire publication (PTX §8.2.4 / §8.9): every cross-GPU payload is written
 //      completely before a system-scope fence + separate 64-bit st.release.sys.global.u64 generation
 //      flag, and every receiver acquires that generation via ld.acquire.sys.global.u64 before loading
-//      any payload element. No vector load/store atomicity is assumed.
+//      any payload element. Device-resident P2P flags additionally require both cudaDeviceCanAccessPeer
+//      and cudaDevP2PAttrNativeAtomicSupported on every directed link.
 //   4. Cross-process sharing: if two independent OS processes share the same GPUs concurrently, set
 //      GGML_CUDA_ALLREDUCE_ONESHOT=0 to select the non-spinning fallback.
 
-static std::mutex              g_ar1_phys_mtx;
-static std::unordered_set<int> g_ar1_active_phys_devices;
+// Allocation-free process-wide tracking of physical GPUs currently claimed by active oneshot communicators.
+static std::mutex g_ar1_phys_mtx;
+static constexpr size_t AR1_MAX_CLAIMED_PHYS = (size_t) GGML_CUDA_MAX_DEVICES * 2;
+static int    g_ar1_claimed_phys[AR1_MAX_CLAIMED_PHYS] = {};
+static size_t g_ar1_n_claimed_phys = 0;
+
+static bool ar1_claim_phys_devices_noexcept(const int * phys_devs, size_t n_devices, int & conflict_dev) noexcept {
+    std::lock_guard<std::mutex> lk(g_ar1_phys_mtx);
+    for (size_t i = 0; i < n_devices; i++) {
+        for (size_t k = 0; k < g_ar1_n_claimed_phys; k++) {
+            if (g_ar1_claimed_phys[k] == phys_devs[i]) {
+                conflict_dev = phys_devs[i];
+                return false;
+            }
+        }
+    }
+    if (g_ar1_n_claimed_phys + n_devices > AR1_MAX_CLAIMED_PHYS) {
+        conflict_dev = phys_devs[0];
+        return false;
+    }
+    for (size_t i = 0; i < n_devices; i++) {
+        g_ar1_claimed_phys[g_ar1_n_claimed_phys++] = phys_devs[i];
+    }
+    return true;
+}
+
+static void ar1_release_phys_devices_noexcept(const int * phys_devs, int n_claimed) noexcept {
+    if (n_claimed <= 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_ar1_phys_mtx);
+    for (int i = 0; i < n_claimed; i++) {
+        for (size_t k = 0; k < g_ar1_n_claimed_phys; k++) {
+            if (g_ar1_claimed_phys[k] == phys_devs[i]) {
+                g_ar1_claimed_phys[k] = g_ar1_claimed_phys[--g_ar1_n_claimed_phys];
+                break;
+            }
+        }
+    }
+}
 
 // Pinned host memory layout:
 //   one slice block per rank, [n_slots][max_bytes], bound to the NUMA node of that rank's GPU (a rank writes
@@ -1666,13 +1706,17 @@ static bool ar1_first_touch_on_node(void * p, size_t bytes, int node) {
         return false;
     }
     bool ok = false;
-    std::thread([&]() {
-        if (sched_setaffinity(0, sizeof(set), &set) != 0) {
-            return;
-        }
-        memset(p, 0, bytes);
-        ok = true;
-    }).join();
+    try {
+        std::thread([&]() {
+            if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+                return;
+            }
+            memset(p, 0, bytes);
+            ok = true;
+        }).join();
+    } catch (...) {
+        return false;
+    }
     return ok;
 }
 
@@ -1785,7 +1829,24 @@ static bool ar1_kernel_compiled_arch_at_least(int cc, int min_arch, KernelT kern
     return attr.ptxVersion > 0 && attr.ptxVersion * 10 >= min_arch;
 }
 
-ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_devices, size_t max_bytes) {
+static bool ar1_p2p_link_supported(int pi, int pj) {
+    if (pi == pj) {
+        return false;
+    }
+    int can = 0;
+    int native_atomic = 0;
+    if (cudaDeviceCanAccessPeer(&can, pi, pj) != cudaSuccess || !can ||
+            cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported, pi, pj) != cudaSuccess ||
+            !native_atomic) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
+static ggml_cuda_ar_oneshot * ar1_init_with_p2p_check(
+        const int * devices, size_t n_devices, size_t max_bytes,
+        bool (*p2p_link_ok)(int, int)) {
     if (n_devices < 2 || n_devices > (size_t) GGML_CUDA_AR1_MAX_RANKS) {
         return nullptr;
     }
@@ -1795,8 +1856,8 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
         return nullptr;
     }
     // Oneshot kernels spin on peer publication flags; require distinct physical GPUs within
-    // this communicator AND process-wide physical-device exclusivity across active communicators
-    // so two concurrent oneshot communicators can never share a physical GPU and contend.
+    // this communicator AND process-wide physical-device exclusivity across active oneshot
+    // communicators so two concurrent oneshot communicators never share a physical GPU.
     int phys_devs[GGML_CUDA_AR1_MAX_RANKS] = {};
     for (size_t i = 0; i < n_devices; i++) {
         phys_devs[i] = ggml_cuda_info().devices[devices[i]].physical_device;
@@ -1832,43 +1893,46 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
         return nullptr;
     }
 
-    // Atomically claim process-wide physical-device exclusivity before allocating resources.
-    {
-        std::lock_guard<std::mutex> lk(g_ar1_phys_mtx);
-        for (size_t i = 0; i < n_devices; i++) {
-            if (g_ar1_active_phys_devices.count(phys_devs[i]) != 0) {
-                GGML_LOG_WARN("%s: physical device %d already owned by another active oneshot communicator; declining\n",
-                              __func__, phys_devs[i]);
-                return nullptr;
-            }
-        }
-        for (size_t i = 0; i < n_devices; i++) {
-            g_ar1_active_phys_devices.insert(phys_devs[i]);
-        }
-    }
-
+    // Allocate communicator struct BEFORE claiming physical devices, then bind it to an RAII guard
+    // so any early return or exception releases both physical-device claims and partial allocations.
     auto * st = new (std::nothrow) ggml_cuda_ar_oneshot{};
     if (st == nullptr) {
-        std::lock_guard<std::mutex> lk(g_ar1_phys_mtx);
-        for (size_t i = 0; i < n_devices; i++) {
-            g_ar1_active_phys_devices.erase(phys_devs[i]);
-        }
         return nullptr;
     }
-    st->n_ranks        = (int) n_devices;
-    st->n_claimed_phys = (int) n_devices;
-    st->max_bytes      = aligned_max;
-    st->slice_bytes    = slice_bytes;
-    st->all_ampere     = true;
+    struct ar1_init_guard {
+        ggml_cuda_ar_oneshot * ptr = nullptr;
+        ~ar1_init_guard() {
+            if (ptr != nullptr) {
+                ggml_cuda_ar_oneshot_free(ptr);
+            }
+        }
+        ggml_cuda_ar_oneshot * release() noexcept {
+            ggml_cuda_ar_oneshot * out = ptr;
+            ptr = nullptr;
+            return out;
+        }
+    } guard{ st };
+
+    st->n_ranks     = (int) n_devices;
+    st->max_bytes   = aligned_max;
+    st->slice_bytes = slice_bytes;
+    st->all_ampere  = true;
     for (size_t i = 0; i < n_devices; i++) {
         st->devices[i]      = devices[i];
         st->phys_devices[i] = phys_devs[i];
     }
+    int conflict_dev = -1;
+    if (!ar1_claim_phys_devices_noexcept(phys_devs, n_devices, conflict_dev)) {
+        GGML_LOG_WARN("%s: physical device %d already owned by another active oneshot communicator; declining\n",
+                      __func__, conflict_dev);
+        return nullptr;
+    }
+    st->n_claimed_phys = (int) n_devices;
+
     st->data_bytes = 0;
     st->flag_bytes = (size_t) (GGML_CUDA_AR1_SLOTS + 1) * n_devices * AR1_FLAGS_PER_RANK * GGML_CUDA_AR1_LINE;
     if (cudaHostAlloc(&st->host_base, st->flag_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         (void) cudaGetLastError();
-        ggml_cuda_ar_oneshot_free(st);
         return nullptr;
     }
     memset(st->host_base, 0, st->flag_bytes);
@@ -1910,7 +1974,6 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
         if (p == nullptr) {
             if (cudaHostAlloc(&p, st->slice_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                 (void) cudaGetLastError();
-                ggml_cuda_ar_oneshot_free(st);
                 return nullptr;
             }
             memset(p, 0, st->slice_bytes);
@@ -1928,7 +1991,6 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
                 cudaMalloc(&st->dev_state[i], ggml_cuda_ar_oneshot::DEV_STATE_WORDS * sizeof(uint32_t)) != cudaSuccess ||
                 cudaMemset(st->dev_state[i], 0, ggml_cuda_ar_oneshot::DEV_STATE_WORDS * sizeof(uint32_t)) != cudaSuccess) {
             (void) cudaGetLastError();
-            ggml_cuda_ar_oneshot_free(st);
             return nullptr;
         }
         const int cc = ggml_cuda_info().devices[devices[i]].cc;
@@ -1949,7 +2011,6 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
             void * sptr = nullptr;
             if (cudaHostGetDevicePointer(&sptr, st->host_slices[r], 0) != cudaSuccess) {
                 (void) cudaGetLastError();
-                ggml_cuda_ar_oneshot_free(st);
                 return nullptr;
             }
             st->dev_slices[i][r] = (char *) sptr;
@@ -1976,9 +2037,7 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
             for (size_t j = 0; j < n_devices && all_p2p; j++) {
                 if (i == j) continue;
                 const int pj = ggml_cuda_info().devices[devices[j]].physical_device;
-                int can = 0;
-                if (pi == pj || cudaDeviceCanAccessPeer(&can, pi, pj) != cudaSuccess || !can) {
-                    (void) cudaGetLastError();
+                if (!p2p_link_ok(pi, pj)) {
                     all_p2p = false;
                 }
             }
@@ -2074,8 +2133,22 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
             }
         }
     }
+    // Complete all default-stream cudaMemset clears (dev_state, P2P flags, sequence counters,
+    // recv buffers) on every participating device before returning so nonblocking backend streams
+    // and remote peers can never race the initial zeroing.
+    for (size_t i = 0; i < n_devices; i++) {
+        ggml_cuda_set_device(devices[i]);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+    }
     GGML_LOG_INFO("%s: one-shot host-memory AllReduce for %zu devices, up to %zu bytes per tensor\n", __func__, n_devices, st->max_bytes);
-    return st;
+    return guard.release();
+}
+
+ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_devices, size_t max_bytes) {
+    return ar1_init_with_p2p_check(devices, n_devices, max_bytes, ar1_p2p_link_supported);
 }
 
 void ggml_cuda_ar_oneshot_free(ggml_cuda_ar_oneshot * st) {
@@ -2143,10 +2216,7 @@ void ggml_cuda_ar_oneshot_free(ggml_cuda_ar_oneshot * st) {
         (void) cudaFreeHost(st->host_base);
     }
     if (st->n_claimed_phys > 0) {
-        std::lock_guard<std::mutex> lk(g_ar1_phys_mtx);
-        for (int i = 0; i < st->n_claimed_phys; i++) {
-            g_ar1_active_phys_devices.erase(st->phys_devices[i]);
-        }
+        ar1_release_phys_devices_noexcept(st->phys_devices, st->n_claimed_phys);
     }
     delete st;
 }
