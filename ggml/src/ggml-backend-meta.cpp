@@ -2566,18 +2566,17 @@ struct ggml_backend_meta_context {
     // `next` is the rank's subgraph that follows the reduce (the backend may prefetch its weights); the proc name
     // carries _v2 since `next` was added, so a core and a backend of mismatched versions fall back to the collective.
     typedef bool (*comm_allreduce_rank_t)(void * comm_ctx, struct ggml_tensor ** tensors, int rank, const struct ggml_cgraph * next);
-    typedef bool (*comm_allreduce_rank_v3_t)(void * comm_ctx, struct ggml_tensor ** tensors, int rank, const struct ggml_cgraph * next,
-                                             const struct ggml_cgraph * const * next_all);
     typedef bool (*comm_allreduce_rank_v4_t)(void * comm_ctx, struct ggml_tensor ** tensors, int rank, const struct ggml_cgraph * next,
                                              const struct ggml_cgraph * const * next_all,
                                              const struct ggml_cgraph * const * cur_all);
     typedef bool (*comm_allreduce_prepare_rank_v4_t)(void * comm_ctx, struct ggml_tensor ** tensors, int rank, const struct ggml_cgraph * next,
                                                      const struct ggml_cgraph * const * next_all,
                                                      const struct ggml_cgraph * const * cur_all);
+    typedef void (*comm_allreduce_cancel_rank_v4_t)(void * comm_ctx, int rank);
     comm_allreduce_rank_t            comm_allreduce_rank            = nullptr;
-    comm_allreduce_rank_v3_t         comm_allreduce_rank_v3         = nullptr;
     comm_allreduce_rank_v4_t         comm_allreduce_rank_v4         = nullptr;
     comm_allreduce_prepare_rank_v4_t comm_allreduce_prepare_rank_v4 = nullptr;
+    comm_allreduce_cancel_rank_v4_t  comm_allreduce_cancel_rank_v4  = nullptr;
 
     // whole-step capture (see ggml_backend_step_*_t): one recorded device graph per backend per
     // ggml graph uid, replayed with a single launch per device instead of a host-driven fan-out
@@ -2710,24 +2709,28 @@ struct ggml_backend_meta_context {
             }
         }
         if (comm_ctx != nullptr) {
-            comm_allreduce = (ggml_backend_comm_allreduce_tensor_t)
-                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
-                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
-            GGML_ASSERT(comm_allreduce != nullptr);
-            comm_allreduce_rank_v4 = (comm_allreduce_rank_v4_t)
-                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
-                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor_rank_v4");
-            comm_allreduce_prepare_rank_v4 = (comm_allreduce_prepare_rank_v4_t)
-                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
-                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_prepare_rank_v4");
-            comm_allreduce_rank_v3 = (comm_allreduce_rank_v3_t)
-                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
-                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor_rank_v3");
-            comm_allreduce_rank = (comm_allreduce_rank_t)
-                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
-                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor_rank_v2");
-
             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
+            comm_allreduce = (ggml_backend_comm_allreduce_tensor_t)
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_tensor");
+            GGML_ASSERT(comm_allreduce != nullptr);
+            // Select v4 prepare + submit + cancel strictly as a matched bundle; do not look up
+            // the ambiguous historical v3 name so mixed plugins fall back safely to v2 / generic.
+            comm_allreduce_rank_v4 = (comm_allreduce_rank_v4_t)
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_tensor_rank_v4");
+            comm_allreduce_prepare_rank_v4 = (comm_allreduce_prepare_rank_v4_t)
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_prepare_rank_v4");
+            comm_allreduce_cancel_rank_v4 = (comm_allreduce_cancel_rank_v4_t)
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_cancel_rank_v4");
+            if (comm_allreduce_rank_v4 == nullptr ||
+                    comm_allreduce_prepare_rank_v4 == nullptr ||
+                    comm_allreduce_cancel_rank_v4 == nullptr) {
+                comm_allreduce_rank_v4         = nullptr;
+                comm_allreduce_prepare_rank_v4 = nullptr;
+                comm_allreduce_cancel_rank_v4  = nullptr;
+            }
+            comm_allreduce_rank = (comm_allreduce_rank_t)
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_tensor_rank_v2");
+
             step_capturable    = (ggml_backend_step_capturable_t)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_capturable");
             step_epoch         = (ggml_backend_step_epoch_t)         ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_epoch");
             step_wait_uploads  = (ggml_backend_step_wait_uploads_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_step_wait_uploads");
@@ -3735,7 +3738,6 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
         if (n_backends > thread_min &&
                 backend_ctx->comm_ctx != nullptr &&
                 (backend_ctx->comm_allreduce_rank_v4 != nullptr ||
-                 backend_ctx->comm_allreduce_rank_v3 != nullptr ||
                  backend_ctx->comm_allreduce_rank != nullptr)) {
             const size_t n_sub = backend_ctx->n_subgraphs;
             std::vector<std::vector<ggml_tensor *>> boundary(n_sub);
@@ -3848,6 +3850,7 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
             auto worker = [&](size_t j) {
                 auto & bcj = backend_ctx->backend_configs[j];
                 for (size_t i = 0; i < n_sub; i++) {
+                    bool rank_prepared = false;
                     if (!rank_failed.load(std::memory_order_acquire) &&
                             !capture_aborted.load(std::memory_order_acquire)) {
                         try {
@@ -3855,15 +3858,17 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                             if (status_j[j] != GGML_STATUS_SUCCESS) {
                                 rank_failed.store(true, std::memory_order_release);
                             } else if (i + 1 < n_sub && backend_ctx->comm_allreduce_prepare_rank_v4 != nullptr) {
-                                // Run fallible per-rank collective preparation (e.g. GDN deferred capture lease
-                                // tracking / materialization) BEFORE the barrier so any OOM is exchanged across
-                                // all ranks before any rank enqueues collective i.
+                                // Run fallible per-rank collective preparation and freeze the negotiated
+                                // per-phase plan BEFORE the barrier so any OOM is exchanged across all
+                                // ranks before any rank enqueues collective i or touches next graphs.
                                 const bool prep_ok = backend_ctx->comm_allreduce_prepare_rank_v4(
                                     backend_ctx->comm_ctx, boundary[i].data(), (int) j,
                                     bcj.cgraphs[i + 1].cgraph_main, next_graphs[i].data(), cur_graphs[i].data());
                                 if (!prep_ok) {
                                     status_j[j] = GGML_STATUS_ALLOC_FAILED;
                                     rank_failed.store(true, std::memory_order_release);
+                                } else {
+                                    rank_prepared = true;
                                 }
                             }
                         } catch (const std::bad_alloc &) {
@@ -3875,21 +3880,19 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                     }
                     // Every rank completes the barrier and observes the SAME latched decision for phase i.
                     if (barrier_latch()) {
+                        if (rank_prepared && backend_ctx->comm_allreduce_cancel_rank_v4 != nullptr) {
+                            backend_ctx->comm_allreduce_cancel_rank_v4(backend_ctx->comm_ctx, (int) j);
+                        }
                         break;
                     }
                     if (i + 1 < n_sub) {
-                        // the per-rank decision sees all ranks' current and next subgraphs (read-only),
-                        // so all threads take the exact same branch (and preparation already succeeded).
+                        // On v4, submission consumes the frozen per-phase plan created before the barrier.
                         bool handled = false;
                         try {
                             handled = backend_ctx->comm_allreduce_rank_v4 != nullptr
                                 ? backend_ctx->comm_allreduce_rank_v4(backend_ctx->comm_ctx, boundary[i].data(), (int) j,
                                                                       bcj.cgraphs[i + 1].cgraph_main,
                                                                       next_graphs[i].data(), cur_graphs[i].data())
-                                : backend_ctx->comm_allreduce_rank_v3 != nullptr
-                                ? backend_ctx->comm_allreduce_rank_v3(backend_ctx->comm_ctx, boundary[i].data(), (int) j,
-                                                                      bcj.cgraphs[i + 1].cgraph_main,
-                                                                      next_graphs[i].data())
                                 : backend_ctx->comm_allreduce_rank(backend_ctx->comm_ctx, boundary[i].data(), (int) j,
                                                                    bcj.cgraphs[i + 1].cgraph_main);
                         } catch (const std::bad_alloc &) {
@@ -3999,7 +4002,6 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                         nodes.push_back(cgraph_ij->nodes[cgraph_ij->n_nodes-1]);
                     }
                     if (backend_ctx->comm_allreduce_rank_v4 != nullptr ||
-                            backend_ctx->comm_allreduce_rank_v3 != nullptr ||
                             backend_ctx->comm_allreduce_rank != nullptr) {
                         const ggml_cgraph * cur_all[GGML_BACKEND_META_MAX_DEVICES]  = {};
                         const ggml_cgraph * next_all[GGML_BACKEND_META_MAX_DEVICES] = {};
@@ -4007,22 +4009,35 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                             cur_all[j]  = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
                             next_all[j] = backend_ctx->backend_configs[j].cgraphs[i + 1].cgraph_main;
                         }
+                        size_t n_prepared  = 0;
+                        size_t n_submitted = 0;
+                        struct v4_cancel_guard {
+                            ggml_backend_meta_context * ctx;
+                            size_t &                    n_prepared;
+                            size_t &                    n_submitted;
+                            ~v4_cancel_guard() {
+                                if (ctx->comm_allreduce_cancel_rank_v4 != nullptr) {
+                                    for (size_t k = n_submitted; k < n_prepared; k++) {
+                                        ctx->comm_allreduce_cancel_rank_v4(ctx->comm_ctx, (int) k);
+                                    }
+                                }
+                            }
+                        } cancel_guard{ backend_ctx, n_prepared, n_submitted };
                         if (backend_ctx->comm_allreduce_prepare_rank_v4 != nullptr) {
                             for (size_t j = 0; j < n_backends; j++) {
                                 if (!backend_ctx->comm_allreduce_prepare_rank_v4(backend_ctx->comm_ctx, nodes.data(), (int) j,
                                                                                  next_all[j], next_all, cur_all)) {
                                     return GGML_STATUS_ALLOC_FAILED;
                                 }
+                                n_prepared = j + 1;
                             }
                         }
                         bool rank_ok = true;
                         for (size_t j = 0; j < n_backends; j++) {
+                            n_submitted = j + 1;
                             const bool handled = backend_ctx->comm_allreduce_rank_v4 != nullptr
                                 ? backend_ctx->comm_allreduce_rank_v4(backend_ctx->comm_ctx, nodes.data(), (int) j,
                                                                       next_all[j], next_all, cur_all)
-                                : backend_ctx->comm_allreduce_rank_v3 != nullptr
-                                ? backend_ctx->comm_allreduce_rank_v3(backend_ctx->comm_ctx, nodes.data(), (int) j,
-                                                                      next_all[j], next_all)
                                 : backend_ctx->comm_allreduce_rank(backend_ctx->comm_ctx, nodes.data(), (int) j,
                                                                    next_all[j]);
                             if (!handled) {

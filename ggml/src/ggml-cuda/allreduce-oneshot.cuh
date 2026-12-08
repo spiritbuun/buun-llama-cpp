@@ -16,24 +16,23 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
 void                   ggml_cuda_ar_oneshot_free(ggml_cuda_ar_oneshot * st);
 bool                   ggml_cuda_ar_oneshot_eligible(const ggml_cuda_ar_oneshot * st, ggml_tensor ** tensors);
 bool                   ggml_cuda_ar_oneshot_allreduce(ggml_cuda_ar_oneshot * st, ggml_backend_t * backends, ggml_tensor ** tensors);
-// Pre-barrier fallible preparation for this rank's all-reduce (materializes any pending deferred GDN
-// state / records capture leases inside the worker's error-handling phase before barrier release).
-// Returns false on host allocation failure (no collective should be submitted by any rank).
+// Pre-barrier fallible preparation for this rank's all-reduce: negotiates and freezes the per-phase
+// plan (protocol, epilogue, operands, prefetch) and materializes any pending deferred GDN state /
+// capture leases before barrier release. Returns false on host allocation failure (caller must cancel
+// any peers that already prepared and submit no collective).
 bool                   ggml_cuda_ar_oneshot_prepare_rank(ggml_cuda_ar_oneshot * st, ggml_backend_t backend, ggml_tensor ** tensors, int rank,
                                                          const ggml_cgraph * next,
                                                          const ggml_cgraph * const * next_all = nullptr,
                                                          const ggml_cgraph * const * cur_all = nullptr);
-// enqueue only this rank's part (callable concurrently from one thread per rank); `next` (nullable) is the
-// rank's subgraph that follows the reduce, whose first small weights are prefetched into L2 meanwhile.
-// `cur_all` and `next_all` (nullable arrays of length n_ranks) expose all ranks' current and next subgraphs
-// (read-only, carrying whole-graph use_counts) so every rank independently negotiates the exact same
-// epilogue/wire protocol and proves whole-graph deadness before eliding writes to the reduced tensor.
-// When `already_prepared` is true, fallible GDN materialization already ran in `prepare_rank`.
+// Discard a rank's previously frozen per-phase plan when the collective is aborted before submission.
+void                   ggml_cuda_ar_oneshot_cancel_rank(ggml_cuda_ar_oneshot * st, int rank);
+// Enqueue only this rank's part (callable concurrently from one thread per rank). When `prepare_rank`
+// ran for this rank and tensor, submits directly from the frozen per-phase plan without re-inspecting
+// `cur_all`/`next_all` or repeating fallible materialization. Otherwise negotiates on the fly (v2/direct).
 bool                   ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend_t backend, ggml_tensor ** tensors, int rank,
                                                            const ggml_cgraph * next,
                                                            const ggml_cgraph * const * next_all = nullptr,
-                                                           const ggml_cgraph * const * cur_all = nullptr,
-                                                           bool already_prepared = false);
+                                                           const ggml_cgraph * const * cur_all = nullptr);
 
 // Per-context handoff when the 2-rank P2P LL AllReduce fuses the leading DSV4_HC_POST (and optional
 // DSV4_HC_MIX RMSNorm into FP16/BF16) of `next`. Owned by ggml_backend_cuda_context so sibling
