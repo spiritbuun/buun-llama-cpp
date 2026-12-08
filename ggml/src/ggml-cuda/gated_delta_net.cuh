@@ -6,9 +6,12 @@
 struct ggml_cuda_gated_delta_net_fused_cache {
     float * data;        // rollback slot 0
     int64_t slot_stride; // between rollback slots (0 when K==1)
+    size_t  data_span_bytes = 0;
     ggml_backend_buffer_t data_buffer  = nullptr; // owning buffer of `data`
     const float * input_state = nullptr;
     const int32_t * input_rows = nullptr;
+    size_t  input_span_bytes = 0;
+    size_t  input_rows_nbytes = 0;
     ggml_backend_buffer_t input_buffer = nullptr; // owning buffer of `input_state`
 
     // Optional FLA-only output epilogue. When populated, the imported BF16
@@ -35,6 +38,7 @@ void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, g
 
 // Deferred GDN rollback-snapshot fold hooks (sm_86 speculative verify):
 // materialize_ptr / invalidate_ptr are stream-ordered and zero-cost when inactive.
+size_t ggml_cuda_gdn_deferred_tensor_span_bytes(const ggml_tensor * t);
 void ggml_cuda_gdn_deferred_materialize_ptr(int device, const void * ptr, size_t nbytes, cudaStream_t stream, bool sync);
 void ggml_cuda_gdn_deferred_materialize_ptr_2d(int device, const void * ptr, size_t size, size_t n_copies, size_t stride_tensor, cudaStream_t stream, bool sync);
 void ggml_cuda_gdn_deferred_materialize_node(int device, const ggml_tensor * node, cudaStream_t stream);

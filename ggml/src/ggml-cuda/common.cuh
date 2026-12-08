@@ -1716,16 +1716,22 @@ struct ggml_cuda_q8_activation_storage {
 #endif
 
 struct ggml_cuda_gdn_deferred_conv {
-    const float * prefix          = nullptr;
-    const float * body            = nullptr;
-    const float * conv_weight     = nullptr;
-    float       * conv_state_out  = nullptr;
-    int64_t       body_row_stride = 0;
-    float         norm_eps        = -1.0f;
-    float         norm_post_scale = 1.0f;
-    bool          norm_rms        = false;
-    bool          norm_sum_eps    = false;
+    const float * prefix                = nullptr;
+    const float * body                  = nullptr;
+    const float * conv_weight           = nullptr;
+    float       * conv_state_out        = nullptr;
+    size_t        prefix_nbytes         = 0;
+    size_t        body_nbytes           = 0;
+    size_t        conv_weight_nbytes    = 0;
+    size_t        conv_state_out_nbytes = 0;
+    int64_t       body_row_stride       = 0;
+    float         norm_eps              = -1.0f;
+    float         norm_post_scale       = 1.0f;
+    bool          norm_rms              = false;
+    bool          norm_sum_eps          = false;
 };
+
+struct ggml_cuda_non_nvfp4_layout_lease;
 
 struct ggml_backend_cuda_context {
     // Conv-state fusion is shared by CUDA and HIP; reset for each graph evaluation.
@@ -1778,6 +1784,8 @@ struct ggml_backend_cuda_context {
     bool external_capture = false;
     // set while the meta backend holds a cross-rank NVFP4 layout lease covering preflight/capture/replay
     bool external_layout_locked = false;
+    // Active per-eval shared non-NVFP4 layout lease (used to avoid self-deadlock on defensive fallback canonicalization).
+    ggml_cuda_non_nvfp4_layout_lease * active_non_nvfp4_lease = nullptr;
 
     // A split input uploaded on a side stream: the next graph waits on the event right before the
     // input's first consumer, so earlier independent nodes overlap the upload.
@@ -1799,11 +1807,13 @@ struct ggml_backend_cuda_context {
     // the launch reads sequence s's input state from base + rows[s] * D instead of src[5].
     // Filled by ggml_cuda_gdn_state_read_plan at the start of each evaluation, cleared at its end.
     struct gdn_state_read_entry {
-        const ggml_tensor * gdn        = nullptr;
-        const float *       base       = nullptr;
-        const int32_t *     rows       = nullptr;
-        int64_t             row_stride = 0;       // floats (always D for the shapes matched)
-        bool                used       = false;
+        const ggml_tensor * gdn         = nullptr;
+        const float *       base        = nullptr;
+        const int32_t *     rows        = nullptr;
+        size_t              base_nbytes = 0;
+        size_t              rows_nbytes = 0;
+        int64_t             row_stride  = 0;      // floats (always D for the shapes matched)
+        bool                used        = false;
     };
     std::vector<gdn_state_read_entry> gdn_state_reads;
     // cumulative launches that read the state through the cache rows (test visibility)
