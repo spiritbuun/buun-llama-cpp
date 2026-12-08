@@ -1434,6 +1434,9 @@ struct ggml_cuda_graph {
     }
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t instance = nullptr;
+    // Per-graph binding to deferred GDN records touched during capture (pins device metadata
+    // for the executable's lifetime and scopes replay synchronization to only those records).
+    std::shared_ptr<void> gdn_deferred_lease;
     // Large graphs are captured as segments launched back to back: cudaGraphLaunch costs ~1.5 us per
     // kernel node on the host and the GPU starts only when it returns, so the GPU runs head[0] while
     // the host submits the rest. graph/instance hold the last segment.

@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "ggml.h"
+#include <memory>
 
 // fused-kernel recurrent-state output; strides in elements (per-seq stride is always D, set in-kernel)
 struct ggml_cuda_gated_delta_net_fused_cache {
@@ -37,17 +38,27 @@ void ggml_cuda_gdn_deferred_materialize_ptr_2d(int device, const void * ptr, siz
 void ggml_cuda_gdn_deferred_invalidate_ptr(int device, const void * ptr, size_t nbytes, cudaStream_t stream, bool sync);
 void ggml_cuda_gdn_deferred_free_range(int device, const void * ptr, size_t nbytes);
 uint64_t ggml_cuda_gdn_deferred_epoch(int device);
+bool ggml_cuda_gdn_deferred_graph_has_external_reader(int device, const ggml_cgraph * cgraph);
 
-// Brackets a CUDA graph replay on `device`/`stream` when deferred GDN records exist on `device`,
-// ordering the graph after prior off-stream/PTDS materializations and publishing a device-wide
-// graph completion event for subsequent off-stream readers. Zero-cost (~1 ns atomic check) when
-// no deferred GDN records are registered on `device`.
+// Capture-time tracking of exact deferred GDN records touched by a captured graph.
+// capture_commit pre-allocates the completion event before any launch and returns an opaque
+// shared_ptr pinning the touched records for the executable's lifetime (nullptr when no deferred
+// GDN records were touched; *ok_out is set false on event allocation failure).
+void ggml_cuda_gdn_deferred_capture_begin(int device, cudaStream_t stream);
+std::shared_ptr<void> ggml_cuda_gdn_deferred_capture_commit(int device, cudaStream_t stream, bool * ok_out);
+void ggml_cuda_gdn_deferred_capture_abort(int device, cudaStream_t stream);
+
+// Brackets a CUDA graph replay using its per-graph lease so ONLY records actually touched by
+// this executable participate in ordering (preventing cross-rank TP wait cycles between
+// independent contexts with disjoint GDN states). Zero-cost null check when lease is empty.
 struct ggml_cuda_gdn_deferred_graph_launch_guard {
-    int          device = -1;
-    cudaStream_t stream = nullptr;
-    bool         active = false;
-    ggml_cuda_gdn_deferred_graph_launch_guard(int device, cudaStream_t stream);
+    std::shared_ptr<void> binding;
+    cudaStream_t          stream   = nullptr;
+    bool                  active   = false;
+    bool                  launched = false;
+    ggml_cuda_gdn_deferred_graph_launch_guard(const std::shared_ptr<void> & lease, cudaStream_t stream);
     ggml_cuda_gdn_deferred_graph_launch_guard(const ggml_cuda_gdn_deferred_graph_launch_guard &) = delete;
     ggml_cuda_gdn_deferred_graph_launch_guard & operator=(const ggml_cuda_gdn_deferred_graph_launch_guard &) = delete;
+    void mark_launched() { launched = true; }
     ~ggml_cuda_gdn_deferred_graph_launch_guard();
 };
