@@ -14,9 +14,11 @@
 
 #include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 // Pinned host memory layout:
 //   one slice block per rank, [n_slots][max_bytes], bound to the NUMA node of that rank's GPU (a rank writes
@@ -156,7 +158,9 @@ struct ggml_cuda_ar_oneshot {
 
     bool       all_ampere  = false; // true iff every participating rank has >= sm_80 hardware AND compiled Ampere kernel code
     bool       mb_resident = false; // true iff all ranks map to distinct physical GPUs that can co-reside AR1_MB_BLOCKS of AR1_THREADS
-    ar1_prepared_plan prepared[GGML_CUDA_AR1_MAX_RANKS] = {}; // frozen by prepare_rank, consumed by allreduce_rank or cleared by cancel_rank
+    int        df2_f4_max_resident_ctas = 0; // min across ranks of resident 256-thread CTAs for DF2 F4 kernels
+    int        df2_ll_max_resident_ctas = 0; // min across ranks of resident 256-thread CTAs for DF2 LL kernels
+    ar1_prepared_plan prepared[GGML_CUDA_AR1_MAX_RANKS] = {}; // frozen by prepare_rank, consumed by prepared v5 submit or cleared by cancel_rank
 
     // direct P2P VRAM push-to-peer buffers for LL decode AllReduce (allocated when full P2P mesh is available)
     bool       use_p2p      = false;
@@ -1122,8 +1126,10 @@ k_ar1_f4_p2p_2rank_dflash2_conv_norm(
     const BaseT * b_row = base + (int64_t) side * 2 * N_EMBD;
     const float4 bk00 = ar1_df2_load_base4(b_row + tid * 4);
     const float4 bk01 = ar1_df2_load_base4(b_row + (tid + 256) * 4);
-    const float4 bk10 = has_prev ? ar1_df2_load_base4(b_row + N_EMBD + tid * 4)         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    const float4 bk11 = has_prev ? ar1_df2_load_base4(b_row + N_EMBD + (tid + 256) * 4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    // Load the second tap unconditionally (matching CPU, standalone, and LL DF2 boundary semantics
+    // even when finite base + projected overflows to Inf before multiplying by prev == 0.0f).
+    const float4 bk10 = ar1_df2_load_base4(b_row + N_EMBD + tid * 4);
+    const float4 bk11 = ar1_df2_load_base4(b_row + N_EMBD + (tid + 256) * 4);
 
     if (tid == 0) {
         while (ar1_ld_acq_sys(my_flag + t) < seq) {
@@ -2211,48 +2217,158 @@ static int ar1_gpu_numa_node(int device) {
     return node;
 }
 
+static bool ar1_parse_strict_size(const char * s, size_t & out) {
+    if (s == nullptr || !isdigit((unsigned char) *s)) {
+        return false;
+    }
+    errno = 0;
+    char * end = nullptr;
+    const unsigned long long val = strtoull(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0' ||
+            val > (unsigned long long) std::numeric_limits<size_t>::max()) {
+        return false;
+    }
+    out = (size_t) val;
+    return true;
+}
+
+static size_t ar1_parse_env_size(const char * name, size_t default_val) {
+    const char * s = getenv(name);
+    if (s == nullptr) {
+        return default_val;
+    }
+    size_t val = 0;
+    if (!ar1_parse_strict_size(s, val)) {
+        GGML_LOG_WARN("%s: ignoring invalid %s='%s', using %zu\n", __func__, name, s, default_val);
+        return default_val;
+    }
+    return val;
+}
+
+static bool ar1_add_checked(size_t a, size_t b, size_t & out) {
+    if (a > std::numeric_limits<size_t>::max() - b) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+static bool ar1_mul_checked(size_t a, size_t b, size_t & out) {
+    if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
+static bool ar1_round_up_checked(size_t v, size_t align, size_t & out) {
+    if (align == 0) {
+        return false;
+    }
+    size_t tmp = 0;
+    if (!ar1_add_checked(v, align - 1, tmp)) {
+        return false;
+    }
+    out = (tmp / align) * align;
+    return true;
+}
+
+// Maximum tensor byte size admitted by oneshot kernels so signed int counts n = nbytes/4,
+// n4 = nbytes/16, and 3 * ((n + 2) / 3) never overflow int32_t.
+static constexpr size_t AR1_MAX_SUPPORTED_BYTES = ((size_t) (INT_MAX - 3) / 16) * 16;
+
 static size_t ar1_ll_max_bytes() {
-    static const size_t ll_max = getenv("GGML_CUDA_AR1_LL") != nullptr
-        ? (size_t) atoll(getenv("GGML_CUDA_AR1_LL"))
-        : (size_t) 1024 * 1024;
+    static const size_t ll_max = ar1_parse_env_size("GGML_CUDA_AR1_LL", (size_t) 1024 * 1024);
     return ll_max;
+}
+
+template <typename KernelT>
+static bool ar1_kernel_compiled_arch_at_least(int cc, int min_arch, KernelT kernel) {
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < min_arch) {
+        return false;
+    }
+#ifdef __CUDA_ARCH_LIST__
+    if (ggml_cuda_highest_compiled_arch(cc) < min_arch) {
+        return false;
+    }
+#endif
+    // Verify the actual loaded kernel's compiled PTX virtual architecture (fails closed even on
+    // builds without __CUDA_ARCH_LIST__, e.g. compute_75 PTX JITed on sm_86 hardware).
+    cudaFuncAttributes attr = {};
+    if (cudaFuncGetAttributes(&attr, kernel) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return attr.ptxVersion > 0 && attr.ptxVersion * 10 >= min_arch;
 }
 
 ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_devices, size_t max_bytes) {
     if (n_devices < 2 || n_devices > (size_t) GGML_CUDA_AR1_MAX_RANKS) {
         return nullptr;
     }
-    for (size_t i = 0; i < n_devices; i++) {
-        const int cc = ggml_cuda_info().devices[devices[i]].cc;
-        if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_VOLTA ||
-                ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA) {
-            return nullptr; // __nanosleep / Volta+ PTX
-        }
+    if (max_bytes == 0 || max_bytes > AR1_MAX_SUPPORTED_BYTES) {
+        GGML_LOG_WARN("%s: declining unsupported max_bytes=%zu (supported 1..%zu)\n",
+                      __func__, max_bytes, AR1_MAX_SUPPORTED_BYTES);
+        return nullptr;
     }
-    auto * st = new ggml_cuda_ar_oneshot{};
-    st->n_ranks     = (int) n_devices;
-    st->max_bytes   = (max_bytes + 15) / 16 * 16;
-    st->all_ampere  = true;
-    st->mb_resident = true;
+    // Oneshot kernels spin on peer publication flags/tags; decline completely if any two logical
+    // ranks map to the same physical GPU so the communicator uses its non-spinning fallback
+    // (avoids SM oversubscription deadlock on both multiblock and single-block paths).
     for (size_t i = 0; i < n_devices; i++) {
-        st->devices[i] = devices[i];
-        const int cc = ggml_cuda_info().devices[devices[i]].cc;
-        if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE ||
-                ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE) {
-            st->all_ampere = false;
-        }
-    }
-    // Multiblock allreduce uses an in-kernel grid-wide cross-rank barrier requiring all AR1_MB_BLOCKS
-    // CTAs of every rank to be co-resident simultaneously; decline if any two logical ranks share one
-    // physical GPU (otherwise per-device occupancy queries double-count the same physical SMs).
-    for (size_t i = 0; i < n_devices && st->mb_resident; i++) {
         const int pi = ggml_cuda_info().devices[devices[i]].physical_device;
         for (size_t j = i + 1; j < n_devices; j++) {
             if (pi == ggml_cuda_info().devices[devices[j]].physical_device) {
-                st->mb_resident = false;
-                break;
+                return nullptr;
             }
         }
+    }
+    for (size_t i = 0; i < n_devices; i++) {
+        ggml_cuda_set_device(devices[i]);
+        const int cc = ggml_cuda_info().devices[devices[i]].cc;
+        if (!ar1_kernel_compiled_arch_at_least(cc, GGML_CUDA_CC_VOLTA, k_ar1_allreduce)) {
+            return nullptr; // __nanosleep / Volta+ PTX
+        }
+    }
+    const long page_l = sysconf(_SC_PAGESIZE);
+    if (page_l <= 0) {
+        return nullptr;
+    }
+    const size_t page = (size_t) page_l;
+
+    // Validate all slot/pitch/page arithmetic with overflow checking BEFORE any allocation.
+    size_t aligned_max = 0;
+    if (!ar1_round_up_checked(max_bytes, 16, aligned_max) || aligned_max > AR1_MAX_SUPPORTED_BYTES) {
+        return nullptr;
+    }
+    const size_t ll_cap_msg   = std::min(aligned_max, ar1_ll_max_bytes());
+    const size_t ll_raw_bytes = (ll_cap_msg > 0) ? (((ll_cap_msg / 4) + 2) / 3) * 16 : 0;
+    size_t ll_aligned = 0;
+    if (!ar1_round_up_checked(ll_raw_bytes, GGML_CUDA_AR1_LINE, ll_aligned)) {
+        return nullptr;
+    }
+    const size_t host_ll_bytes = std::min(aligned_max, ll_aligned);
+
+    size_t sb_mb_bytes = 0, host_ll_offset = 0, host_ll_total = 0, raw_slice_bytes = 0, slice_bytes = 0;
+    if (!ar1_mul_checked((size_t) (GGML_CUDA_AR1_SLOTS + 1), aligned_max, sb_mb_bytes) ||
+            !ar1_round_up_checked(sb_mb_bytes, GGML_CUDA_AR1_LINE, host_ll_offset) ||
+            !ar1_mul_checked((size_t) GGML_CUDA_AR1_SLOTS, host_ll_bytes, host_ll_total) ||
+            !ar1_add_checked(host_ll_offset, host_ll_total, raw_slice_bytes) ||
+            !ar1_round_up_checked(raw_slice_bytes, page, slice_bytes)) {
+        return nullptr;
+    }
+
+    auto * st = new ggml_cuda_ar_oneshot{};
+    st->n_ranks        = (int) n_devices;
+    st->max_bytes      = aligned_max;
+    st->host_ll_bytes  = host_ll_bytes;
+    st->host_ll_offset = host_ll_offset;
+    st->slice_bytes    = slice_bytes;
+    st->all_ampere     = true;
+    st->mb_resident    = true;
+    st->df2_f4_max_resident_ctas = INT_MAX;
+    st->df2_ll_max_resident_ctas = INT_MAX;
+    for (size_t i = 0; i < n_devices; i++) {
+        st->devices[i] = devices[i];
     }
     st->data_bytes = 0;
     st->flag_bytes = (size_t) (GGML_CUDA_AR1_SLOTS + 1) * n_devices * AR1_FLAGS_PER_RANK * GGML_CUDA_AR1_LINE;
@@ -2265,13 +2381,6 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
     // one slice block per rank on the NUMA node of its GPU (GGML_CUDA_AR1_NUMA=0 keeps plain pinned allocations).
     // Reserve dedicated Host LL slots after the SB+MB region so raw SB F32 payloads never share bytes with LL tags.
     static const bool numa_slices = getenv("GGML_CUDA_AR1_NUMA") == nullptr || atoi(getenv("GGML_CUDA_AR1_NUMA")) != 0;
-    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
-    const size_t ll_cap_msg = std::min(st->max_bytes, ar1_ll_max_bytes());
-    const size_t ll_raw_bytes = (ll_cap_msg > 0) ? ((ll_cap_msg / 4 + 2) / 3) * 16 : 0;
-    const size_t ll_aligned = (ll_raw_bytes + GGML_CUDA_AR1_LINE - 1) / GGML_CUDA_AR1_LINE * GGML_CUDA_AR1_LINE;
-    st->host_ll_bytes  = std::min(st->max_bytes, ll_aligned);
-    st->host_ll_offset = ((size_t) (GGML_CUDA_AR1_SLOTS + 1) * st->max_bytes + GGML_CUDA_AR1_LINE - 1) / GGML_CUDA_AR1_LINE * GGML_CUDA_AR1_LINE;
-    st->slice_bytes    = (st->host_ll_offset + (size_t) GGML_CUDA_AR1_SLOTS * st->host_ll_bytes + page - 1) / page * page;
     for (size_t r = 0; r < n_devices; r++) {
         const int node = numa_slices ? ar1_gpu_numa_node(devices[r]) : -1;
         void * p = nullptr;
@@ -2329,9 +2438,39 @@ ggml_cuda_ar_oneshot * ggml_cuda_ar_oneshot_init(const int * devices, size_t n_d
             ggml_cuda_ar_oneshot_free(st);
             return nullptr;
         }
+        const int cc  = ggml_cuda_info().devices[devices[i]].cc;
+        const int nsm = ggml_cuda_info().devices[devices[i]].nsm;
+        if (st->all_ampere) {
+            if (!ar1_kernel_compiled_arch_at_least(cc, GGML_CUDA_CC_AMPERE, k_ar1_ll_p2p_2rank_hc_norm<true>) ||
+                    !ar1_kernel_compiled_arch_at_least(cc, GGML_CUDA_CC_AMPERE, k_ar1_ll_p2p_2rank_dflash2_conv_norm<float>)) {
+                st->all_ampere = false;
+                st->df2_f4_max_resident_ctas = 0;
+                st->df2_ll_max_resident_ctas = 0;
+            } else {
+                int f4_f16 = 0, f4_bf16 = 0, f4_f32 = 0;
+                int ll_f16 = 0, ll_bf16 = 0, ll_f32 = 0;
+                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&f4_f16,  k_ar1_f4_p2p_2rank_dflash2_conv_norm<half>,        256, 0) != cudaSuccess ||
+                        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&f4_bf16, k_ar1_f4_p2p_2rank_dflash2_conv_norm<nv_bfloat16>, 256, 0) != cudaSuccess ||
+                        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&f4_f32,  k_ar1_f4_p2p_2rank_dflash2_conv_norm<float>,       256, 0) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    st->df2_f4_max_resident_ctas = 0;
+                } else {
+                    const int min_f4 = std::min(f4_f16, std::min(f4_bf16, f4_f32));
+                    st->df2_f4_max_resident_ctas = std::min(st->df2_f4_max_resident_ctas, nsm * min_f4);
+                }
+                if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ll_f16,  k_ar1_ll_p2p_2rank_dflash2_conv_norm<half>,        256, 0) != cudaSuccess ||
+                        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ll_bf16, k_ar1_ll_p2p_2rank_dflash2_conv_norm<nv_bfloat16>, 256, 0) != cudaSuccess ||
+                        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ll_f32,  k_ar1_ll_p2p_2rank_dflash2_conv_norm<float>,       256, 0) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    st->df2_ll_max_resident_ctas = 0;
+                } else {
+                    const int min_ll = std::min(ll_f16, std::min(ll_bf16, ll_f32));
+                    st->df2_ll_max_resident_ctas = std::min(st->df2_ll_max_resident_ctas, nsm * min_ll);
+                }
+            }
+        }
         if (st->mb_resident) {
             int max_blks_f32 = 0, max_blks_bf16 = 0;
-            const int nsm = ggml_cuda_info().devices[devices[i]].nsm;
             if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blks_f32, k_ar1_mb_reduce, AR1_THREADS, 0) != cudaSuccess ||
                     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blks_bf16, k_ar1_mb_reduce_bf16, AR1_THREADS, 0) != cudaSuccess) {
                 (void) cudaGetLastError();
@@ -2557,11 +2696,15 @@ bool ggml_cuda_ar_oneshot_eligible(const ggml_cuda_ar_oneshot * st, ggml_tensor 
                 tensors[0]->ne[2] * tensors[0]->ne[3] != tensors[1]->ne[2] * tensors[1]->ne[3]) {
             return false;
         }
-        const size_t total_lines = (size_t) (tensors[0]->ne[1] * tensors[0]->ne[2] * tensors[0]->ne[3]);
-        return total_lines * 16 <= st->p2p_ll_bytes;
+        const int64_t nrows = tensors[0]->ne[2] * tensors[0]->ne[3];
+        if (nrows < 1 || nrows > (int64_t) (INT_MAX / 16)) {
+            return false;
+        }
+        const size_t total_lines = (size_t) tensors[0]->ne[1] * (size_t) nrows;
+        return total_lines <= st->p2p_ll_bytes / 16;
     }
     const size_t nbytes = ggml_nbytes(tensors[0]);
-    if (nbytes == 0 || nbytes > st->max_bytes || nbytes % 16 != 0) {
+    if (nbytes == 0 || nbytes > st->max_bytes || nbytes > AR1_MAX_SUPPORTED_BYTES || nbytes % 16 != 0) {
         return false;
     }
     for (int i = 0; i < st->n_ranks; i++) {
@@ -2889,8 +3032,17 @@ static ar1_epi_kind ar1_negotiate_2rank_epilogue(
         const bool df2_uses_f4 = use_f4_p2p &&
             (ar1_f4_mode > 0 ? (plan0.df2_nt >= 1 && plan0.df2_nt <= 16) : (plan0.df2_nt == 1)) &&
             (plan0.df2_group_size % 4) == 0;
-        if (df2_uses_f4 || (size_t) plan0.df2_nt * AR1_LL_2048_TOK_BYTES <= st->p2p_ll_bytes) {
-            return AR1_EPI_DF2_CONV_NORM;
+        // Multi-token aliasing DF2 runs an in-kernel grid-wide CTA barrier; symmetrically require
+        // proven full-grid CTA co-residency on every rank before admitting the aliased epilogue.
+        const bool any_needs_bar = (plan0.df2_needs_bar || plan1.df2_needs_bar) && plan0.df2_nt > 1;
+        if (df2_uses_f4) {
+            if (!any_needs_bar || st->df2_f4_max_resident_ctas >= plan0.df2_nt) {
+                return AR1_EPI_DF2_CONV_NORM;
+            }
+        } else if ((size_t) plan0.df2_nt * AR1_LL_2048_TOK_BYTES <= st->p2p_ll_bytes) {
+            if (!any_needs_bar || st->df2_ll_max_resident_ctas >= 8) {
+                return AR1_EPI_DF2_CONV_NORM;
+            }
         }
     }
     return AR1_EPI_NONE;
@@ -2920,20 +3072,22 @@ static ar1_prepared_plan ar1_build_rank_plan(
     }
 
     plan.active = (tensors[rank]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
-    plan.n4     = (int) (ggml_nbytes(tensors[0]) / 16);
+    const size_t msg_bytes = ggml_nbytes(tensors[0]);
+    GGML_ASSERT(msg_bytes <= AR1_MAX_SUPPORTED_BYTES && msg_bytes % 16 == 0);
+    plan.n4     = (int) (msg_bytes / 16);
     plan.n      = plan.n4 * 4;
     // reduce-scatter mode from this message size on (GGML_CUDA_AR1_SCATTER=<bytes>, 0 = never)
-    static const size_t scatter_from = getenv("GGML_CUDA_AR1_SCATTER") != nullptr ? (size_t) atoll(getenv("GGML_CUDA_AR1_SCATTER")) : (size_t) 32 * 1024;
-    plan.scatter = scatter_from != 0 && ggml_nbytes(tensors[0]) >= scatter_from && plan.n4 >= st->n_ranks;
+    static const size_t scatter_from = ar1_parse_env_size("GGML_CUDA_AR1_SCATTER", (size_t) 32 * 1024);
+    plan.scatter = scatter_from != 0 && msg_bytes >= scatter_from && plan.n4 >= st->n_ranks;
     // multi-block large-message path requires distinct physical devices with proven 32-CTA co-residency
-    static const size_t mb_from = getenv("GGML_CUDA_AR1_MB_FROM") != nullptr ? (size_t) atoll(getenv("GGML_CUDA_AR1_MB_FROM")) : (size_t) 1024 * 1024;
-    plan.multi_block = st->mb_resident && ggml_nbytes(tensors[0]) > mb_from && plan.n4 >= st->n_ranks * AR1_MB_BLOCKS;
+    static const size_t mb_from = ar1_parse_env_size("GGML_CUDA_AR1_MB_FROM", (size_t) 1024 * 1024);
+    plan.multi_block = st->mb_resident && msg_bytes > mb_from && plan.n4 >= st->n_ranks * AR1_MB_BLOCKS;
 
     const size_t ll_need     = (size_t) ((plan.n + 2) / 3) * 16;
     const bool   can_p2p_2r  = st->use_p2p && st->n_ranks == 2 && ll_need <= st->p2p_ll_bytes;
     const bool   can_p2p_nr  = st->use_p2p && !can_p2p_2r && ll_need <= st->p2p_ll_bytes;
     const bool   can_host_ll = ll_need <= st->host_ll_bytes;
-    plan.ll = !plan.multi_block && ggml_nbytes(tensors[0]) <= ar1_ll_max_bytes() &&
+    plan.ll = !plan.multi_block && msg_bytes <= ar1_ll_max_bytes() &&
               st->n_ranks <= AR1_LL_MAX_RANKS && (can_p2p_2r || can_p2p_nr || can_host_ll);
     if (plan.ll) {
         plan.pf         = ar1_prefetch_plan(prefetch ? next : nullptr, ggml_cuda_info().devices[st->devices[rank]].l2_size / 2);
@@ -3015,18 +3169,23 @@ void ggml_cuda_ar_oneshot_cancel_rank(ggml_cuda_ar_oneshot * st, int rank) {
     }
 }
 
-// Every rank's launches go to that rank's own stream. On the v4 path, prepare_rank already froze the
-// full plan (protocol, agreed epilogue, operands, prefetch) and materialized deferred GDN state
-// before the cross-rank barrier, so submission consumes that immutable plan directly without
-// re-reading next_all/cur_all. Legacy v2/direct callers without prepare_rank negotiate on the fly.
+// Every rank's launches go to that rank's own stream. When `consume_prepared` is true (v5 path),
+// submission pops and uses the immutable per-phase plan frozen by prepare_rank before the cross-rank
+// barrier without re-reading next_all/cur_all. Direct / legacy v2 callers pass `consume_prepared = false`
+// so they never consume an abandoned staged plan from a mismatched caller.
 bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend_t backend, ggml_tensor ** tensors, int rank,
-        const ggml_cgraph * next, const ggml_cgraph * const * next_all, const ggml_cgraph * const * cur_all) {
-    ar1_prepared_plan plan = st->prepared[rank];
-    st->prepared[rank] = {};
-    const bool have_frozen = plan.valid &&
-        plan.boundary == tensors[rank] &&
-        plan.boundary_ptr == tensors[rank]->data &&
-        plan.is_topk == (tensors[0] != nullptr && tensors[0]->op == GGML_OP_GET_ROWS);
+        const ggml_cgraph * next, const ggml_cgraph * const * next_all, const ggml_cgraph * const * cur_all,
+        bool consume_prepared) {
+    ar1_prepared_plan plan = {};
+    bool have_frozen = false;
+    if (consume_prepared) {
+        plan = st->prepared[rank];
+        st->prepared[rank] = {};
+        have_frozen = plan.valid &&
+            plan.boundary == tensors[rank] &&
+            plan.boundary_ptr == tensors[rank]->data &&
+            plan.is_topk == (tensors[0] != nullptr && tensors[0]->op == GGML_OP_GET_ROWS);
+    }
 
     const int i = rank;
     auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
@@ -3271,6 +3430,6 @@ bool ggml_cuda_ar_oneshot_eligible(const ggml_cuda_ar_oneshot *, ggml_tensor **)
 bool ggml_cuda_ar_oneshot_allreduce(ggml_cuda_ar_oneshot *, ggml_backend_t *, ggml_tensor **) { return false; }
 bool ggml_cuda_ar_oneshot_prepare_rank(ggml_cuda_ar_oneshot *, ggml_backend_t, ggml_tensor **, int, const ggml_cgraph *, const ggml_cgraph * const *, const ggml_cgraph * const *) { return true; }
 void ggml_cuda_ar_oneshot_cancel_rank(ggml_cuda_ar_oneshot *, int) {}
-bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot *, ggml_backend_t, ggml_tensor **, int, const ggml_cgraph *, const ggml_cgraph * const *, const ggml_cgraph * const *) { return false; }
+bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot *, ggml_backend_t, ggml_tensor **, int, const ggml_cgraph *, const ggml_cgraph * const *, const ggml_cgraph * const *, bool) { return false; }
 
 #endif

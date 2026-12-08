@@ -2362,6 +2362,11 @@ static bool ggml_cuda_upload_async(void * dst, const void * data, size_t size, b
         }
         ring.offset = 0;
     }
+    if (n_chunks > 0) {
+        // Reserve the entire descriptor batch BEFORE memcpy/push_back so a host std::bad_alloc
+        // cannot leave partial descriptors pointing into unadvanced ring bytes.
+        ring.pending.reserve(ring.pending.size() + n_chunks);
+    }
     memcpy(ring.host + ring.offset, data, size);
     if (n_chunks > 0) {
         for (size_t i = 0; i < size; i += ring.chunk) {
@@ -3367,7 +3372,24 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
     // An explicit backend selection takes precedence over the automatic fast path.
     if (env == nullptr) {
         const char * env_os = getenv("GGML_CUDA_ALLREDUCE_ONESHOT");
-        const size_t limit = env_os == nullptr ? (size_t) 32 * 1024 * 1024 : (size_t) atoll(env_os);
+        size_t limit = (size_t) 32 * 1024 * 1024;
+        if (env_os != nullptr) {
+            bool parsed_ok = false;
+            if (isdigit((unsigned char) *env_os)) {
+                errno = 0;
+                char * end = nullptr;
+                const unsigned long long val = strtoull(env_os, &end, 10);
+                if (errno != ERANGE && end != env_os && *end == '\0' &&
+                        val <= (unsigned long long) std::numeric_limits<size_t>::max()) {
+                    limit = (size_t) val;
+                    parsed_ok = true;
+                }
+            }
+            if (!parsed_ok) {
+                GGML_LOG_WARN("%s: ignoring invalid GGML_CUDA_ALLREDUCE_ONESHOT='%s'; disabling oneshot\n", __func__, env_os);
+                limit = 0;
+            }
+        }
         if (limit > 0 && n_backends >= 2) {
             ret->oneshot = ggml_cuda_ar_oneshot_init(ret->dev_ids.data(), n_backends, limit);
         }
@@ -3703,15 +3725,22 @@ static void ggml_backend_cuda_step_wait_uploads(ggml_backend_t backend) {
     cudaStream_t stream = cuda_ctx->stream();
     auto waited = std::find_if(ring.waited.begin(), ring.waited.end(),
         [&](const auto & w) { return w.stream == stream; });
+    const bool   found_waited = (waited != ring.waited.end());
+    const size_t waited_idx   = found_waited ? (size_t) (waited - ring.waited.begin()) : 0;
     const bool per_thread_synced = (ring.n_per_thread_uploads == 0) ||
-        (waited != ring.waited.end() && waited->per_thread == ring.n_per_thread_uploads);
+        (found_waited && ring.waited[waited_idx].per_thread == ring.n_per_thread_uploads);
     const bool direct_synced = (ring.n_direct_flushes == 0) ||
         (ring.last_direct_stream == stream) ||
-        (waited != ring.waited.end() && waited->direct == ring.n_direct_flushes);
+        (found_waited && ring.waited[waited_idx].direct == ring.n_direct_flushes);
     const bool sole_ctx_on_device = (g_cuda_contexts_on_device[phys].load(std::memory_order_relaxed) == 1);
     if (sole_ctx_on_device && per_thread_synced && direct_synced &&
             ring.direct_event != nullptr && cuda_ctx->pending_step_upload.n_blocks == 0) {
         if (!ring.pending.empty()) {
+            // Reserve stream-tracking slot BEFORE mutating ring/staging state so a host
+            // std::bad_alloc leaves pending uploads untouched and never publishes half a transaction.
+            if (!found_waited) {
+                ring.waited.reserve(ring.waited.size() + 1);
+            }
             const size_t bytes = ring.pending.size() * sizeof(ggml_cuda_upload_chunk);
             memcpy(ring.host + ring.offset, ring.pending.data(), bytes);
             cuda_ctx->pending_step_upload = {
@@ -3724,9 +3753,9 @@ static void ggml_backend_cuda_step_wait_uploads(ggml_backend_t backend) {
             ring.pending.clear();
             ring.last_direct_stream = stream;
             ring.n_direct_flushes++;
-            if (waited != ring.waited.end()) {
-                waited->per_thread = ring.n_per_thread_uploads;
-                waited->direct     = ring.n_direct_flushes;
+            if (found_waited) {
+                ring.waited[waited_idx].per_thread = ring.n_per_thread_uploads;
+                ring.waited[waited_idx].direct     = ring.n_direct_flushes;
             } else {
                 ring.waited.push_back({ stream, ring.n_per_thread_uploads, ring.n_direct_flushes });
             }
@@ -4030,10 +4059,11 @@ static bool ggml_backend_cuda_comm_allreduce_tensor_rank(void * comm_ctx_v, stru
     if (comm_ctx->oneshot == nullptr || !ggml_cuda_ar_oneshot_eligible(comm_ctx->oneshot, tensors)) {
         return false;
     }
-    return ggml_cuda_ar_oneshot_allreduce_rank(comm_ctx->oneshot, comm_ctx->backends[rank], tensors, rank, next, nullptr, nullptr);
+    // Legacy v2 path: never consume a staged prepared plan.
+    return ggml_cuda_ar_oneshot_allreduce_rank(comm_ctx->oneshot, comm_ctx->backends[rank], tensors, rank, next, nullptr, nullptr, /*consume_prepared=*/false);
 }
 
-static bool ggml_backend_cuda_comm_allreduce_prepare_rank_v4(void * comm_ctx_v, struct ggml_tensor ** tensors, int rank,
+static bool ggml_backend_cuda_comm_allreduce_prepare_rank_v5(void * comm_ctx_v, struct ggml_tensor ** tensors, int rank,
         const struct ggml_cgraph * next, const struct ggml_cgraph * const * next_all,
         const struct ggml_cgraph * const * cur_all) {
     if (comm_ctx_v == nullptr) {
@@ -4046,7 +4076,7 @@ static bool ggml_backend_cuda_comm_allreduce_prepare_rank_v4(void * comm_ctx_v, 
     return ggml_cuda_ar_oneshot_prepare_rank(comm_ctx->oneshot, comm_ctx->backends[rank], tensors, rank, next, next_all, cur_all);
 }
 
-static void ggml_backend_cuda_comm_allreduce_cancel_rank_v4(void * comm_ctx_v, int rank) {
+static void ggml_backend_cuda_comm_allreduce_cancel_rank_v5(void * comm_ctx_v, int rank) {
     if (comm_ctx_v == nullptr) {
         return;
     }
@@ -4056,7 +4086,7 @@ static void ggml_backend_cuda_comm_allreduce_cancel_rank_v4(void * comm_ctx_v, i
     }
 }
 
-static bool ggml_backend_cuda_comm_allreduce_tensor_rank_v4(void * comm_ctx_v, struct ggml_tensor ** tensors, int rank,
+static bool ggml_backend_cuda_comm_allreduce_tensor_rank_v5(void * comm_ctx_v, struct ggml_tensor ** tensors, int rank,
         const struct ggml_cgraph * next, const struct ggml_cgraph * const * next_all,
         const struct ggml_cgraph * const * cur_all) {
     if (comm_ctx_v == nullptr) {
@@ -4070,7 +4100,7 @@ static bool ggml_backend_cuda_comm_allreduce_tensor_rank_v4(void * comm_ctx_v, s
         ggml_cuda_ar_oneshot_cancel_rank(comm_ctx->oneshot, rank);
         return false;
     }
-    return ggml_cuda_ar_oneshot_allreduce_rank(comm_ctx->oneshot, comm_ctx->backends[rank], tensors, rank, next, next_all, cur_all);
+    return ggml_cuda_ar_oneshot_allreduce_rank(comm_ctx->oneshot, comm_ctx->backends[rank], tensors, rank, next, next_all, cur_all, /*consume_prepared=*/true);
 }
 
 // host buffer type
@@ -22384,6 +22414,33 @@ static void ggml_cuda_reset_eval_caches(ggml_backend_cuda_context * cuda_ctx) {
     cuda_ctx->precomputed_ssm_convs.clear();
 }
 
+// Transfer any pending deferred_input_event wait onto the live origin stream before forgetting
+// deferred_input so a retry without re-uploading still orders after an in-flight side-stream upload.
+// If an external capture is still active on stream 0, leave deferred_input intact for the uncaptured retry.
+static void ggml_cuda_release_deferred_input_on_error(ggml_backend_cuda_context * ctx) noexcept {
+    ctx->curr_stream_no = 0;
+    if (ctx->deferred_input == nullptr) {
+        return;
+    }
+    if (ctx->deferred_input_event != nullptr) {
+        cudaStream_t s0 = ctx->stream(ctx->device, 0);
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(s0, &cs) == cudaSuccess) {
+            if (cs == cudaStreamCaptureStatusNone) {
+                if (cudaStreamWaitEvent(s0, ctx->deferred_input_event, 0) == cudaSuccess) {
+                    ctx->deferred_input = nullptr;
+                    return;
+                }
+                (void) cudaGetLastError();
+            }
+            return;
+        }
+        (void) cudaGetLastError();
+        return;
+    }
+    ctx->deferred_input = nullptr;
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 #ifdef USE_CUDA_GRAPH
@@ -22408,8 +22465,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         bool                        armed = true;
         ~eval_entry_guard() {
             if (armed) {
-                ctx->deferred_input = nullptr;
-                ctx->curr_stream_no = 0;
+                ggml_cuda_release_deferred_input_on_error(ctx);
             }
         }
     } entry_guard { cuda_ctx, true };
@@ -22650,11 +22706,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // for BOTH device pool OOM and host std::bad_alloc (or any unexpected exception).
     auto rollback_eval = [&]() noexcept {
         slow_gdn_topo_lease.unlock();
-        cuda_ctx->deferred_input = nullptr;
-        cuda_ctx->curr_stream_no = 0;
 #ifdef USE_CUDA_GRAPH
         capture_guard.abort_now();
 #endif
+        ggml_cuda_release_deferred_input_on_error(cuda_ctx);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         if (humming_snapshot_ready) {
             for (auto it = cuda_ctx->humming_fp8_cache.begin(); it != cuda_ctx->humming_fp8_cache.end(); ) {
@@ -24857,14 +24912,14 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_tensor;
     }
-    if (strcmp(name, "ggml_backend_comm_allreduce_tensor_rank_v4") == 0) {
-        return (void *)ggml_backend_cuda_comm_allreduce_tensor_rank_v4;
+    if (strcmp(name, "ggml_backend_comm_allreduce_tensor_rank_v5") == 0) {
+        return (void *)ggml_backend_cuda_comm_allreduce_tensor_rank_v5;
     }
-    if (strcmp(name, "ggml_backend_comm_allreduce_prepare_rank_v4") == 0) {
-        return (void *)ggml_backend_cuda_comm_allreduce_prepare_rank_v4;
+    if (strcmp(name, "ggml_backend_comm_allreduce_prepare_rank_v5") == 0) {
+        return (void *)ggml_backend_cuda_comm_allreduce_prepare_rank_v5;
     }
-    if (strcmp(name, "ggml_backend_comm_allreduce_cancel_rank_v4") == 0) {
-        return (void *)ggml_backend_cuda_comm_allreduce_cancel_rank_v4;
+    if (strcmp(name, "ggml_backend_comm_allreduce_cancel_rank_v5") == 0) {
+        return (void *)ggml_backend_cuda_comm_allreduce_cancel_rank_v5;
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor_rank_v2") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_tensor_rank;

@@ -2713,14 +2713,14 @@ struct ggml_backend_meta_context {
             comm_allreduce = (ggml_backend_comm_allreduce_tensor_t)
                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
-            // Select v4 prepare + submit + cancel strictly as a matched bundle; do not look up
-            // the ambiguous historical v3 name so mixed plugins fall back safely to v2 / generic.
+            // Select v5 prepare + submit + cancel strictly as a matched bundle; do not look up
+            // historical v3/v4 names so older plugins without the cancel lifecycle fall back safely to v2.
             comm_allreduce_rank_v4 = (comm_allreduce_rank_v4_t)
-                ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_tensor_rank_v4");
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_tensor_rank_v5");
             comm_allreduce_prepare_rank_v4 = (comm_allreduce_prepare_rank_v4_t)
-                ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_prepare_rank_v4");
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_prepare_rank_v5");
             comm_allreduce_cancel_rank_v4 = (comm_allreduce_cancel_rank_v4_t)
-                ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_cancel_rank_v4");
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_cancel_rank_v5");
             if (comm_allreduce_rank_v4 == nullptr ||
                     comm_allreduce_prepare_rank_v4 == nullptr ||
                     comm_allreduce_cancel_rank_v4 == nullptr) {
@@ -3036,15 +3036,38 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
 
+    // Stage/wait pending uploads across all ranks atomically wrt host OOM: if any rank throws
+    // std::bad_alloc during bookkeeping growth, drain already-staged earlier ranks (non-allocating,
+    // launching their scatter kernel + recording direct_event) before returning false.
+    auto stage_uploads_all = [&]() -> bool {
+        size_t staged = 0;
+        try {
+            for (size_t j = 0; j < n_backends; j++) {
+                backend_ctx->step_wait_uploads(backend_ctx->backend_configs[j].backend);
+                staged = j + 1;
+            }
+            return true;
+        } catch (const std::bad_alloc &) {
+            for (size_t k = 0; k < staged; k++) {
+                backend_ctx->step_wait_uploads(backend_ctx->backend_configs[k].backend);
+            }
+            return false;
+        }
+    };
+
     // Launching a large executable graph costs on the order of a millisecond, and every device waits at its
     // first all-reduce for the last device launched, so fan the launches out over one thread per device (the
     // CUDA driver is thread-safe per device/stream). Used for the recording step's own launch as well: a
     // sequential first launch was observed to start device j only after device j-1's stream had drained.
-    auto launch_steps = [&](const std::vector<void *> & steps) -> bool {
+    auto launch_steps = [&](const std::vector<void *> & steps, bool & alloc_failed) -> bool {
+        alloc_failed = false;
         char launched_j[GGML_BACKEND_META_MAX_DEVICES];
         for (size_t j = 0; j < n_backends; j++) {
             launched_j[j] = 1;
-            backend_ctx->step_wait_uploads(backend_ctx->backend_configs[j].backend);
+        }
+        if (!stage_uploads_all()) {
+            alloc_failed = true;
+            return false;
         }
         auto launch_one = [&](size_t j) {
             launched_j[j] = backend_ctx->step_launch(backend_ctx->backend_configs[j].backend, steps[j]);
@@ -3130,12 +3153,16 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 rec.sig = 0;
                 break;
             }
-            if (launch_steps(rec.steps)) {
+            bool step_alloc_failed = false;
+            if (launch_steps(rec.steps, step_alloc_failed)) {
                 layout_lease.unlock();
                 rec.last_used = ggml_time_us();
                 return GGML_STATUS_SUCCESS;
             }
             layout_lease.unlock();
+            if (step_alloc_failed) {
+                return GGML_STATUS_ALLOC_FAILED;
+            }
             GGML_LOG_WARN("%s: step graph replay failed for signature %016" PRIx64 ", recording again\n", __func__, step_sig);
             rec.sig = 0;
             break;
@@ -3722,8 +3749,8 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
         // A backend's compute only waits on the async input uploads of its calling thread, and the inputs
         // were uploaded from this one; a capture already ordered them before it began.
         if (!capturing && backend_ctx->step_wait_uploads != nullptr) {
-            for (size_t j = 0; j < n_backends; j++) {
-                backend_ctx->step_wait_uploads(backend_ctx->backend_configs[j].backend);
+            if (!stage_uploads_all()) {
+                return GGML_STATUS_ALLOC_FAILED;
             }
         }
 
@@ -4214,11 +4241,15 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                     }
                     // capture recorded the work without executing it: run this compute via replay
                     const auto & cached_steps = backend_ctx->step_records.back().steps;
-                    if (launch_steps(cached_steps)) {
+                    bool step_alloc_failed = false;
+                    if (launch_steps(cached_steps, step_alloc_failed)) {
                         layout_lease.unlock();
                         return GGML_STATUS_SUCCESS;
                     }
                     layout_lease.unlock();
+                    if (step_alloc_failed) {
+                        return GGML_STATUS_ALLOC_FAILED;
+                    }
                     if (getenv("GGML_META_DEBUG") != nullptr) {
                         fprintf(stderr, "ggml_backend_meta: step graph launch FAILED for signature %016" PRIx64 " (running uncaptured from now on)\n", step_sig);
                     }
