@@ -1609,6 +1609,53 @@ static __global__ void k_ar1_f32_to_bf16(const float4 * __restrict__ src, uint2 
 }
 
 static __global__ void __launch_bounds__(AR1_THREADS)
+k_ar1_mb_p2p_push_bf16(const float4 * __restrict__ src, uint2 * __restrict__ peer_dst,
+        const int n4, const bool active) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    const int stride = gridDim.x * AR1_THREADS;
+    const int n8     = n4 >> 1;
+    uint4 * __restrict__ dst8 = reinterpret_cast<uint4 *>(peer_dst);
+    for (int i = blockIdx.x * AR1_THREADS + threadIdx.x; i < n8; i += stride) {
+        if (active) {
+            const uint2 lo = ar1_f32_to_bf16x4(src[2 * i + 0]);
+            const uint2 hi = ar1_f32_to_bf16x4(src[2 * i + 1]);
+            dst8[i] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+        } else {
+            dst8[i] = make_uint4(0U, 0U, 0U, 0U);
+        }
+    }
+    if ((n4 & 1) != 0 && blockIdx.x == 0 && threadIdx.x == 0) {
+        const int last = n4 - 1;
+        peer_dst[last] = active ? ar1_f32_to_bf16x4(src[last]) : make_uint2(0U, 0U);
+    }
+#else
+    GGML_UNUSED_VARS(src, peer_dst, n4, active);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static __global__ void __launch_bounds__(AR1_THREADS)
+k_ar1_mb_p2p_add_bf16(float4 * __restrict__ dst, const uint2 * __restrict__ local_peer_buf,
+        const int n4, const bool active) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    const int stride = gridDim.x * AR1_THREADS;
+    for (int i = blockIdx.x * AR1_THREADS + threadIdx.x; i < n4; i += stride) {
+        const float4 p = ar1_bf16x4_to_f32(__ldcv(local_peer_buf + i));
+        if (active) {
+            // Round local to BF16 before adding so both ranks compute bit-identical bf16(r0)+bf16(r1).
+            const float4 l = ar1_bf16x4_to_f32(ar1_f32_to_bf16x4(dst[i]));
+            dst[i] = make_float4(l.x + p.x, l.y + p.y, l.z + p.z, l.w + p.w);
+        } else {
+            dst[i] = p;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(dst, local_peer_buf, n4, active);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static __global__ void __launch_bounds__(AR1_THREADS)
 k_ar1_mb_rs_bf16(const ar1_bases bases, const size_t max_bytes,
         const int n_ranks, const int rank, const int n4) {
     const int nb = gridDim.x;
@@ -2752,33 +2799,49 @@ bool ggml_cuda_ar_oneshot_allreduce_rank(ggml_cuda_ar_oneshot * st, ggml_backend
         // BF16 payload by default (GGML_CUDA_AR1_BF16=0 keeps F32): halves the host traffic of every
         // multi-MB reduce; the NCCL path rounded these tensors to BF16 as well.
         static const bool bf16 = getenv("GGML_CUDA_AR1_BF16") == nullptr || atoi(getenv("GGML_CUDA_AR1_BF16")) != 0;
+        static const bool mb_p2p = getenv("GGML_CUDA_AR1_MB_P2P") == nullptr || atoi(getenv("GGML_CUDA_AR1_MB_P2P")) != 0;
         k_ar1_mb_begin<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
-        // host address of the own slice (UVA resolves the direction); the memset uses the device alias
-        char * slice_host = (char *) st->host_slices[i] + (size_t) AR1_MB_SLOT * st->max_bytes;
-        char * slice_dev  = st->dev_slices[i][i] + (size_t) AR1_MB_SLOT * st->max_bytes;
-        if (bf16 && st->dev_stage[i] != nullptr) {
-            if (plan.active) {
-                k_ar1_f32_to_bf16<<<(plan.n4 + 255) / 256, 256, 0, stream>>>((const float4 *) plan.boundary_ptr, (uint2 *) st->dev_stage[i], plan.n4);
-                CUDA_CHECK(cudaMemcpyAsync(slice_host, st->dev_stage[i], (size_t) plan.n4 * 8, cudaMemcpyDefault, stream));
-            } else {
-                CUDA_CHECK(cudaMemsetAsync(slice_dev, 0, (size_t) plan.n4 * 8, stream));
-            }
+        // 2-rank direct P2P VRAM push-to-peer BF16 path: pushes 16B-coalesced BF16 directly into
+        // peer's dev_stage[1-i] (1/3.5th the PCIe traffic of host bounce, zero CPU RAM traffic).
+        const bool use_p2p_mb_bf16 = mb_p2p && bf16 && st->use_p2p && st->n_ranks == 2 &&
+            st->dev_stage[i] != nullptr && st->dev_stage[1 - i] != nullptr;
+        if (use_p2p_mb_bf16) {
+            const int nb_push = std::min(64, std::max(1, ((plan.n4 >> 1) + AR1_THREADS - 1) / AR1_THREADS));
+            const int nb_add  = std::min(64, std::max(1, (plan.n4 + AR1_THREADS - 1) / AR1_THREADS));
+            k_ar1_mb_p2p_push_bf16<<<nb_push, AR1_THREADS, 0, stream>>>(
+                (const float4 *) plan.boundary_ptr, (uint2 *) st->dev_stage[1 - i], plan.n4, plan.active);
             k_ar1_mb_pub_wait<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
-            k_ar1_mb_rs_bf16<<<AR1_MB_BLOCKS, AR1_THREADS, 0, stream>>>(bases, st->max_bytes, st->n_ranks, i, plan.n4);
-            k_ar1_mb_rs_sync<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
-            k_ar1_mb_ag_bf16<<<AR1_MB_BLOCKS, AR1_THREADS, 0, stream>>>((float4 *) plan.boundary_ptr, bases, st->max_bytes, st->n_ranks, plan.n4);
+            k_ar1_mb_p2p_add_bf16<<<nb_add, AR1_THREADS, 0, stream>>>(
+                (float4 *) plan.boundary_ptr, (const uint2 *) st->dev_stage[i], plan.n4, plan.active);
             k_ar1_mb_done<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
         } else {
-            if (plan.active) {
-                CUDA_CHECK(cudaMemcpyAsync(slice_host, plan.boundary_ptr, (size_t) plan.n4 * 16, cudaMemcpyDefault, stream));
+            // host address of the own slice (UVA resolves the direction); the memset uses the device alias
+            char * slice_host = (char *) st->host_slices[i] + (size_t) AR1_MB_SLOT * st->max_bytes;
+            char * slice_dev  = st->dev_slices[i][i] + (size_t) AR1_MB_SLOT * st->max_bytes;
+            if (bf16 && st->dev_stage[i] != nullptr) {
+                if (plan.active) {
+                    k_ar1_f32_to_bf16<<<(plan.n4 + 255) / 256, 256, 0, stream>>>((const float4 *) plan.boundary_ptr, (uint2 *) st->dev_stage[i], plan.n4);
+                    CUDA_CHECK(cudaMemcpyAsync(slice_host, st->dev_stage[i], (size_t) plan.n4 * 8, cudaMemcpyDefault, stream));
+                } else {
+                    CUDA_CHECK(cudaMemsetAsync(slice_dev, 0, (size_t) plan.n4 * 8, stream));
+                }
+                k_ar1_mb_pub_wait<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
+                k_ar1_mb_rs_bf16<<<AR1_MB_BLOCKS, AR1_THREADS, 0, stream>>>(bases, st->max_bytes, st->n_ranks, i, plan.n4);
+                k_ar1_mb_rs_sync<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
+                k_ar1_mb_ag_bf16<<<AR1_MB_BLOCKS, AR1_THREADS, 0, stream>>>((float4 *) plan.boundary_ptr, bases, st->max_bytes, st->n_ranks, plan.n4);
+                k_ar1_mb_done<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
             } else {
-                CUDA_CHECK(cudaMemsetAsync(slice_dev, 0, (size_t) plan.n4 * 16, stream));
+                if (plan.active) {
+                    CUDA_CHECK(cudaMemcpyAsync(slice_host, plan.boundary_ptr, (size_t) plan.n4 * 16, cudaMemcpyDefault, stream));
+                } else {
+                    CUDA_CHECK(cudaMemsetAsync(slice_dev, 0, (size_t) plan.n4 * 16, stream));
+                }
+                k_ar1_mb_pub_wait<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
+                k_ar1_mb_rs<<<AR1_MB_BLOCKS, AR1_THREADS, 0, stream>>>(bases, st->max_bytes, st->n_ranks, i, plan.n4);
+                k_ar1_mb_rs_sync<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
+                k_ar1_mb_ag<<<AR1_MB_BLOCKS, AR1_THREADS, 0, stream>>>((float4 *) plan.boundary_ptr, bases, st->max_bytes, st->n_ranks, plan.n4);
+                k_ar1_mb_done<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
             }
-            k_ar1_mb_pub_wait<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
-            k_ar1_mb_rs<<<AR1_MB_BLOCKS, AR1_THREADS, 0, stream>>>(bases, st->max_bytes, st->n_ranks, i, plan.n4);
-            k_ar1_mb_rs_sync<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
-            k_ar1_mb_ag<<<AR1_MB_BLOCKS, AR1_THREADS, 0, stream>>>((float4 *) plan.boundary_ptr, bases, st->max_bytes, st->n_ranks, plan.n4);
-            k_ar1_mb_done<<<1, 32, 0, stream>>>(st->dev_base[i], st->dev_state[i], st->data_bytes, st->n_ranks, i);
         }
     } else if (plan.use_p2p) {
         if (plan.use_p2p_2r) {
