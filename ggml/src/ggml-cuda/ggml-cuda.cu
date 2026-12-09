@@ -1017,11 +1017,16 @@ void ggml_backend_cuda_context::clear_weight_caches() {
 #endif
 
 static std::atomic<int> g_cuda_contexts_on_device[GGML_CUDA_MAX_DEVICES] = {};
+static void ggml_cuda_dispatch_pending_step_upload(ggml_backend_cuda_context * cuda_ctx);
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     g_cuda_contexts_on_device[ggml_cuda_get_physical_device(device)].fetch_sub(1, std::memory_order_relaxed);
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+
+    // Dispatch any step-staged scatter referencing this context before synchronizing and
+    // destroying streams so staged_ctx/staged_stream cannot outlive this context.
+    ggml_cuda_dispatch_pending_step_upload(this);
 
     // Persistent backend workspaces are context-owned and can be referenced by queued kernels
     // without appearing in a graph node's src[]. Drain every live stream before releasing them.
@@ -2256,7 +2261,10 @@ struct ggml_cuda_upload_ring {
     uint64_t     synced_upload_stream     = 0;
     uint64_t     n_direct_flushes         = 0;
     uint64_t     synced_direct_flushes    = 0;
-    uint64_t     staged_count             = 0;       // staged scatters not yet launched/recorded
+    ggml_backend_cuda_context * staged_ctx = nullptr; // context holding staged scatter (protected by ring.mtx)
+    cudaStream_t staged_stream            = nullptr;
+    unsigned     staged_n_blocks          = 0;
+    size_t       staged_chunks_off        = 0;       // byte offset in host/dev_host
     uint64_t     per_thread_waited_direct = 0;
     std::vector<ggml_cuda_upload_chunk> pending; // its table lands after the data: ring space is reserved for it
     std::vector<waited_entry> waited; // stream -> {n_per_thread_uploads, n_direct_flushes} it is ordered after
@@ -2265,16 +2273,19 @@ struct ggml_cuda_upload_ring {
 // Process-wide registry of all live per-(thread, device) upload rings so buffer retirement,
 // explicit backend synchronization, and cross-thread handoffs account for uploads queued on
 // any thread, and exiting worker threads cleanly drain and free their pinned rings.
-// Walkers pin rings under reg.mtx and release reg.mtx before locking ring.mtx or waiting on GPU.
+// Lock hierarchy: reg.mtx is strictly a leaf lock (ring.mtx -> reg.mtx is allowed; reg.mtx is
+// NEVER held while acquiring ring.mtx or performing CUDA calls). Walkers pin rings under reg.mtx
+// and release reg.mtx before locking ring.mtx or waiting on GPU.
 struct ggml_cuda_upload_ring_registry {
     std::mutex              mtx;
     std::condition_variable cv;
     ggml_cuda_upload_ring * head[GGML_CUDA_MAX_DEVICES] = {};
+    ggml_cuda_upload_ring * staged_ring[GGML_CUDA_MAX_DEVICES] = {}; // protected by reg.mtx
     // Single continuous busy counter per physical device: a ring stays counted from first upload
     // admission across flush/staging transitions until all pending, staged, upload_stream, and
     // direct_event work has been observed GPU-complete.
-    std::atomic<uint64_t> active_busy[GGML_CUDA_MAX_DEVICES] = {};
-    std::atomic<ggml_cuda_upload_ring *> staged_ring[GGML_CUDA_MAX_DEVICES] = {};
+    std::atomic<uint64_t> active_busy[GGML_CUDA_MAX_DEVICES]   = {};
+    std::atomic<uint64_t> active_staged[GGML_CUDA_MAX_DEVICES] = {};
 };
 
 // Non-allocating, lifetime-stable registry storage (placement new into static aligned storage):
@@ -2346,7 +2357,7 @@ static void ggml_cuda_update_ring_busy_locked(ggml_cuda_upload_ring & ring) noex
         return;
     }
     const bool busy = !ring.pending.empty() ||
-                      ring.staged_count != 0 ||
+                      ring.staged_n_blocks != 0 ||
                       ring.n_per_thread_uploads != ring.synced_upload_stream ||
                       ring.n_direct_flushes != ring.synced_direct_flushes;
     if (busy != ring.is_busy) {
@@ -2357,6 +2368,44 @@ static void ggml_cuda_update_ring_busy_locked(ggml_cuda_upload_ring & ring) noex
             reg.active_busy[ring.phys_dev].fetch_sub(1, std::memory_order_release);
         }
         ring.is_busy = busy;
+    }
+}
+
+static bool ggml_cuda_staged_overlaps_locked(const ggml_cuda_upload_ring & r, const char * p, size_t size) noexcept {
+    if (r.staged_n_blocks == 0 || r.host == nullptr) {
+        return false;
+    }
+    const auto * chunks = (const ggml_cuda_upload_chunk *) (r.host + r.staged_chunks_off);
+    for (unsigned i = 0; i < r.staged_n_blocks; ++i) {
+        const auto & c = chunks[i];
+        if (c.dst < p + size && p < c.dst + c.size) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ggml_cuda_clear_staged_state_locked(ggml_cuda_upload_ring & r) noexcept {
+    if (r.staged_n_blocks == 0) {
+        return;
+    }
+    if (r.staged_ctx != nullptr) {
+        r.staged_ctx->pending_step_upload.n_blocks     = 0;
+        r.staged_ctx->pending_step_upload.direct_event = nullptr;
+    }
+    r.staged_ctx        = nullptr;
+    r.staged_stream     = nullptr;
+    r.staged_n_blocks   = 0;
+    r.staged_chunks_off = 0;
+    if (r.phys_dev >= 0) {
+        auto & reg = ggml_cuda_upload_registry();
+        {
+            std::lock_guard<std::mutex> rlock(reg.mtx);
+            if (reg.staged_ring[r.phys_dev] == &r) {
+                reg.staged_ring[r.phys_dev] = nullptr;
+            }
+        }
+        reg.active_staged[r.phys_dev].fetch_sub(1, std::memory_order_release);
     }
 }
 }
@@ -2403,11 +2452,21 @@ struct ggml_cuda_upload_ring_tls {
                 continue;
             }
             // Step 1: keep `r` registered, discoverable, and busy-counted while draining all
-            // pending and in-flight GPU work under r.mtx so any concurrent buffer retirement on
-            // another thread still discovers `r` and blocks on r.mtx until completion/cancellation.
+            // staged, pending, and in-flight GPU work under r.mtx so any concurrent buffer
+            // retirement or dispatch on another thread still discovers `r` and blocks on r.mtx.
             {
                 std::lock_guard<std::mutex> lock(r.mtx);
                 if (r.phys_dev >= 0 && cudaSetDevice(r.phys_dev) == cudaSuccess) {
+                    if (r.staged_n_blocks > 0 && r.dev_host != nullptr && r.staged_stream != nullptr) {
+                        k_upload_scatter<<<r.staged_n_blocks, (unsigned) (r.chunk / 16), 0, r.staged_stream>>>(
+                            r.dev_host, (const ggml_cuda_upload_chunk *) (r.dev_host + r.staged_chunks_off));
+                        if (r.direct_event != nullptr) {
+                            (void) cudaEventRecord(r.direct_event, r.staged_stream);
+                        }
+                        r.last_direct_stream = r.staged_stream;
+                        r.n_direct_flushes++;
+                    }
+                    ggml_cuda_clear_staged_state_locked(r);
                     if (!r.pending.empty() && r.host != nullptr && r.dev_host != nullptr && r.upload_stream != nullptr) {
                         if (r.n_direct_flushes != r.per_thread_waited_direct && r.direct_event != nullptr) {
                             (void) cudaStreamWaitEvent(r.upload_stream, r.direct_event, 0);
@@ -2429,13 +2488,11 @@ struct ggml_cuda_upload_ring_tls {
                     }
                     (void) cudaGetLastError();
                 } else {
+                    ggml_cuda_clear_staged_state_locked(r);
                     r.pending.clear();
                     r.synced_upload_stream  = r.n_per_thread_uploads;
                     r.synced_direct_flushes = r.n_direct_flushes;
                 }
-                r.staged_count = 0;
-                ggml_cuda_upload_ring * expected = &r;
-                reg.staged_ring[d].compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
                 ggml_cuda_update_ring_busy_locked(r);
             }
             // Step 2: mark retiring, wait for any pinned walkers to advance past `r`, then unlink.
@@ -2529,11 +2586,49 @@ static void ggml_cuda_flush_uploads_locked(ggml_cuda_upload_ring & ring, cudaStr
     ggml_cuda_update_ring_busy_locked(ring);
 }
 
+// Must be called with ring.mtx held and device set to ring.phys_dev.
+// Launches any staged step scatter onto its staged stream (or onto ring.upload_stream if
+// `force_upload_stream` is true, e.g. if the staged stream is capturing), records the
+// completion event, advances n_direct_flushes (or n_per_thread_uploads), and clears staged state
+// while keeping active_busy continuously non-zero.
+static void ggml_cuda_dispatch_staged_locked(ggml_cuda_upload_ring & r, bool force_upload_stream = false) {
+    if (r.staged_n_blocks == 0) {
+        return;
+    }
+    if (force_upload_stream && r.upload_stream != nullptr) {
+        ggml_cuda_order_upload_stream_after_direct_locked(r);
+        k_upload_scatter<<<r.staged_n_blocks, (unsigned) (ggml_cuda_upload_ring::chunk / 16), 0, r.upload_stream>>>(
+            r.dev_host, (const ggml_cuda_upload_chunk *) (r.dev_host + r.staged_chunks_off));
+        CUDA_CHECK(cudaGetLastError());
+        r.n_per_thread_uploads++;
+    } else {
+        cudaStream_t stream = r.staged_stream;
+        k_upload_scatter<<<r.staged_n_blocks, (unsigned) (ggml_cuda_upload_ring::chunk / 16), 0, stream>>>(
+            r.dev_host, (const ggml_cuda_upload_chunk *) (r.dev_host + r.staged_chunks_off));
+        CUDA_CHECK(cudaGetLastError());
+        if (r.direct_event != nullptr) {
+            CUDA_CHECK(cudaEventRecord(r.direct_event, stream));
+        }
+        r.last_direct_stream = stream;
+        r.n_direct_flushes++;
+        for (auto & w : r.waited) {
+            if (w.stream == stream) {
+                w.direct = r.n_direct_flushes;
+                break;
+            }
+        }
+    }
+    ggml_cuda_clear_staged_state_locked(r);
+    ggml_cuda_update_ring_busy_locked(r);
+}
+
 // Retire or land uploads targeting a buffer being torn down across ALL host threads.
 // When `owned` is true (backing VRAM about to be cudaFree'd), cancel overlapping unsubmitted
 // pending chunks and sync in-flight GPU work. When `owned` is false (non-owning wrapper over
 // storage that may remain live via another wrapper), flush and synchronize overlapping writes
-// rather than discarding them.
+// rather than discarding them. Overlapping staged scatters are dispatched and synchronized
+// before cudaFree; non-overlapping staged scatters remain untouched so unrelated retirement
+// cannot advance their generation before actual dispatch.
 static void ggml_cuda_retire_buffer_uploads(int device, const void * ptr, size_t size, bool owned) {
     if (ptr == nullptr || size == 0) {
         return;
@@ -2546,6 +2641,10 @@ static void ggml_cuda_retire_buffer_uploads(int device, const void * ptr, size_t
     const char * p = (const char *) ptr;
     ggml_cuda_for_each_ring(phys, [&](ggml_cuda_upload_ring & r) {
         std::lock_guard<std::mutex> lock(r.mtx);
+        if (ggml_cuda_staged_overlaps_locked(r, p, size)) {
+            ggml_cuda_set_device(device);
+            ggml_cuda_dispatch_staged_locked(r);
+        }
         if (!r.pending.empty()) {
             if (owned) {
                 r.pending.erase(
@@ -2578,7 +2677,7 @@ static void ggml_cuda_retire_buffer_uploads(int device, const void * ptr, size_t
     });
 }
 
-// Flush and synchronize all pending and in-flight uploads on `device` across ALL host threads.
+// Flush and synchronize all staged, pending, and in-flight uploads on `device` across ALL host threads.
 static void ggml_cuda_sync_all_uploads(int device) {
     const int phys = ggml_cuda_get_physical_device(device);
     auto & reg = ggml_cuda_upload_registry();
@@ -2587,6 +2686,10 @@ static void ggml_cuda_sync_all_uploads(int device) {
     }
     ggml_cuda_for_each_ring(phys, [&](ggml_cuda_upload_ring & r) {
         std::lock_guard<std::mutex> lock(r.mtx);
+        if (r.staged_n_blocks > 0) {
+            ggml_cuda_set_device(device);
+            ggml_cuda_dispatch_staged_locked(r);
+        }
         if (!r.pending.empty()) {
             ggml_cuda_set_device(device);
             ggml_cuda_flush_uploads_locked(r);
@@ -2605,7 +2708,7 @@ static void ggml_cuda_sync_all_uploads(int device) {
     });
 }
 
-// Order `wait_stream` after all pending and in-flight uploads on `device` across ALL host threads.
+// Order `wait_stream` after all staged, pending, and in-flight uploads on `device` across ALL host threads.
 static void ggml_cuda_order_stream_after_device_uploads(int device, cudaStream_t wait_stream) {
     const int phys = ggml_cuda_get_physical_device(device);
     auto & reg = ggml_cuda_upload_registry();
@@ -2614,6 +2717,10 @@ static void ggml_cuda_order_stream_after_device_uploads(int device, cudaStream_t
     }
     ggml_cuda_for_each_ring(phys, [&](ggml_cuda_upload_ring & r) {
         std::lock_guard<std::mutex> lock(r.mtx);
+        if (r.staged_n_blocks > 0) {
+            ggml_cuda_set_device(device);
+            ggml_cuda_dispatch_staged_locked(r);
+        }
         if (!r.pending.empty()) {
             ggml_cuda_set_device(device);
             ggml_cuda_flush_uploads_locked(r);
@@ -2636,8 +2743,8 @@ static void ggml_cuda_order_stream_after_device_uploads(int device, cudaStream_t
 
 // Land uploads touching [ptr, ptr + size) across ALL host threads before a read or overwrite.
 // For the calling thread's own ring, uses GPU stream/event ordering onto cudaStreamPerThread
-// (and self.upload_stream is already self-ordered). For ANY foreign ring with pending or
-// in-flight uploads, flushes overlapping pending chunks and synchronizes the foreign ring's
+// (and self.upload_stream is already self-ordered). For ANY foreign ring with staged, pending,
+// or in-flight uploads, dispatches/flushes overlapping chunks and synchronizes the foreign ring's
 // upload_stream + direct_event so subsequent writes on the caller's own upload_stream,
 // cudaStreamPerThread, or deferred scatter ring are strictly ordered after the prior thread!
 static bool ggml_cuda_land_uploads(int device, const void * ptr, size_t size) {
@@ -2651,6 +2758,11 @@ static bool ggml_cuda_land_uploads(int device, const void * ptr, size_t size) {
     const char * p = (const char *) ptr;
     ggml_cuda_for_each_ring(phys, [&](ggml_cuda_upload_ring & r) {
         std::lock_guard<std::mutex> lock(r.mtx);
+        if (ggml_cuda_staged_overlaps_locked(r, p, size)) {
+            ggml_cuda_set_device(device);
+            ggml_cuda_dispatch_staged_locked(r);
+            landed = true;
+        }
         for (const auto & c : r.pending) {
             if (c.dst < p + size && p < c.dst + c.size) {
                 ggml_cuda_set_device(device);
@@ -2731,6 +2843,9 @@ static bool ggml_cuda_upload_async(void * dst, const void * data, size_t size, b
         ggml_cuda_flush_uploads_locked(ring);
     }
     if (ring.offset + GGML_PAD(size, 16) + (ring.pending.size() + n_chunks) * sizeof(ggml_cuda_upload_chunk) > ring.size) {
+        if (ring.staged_n_blocks > 0) {
+            ggml_cuda_dispatch_staged_locked(ring);
+        }
         ggml_cuda_flush_uploads_locked(ring);
         CUDA_CHECK(cudaStreamSynchronize(ring.upload_stream));
         ring.synced_upload_stream = ring.n_per_thread_uploads;
@@ -2795,10 +2910,15 @@ static void ggml_cuda_wait_uploads(cudaStream_t stream, bool known_not_capturing
         CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
     }
 
-    uint64_t self_busy_cnt = 0;
+    bool foreign_active = false;
     {
         std::lock_guard<std::mutex> slock(ring.mtx);
         if (ring.host != nullptr) {
+            if (ring.staged_n_blocks > 0) {
+                // Never launch a staged scatter into a capturing stream.
+                ggml_cuda_dispatch_staged_locked(ring,
+                    /*force_upload_stream=*/(capture != cudaStreamCaptureStatusNone && ring.staged_stream == stream));
+            }
             // a wait captured into a graph does not order the live stream: never consult or record it
             auto waited = capture == cudaStreamCaptureStatusNone
                 ? std::find_if(ring.waited.begin(), ring.waited.end(), [&](const auto & w) { return w.stream == stream; })
@@ -2861,11 +2981,14 @@ static void ggml_cuda_wait_uploads(cudaStream_t stream, bool known_not_capturing
                 }
             }
         }
-        self_busy_cnt = ring.is_busy ? 1u : 0u;
+        // Snapshot foreign_active WHILE holding ring.mtx so another thread cannot concurrently
+        // clear ring's own busy bit between reading ring.is_busy and reading reg.active_busy[phys].
+        const uint64_t self_busy_cnt = ring.is_busy ? 1u : 0u;
+        foreign_active = reg.active_busy[phys].load(std::memory_order_acquire) > self_busy_cnt;
     }
 
     // Fast path: if no OTHER thread has busy uploads on `phys`, skip registry traversal.
-    if (reg.active_busy[phys].load(std::memory_order_acquire) <= self_busy_cnt) {
+    if (!foreign_active) {
         return;
     }
     ggml_cuda_for_each_ring(phys, [&](ggml_cuda_upload_ring & r) {
@@ -2873,6 +2996,10 @@ static void ggml_cuda_wait_uploads(cudaStream_t stream, bool known_not_capturing
             return;
         }
         std::lock_guard<std::mutex> lock(r.mtx);
+        if (r.staged_n_blocks > 0) {
+            ggml_cuda_dispatch_staged_locked(r,
+                /*force_upload_stream=*/(capture != cudaStreamCaptureStatusNone && r.staged_stream == stream));
+        }
         if (!r.pending.empty()) {
             ggml_cuda_flush_uploads_locked(r);
         }
@@ -4155,35 +4282,34 @@ static uint64_t ggml_backend_cuda_step_epoch(ggml_backend_t backend) {
 }
 
 static void ggml_cuda_dispatch_pending_step_upload(ggml_backend_cuda_context * cuda_ctx) {
-    auto & p = cuda_ctx->pending_step_upload;
-    if (p.n_blocks > 0) {
-        const int phys = ggml_cuda_get_physical_device(cuda_ctx->device);
-        cudaStream_t stream = cuda_ctx->stream();
-        k_upload_scatter<<<p.n_blocks, (unsigned) (ggml_cuda_upload_ring::chunk / 16), 0, stream>>>(
-            p.dev_host, (const ggml_cuda_upload_chunk *) p.chunks);
-        CUDA_CHECK(cudaGetLastError());
-        if (p.direct_event != nullptr) {
-            CUDA_CHECK(cudaEventRecord(p.direct_event, stream));
+    const int phys = ggml_cuda_get_physical_device(cuda_ctx->device);
+    auto & reg = ggml_cuda_upload_registry();
+    if (reg.active_staged[phys].load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    ggml_cuda_upload_ring * owner = nullptr;
+    {
+        std::lock_guard<std::mutex> rlock(reg.mtx);
+        ggml_cuda_upload_ring * cand = reg.staged_ring[phys];
+        if (cand != nullptr && !cand->retiring) {
+            owner = cand;
+            owner->pin_count++;
         }
-        p.n_blocks     = 0;
-        p.direct_event = nullptr;
-        // Publish the submitted direct-flush generation ONLY AFTER p.direct_event is recorded,
-        // and decrement staged_count under owner->mtx so active_busy stays continuously non-zero.
-        auto & reg = ggml_cuda_upload_registry();
-        if (ggml_cuda_upload_ring * owner = reg.staged_ring[phys].exchange(nullptr, std::memory_order_acq_rel)) {
-            std::lock_guard<std::mutex> lock(owner->mtx);
-            owner->last_direct_stream = stream;
-            owner->n_direct_flushes++;
-            if (owner->staged_count > 0) {
-                owner->staged_count--;
-            }
-            for (auto & w : owner->waited) {
-                if (w.stream == stream) {
-                    w.direct = owner->n_direct_flushes;
-                    break;
-                }
-            }
-            ggml_cuda_update_ring_busy_locked(*owner);
+    }
+    if (owner == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(owner->mtx);
+        if (owner->staged_n_blocks > 0 && owner->staged_ctx == cuda_ctx) {
+            ggml_cuda_set_device(cuda_ctx->device);
+            ggml_cuda_dispatch_staged_locked(*owner);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> rlock(reg.mtx);
+        if (--owner->pin_count == 0 && owner->retiring) {
+            reg.cv.notify_all();
         }
     }
 }
@@ -4232,37 +4358,54 @@ static void ggml_backend_cuda_step_stage_uploads_v2(ggml_backend_t backend) {
                 (found_waited && ring.waited[waited_idx].direct == ring.n_direct_flushes);
             const bool sole_ctx_on_device = (g_cuda_contexts_on_device[phys].load(std::memory_order_relaxed) == 1);
             if (sole_ctx_on_device && per_thread_synced && direct_synced &&
-                    ring.direct_event != nullptr && cuda_ctx->pending_step_upload.n_blocks == 0 &&
-                    reg.staged_ring[phys].load(std::memory_order_acquire) == nullptr) {
+                    ring.direct_event != nullptr && ring.staged_n_blocks == 0 &&
+                    cuda_ctx->pending_step_upload.n_blocks == 0) {
                 if (!ring.pending.empty()) {
                     // Reserve stream-tracking slot BEFORE mutating ring/staging state so a host
                     // std::bad_alloc leaves pending uploads untouched and never publishes half a transaction.
                     if (!found_waited) {
                         ring.waited.reserve(ring.waited.size() + 1);
                     }
-                    const size_t bytes = ring.pending.size() * sizeof(ggml_cuda_upload_chunk);
-                    memcpy(ring.host + ring.offset, ring.pending.data(), bytes);
-                    cuda_ctx->pending_step_upload = {
-                        (unsigned) ring.pending.size(),
-                        ring.dev_host,
-                        ring.dev_host + ring.offset,
-                        ring.direct_event,
-                    };
-                    ring.offset += GGML_PAD(bytes, 16);
-                    // Track staged work separately from n_direct_flushes so an intervening retirement
-                    // cannot wait on the previous direct_event and mark the un-dispatched scatter done.
-                    ring.staged_count++;
-                    reg.staged_ring[phys].store(&ring, std::memory_order_release);
-                    ring.pending.clear();
-                    ggml_cuda_update_ring_busy_locked(ring);
-                    if (found_waited) {
-                        ring.waited[waited_idx].per_thread = ring.n_per_thread_uploads;
-                        ring.waited[waited_idx].direct     = ring.n_direct_flushes;
-                    } else {
-                        ring.waited.push_back({ stream, ring.n_per_thread_uploads, ring.n_direct_flushes });
+                    bool slot_claimed = false;
+                    {
+                        std::lock_guard<std::mutex> rlock(reg.mtx);
+                        if (reg.staged_ring[phys] == nullptr) {
+                            reg.staged_ring[phys] = &ring;
+                            slot_claimed = true;
+                        }
                     }
+                    if (slot_claimed) {
+                        const unsigned n_blocks = (unsigned) ring.pending.size();
+                        const size_t chunks_off = ring.offset;
+                        const size_t bytes      = ring.pending.size() * sizeof(ggml_cuda_upload_chunk);
+                        memcpy(ring.host + chunks_off, ring.pending.data(), bytes);
+                        ring.staged_ctx        = cuda_ctx;
+                        ring.staged_stream     = stream;
+                        ring.staged_n_blocks   = n_blocks;
+                        ring.staged_chunks_off = chunks_off;
+                        cuda_ctx->pending_step_upload = {
+                            n_blocks,
+                            ring.dev_host,
+                            ring.dev_host + chunks_off,
+                            ring.direct_event,
+                        };
+                        ring.offset += GGML_PAD(bytes, 16);
+                        // Track staged work separately from n_direct_flushes so an intervening unrelated
+                        // retirement cannot wait on the previous direct_event and mark this scatter done.
+                        reg.active_staged[phys].fetch_add(1, std::memory_order_release);
+                        ring.pending.clear();
+                        ggml_cuda_update_ring_busy_locked(ring);
+                        if (found_waited) {
+                            ring.waited[waited_idx].per_thread = ring.n_per_thread_uploads;
+                            ring.waited[waited_idx].direct     = ring.n_direct_flushes;
+                        } else {
+                            ring.waited.push_back({ stream, ring.n_per_thread_uploads, ring.n_direct_flushes });
+                        }
+                        return;
+                    }
+                } else {
+                    return;
                 }
-                return;
             }
         }
     }
@@ -4276,10 +4419,7 @@ static void ggml_backend_cuda_step_stage_uploads_v2(ggml_backend_t backend) {
 // reuse bytes referenced by an unsubmitted scatter after an aborted/failed step.
 static void ggml_backend_cuda_step_drain_uploads_v2(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-    if (cuda_ctx->pending_step_upload.n_blocks > 0) {
-        ggml_cuda_set_device(cuda_ctx->device);
-        ggml_cuda_dispatch_pending_step_upload(cuda_ctx);
-    }
+    ggml_cuda_dispatch_pending_step_upload(cuda_ctx);
 }
 
 static std::mutex                                                 g_step_capture_ids_mtx;

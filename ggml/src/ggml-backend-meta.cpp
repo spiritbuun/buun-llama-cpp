@@ -2017,9 +2017,7 @@ static void ggml_backend_meta_buffer_memset_tensor(
 static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
-    GGML_ASSERT(ggml_is_contiguous(tensor) ||
-                split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ||
-                split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL);
+    GGML_ASSERT(ggml_is_contiguous(tensor) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
     switch (split_state.axis) {
         case GGML_BACKEND_SPLIT_AXIS_0:
         case GGML_BACKEND_SPLIT_AXIS_1:
@@ -2248,12 +2246,20 @@ static bool ggml_backend_meta_get_disjoint_argmax(
     return true;
 }
 
+static bool ggml_backend_meta_is_computed_partial(const ggml_tensor * tensor) {
+    const ggml_tensor * root = tensor;
+    while (root->view_src != nullptr) {
+        root = root->view_src;
+    }
+    return root->op != GGML_OP_NONE;
+}
+
 static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
     GGML_ASSERT(ggml_is_contiguous(tensor) ||
                 split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ||
-                split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL);
+                (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL && ggml_backend_meta_is_computed_partial(tensor)));
     switch (split_state.axis) {
         case GGML_BACKEND_SPLIT_AXIS_0:
         case GGML_BACKEND_SPLIT_AXIS_1:
@@ -2273,11 +2279,33 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
                 }
             }
         } break;
-        case GGML_BACKEND_SPLIT_AXIS_MIRRORED:
-        case GGML_BACKEND_SPLIT_AXIS_PARTIAL: {
-            // A computed PARTIAL tensor is AllReduced in-place across ranks, so shard 0 holds the completed replica.
+        case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
+            // TODO other simple backend may be better
             const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
             ggml_backend_tensor_get(simple_tensor, data, offset, size);
+        } break;
+        case GGML_BACKEND_SPLIT_AXIS_PARTIAL: {
+            if (ggml_backend_meta_is_computed_partial(tensor)) {
+                // A computed PARTIAL tensor is AllReduced in-place across ranks, so shard 0 holds the completed replica.
+                const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
+                ggml_backend_tensor_get(simple_tensor, data, offset, size);
+                break;
+            }
+            // Static uncomputed PARTIAL parameter/bias (op == NONE) is stored as val / n_contributors per
+            // contributor rank and never AllReduced: reconstruct the logical value by summing across shards.
+            GGML_ASSERT(tensor->type == GGML_TYPE_F32);
+            GGML_ASSERT(offset % sizeof(float) == 0);
+            GGML_ASSERT(size   % sizeof(float) == 0);
+            const size_t n_values = size / sizeof(float);
+            ggml_backend_tensor_get(ggml_backend_meta_buffer_simple_tensor(tensor, 0), data, offset, size);
+            float * sum = (float *) data;
+            std::vector<float> tmp(n_values);
+            for (size_t j = 1; j < n_bufs; j++) {
+                ggml_backend_tensor_get(ggml_backend_meta_buffer_simple_tensor(tensor, j), tmp.data(), offset, size);
+                for (size_t i = 0; i < n_values; i++) {
+                    sum[i] += tmp[i];
+                }
+            }
         } break;
         case GGML_BACKEND_SPLIT_AXIS_DISJOINT: {
             if (ggml_backend_meta_get_disjoint_argmax(nullptr, tensor, n_bufs, data, offset, size)) {
@@ -2963,12 +2991,23 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
                 ggml_backend_tensor_get(tensor, data, offset, size);
             }
         } break;
-        case GGML_BACKEND_SPLIT_AXIS_MIRRORED:
-        case GGML_BACKEND_SPLIT_AXIS_PARTIAL: {
-            // A computed PARTIAL tensor is AllReduced in-place across ranks, so shard 0 holds the completed replica.
+        case GGML_BACKEND_SPLIT_AXIS_MIRRORED: {
+            // TODO other simple backend may be better
             ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, 0);
             const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
             ggml_backend_tensor_get_async(simple_backend, simple_tensor, data, offset, size);
+        } break;
+        case GGML_BACKEND_SPLIT_AXIS_PARTIAL: {
+            if (ggml_backend_meta_is_computed_partial(tensor)) {
+                // A computed PARTIAL tensor is AllReduced in-place across ranks, so shard 0 holds the completed replica.
+                ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, 0);
+                const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
+                ggml_backend_tensor_get_async(simple_backend, simple_tensor, data, offset, size);
+            } else {
+                // Static uncomputed PARTIAL parameter/bias: synchronize and sum across shards on host.
+                ggml_backend_synchronize(backend);
+                ggml_backend_tensor_get(tensor, data, offset, size);
+            }
         } break;
         case GGML_BACKEND_SPLIT_AXIS_DISJOINT: {
             if (ggml_backend_meta_get_disjoint_argmax(backend, tensor, ggml_backend_meta_n_backends(backend), data, offset, size)) {
@@ -3064,6 +3103,69 @@ static uint64_t ggml_backend_meta_graph_signature(const ggml_cgraph * cgraph) {
     }
     for (int i = 0; i < cgraph->n_leafs; i++) {
         mix_tensor(cgraph->leafs[i]);
+    }
+    // Scheduler subgraph views (ggml_graph_view) leave n_leafs == 0 while sharing the parent
+    // visited_hash_set, which may contain external OP_NONE ggml_view_tensor aliases that forbid
+    // delaying a reduction past their view_src. Mix a deterministic, order-independent summary of
+    // all view_src aliases present in visited_hash_set so two parent graphs differing only by an
+    // external storage alias never reuse each other's cached reduction plan.
+    if (cgraph->visited_hash_set.keys != nullptr &&
+            cgraph->visited_hash_set.used != nullptr &&
+            cgraph->visited_hash_set.size > 0) {
+        const size_t hs_size = cgraph->visited_hash_set.size;
+        const size_t n_words = ggml_bitset_size(hs_size);
+        uint64_t view_alias_acc   = 0;
+        uint32_t view_alias_count = 0;
+        for (size_t word = 0; word < n_words; word++) {
+            const uint32_t bits = cgraph->visited_hash_set.used[word];
+            if (bits == 0) {
+                continue;
+            }
+            const size_t base = word << BITSET_SHR;
+            for (size_t b = 0; b < 32 && base + b < hs_size; b++) {
+                if ((bits & (1u << b)) == 0) {
+                    continue;
+                }
+                const ggml_tensor * t = cgraph->visited_hash_set.keys[base + b];
+                if (t == nullptr || t->view_src == nullptr) {
+                    continue;
+                }
+                uint64_t fp = 1469598103934665603ULL;
+                auto mix_fp = [&fp](const void * p, size_t n) {
+                    const uint8_t * bytes = (const uint8_t *) p;
+                    size_t off = 0;
+                    for (; off + 8 <= n; off += 8) {
+                        uint64_t w;
+                        memcpy(&w, bytes + off, 8);
+                        fp = (fp ^ w) * 0x9E3779B97F4A7C15ULL;
+                        fp ^= fp >> 29;
+                    }
+                    for (; off < n; off++) {
+                        fp = (fp ^ bytes[off]) * 1099511628211ULL;
+                    }
+                };
+                for (const ggml_tensor * root = t->view_src; root != nullptr; root = root->view_src) {
+                    if (ggml_backend_buffer_is_meta(root->buffer)) {
+                        auto * buf_ctx = (ggml_backend_meta_buffer_context *) root->buffer->context;
+                        const std::vector<ggml_tensor *> * shards = buf_ctx->find_simple_tensors(root);
+                        if (shards != nullptr) {
+                            for (const ggml_tensor * shard : *shards) {
+                                mix_fp(&shard->data, sizeof(shard->data));
+                            }
+                        }
+                    } else {
+                        mix_fp(&root->data, sizeof(root->data));
+                    }
+                }
+                mix_fp(&t->view_offs, sizeof(t->view_offs));
+                mix_fp(t->ne, sizeof(t->ne));
+                mix_fp(t->nb, sizeof(t->nb));
+                view_alias_acc += fp;
+                view_alias_count++;
+            }
+        }
+        mix(&view_alias_count, sizeof(view_alias_count));
+        mix(&view_alias_acc, sizeof(view_alias_acc));
     }
     return h == 0 ? 1 : h;
 }
@@ -3387,6 +3489,26 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 for (int k = 0; k < cgraph->n_leafs; k++) {
                     record_view(cgraph->leafs[k]);
                 }
+                // Also inspect visited_hash_set so ggml_graph_view subgraphs (where n_leafs == 0)
+                // still observe external OP_NONE ggml_view_tensor aliases from the parent graph.
+                if (cgraph->visited_hash_set.keys != nullptr &&
+                        cgraph->visited_hash_set.used != nullptr &&
+                        cgraph->visited_hash_set.size > 0) {
+                    const size_t hs_size = cgraph->visited_hash_set.size;
+                    const size_t n_words = ggml_bitset_size(hs_size);
+                    for (size_t word = 0; word < n_words; word++) {
+                        const uint32_t bits = cgraph->visited_hash_set.used[word];
+                        if (bits == 0) {
+                            continue;
+                        }
+                        const size_t base = word << BITSET_SHR;
+                        for (size_t b = 0; b < 32 && base + b < hs_size; b++) {
+                            if ((bits & (1u << b)) != 0) {
+                                record_view(cgraph->visited_hash_set.keys[base + b]);
+                            }
+                        }
+                    }
+                }
             }
             auto get_view_alias_count = [&](const ggml_tensor * t) -> int32_t {
                 auto it = view_alias_counts.find(t);
@@ -3461,6 +3583,7 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                     ggml_tensor * next = cgraph->nodes[id+1];
                     if (n_used == 1 && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
                             get_view_alias_count(node) == 0 &&
+                            (next->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
                             next->op == GGML_OP_ADD_ID && next->src[0] == node &&
                             is_unreduced_partial_bias(next->src[1]) &&
                             ggml_backend_meta_get_split_state(next->src[2], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
@@ -3478,7 +3601,8 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                         return idr;
                     }
                     ggml_tensor * next = cgraph->nodes[id+1];
-                    if (next->op == GGML_OP_MUL && next->src[0] == node && next->src[1] != node &&
+                    if ((next->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                            next->op == GGML_OP_MUL && next->src[0] == node && next->src[1] != node &&
                             ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
                         node = next;
                         id++;
@@ -3509,7 +3633,8 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 {
                     ggml_tensor * next = cgraph->nodes[id+1];
                     const bool is_final_add = (n_used == 2);
-                    if (next->op != GGML_OP_ADD || next->src[0] != cgraph->nodes[id - (n_used-1)] ||
+                    if ((next->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                            next->op != GGML_OP_ADD || next->src[0] != cgraph->nodes[id - (n_used-1)] ||
                             next->src[1] != cgraph->nodes[id - (n_used-2)] ||
                             (!is_final_add && ((next->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
                                                get_view_alias_count(next) != 0 ||
@@ -3521,7 +3646,8 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 for (int32_t k = 0; k < n_used - 2; k++) {
                     ggml_tensor * next = cgraph->nodes[id+1];
                     const bool is_final_add = (k == n_used - 3);
-                    if (next->op != GGML_OP_ADD || next->src[0] != cgraph->nodes[id] ||
+                    if ((next->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                            next->op != GGML_OP_ADD || next->src[0] != cgraph->nodes[id] ||
                             next->src[1] != cgraph->nodes[id - (n_used-2)] ||
                             (!is_final_add && ((next->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
                                                get_view_alias_count(next) != 0 ||
@@ -3588,7 +3714,10 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                         ggml_tensor * sh_sig = cgraph->nodes[i_other_delayed + 2];
                         ggml_tensor * sh_mul = cgraph->nodes[i_other_delayed + 3];
                         ggml_tensor * sh_add = cgraph->nodes[i_other_delayed + 4];
-                        if (sh_mm->op == GGML_OP_MUL_MAT &&
+                        if ((sh_mm->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                                (sh_sig->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                                (sh_mul->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                                sh_mm->op == GGML_OP_MUL_MAT &&
                                 sh_mm->src[0] != node && sh_mm->src[1] != node &&
                                 sh_mm->src[0] != other && sh_mm->src[1] != other &&
                                 ggml_backend_meta_get_split_state(sh_mm, false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
@@ -3608,7 +3737,8 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                             sum          = sh_add;
                         }
                     }
-                    if (sum->op != GGML_OP_ADD ||
+                    if ((sum->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                            sum->op != GGML_OP_ADD ||
                             !ggml_are_same_shape(node_for_sum, other) || node_for_sum->type != other->type || sum->type != node_for_sum->type ||
                             !((sum->src[0] == node_for_sum && sum->src[1] == other) ||
                               (sum->src[0] == other && sum->src[1] == node_for_sum)) ||
