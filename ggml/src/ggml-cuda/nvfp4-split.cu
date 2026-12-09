@@ -927,6 +927,468 @@ static __global__ __launch_bounds__(256, SBUF ? 4 : 3) void nvfp4_split_moe_down
 }
 
 // -----------------------------------------------------------------------------
+// Prefill (T >= 16) Grouped/Sorted Split-NVFP4 Tensor-Core MMA (Gate+Up+SwiGLU & Down)
+// -----------------------------------------------------------------------------
+// Sorts all (token, topk_slot) pairs by expert ID on GPU and tiles TM tokens x TN_W weight
+// rows per CTA using 3-stage cp.async + ldmatrix.x4 + m16n8k16 FP16 Tensor Core MMA, reading
+// each expert's NVFP4 weights ONCE per layer instead of once per 8-token slice.
+// Invalid/foreign expert IDs (e < 0 || e >= E, e.g. TP windowed expert-parallel) are routed
+// to an extra bucket whose tiles skip the K-loop and write exact 0.0f in the epilogue.
+static constexpr int NVFP4_PREFILL_MAX_EXPERTS = 512;
+
+static __device__ __forceinline__ unsigned nvfp4_prefill_smem_u32(const void * ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    return static_cast<unsigned>(__cvta_generic_to_shared(ptr));
+#else
+    GGML_UNUSED(ptr);
+    return 0U;
+#endif
+}
+
+static __device__ __forceinline__ int nvfp4_prefill_swz_a(int row, int chunk8) {
+    return row * 64 + ((chunk8 ^ (row & 7)) << 3);
+}
+
+static __global__ void nvfp4_split_prefill_x_to_f16_kernel(
+        const float * __restrict__ src,
+        __half * __restrict__ dst,
+        int64_t n_rows, int K, int nchannels_y,
+        int64_t s11, int64_t s12) {
+    const int K4 = K >> 2;
+    const int64_t total4 = n_rows * K4;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total4) {
+        return;
+    }
+    const int64_t r  = idx / K4;
+    const int     c4 = (int) (idx - r * K4);
+    const int64_t tok = (nchannels_y == 1) ? r : (r / nchannels_y);
+    const int64_t ch  = (nchannels_y == 1) ? 0 : (r - tok * nchannels_y);
+    const float4 v = reinterpret_cast<const float4 *>(src + tok * s12 + ch * s11)[c4];
+    const float x0 = fminf(fmaxf(v.x, -65504.0f), 65504.0f);
+    const float x1 = fminf(fmaxf(v.y, -65504.0f), 65504.0f);
+    const float x2 = fminf(fmaxf(v.z, -65504.0f), 65504.0f);
+    const float x3 = fminf(fmaxf(v.w, -65504.0f), 65504.0f);
+    const __half2 h0 = __float22half2_rn(make_float2(x0, x1));
+    const __half2 h1 = __float22half2_rn(make_float2(x2, x3));
+    uint2 u;
+    u.x = *reinterpret_cast<const uint32_t *>(&h0);
+    u.y = *reinterpret_cast<const uint32_t *>(&h1);
+    reinterpret_cast<uint2 *>(dst)[idx] = u;
+}
+
+static __global__ __launch_bounds__(512) void nvfp4_split_prefill_route_kernel(
+        const int32_t * __restrict__ ids_ptr,
+        int n_tokens, int n_used, int n_experts, int64_t s_ids, int TM,
+        int32_t * __restrict__ pair_tok,
+        int32_t * __restrict__ pair_sl,
+        int4 * __restrict__ tiles,
+        int32_t * __restrict__ tiles_n) {
+    __shared__ int counts[NVFP4_PREFILL_MAX_EXPERTS + 1];
+    __shared__ int offs[NVFP4_PREFILL_MAX_EXPERTS + 1];
+    __shared__ int tile0[NVFP4_PREFILL_MAX_EXPERTS + 2];
+    __shared__ int cursor[NVFP4_PREFILL_MAX_EXPERTS + 1];
+
+    const int tid = (int) threadIdx.x;
+    const int nbuckets = n_experts + 1; // bucket n_experts holds invalid/foreign ids (<0 || >=E)
+    for (int b = tid; b < nbuckets; b += (int) blockDim.x) {
+        counts[b] = 0;
+        cursor[b] = 0;
+    }
+    __syncthreads();
+
+    const int nslots = n_tokens * n_used;
+    for (int p = tid; p < nslots; p += (int) blockDim.x) {
+        const int tok = p / n_used;
+        const int sl  = p - tok * n_used;
+        const int e   = ids_ptr[(int64_t) tok * s_ids + sl];
+        const int b   = (e >= 0 && e < n_experts) ? e : n_experts;
+        atomicAdd(&counts[b], 1);
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int o  = 0;
+        int tl = 0;
+        for (int b = 0; b < nbuckets; ++b) {
+            const int c = counts[b];
+            offs[b]  = o;
+            tile0[b] = tl;
+            o  += c;
+            tl += (c + TM - 1) / TM;
+        }
+        tile0[nbuckets] = tl;
+        *tiles_n = tl;
+    }
+    __syncthreads();
+
+    for (int b = tid; b < nbuckets; b += (int) blockDim.x) {
+        const int c = counts[b];
+        const int exp_id = (b < n_experts) ? b : -1;
+        for (int i = 0; i * TM < c; ++i) {
+            const int len = (c - i * TM < TM) ? (c - i * TM) : TM;
+            tiles[tile0[b] + i] = make_int4(exp_id, offs[b] + i * TM, len, 0);
+        }
+    }
+    for (int p = tid; p < nslots; p += (int) blockDim.x) {
+        const int tok = p / n_used;
+        const int sl  = p - tok * n_used;
+        const int e   = ids_ptr[(int64_t) tok * s_ids + sl];
+        const int b   = (e >= 0 && e < n_experts) ? e : n_experts;
+        const int pos = offs[b] + atomicAdd(&cursor[b], 1);
+        pair_tok[pos] = tok;
+        pair_sl[pos]  = sl;
+    }
+}
+
+template <bool HAS_GATE, int TM>
+static __global__ __launch_bounds__(256, TM <= 32 ? 3 : 2) void nvfp4_split_moe_prefill_mma_kernel(
+        const uint8_t * __restrict__ up_ptr,
+        const uint8_t * __restrict__ gate_ptr,
+        const __half * __restrict__ x_fp16,
+        const float * __restrict__ up_scale_ptr,
+        const float * __restrict__ gate_scale_ptr,
+        const int32_t * __restrict__ pair_tok,
+        const int32_t * __restrict__ pair_sl,
+        const int4 * __restrict__ tiles,
+        const int32_t * __restrict__ tiles_n,
+        float * __restrict__ dst_ptr,
+        int K, int M, int nchannels_y, int64_t expert_bytes,
+        int64_t sd1, int64_t sd2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    const int tile_idx = (int) blockIdx.y;
+    if (tile_idx >= *tiles_n) {
+        return;
+    }
+
+    constexpr int BK            = 64;
+    constexpr int STAGES        = 3;
+    constexpr int TN_OUT        = HAS_GATE ? 32 : 64;
+    constexpr int TN_W          = 64;
+    constexpr int W_CODE_STRIDE = 48; // 3 x 16B: 16B-aligned cp.async & 0 bank conflicts across gid=0..7
+    constexpr int M_SUB         = TM / 32; // 1 for TM=32, 2 for TM=64
+
+    const int4 tile   = tiles[tile_idx];
+    const int  expert = tile.x;
+    const int  p_off  = tile.y;
+    const int  p_len  = tile.z;
+    const int  n0     = (int) blockIdx.x * TN_OUT;
+    const int  tid    = (int) threadIdx.x;
+    const int  warp   = tid >> 5;
+    const int  lane   = tid & 31;
+    const int  gid    = lane >> 2; // 0..7
+    const int  gth    = lane & 3;  // 0..3
+    const int  warp_m = warp >> 2; // 0..1
+    const int  warp_n = warp & 3;  // 0..3
+
+    __shared__ int32_t s_tok[TM];
+    __shared__ int32_t s_sl[TM];
+    if (tid < TM) {
+        if (tid < p_len) {
+            s_tok[tid] = pair_tok[p_off + tid];
+            s_sl[tid]  = pair_sl[p_off + tid];
+        } else {
+            s_tok[tid] = 0;
+            s_sl[tid]  = 0;
+        }
+    }
+    __syncthreads();
+
+    float acc[M_SUB][2][4];
+#pragma unroll
+    for (int m = 0; m < M_SUB; ++m) {
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                acc[m][w][c] = 0.0f;
+            }
+        }
+    }
+
+    if (expert >= 0) {
+        __shared__ alignas(16) __half  s_A[STAGES][TM * BK];
+        __shared__ alignas(16) uint8_t s_Wc[STAGES][TN_W * W_CODE_STRIDE];
+        __shared__ alignas(16) uint8_t s_Ws[STAGES][TN_W * 4];
+
+        const int64_t cb          = K >> 1;
+        const int64_t sb          = K >> 4;
+        const int64_t codes_bytes = (int64_t) M * cb;
+        const uint8_t * up_exp    = up_ptr + (int64_t) expert * expert_bytes;
+        const uint8_t * gate_exp  = HAS_GATE ? (gate_ptr + (int64_t) expert * expert_bytes) : up_exp;
+
+        auto issue_stage = [&](int st, int k_off) {
+            // 1) A tile: TM x 64 halfs = TM * 8 16B chunks (swizzled for conflict-free ldmatrix.x4)
+#pragma unroll
+            for (int idx = tid; idx < TM * 8; idx += 256) {
+                const int r = idx >> 3;
+                const int c = idx & 7;
+                const bool valid = (r < p_len);
+                const int64_t row_x = valid
+                    ? ((int64_t) s_tok[r] * nchannels_y + (nchannels_y > 1 ? (s_sl[r] % nchannels_y) : 0))
+                    : 0;
+                const __half * gsrc = valid ? (x_fp16 + row_x * K + k_off + (c << 3)) : x_fp16;
+                const unsigned sdst = nvfp4_prefill_smem_u32(&s_A[st][nvfp4_prefill_swz_a(r, c)]);
+                const int zbytes = valid ? 16 : 0;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                    :: "r"(sdst), "l"(gsrc), "r"(zbytes));
+            }
+            // 2) W_codes (tid 0..127: 64 rows x 2 16B chunks) & W_scales (tid 128..191: 64 rows x 4B)
+            if (tid < 128) {
+                const int w_r = tid >> 1;
+                const int w_c = tid & 1;
+                const bool is_gate = HAS_GATE && (w_r >= 32);
+                const int out_row  = n0 + (HAS_GATE ? (w_r & 31) : w_r);
+                const bool valid_w = (out_row < M);
+                const uint8_t * base = is_gate ? gate_exp : up_exp;
+                const uint8_t * gsrc = valid_w ? (base + (int64_t) out_row * cb + (k_off >> 1) + (w_c << 4)) : up_exp;
+                const unsigned sdst  = nvfp4_prefill_smem_u32(&s_Wc[st][w_r * W_CODE_STRIDE + (w_c << 4)]);
+                const int zbytes = valid_w ? 16 : 0;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                    :: "r"(sdst), "l"(gsrc), "r"(zbytes));
+            } else if (tid < 192) {
+                const int w_r = tid - 128;
+                const bool is_gate = HAS_GATE && (w_r >= 32);
+                const int out_row  = n0 + (HAS_GATE ? (w_r & 31) : w_r);
+                const bool valid_w = (out_row < M);
+                const uint8_t * base = is_gate ? gate_exp : up_exp;
+                const uint8_t * gsrc = valid_w ? (base + codes_bytes + (int64_t) out_row * sb + (k_off >> 4)) : up_exp;
+                const unsigned sdst  = nvfp4_prefill_smem_u32(&s_Ws[st][w_r * 4]);
+                const int zbytes = valid_w ? 4 : 0;
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n"
+                    :: "r"(sdst), "l"(gsrc), "r"(zbytes));
+            }
+            asm volatile("cp.async.commit_group;\n");
+        };
+
+        const int n_k_iters = K / BK; // >= 2 because K % 128 == 0
+        issue_stage(0, 0);
+        issue_stage(1, BK);
+
+        const int w_r0 = HAS_GATE ? (warp_n * 8 + gid)      : (warp_n * 16 + gid);
+        const int w_r1 = HAS_GATE ? (32 + warp_n * 8 + gid) : (warp_n * 16 + 8 + gid);
+        const int m_warp_base = warp_m * (TM / 2);
+
+        for (int k_it = 0; k_it < n_k_iters; ++k_it) {
+            if (k_it + 2 < n_k_iters) {
+                issue_stage((k_it + 2) % STAGES, (k_it + 2) * BK);
+                asm volatile("cp.async.wait_group 2;\n");
+            } else if (k_it + 1 < n_k_iters) {
+                asm volatile("cp.async.wait_group 1;\n");
+            } else {
+                asm volatile("cp.async.wait_group 0;\n");
+            }
+            __syncthreads();
+
+            const int st = k_it % STAGES;
+            const uint32_t sc0_u = *reinterpret_cast<const uint32_t *>(&s_Ws[st][w_r0 * 4]);
+            const uint32_t sc1_u = *reinterpret_cast<const uint32_t *>(&s_Ws[st][w_r1 * 4]);
+            const __half2 sc0_01 = nvfp4_split_fp8_scales_x128_half2((uint8_t) (sc0_u      ), (uint8_t) (sc0_u >>  8));
+            const __half2 sc0_23 = nvfp4_split_fp8_scales_x128_half2((uint8_t) (sc0_u >> 16), (uint8_t) (sc0_u >> 24));
+            const __half2 sc1_01 = nvfp4_split_fp8_scales_x128_half2((uint8_t) (sc1_u      ), (uint8_t) (sc1_u >>  8));
+            const __half2 sc1_23 = nvfp4_split_fp8_scales_x128_half2((uint8_t) (sc1_u >> 16), (uint8_t) (sc1_u >> 24));
+            const __half2 sc0[4] = { __low2half2(sc0_01), __high2half2(sc0_01), __low2half2(sc0_23), __high2half2(sc0_23) };
+            const __half2 sc1[4] = { __low2half2(sc1_01), __high2half2(sc1_01), __low2half2(sc1_23), __high2half2(sc1_23) };
+
+            const uint8_t * wc0 = &s_Wc[st][w_r0 * W_CODE_STRIDE];
+            const uint8_t * wc1 = &s_Wc[st][w_r1 * W_CODE_STRIDE];
+
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                uint32_t a_frag[M_SUB][4];
+#pragma unroll
+                for (int ms = 0; ms < M_SUB; ++ms) {
+                    const int r_ld = m_warp_base + ms * 16 + (lane & 15);
+                    const int c_ld = (ks << 1) + (lane >> 4);
+                    const unsigned a_addr = nvfp4_prefill_smem_u32(&s_A[st][nvfp4_prefill_swz_a(r_ld, c_ld)]);
+                    asm volatile(
+                        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                        : "=r"(a_frag[ms][0]), "=r"(a_frag[ms][1]), "=r"(a_frag[ms][2]), "=r"(a_frag[ms][3])
+                        : "r"(a_addr));
+                }
+
+                const int boff = (ks << 3) + gth;
+                const __half2 hb0_0 = __hmul2(nvfp4_split_e2m1x2_raw_half2(wc0[boff    ]), sc0[ks]);
+                const __half2 hb0_1 = __hmul2(nvfp4_split_e2m1x2_raw_half2(wc0[boff + 4]), sc0[ks]);
+                const __half2 hb1_0 = __hmul2(nvfp4_split_e2m1x2_raw_half2(wc1[boff    ]), sc1[ks]);
+                const __half2 hb1_1 = __hmul2(nvfp4_split_e2m1x2_raw_half2(wc1[boff + 4]), sc1[ks]);
+                const uint32_t b0_0 = *reinterpret_cast<const uint32_t *>(&hb0_0);
+                const uint32_t b0_1 = *reinterpret_cast<const uint32_t *>(&hb0_1);
+                const uint32_t b1_0 = *reinterpret_cast<const uint32_t *>(&hb1_0);
+                const uint32_t b1_1 = *reinterpret_cast<const uint32_t *>(&hb1_1);
+
+#pragma unroll
+                for (int ms = 0; ms < M_SUB; ++ms) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                        : "+f"(acc[ms][0][0]), "+f"(acc[ms][0][1]), "+f"(acc[ms][0][2]), "+f"(acc[ms][0][3])
+                        : "r"(a_frag[ms][0]), "r"(a_frag[ms][1]), "r"(a_frag[ms][2]), "r"(a_frag[ms][3]),
+                          "r"(b0_0), "r"(b0_1));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                        : "+f"(acc[ms][1][0]), "+f"(acc[ms][1][1]), "+f"(acc[ms][1][2]), "+f"(acc[ms][1][3])
+                        : "r"(a_frag[ms][0]), "r"(a_frag[ms][1]), "r"(a_frag[ms][2]), "r"(a_frag[ms][3]),
+                          "r"(b1_0), "r"(b1_1));
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Epilogue: apply expert scale_2 * 128 (and SwiGLU for HAS_GATE) or write exact 0.0f for foreign ids.
+    const float xsc = ((expert >= 0 && up_scale_ptr) ? up_scale_ptr[expert] : 1.0f) * 128.0f;
+    const float gsc = ((expert >= 0 && HAS_GATE && gate_scale_ptr) ? gate_scale_ptr[expert] : 1.0f) * 128.0f;
+    const int m_warp_base = warp_m * (TM / 2);
+
+    auto store_pair = [&](int r, int col, float v0, float v1) {
+        if (r >= p_len || col >= M) {
+            return;
+        }
+        const int64_t row_off = (int64_t) s_tok[r] * sd2 + (int64_t) s_sl[r] * sd1 + col;
+        if (col + 1 < M && (((uintptr_t) (dst_ptr + row_off) & 7U) == 0U)) {
+            *reinterpret_cast<float2 *>(dst_ptr + row_off) = make_float2(v0, v1);
+        } else {
+            dst_ptr[row_off] = v0;
+            if (col + 1 < M) {
+                dst_ptr[row_off + 1] = v1;
+            }
+        }
+    };
+
+#pragma unroll
+    for (int ms = 0; ms < M_SUB; ++ms) {
+        const int r_lo = m_warp_base + ms * 16 + gid;
+        const int r_hi = r_lo + 8;
+        if constexpr (HAS_GATE) {
+            const int col = n0 + warp_n * 8 + (gth << 1);
+            const float lo0 = (expert >= 0) ? ((acc[ms][0][0] * xsc) * ggml_cuda_op_silu_single(acc[ms][1][0] * gsc)) : 0.0f;
+            const float lo1 = (expert >= 0) ? ((acc[ms][0][1] * xsc) * ggml_cuda_op_silu_single(acc[ms][1][1] * gsc)) : 0.0f;
+            const float hi0 = (expert >= 0) ? ((acc[ms][0][2] * xsc) * ggml_cuda_op_silu_single(acc[ms][1][2] * gsc)) : 0.0f;
+            const float hi1 = (expert >= 0) ? ((acc[ms][0][3] * xsc) * ggml_cuda_op_silu_single(acc[ms][1][3] * gsc)) : 0.0f;
+            store_pair(r_lo, col, lo0, lo1);
+            store_pair(r_hi, col, hi0, hi1);
+        } else {
+#pragma unroll
+            for (int ws = 0; ws < 2; ++ws) {
+                const int col = n0 + warp_n * 16 + ws * 8 + (gth << 1);
+                const float lo0 = (expert >= 0) ? (acc[ms][ws][0] * xsc) : 0.0f;
+                const float lo1 = (expert >= 0) ? (acc[ms][ws][1] * xsc) : 0.0f;
+                const float hi0 = (expert >= 0) ? (acc[ms][ws][2] * xsc) : 0.0f;
+                const float hi1 = (expert >= 0) ? (acc[ms][ws][3] * xsc) : 0.0f;
+                store_pair(r_lo, col, lo0, lo1);
+                store_pair(r_hi, col, hi0, hi1);
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(up_ptr, gate_ptr, x_fp16, up_scale_ptr, gate_scale_ptr,
+        pair_tok, pair_sl, tiles, tiles_n, dst_ptr,
+        K, M, nchannels_y, expert_bytes, sd1, sd2);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static bool ggml_cuda_nvfp4_split_prefill_grouped_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_CUDA_NVFP4_PREFILL_GROUPED");
+        return env == nullptr || std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+static bool ggml_cuda_nvfp4_split_moe_prefill_grouped(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * up_w,
+        const ggml_tensor * gate_w,
+        const ggml_tensor * x,
+        const ggml_tensor * ids,
+        const float * us_p,
+        const float * gs_p,
+        ggml_tensor * dst,
+        int64_t K, int64_t M, int64_t E,
+        int64_t n_used, int64_t n_tokens, int64_t expert_bytes,
+        int64_t s11, int64_t s12, int64_t s_ids, int64_t sd1, int64_t sd2) {
+    if (!ggml_cuda_nvfp4_split_prefill_grouped_enabled() ||
+            ggml_cuda_info().devices[ctx.device].cc < GGML_CUDA_CC_AMPERE ||
+            E < 1 || E > NVFP4_PREFILL_MAX_EXPERTS || n_tokens < 16) {
+        return false;
+    }
+
+    const bool has_gate    = (gate_w != nullptr);
+    const int  nchannels_y = (int) x->ne[1];
+    constexpr int64_t MAX_CHUNK_TOKENS = 2048;
+    const int64_t alloc_tokens = std::min<int64_t>(n_tokens, MAX_CHUNK_TOKENS);
+    const int64_t max_pairs    = alloc_tokens * n_used;
+    const int64_t max_tiles_a  = std::max(
+        (E + 1) + max_pairs / 64,
+        (E + 1) + (std::min<int64_t>(alloc_tokens, 512) * n_used) / 32);
+
+    ggml_cuda_pool_alloc<__half>  x_fp16_buf(ctx.pool(), (size_t) alloc_tokens * (size_t) nchannels_y * (size_t) K);
+    ggml_cuda_pool_alloc<int32_t> pair_tok_buf(ctx.pool(), (size_t) max_pairs);
+    ggml_cuda_pool_alloc<int32_t> pair_sl_buf(ctx.pool(), (size_t) max_pairs);
+    ggml_cuda_pool_alloc<int4>    tiles_buf(ctx.pool(), (size_t) max_tiles_a);
+    ggml_cuda_pool_alloc<int32_t> tiles_n_buf(ctx.pool(), 1);
+
+    cudaStream_t stream = ctx.stream();
+    const int tn_out = has_gate ? 32 : 64;
+    const int gx     = (int) ((M + tn_out - 1) / tn_out);
+
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += MAX_CHUNK_TOKENS) {
+        const int nt       = (int) std::min<int64_t>(MAX_CHUNK_TOKENS, n_tokens - t0);
+        const int tm       = (nt <= 512) ? 32 : 64;
+        const int max_tile = (int) ((E + 1) + ((int64_t) nt * n_used) / tm);
+
+        const float   * x_off   = (const float *) x->data + t0 * s12;
+        const int32_t * ids_off = (const int32_t *) ids->data + t0 * s_ids;
+        float         * dst_off = (float *) dst->data + t0 * sd2;
+
+        const int64_t n_rows_x = (int64_t) nt * nchannels_y;
+        const int64_t total4   = n_rows_x * (K >> 2);
+        const int     xb       = (int) ((total4 + 255) / 256);
+        nvfp4_split_prefill_x_to_f16_kernel<<<(unsigned) xb, 256, 0, stream>>>(
+            x_off, x_fp16_buf.get(), n_rows_x, (int) K, nchannels_y, s11, s12);
+
+        nvfp4_split_prefill_route_kernel<<<1, 512, 0, stream>>>(
+            ids_off, nt, (int) n_used, (int) E, s_ids, tm,
+            pair_tok_buf.get(), pair_sl_buf.get(), tiles_buf.get(), tiles_n_buf.get());
+
+        const dim3 grid((unsigned) gx, (unsigned) max_tile, 1);
+        if (has_gate) {
+            if (tm == 32) {
+                nvfp4_split_moe_prefill_mma_kernel<true, 32><<<grid, 256, 0, stream>>>(
+                    (const uint8_t *) up_w->data, (const uint8_t *) gate_w->data,
+                    x_fp16_buf.get(), us_p, gs_p,
+                    pair_tok_buf.get(), pair_sl_buf.get(), tiles_buf.get(), tiles_n_buf.get(),
+                    dst_off, (int) K, (int) M, nchannels_y, expert_bytes, sd1, sd2);
+            } else {
+                nvfp4_split_moe_prefill_mma_kernel<true, 64><<<grid, 256, 0, stream>>>(
+                    (const uint8_t *) up_w->data, (const uint8_t *) gate_w->data,
+                    x_fp16_buf.get(), us_p, gs_p,
+                    pair_tok_buf.get(), pair_sl_buf.get(), tiles_buf.get(), tiles_n_buf.get(),
+                    dst_off, (int) K, (int) M, nchannels_y, expert_bytes, sd1, sd2);
+            }
+        } else {
+            if (tm == 32) {
+                nvfp4_split_moe_prefill_mma_kernel<false, 32><<<grid, 256, 0, stream>>>(
+                    (const uint8_t *) up_w->data, nullptr,
+                    x_fp16_buf.get(), us_p, nullptr,
+                    pair_tok_buf.get(), pair_sl_buf.get(), tiles_buf.get(), tiles_n_buf.get(),
+                    dst_off, (int) K, (int) M, nchannels_y, expert_bytes, sd1, sd2);
+            } else {
+                nvfp4_split_moe_prefill_mma_kernel<false, 64><<<grid, 256, 0, stream>>>(
+                    (const uint8_t *) up_w->data, nullptr,
+                    x_fp16_buf.get(), us_p, nullptr,
+                    pair_tok_buf.get(), pair_sl_buf.get(), tiles_buf.get(), tiles_n_buf.get(),
+                    dst_off, (int) K, (int) M, nchannels_y, expert_bytes, sd1, sd2);
+            }
+        }
+    }
+    return true;
+}
+
+// -----------------------------------------------------------------------------
 // Multi-token (2 <= T <= 8) Split-NVFP4 Gate/Up (or generic MUL_MAT_ID) MMA
 // -----------------------------------------------------------------------------
 template <bool HAS_GATE, bool OUT_FP16, bool X_FP16 = false, bool USE_L2_256B = false, bool FAST_2048_K8 = false>
@@ -1772,6 +2234,14 @@ bool ggml_cuda_nvfp4_split_moe_gate_up(
                 s11, sd1, s_ids, s12, sd2,
                 gx_moe, nullptr, nullptr, false);
         }
+        return true;
+    }
+
+    if (n_tokens >= 16 && !out_fp16_compact &&
+            ggml_cuda_nvfp4_split_moe_prefill_grouped(
+                ctx, up_w, gate_w, x, ids, us_p, gs_p, dst,
+                K, M, E, n_used, n_tokens, expert_bytes,
+                s11, s12, s_ids, sd1, sd2)) {
         return true;
     }
 
