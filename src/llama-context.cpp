@@ -7004,10 +7004,21 @@ int llama_context::graph_slot(const llama_ubatch & ubatch) const {
     // inject+draft T=17 and larger prefills) when half == 8.
     int sub = (int) std::min<uint32_t>(ubatch.n_tokens - 1, half - 1);
     if (half == 8 && ubatch.n_tokens >= 5) {
-        if (ubatch.n_tokens <= 6)      { sub = 4; }
-        else if (ubatch.n_tokens == 7) { sub = 5; }
-        else if (ubatch.n_tokens == 8) { sub = 6; }
-        else                           { sub = 7; }
+        if (n_outputs == 0) {
+            // Prefill / inject batches (n_outputs == 0) never run speculative verify widths
+            // (5..8). Dedicate slot 6 to full-ubatch chunks (e.g. ctx_dft 512, ctx_tgt 2048)
+            // and slot 5 to short prefix chunks (<= 32), so tail chunks never evict the
+            // steady-state full-ubatch graph.
+            if (ubatch.n_tokens == cparams.n_ubatch) { sub = 6; }
+            else if (ubatch.n_tokens <= 8)           { sub = 4; }
+            else if (ubatch.n_tokens <= 32)          { sub = 5; }
+            else                                     { sub = 7; }
+        } else {
+            if (ubatch.n_tokens <= 6)      { sub = 4; }
+            else if (ubatch.n_tokens == 7) { sub = 5; }
+            else if (ubatch.n_tokens == 8) { sub = 6; }
+            else                           { sub = 7; }
+        }
     }
     return (n_outputs > 0 ? half : 0) + sub;
 }

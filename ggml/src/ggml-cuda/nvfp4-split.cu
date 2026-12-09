@@ -63,6 +63,19 @@ static __device__ __forceinline__ __half2 nvfp4_split_fp8_scales_x128_half2(uint
                    *reinterpret_cast<const __half2 *>(&k32768));
 }
 
+static __device__ __forceinline__ __half2 nvfp4_split_fp8_scales_x32_half2(uint8_t d0_raw, uint8_t d1_raw) {
+    // Dual E4M3FN -> FP16x2(d * 32.0h) for periodic-FP32-flush FP16-accumulate MMA on sm_86/sm_89:
+    // keeps max |w * d * 2^-9| <= 5.25 so 64-element BK accumulation cannot overflow FP16.
+    const uint32_t c0  = (uint32_t) d0_raw;
+    const uint32_t c1  = (uint32_t) d1_raw;
+    const uint32_t s   = ((c0 & 0x80U) << 8) | ((c1 & 0x80U) << 24);
+    const uint32_t em  = ((c0 & 0x7FU) << 7) | ((c1 & 0x7FU) << 23);
+    const uint32_t raw = s | em;
+    constexpr uint32_t k8192 = 0x70007000U;
+    return __hmul2(*reinterpret_cast<const __half2 *>(&raw),
+                   *reinterpret_cast<const __half2 *>(&k8192));
+}
+
 static __device__ __noinline__ float nvfp4_split_dot32_f32_cold(uint4 q, uint16_t s, const float * __restrict__ xf) {
     // Full FP64-accumulated dot fallback taken ONLY when amax(x) > 1024: preserves exact
     // physical scaling across the entire finite FP32 dynamic range (neither w*x overflow before
@@ -1051,7 +1064,7 @@ static __global__ __launch_bounds__(512) void nvfp4_split_prefill_route_kernel(
     }
 }
 
-template <bool HAS_GATE, int TM, bool FUSED_REDUCE = false>
+template <bool HAS_GATE, int TM, bool FUSED_REDUCE = false, bool USE_F16_ACC = false>
 static __global__ __launch_bounds__(256, TM <= 32 ? 4 : 2) void nvfp4_split_moe_prefill_mma_kernel(
         const uint8_t * __restrict__ up_ptr,
         const uint8_t * __restrict__ gate_ptr,
@@ -1065,7 +1078,7 @@ static __global__ __launch_bounds__(256, TM <= 32 ? 4 : 2) void nvfp4_split_moe_
         const int32_t * __restrict__ tiles_n,
         float * __restrict__ dst_ptr,
         int K, int M, int nchannels_y, int n_used, int64_t expert_bytes,
-        int64_t sd1, int64_t sd2) {
+        int64_t sd1, int64_t sd2, bool out_fp16) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     static_assert(!(HAS_GATE && FUSED_REDUCE), "FUSED_REDUCE is only for Down projection");
     const int tile_idx = (int) blockIdx.y;
@@ -1232,6 +1245,18 @@ static __global__ __launch_bounds__(256, TM <= 32 ? 4 : 2) void nvfp4_split_moe_
                 wc[ws]   = &s_Wc[st][w_r[ws] * W_CODE_STRIDE];
             }
 
+            uint32_t h_acc[M_SUB][4][2];
+            if constexpr (USE_F16_ACC) {
+#pragma unroll
+                for (int ms = 0; ms < M_SUB; ++ms) {
+#pragma unroll
+                    for (int ws = 0; ws < 4; ++ws) {
+                        h_acc[ms][ws][0] = 0u;
+                        h_acc[ms][ws][1] = 0u;
+                    }
+                }
+            }
+
 #pragma unroll
             for (int kpair = 0; kpair < 2; ++kpair) {
                 __half2 sc_lo[4];
@@ -1239,8 +1264,9 @@ static __global__ __launch_bounds__(256, TM <= 32 ? 4 : 2) void nvfp4_split_moe_
 #pragma unroll
                 for (int ws = 0; ws < 4; ++ws) {
                     const uint32_t pair_u = sc_u[ws] >> (kpair * 16);
-                    const __half2 sc_pair = nvfp4_split_fp8_scales_x128_half2(
-                        (uint8_t) (pair_u), (uint8_t) (pair_u >> 8));
+                    const __half2 sc_pair = USE_F16_ACC
+                        ? nvfp4_split_fp8_scales_x32_half2((uint8_t) (pair_u), (uint8_t) (pair_u >> 8))
+                        : nvfp4_split_fp8_scales_x128_half2((uint8_t) (pair_u), (uint8_t) (pair_u >> 8));
                     sc_lo[ws] = __low2half2(sc_pair);
                     sc_hi[ws] = __high2half2(sc_pair);
                 }
@@ -1269,13 +1295,36 @@ static __global__ __launch_bounds__(256, TM <= 32 ? 4 : 2) void nvfp4_split_moe_
                         const uint32_t b1 = *reinterpret_cast<const uint32_t *>(&hb1);
 #pragma unroll
                         for (int ms = 0; ms < M_SUB; ++ms) {
-                            asm volatile(
-                                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-                                : "+f"(acc[ms][ws][0]), "+f"(acc[ms][ws][1]), "+f"(acc[ms][ws][2]), "+f"(acc[ms][ws][3])
-                                : "r"(a_frag[ms][0]), "r"(a_frag[ms][1]), "r"(a_frag[ms][2]), "r"(a_frag[ms][3]),
-                                  "r"(b0), "r"(b1));
+                            if constexpr (USE_F16_ACC) {
+                                asm volatile(
+                                    "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+                                    "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};"
+                                    : "+r"(h_acc[ms][ws][0]), "+r"(h_acc[ms][ws][1])
+                                    : "r"(a_frag[ms][0]), "r"(a_frag[ms][1]), "r"(a_frag[ms][2]), "r"(a_frag[ms][3]),
+                                      "r"(b0), "r"(b1));
+                            } else {
+                                asm volatile(
+                                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                                    : "+f"(acc[ms][ws][0]), "+f"(acc[ms][ws][1]), "+f"(acc[ms][ws][2]), "+f"(acc[ms][ws][3])
+                                    : "r"(a_frag[ms][0]), "r"(a_frag[ms][1]), "r"(a_frag[ms][2]), "r"(a_frag[ms][3]),
+                                      "r"(b0), "r"(b1));
+                            }
                         }
+                    }
+                }
+            }
+            if constexpr (USE_F16_ACC) {
+#pragma unroll
+                for (int ms = 0; ms < M_SUB; ++ms) {
+#pragma unroll
+                    for (int ws = 0; ws < 4; ++ws) {
+                        const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&h_acc[ms][ws][0]));
+                        const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&h_acc[ms][ws][1]));
+                        acc[ms][ws][0] += f0.x;
+                        acc[ms][ws][1] += f0.y;
+                        acc[ms][ws][2] += f1.x;
+                        acc[ms][ws][3] += f1.y;
                     }
                 }
             }
@@ -1285,9 +1334,10 @@ static __global__ __launch_bounds__(256, TM <= 32 ? 4 : 2) void nvfp4_split_moe_
         }
     }
 
-    // Epilogue: apply expert scale_2 * 128 (and SwiGLU for HAS_GATE) or accumulate weighted outputs for FUSED_REDUCE.
-    const float xsc = ((expert >= 0 && up_scale_ptr) ? up_scale_ptr[expert] : 1.0f) * 128.0f;
-    const float gsc = ((expert >= 0 && HAS_GATE && gate_scale_ptr) ? gate_scale_ptr[expert] : 1.0f) * 128.0f;
+    // Epilogue: apply expert scale_2 * (512 for x32 f16acc, 128 for x128 f32acc) + SwiGLU or FUSED_REDUCE.
+    constexpr float k_scale_mult = USE_F16_ACC ? 512.0f : 128.0f;
+    const float xsc = ((expert >= 0 && up_scale_ptr) ? up_scale_ptr[expert] : 1.0f) * k_scale_mult;
+    const float gsc = ((expert >= 0 && HAS_GATE && gate_scale_ptr) ? gate_scale_ptr[expert] : 1.0f) * k_scale_mult;
     const int m_warp_base = warp_m * (TM / 2);
 
     auto store_pair = [&](int r, int col, float v0, float v1) {
@@ -1303,7 +1353,19 @@ static __global__ __launch_bounds__(256, TM <= 32 ? 4 : 2) void nvfp4_split_moe_
             }
         } else {
             const int64_t row_off = (int64_t) s_tok[r] * sd2 + (int64_t) s_sl[r] * sd1 + col;
-            if (col + 1 < M && (((uintptr_t) (dst_ptr + row_off) & 7U) == 0U)) {
+            if (HAS_GATE && out_fp16) {
+                __half * dh = reinterpret_cast<__half *>(dst_ptr) + row_off;
+                const float c0 = fminf(fmaxf(v0, -65504.0f), 65504.0f);
+                const float c1 = fminf(fmaxf(v1, -65504.0f), 65504.0f);
+                if (col + 1 < M && (((uintptr_t) dh & 3U) == 0U)) {
+                    *reinterpret_cast<__half2 *>(dh) = __floats2half2_rn(c0, c1);
+                } else {
+                    dh[0] = __float2half_rn(c0);
+                    if (col + 1 < M) {
+                        dh[1] = __float2half_rn(c1);
+                    }
+                }
+            } else if (col + 1 < M && (((uintptr_t) (dst_ptr + row_off) & 7U) == 0U)) {
                 *reinterpret_cast<float2 *>(dst_ptr + row_off) = make_float2(v0, v1);
             } else {
                 dst_ptr[row_off] = v0;
@@ -1345,7 +1407,7 @@ static __global__ __launch_bounds__(256, TM <= 32 ? 4 : 2) void nvfp4_split_moe_
 #else
     GGML_UNUSED_VARS(up_ptr, gate_ptr, x_fp16, up_scale_ptr, gate_scale_ptr, weights_ptr,
         pair_tok, pair_sl, tiles, tiles_n, dst_ptr,
-        K, M, nchannels_y, n_used, expert_bytes, sd1, sd2);
+        K, M, nchannels_y, n_used, expert_bytes, sd1, sd2, out_fp16);
     NO_DEVICE_CODE;
 #endif
 }
@@ -1441,17 +1503,23 @@ static void nvfp4_split_prefill_set_carveout_once(int device) {
     if ((configured_mask.load(std::memory_order_acquire) & bit) != 0) {
         return;
     }
-    (void) cudaFuncSetAttribute(nvfp4_split_moe_prefill_mma_kernel<true, 32, false>,
+    (void) cudaFuncSetAttribute(nvfp4_split_moe_prefill_mma_kernel<true, 32, false, false>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    (void) cudaFuncSetAttribute(nvfp4_split_moe_prefill_mma_kernel<true, 64, false>,
+    (void) cudaFuncSetAttribute(nvfp4_split_moe_prefill_mma_kernel<true, 64, false, false>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    (void) cudaFuncSetAttribute(nvfp4_split_moe_prefill_mma_kernel<false, 32, false>,
+    (void) cudaFuncSetAttribute(nvfp4_split_moe_prefill_mma_kernel<true, 64, false, true>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    (void) cudaFuncSetAttribute(nvfp4_split_moe_prefill_mma_kernel<false, 64, false>,
+    (void) cudaFuncSetAttribute(nvfp4_split_moe_prefill_mma_kernel<false, 32, false, false>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    (void) cudaFuncSetAttribute(nvfp4_split_moe_prefill_mma_kernel<false, 32, true>,
+    (void) cudaFuncSetAttribute(nvfp4_split_moe_prefill_mma_kernel<false, 64, false, false>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    (void) cudaFuncSetAttribute(nvfp4_split_moe_prefill_mma_kernel<false, 64, true>,
+    (void) cudaFuncSetAttribute(nvfp4_split_moe_prefill_mma_kernel<false, 64, false, true>,
+        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void) cudaFuncSetAttribute(nvfp4_split_moe_prefill_mma_kernel<false, 32, true, false>,
+        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void) cudaFuncSetAttribute(nvfp4_split_moe_prefill_mma_kernel<false, 64, true, false>,
+        cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void) cudaFuncSetAttribute(nvfp4_split_moe_prefill_mma_kernel<false, 64, true, true>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     (void) cudaGetLastError();
     configured_mask.fetch_or(bit, std::memory_order_release);
@@ -1471,6 +1539,31 @@ static bool ggml_cuda_nvfp4_split_prefill_reduce_enabled() {
         return env == nullptr || std::atoi(env) != 0;
     }();
     return enabled;
+}
+
+static bool ggml_cuda_nvfp4_split_prefill_f16acc_enabled(int cc) {
+    static const int env_mode = []() {
+        const char * env = std::getenv("GGML_CUDA_NVFP4_PREFILL_F16ACC");
+        if (env == nullptr) {
+            return -1;
+        }
+        return std::atoi(env) != 0 ? 1 : 0;
+    }();
+    if (env_mode >= 0) {
+        return env_mode != 0;
+    }
+    // Consumer Ampere (sm_86/sm_87) and Ada (sm_89) have 2x Tensor Core throughput for FP16-accumulate MMA.
+    return cc == 860 || cc == 870 || cc == 890;
+}
+
+bool ggml_cuda_nvfp4_split_prefill_fp16_enabled(int cc) {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_CUDA_NVFP4_PREFILL_FP16");
+        return env == nullptr || std::atoi(env) != 0;
+    }();
+    return enabled && cc >= GGML_CUDA_CC_AMPERE &&
+        ggml_cuda_nvfp4_split_prefill_grouped_enabled() &&
+        ggml_cuda_nvfp4_split_prefill_reduce_enabled();
 }
 
 struct nvfp4_prefill_route_cache_entry {
@@ -1535,6 +1628,26 @@ static nvfp4_prefill_route_cache_entry & nvfp4_prefill_get_route_cache(int devic
     return table[device];
 }
 
+static bool nvfp4_prefill_route_cache_would_hit(
+        int device, cudaStream_t stream,
+        const ggml_tensor * ids, const void * ids_data,
+        int64_t n_tokens, int64_t n_used, int64_t E, int64_t s_ids) {
+    if (device < 0 || device >= 32 || n_tokens > 2048 || ids == nullptr || ids->op == GGML_OP_NONE) {
+        return false;
+    }
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+    const int tm = (n_tokens <= 512) ? 32 : 64;
+    auto & rc = nvfp4_prefill_get_route_cache(device);
+    std::lock_guard<std::mutex> lock(rc.mtx);
+    return rc.valid && rc.stream == stream &&
+        rc.ids_tensor == ids && rc.ids_data == ids_data &&
+        rc.n_tokens == n_tokens && rc.n_used == n_used &&
+        rc.E == E && rc.s_ids == s_ids && rc.tm == tm;
+}
+
 static bool ggml_cuda_nvfp4_split_moe_prefill_grouped(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * up_w,
@@ -1549,14 +1662,19 @@ static bool ggml_cuda_nvfp4_split_moe_prefill_grouped(
         int64_t s11, int64_t s12, int64_t s_ids, int64_t sd1, int64_t sd2,
         bool fused_reduce = false,
         const float * weights_d = nullptr,
-        const int32_t * ids_override = nullptr) {
+        const int32_t * ids_override = nullptr,
+        bool out_fp16 = false,
+        bool x_is_fp16 = false,
+        const __half * x_h_override = nullptr) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!ggml_cuda_nvfp4_split_prefill_grouped_enabled() ||
-            ggml_cuda_info().devices[ctx.device].cc < GGML_CUDA_CC_AMPERE ||
+            cc < GGML_CUDA_CC_AMPERE ||
             E < 1 || E > NVFP4_PREFILL_MAX_EXPERTS || n_tokens < 16) {
         return false;
     }
 
     const bool has_gate    = (gate_w != nullptr);
+    const bool use_f16_acc = ggml_cuda_nvfp4_split_prefill_f16acc_enabled(cc);
     const int  nchannels_y = (int) x->ne[1];
     constexpr int64_t MAX_CHUNK_TOKENS = 2048;
     const int64_t alloc_tokens = std::min<int64_t>(n_tokens, MAX_CHUNK_TOKENS);
@@ -1576,7 +1694,10 @@ static bool ggml_cuda_nvfp4_split_moe_prefill_grouped(
         cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
         cap_st == cudaStreamCaptureStatusNone);
 
-    ggml_cuda_pool_alloc<__half>  x_fp16_buf(ctx.pool(), (size_t) alloc_tokens * (size_t) nchannels_y * (size_t) K);
+    ggml_cuda_pool_alloc<__half>  x_fp16_buf(ctx.pool());
+    if (!x_is_fp16 && x_h_override == nullptr) {
+        x_fp16_buf.alloc((size_t) alloc_tokens * (size_t) nchannels_y * (size_t) K);
+    }
     ggml_cuda_pool_alloc<int32_t> pair_tok_buf(ctx.pool());
     ggml_cuda_pool_alloc<int32_t> pair_sl_buf(ctx.pool());
     ggml_cuda_pool_alloc<int4>    tiles_buf(ctx.pool());
@@ -1593,13 +1714,23 @@ static bool ggml_cuda_nvfp4_split_moe_prefill_grouped(
         const float   * x_off   = (const float *) x->data + t0 * s12;
         const int32_t * ids_off = ids_base + t0 * s_ids;
         const float   * w_off   = weights_d ? (weights_d + t0 * n_used) : nullptr;
-        float         * dst_off = (float *) dst->data + t0 * sd2;
+        float         * dst_off = (has_gate && out_fp16)
+            ? reinterpret_cast<float *>(reinterpret_cast<__half *>(dst->data) + t0 * sd2)
+            : ((float *) dst->data + t0 * sd2);
 
-        const int64_t n_rows_x = (int64_t) nt * nchannels_y;
-        const int64_t total4   = n_rows_x * (K >> 2);
-        const int     xb       = (int) ((total4 + 255) / 256);
-        nvfp4_split_prefill_x_to_f16_kernel<<<(unsigned) xb, 256, 0, stream>>>(
-            x_off, x_fp16_buf.get(), n_rows_x, (int) K, nchannels_y, s11, s12);
+        const __half * x_h_ptr = nullptr;
+        if (x_h_override != nullptr) {
+            x_h_ptr = x_h_override + t0 * (int64_t) nchannels_y * K;
+        } else if (x_is_fp16) {
+            x_h_ptr = reinterpret_cast<const __half *>(x->data) + t0 * (int64_t) nchannels_y * K;
+        } else {
+            const int64_t n_rows_x = (int64_t) nt * nchannels_y;
+            const int64_t total4   = n_rows_x * (K >> 2);
+            const int     xb       = (int) ((total4 + 255) / 256);
+            nvfp4_split_prefill_x_to_f16_kernel<<<(unsigned) xb, 256, 0, stream>>>(
+                x_off, x_fp16_buf.get(), n_rows_x, (int) K, nchannels_y, s11, s12);
+            x_h_ptr = x_fp16_buf.get();
+        }
 
         int32_t * pt_ptr = nullptr;
         int32_t * ps_ptr = nullptr;
@@ -1611,7 +1742,7 @@ static bool ggml_cuda_nvfp4_split_moe_prefill_grouped(
             auto & rc = nvfp4_prefill_get_route_cache(ctx.device);
             std::lock_guard<std::mutex> lock(rc.mtx);
             if (!has_gate && rc.valid && rc.stream == stream &&
-                    rc.ids_tensor == ids && rc.ids_data == ids_base &&
+                    rc.ids_tensor == ids && rc.ids_data == ids->data &&
                     rc.n_tokens == n_tokens && rc.n_used == n_used &&
                     rc.E == E && rc.s_ids == s_ids && rc.tm == tm) {
                 pt_ptr = rc.pair_tok;
@@ -1664,45 +1795,63 @@ static bool ggml_cuda_nvfp4_split_moe_prefill_grouped(
         const dim3 grid((unsigned) gx, (unsigned) max_tile, 1);
         if (has_gate) {
             if (tm == 32) {
-                nvfp4_split_moe_prefill_mma_kernel<true, 32, false><<<grid, 256, 0, stream>>>(
+                nvfp4_split_moe_prefill_mma_kernel<true, 32, false, false><<<grid, 256, 0, stream>>>(
                     (const uint8_t *) up_w->data, (const uint8_t *) gate_w->data,
-                    x_fp16_buf.get(), us_p, gs_p, nullptr,
+                    x_h_ptr, us_p, gs_p, nullptr,
                     pt_ptr, ps_ptr, tl_ptr, tn_ptr,
-                    dst_off, (int) K, (int) M, nchannels_y, (int) n_used, expert_bytes, sd1, sd2);
+                    dst_off, (int) K, (int) M, nchannels_y, (int) n_used, expert_bytes, sd1, sd2, out_fp16);
+            } else if (use_f16_acc) {
+                nvfp4_split_moe_prefill_mma_kernel<true, 64, false, true><<<grid, 256, 0, stream>>>(
+                    (const uint8_t *) up_w->data, (const uint8_t *) gate_w->data,
+                    x_h_ptr, us_p, gs_p, nullptr,
+                    pt_ptr, ps_ptr, tl_ptr, tn_ptr,
+                    dst_off, (int) K, (int) M, nchannels_y, (int) n_used, expert_bytes, sd1, sd2, out_fp16);
             } else {
-                nvfp4_split_moe_prefill_mma_kernel<true, 64, false><<<grid, 256, 0, stream>>>(
+                nvfp4_split_moe_prefill_mma_kernel<true, 64, false, false><<<grid, 256, 0, stream>>>(
                     (const uint8_t *) up_w->data, (const uint8_t *) gate_w->data,
-                    x_fp16_buf.get(), us_p, gs_p, nullptr,
+                    x_h_ptr, us_p, gs_p, nullptr,
                     pt_ptr, ps_ptr, tl_ptr, tn_ptr,
-                    dst_off, (int) K, (int) M, nchannels_y, (int) n_used, expert_bytes, sd1, sd2);
+                    dst_off, (int) K, (int) M, nchannels_y, (int) n_used, expert_bytes, sd1, sd2, out_fp16);
             }
         } else if (fused_reduce) {
             if (tm == 32) {
-                nvfp4_split_moe_prefill_mma_kernel<false, 32, true><<<grid, 256, 0, stream>>>(
+                nvfp4_split_moe_prefill_mma_kernel<false, 32, true, false><<<grid, 256, 0, stream>>>(
                     (const uint8_t *) up_w->data, nullptr,
-                    x_fp16_buf.get(), us_p, nullptr, w_off,
+                    x_h_ptr, us_p, nullptr, w_off,
                     pt_ptr, ps_ptr, tl_ptr, tn_ptr,
-                    dst_off, (int) K, (int) M, nchannels_y, (int) n_used, expert_bytes, sd1, sd2);
+                    dst_off, (int) K, (int) M, nchannels_y, (int) n_used, expert_bytes, sd1, sd2, false);
+            } else if (use_f16_acc) {
+                nvfp4_split_moe_prefill_mma_kernel<false, 64, true, true><<<grid, 256, 0, stream>>>(
+                    (const uint8_t *) up_w->data, nullptr,
+                    x_h_ptr, us_p, nullptr, w_off,
+                    pt_ptr, ps_ptr, tl_ptr, tn_ptr,
+                    dst_off, (int) K, (int) M, nchannels_y, (int) n_used, expert_bytes, sd1, sd2, false);
             } else {
-                nvfp4_split_moe_prefill_mma_kernel<false, 64, true><<<grid, 256, 0, stream>>>(
+                nvfp4_split_moe_prefill_mma_kernel<false, 64, true, false><<<grid, 256, 0, stream>>>(
                     (const uint8_t *) up_w->data, nullptr,
-                    x_fp16_buf.get(), us_p, nullptr, w_off,
+                    x_h_ptr, us_p, nullptr, w_off,
                     pt_ptr, ps_ptr, tl_ptr, tn_ptr,
-                    dst_off, (int) K, (int) M, nchannels_y, (int) n_used, expert_bytes, sd1, sd2);
+                    dst_off, (int) K, (int) M, nchannels_y, (int) n_used, expert_bytes, sd1, sd2, false);
             }
         } else {
             if (tm == 32) {
-                nvfp4_split_moe_prefill_mma_kernel<false, 32, false><<<grid, 256, 0, stream>>>(
+                nvfp4_split_moe_prefill_mma_kernel<false, 32, false, false><<<grid, 256, 0, stream>>>(
                     (const uint8_t *) up_w->data, nullptr,
-                    x_fp16_buf.get(), us_p, nullptr, nullptr,
+                    x_h_ptr, us_p, nullptr, nullptr,
                     pt_ptr, ps_ptr, tl_ptr, tn_ptr,
-                    dst_off, (int) K, (int) M, nchannels_y, (int) n_used, expert_bytes, sd1, sd2);
+                    dst_off, (int) K, (int) M, nchannels_y, (int) n_used, expert_bytes, sd1, sd2, false);
+            } else if (use_f16_acc) {
+                nvfp4_split_moe_prefill_mma_kernel<false, 64, false, true><<<grid, 256, 0, stream>>>(
+                    (const uint8_t *) up_w->data, nullptr,
+                    x_h_ptr, us_p, nullptr, nullptr,
+                    pt_ptr, ps_ptr, tl_ptr, tn_ptr,
+                    dst_off, (int) K, (int) M, nchannels_y, (int) n_used, expert_bytes, sd1, sd2, false);
             } else {
-                nvfp4_split_moe_prefill_mma_kernel<false, 64, false><<<grid, 256, 0, stream>>>(
+                nvfp4_split_moe_prefill_mma_kernel<false, 64, false, false><<<grid, 256, 0, stream>>>(
                     (const uint8_t *) up_w->data, nullptr,
-                    x_fp16_buf.get(), us_p, nullptr, nullptr,
+                    x_h_ptr, us_p, nullptr, nullptr,
                     pt_ptr, ps_ptr, tl_ptr, tn_ptr,
-                    dst_off, (int) K, (int) M, nchannels_y, (int) n_used, expert_bytes, sd1, sd2);
+                    dst_off, (int) K, (int) M, nchannels_y, (int) n_used, expert_bytes, sd1, sd2, false);
             }
         }
     }
@@ -2580,12 +2729,21 @@ bool ggml_cuda_nvfp4_split_moe_gate_up(
         return true;
     }
 
-    if (n_tokens >= 16 && !out_fp16_compact &&
-            ggml_cuda_nvfp4_split_moe_prefill_grouped(
+    if (n_tokens >= 16 && (!out_fp16_compact || has_gate)) {
+        if (ggml_cuda_nvfp4_split_moe_prefill_grouped(
                 ctx, up_w, gate_w, x, ids, us_p, gs_p, dst,
                 K, M, E, n_used, n_tokens, expert_bytes,
-                s11, s12, s_ids, sd1, sd2)) {
-        return true;
+                s11, s12, s_ids, sd1, sd2,
+                /*fused_reduce=*/false, nullptr, nullptr,
+                /*out_fp16=*/has_gate && out_fp16_compact, /*x_is_fp16=*/false)) {
+            if (has_gate && out_fp16_compact) {
+                ctx.last_nvfp4_moe_bf16_dst = dst;
+            }
+            return true;
+        }
+        if (out_fp16_compact) {
+            return false;
+        }
     }
 
     __half * fp16_scratch = nullptr;
@@ -2724,7 +2882,8 @@ bool ggml_cuda_nvfp4_split_moe_down_reduce(
     const bool is_prefill  = (n_tokens >= 16);
     if (is_prefill) {
         if (K < 128 || (K % 128) != 0 || M < 16 || E < 1 || E > NVFP4_PREFILL_MAX_EXPERTS ||
-                n_used < 1 || n_used > 8 || x_is_fp16_compact || hc_residual != nullptr ||
+                n_used < 1 || n_used > 8 || hc_residual != nullptr ||
+                (x_is_fp16_compact && (down_x->ne[1] != n_used || !ggml_is_contiguous(down_x))) ||
                 !ggml_cuda_nvfp4_split_prefill_reduce_enabled() ||
                 !ggml_cuda_nvfp4_split_prefill_grouped_enabled() ||
                 ggml_cuda_info().devices[ctx.device].cc < GGML_CUDA_CC_AMPERE ||
@@ -2796,7 +2955,9 @@ bool ggml_cuda_nvfp4_split_moe_down_reduce(
     ggml_cuda_pool_alloc<int32_t> ids_scratch;
     const int32_t * ids_d = (const int32_t *) down_ids->data;
     int64_t s1_ids = n_tokens == 1 ? 0 : (int64_t) (down_ids->nb[1] / sizeof(int32_t));
-    if (spans_overlap(dst->data, dst_bytes, down_ids->data, ggml_cuda_tensor_span_bytes(down_ids))) {
+    const bool prefill_route_cached = is_prefill &&
+        nvfp4_prefill_route_cache_would_hit(ctx.device, ctx.stream(), down_ids, down_ids->data, n_tokens, n_used, E, s1_ids);
+    if (!prefill_route_cached && spans_overlap(dst->data, dst_bytes, down_ids->data, ggml_cuda_tensor_span_bytes(down_ids))) {
         const size_t row_bytes = (size_t) n_used * sizeof(int32_t);
         ids_scratch.alloc(ctx.pool(), (size_t) n_used * (size_t) n_tokens);
         if (n_tokens == 1 || down_ids->nb[1] == row_bytes) {
@@ -2820,6 +2981,26 @@ bool ggml_cuda_nvfp4_split_moe_down_reduce(
     const int64_t hc_inj_sp1       = has_hc_post ? (int64_t) (hc_inject->nb[1] / sizeof(float)) : 0;
 
     if (is_prefill) {
+        ggml_cuda_pool_alloc<__half> x_h_stage(ctx.pool());
+        const __half * x_h_override = nullptr;
+        if (spans_overlap(dst->data, dst_bytes, down_x->data, ggml_cuda_tensor_span_bytes(down_x))) {
+            if (n_tokens > 2048) {
+                return false;
+            }
+            const int64_t n_rows_x = n_tokens * down_x->ne[1];
+            x_h_stage.alloc((size_t) n_rows_x * (size_t) K);
+            if (x_is_fp16_compact) {
+                CUDA_CHECK(cudaMemcpyAsync(x_h_stage.get(), down_x->data,
+                    (size_t) n_rows_x * (size_t) K * sizeof(__half),
+                    cudaMemcpyDeviceToDevice, ctx.stream()));
+            } else {
+                const int64_t total4 = n_rows_x * (K >> 2);
+                const int xb = (int) ((total4 + 255) / 256);
+                nvfp4_split_prefill_x_to_f16_kernel<<<(unsigned) xb, 256, 0, ctx.stream()>>>(
+                    (const float *) down_x->data, x_h_stage.get(), n_rows_x, (int) K, (int) down_x->ne[1], s11, s12);
+            }
+            x_h_override = x_h_stage.get();
+        }
         if (has_shexp) {
             nvfp4_split_prefill_init_shexp_kernel<<<(unsigned) n_tokens, 256, 0, ctx.stream()>>>(
                 shexp_gate_w->data, (const float *) shexp_gate_x->data,
@@ -2833,7 +3014,8 @@ bool ggml_cuda_nvfp4_split_moe_down_reduce(
             expert_scale_table ? (const float *) expert_scale_table->data : nullptr, nullptr,
             dst, K, M, E, n_used, n_tokens, expert_bytes,
             s11, s12, s1_ids, 0, M,
-            /*fused_reduce=*/true, weights_d, ids_d);
+            /*fused_reduce=*/true, weights_d, ids_d,
+            /*out_fp16=*/false, /*x_is_fp16=*/x_is_fp16_compact, /*x_h_override=*/x_h_override);
     }
 
     const float * down_x_d = (const float *) down_x->data;
@@ -2943,6 +3125,7 @@ bool ggml_cuda_nvfp4_split_moe_down_reduce(
 #else
 
 bool ggml_cuda_nvfp4_split_has_fp16_scratch(ggml_backend_cuda_context &, int64_t) { return false; }
+bool ggml_cuda_nvfp4_split_prefill_fp16_enabled(int) { return false; }
 void ggml_cuda_nvfp4_split_get_router_piggyback(ggml_backend_cuda_context &, half ** out_x_f16, float ** out_shgate) {
     if (out_x_f16) { *out_x_f16 = nullptr; }
     if (out_shgate) { *out_shgate = nullptr; }

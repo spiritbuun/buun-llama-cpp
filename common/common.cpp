@@ -57,6 +57,7 @@
 
 #if defined(__linux__)
 #include <sched.h>
+#include <sys/mman.h>
 #endif
 #if !defined(_WIN32)
 #include <sys/types.h>
@@ -2851,6 +2852,39 @@ bool common_prompt_batch_decode(
     }
 
     return true;
+}
+
+void common_byte_vector_resize_thp(std::vector<uint8_t> & v, size_t size) {
+    if (size == 0) {
+        v.clear();
+        return;
+    }
+    const bool fresh_large = size >= (2u << 20) && v.capacity() < size;
+    v.reserve(size);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (fresh_large) {
+        static const bool thp_enabled = []() {
+            const char * env = std::getenv("LLAMA_HOST_THP");
+            return env == nullptr || std::atoi(env) != 0;
+        }();
+        if (thp_enabled) {
+            static const size_t page_sz = []() {
+                long ps = sysconf(_SC_PAGESIZE);
+                return ps > 0 ? static_cast<size_t>(ps) : size_t(4096);
+            }();
+            const uintptr_t p0 = reinterpret_cast<uintptr_t>(v.data());
+            const uintptr_t p1 = p0 + size;
+            const uintptr_t a0 = (p0 + page_sz - 1) & ~(page_sz - 1);
+            const uintptr_t a1 = p1 & ~(page_sz - 1);
+            if (a1 > a0) {
+                (void) madvise(reinterpret_cast<void *>(a0), a1 - a0, MADV_HUGEPAGE);
+            }
+        }
+    }
+#else
+    (void) fresh_large;
+#endif
+    v.resize(size);
 }
 
 common_shared_byte_buffer::common_shared_byte_buffer(

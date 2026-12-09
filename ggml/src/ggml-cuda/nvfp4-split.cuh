@@ -14,6 +14,7 @@ struct ggml_tensor;
 
 bool ggml_cuda_nvfp4_split_is_repacked(const ggml_tensor * t);
 bool ggml_cuda_nvfp4_split_has_fp16_scratch(ggml_backend_cuda_context & ctx, int64_t nelems);
+bool ggml_cuda_nvfp4_split_prefill_fp16_enabled(int cc);
 void ggml_cuda_nvfp4_split_get_router_piggyback(ggml_backend_cuda_context & ctx, half ** out_x_f16, float ** out_shgate);
 void ggml_cuda_nvfp4_split_set_router_piggyback(
         ggml_backend_cuda_context & ctx,

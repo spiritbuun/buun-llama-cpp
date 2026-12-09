@@ -2643,8 +2643,8 @@ std::list<server_prompt_cache_state> server_prompt_cache::stage(const server_pro
         auto * fixed = entry.payload.fixed_state();
         GGML_ASSERT(fixed != nullptr);
 
-        fixed->main.resize(state_size_tgt);
-        fixed->drft.resize(state_size_dft);
+        common_byte_vector_resize_thp(fixed->main, state_size_tgt);
+        common_byte_vector_resize_thp(fixed->drft, state_size_dft);
         entry.prompt.tokens      = prompt.tokens.clone();
         entry.prompt.checkpoints = prompt.checkpoints;
         entry.prompt.sequence_epoch = prompt.sequence_epoch;

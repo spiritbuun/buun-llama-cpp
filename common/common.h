@@ -1715,10 +1715,17 @@ struct common_computation_frontier {
 // Empty buffers allocate nothing. Read access is immutable; replacement uses
 // one scoped writer so fixed-cache fan-out stays zero-copy without letting a
 // pointer or reference escape the copy-on-write boundary.
+// Resize a byte vector, hinting Linux Transparent Huge Pages (MADV_HUGEPAGE)
+// before faulting in fresh multi-megabyte allocations so checkpoint / prompt-cache
+// captures avoid tens of thousands of 4 KiB minor page faults.
+void common_byte_vector_resize_thp(std::vector<uint8_t> & v, size_t size);
+
 class common_shared_byte_buffer {
     struct storage {
         storage() = default;
-        explicit storage(size_t size) : bytes(size) {}
+        explicit storage(size_t size) {
+            common_byte_vector_resize_thp(bytes, size);
+        }
         explicit storage(const std::vector<uint8_t> & source)
             : bytes(source) {}
 
