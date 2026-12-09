@@ -733,11 +733,12 @@ bool ggml_cuda_gdn_fla_ptx_supported(
     const bool supported_device = available && (cc == 800 || cc == 860 || cc == 1200);
     const bool supported_length = cc == 1200 ? n_tokens >= 508 :
                                   n_tokens >= 512 && n_tokens % GDN_BT == 0;
-    // SM120 supports both full 3:1 (H=48, HK=16) and 2:1 (H=32, HK=16, e.g. Qwen4-35B-A3B,
-    // zero-padding the 3rd v-head slot of each group). Ampere keeps the compiled 3:1 ratio.
+    // SM120 supports 3:1 (H=48, HK=16) and 2:1 (H=32, HK=16). Ampere (SM80/SM86) also supports
+    // both 3:1 and 2:1 ratios (e.g. Qwen4-35B-A3B H=32/HK=16 on 1x GPU and H=16/HK=8 on 2x TP),
+    // zero-padding the unused 3rd v-head slot of each group via gdn_h_fla().
     const bool supported_heads = cc == 1200
         ? (H_k == GDN_HK && (H == GDN_H || H == 2 * GDN_HK))
-        : (H > 0 && H == 3 * H_k && H <= GDN_H && H % 2 == 0);
+        : (H > 0 && H_k > 0 && (H == 3 * H_k || H == 2 * H_k) && 3 * H_k <= GDN_H && H % 2 == 0);
     return supported_device && !kda && !keep_rs && S_v == GDN_D &&
            supported_heads && supported_length && n_seqs == 1;
 }
@@ -746,8 +747,13 @@ int64_t ggml_cuda_gdn_fla_prefill_prefix_len(
         int cc, bool kda, int K, int64_t S_v, int64_t H, int64_t H_k,
         int64_t n_tokens, int64_t n_seqs) {
     if (K <= 1) {
-        return ggml_cuda_gdn_fla_ptx_supported(cc, kda, false, S_v, H, H_k, n_tokens, n_seqs)
-            ? n_tokens : 0;
+        if (ggml_cuda_gdn_fla_ptx_supported(cc, kda, false, S_v, H, H_k, n_tokens, n_seqs)) {
+            return n_tokens;
+        }
+        const int64_t n_prefix = (n_tokens / GDN_BT) * GDN_BT;
+        return (n_prefix > 0 && n_prefix < n_tokens &&
+                ggml_cuda_gdn_fla_ptx_supported(cc, kda, false, S_v, H, H_k, n_prefix, n_seqs))
+            ? n_prefix : 0;
     }
     if (n_tokens <= K) {
         return 0;

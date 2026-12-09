@@ -2394,14 +2394,14 @@ static void ggml_cuda_op_gated_delta_net_impl(
     }
     GGML_ASSERT(!has_deferred_conv);
 
-    // Long prefill with rollback snapshots (e.g. MTP/speculative prefill where K = 1 + n_rs_seq > 1):
-    // run chunked FLA PTX on the prefix [0 .. n_prefix - 1], then step the short tail [n_prefix .. n_tokens - 1]
-    // (length >= K) through the ILP snapshot kernel to produce every rollback plane state[0 .. K - 1].
-    if (!input_rows && keep_rs && (cache == nullptr || cache->rms_output == nullptr)) {
+    // Long prefill with either rollback snapshots (keep_rs, K > 1) or unaligned prompt length on
+    // Ampere (n_tokens % 64 != 0): run chunked FLA PTX on the aligned prefix [0 .. n_prefix - 1],
+    // then step the short tail [n_prefix .. n_tokens - 1] through the ILP kernel.
+    if (!input_rows && (cache == nullptr || cache->rms_output == nullptr)) {
         const int64_t n_prefix = ggml_cuda_gdn_fla_prefill_prefix_len(
-            cc, kda, K, S_v, H, neqk1, n_tokens, n_seqs);
+            cc, kda, keep_rs ? K : 1, S_v, H, neqk1, n_tokens, n_seqs);
         if (n_prefix > 0 && n_prefix < n_tokens) {
-            // Acquire split-FLA scratch fallibly: if the pool cannot fit the ~229 MiB
+            // Acquire split-FLA scratch fallibly: if the pool cannot fit the ~200 MiB
             // workspace (e.g. tight VRAM or capture planning), all partial pool allocations
             // unwind cleanly before any prefix kernel is enqueued and we fall back to the
             // full-token ILP/serial path below.
@@ -2420,14 +2420,25 @@ static void ggml_cuda_op_gated_delta_net_impl(
                 const float * b_tail   = b_d   + n_prefix * sb2;
                 float       * dst_tail = dst_d + S_v * H * n_prefix;
 
-                if (launch_gated_delta_net_ilp<true>(q_tail, k_tail, v_tail, g_tail, b_tail, s_mid.get(), dst_tail, state_d,
+                if (keep_rs) {
+                    if (launch_gated_delta_net_ilp<true>(q_tail, k_tail, v_tail, g_tail, b_tail, s_mid.get(), dst_tail, state_d,
+                            S_v, H, n_tail, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                            sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, nullptr, state_row_stride, stream)) {
+                        return;
+                    }
+                    launch_gated_delta_net<false, true>(q_tail, k_tail, v_tail, g_tail, b_tail, s_mid.get(), dst_tail, state_d,
                         S_v, H, n_tail, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, nullptr, state_row_stride, stream)) {
-                    return;
+                        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, stream, nullptr, state_row_stride);
+                } else {
+                    if (launch_gated_delta_net_ilp<false>(q_tail, k_tail, v_tail, g_tail, b_tail, s_mid.get(), dst_tail, state_d,
+                            S_v, H, n_tail, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                            sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, nullptr, state_row_stride, stream)) {
+                        return;
+                    }
+                    launch_gated_delta_net<false, false>(q_tail, k_tail, v_tail, g_tail, b_tail, s_mid.get(), dst_tail, state_d,
+                        S_v, H, n_tail, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, stream, nullptr, state_row_stride);
                 }
-                launch_gated_delta_net<false, true>(q_tail, k_tail, v_tail, g_tail, b_tail, s_mid.get(), dst_tail, state_d,
-                    S_v, H, n_tail, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, stream, nullptr, state_row_stride);
                 return;
             } catch (const ggml_cuda_pool_alloc_failure &) {
                 // Fall back to full-token recurrent ILP/serial path.

@@ -19187,7 +19187,6 @@ static int ggml_cuda_try_fuse(
                     y_perm->nb[2] == y->nb[0] && y_perm->nb[3] == y->nb[3] &&
                     y_cont->src[0] == y_perm && conv_out->src[0] == y_cont &&
                     silu_out->src[0] == conv_out && ggml_get_unary_op(silu_out) == GGML_UNARY_OP_SILU &&
-                    !ggml_cuda_tensors_overlap(silu_out, padded2) &&
                     !ggml_cuda_tensors_overlap(silu_out, w)) {
                 const int cc        = ggml_cuda_info().devices[cuda_ctx->device].cc;
                 const int warp_size = ggml_cuda_info().devices[cuda_ctx->device].warp_size;

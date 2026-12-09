@@ -5670,8 +5670,26 @@ bool ggml_cuda_op_ple_conv1d_dw_silu(
 
     cudaStream_t stream = ctx.stream();
     const float * padded_d = (const float *) padded->data;
-    float * dst_d = (float *) dst->data;
+    float * dst_final = (float *) dst->data;
     const bool round_bf16 = (compute_type == GGML_TYPE_BF16);
+
+    // On meta/TP backends where gallocr does not receive per-rank alloc_deps, dst may alias
+    // padded (which died right after IM2COL). Stage output into a pool buffer when overlapping.
+    const uintptr_t p0 = (uintptr_t) padded_d;
+    const uintptr_t p1 = p0 + (size_t) L_in * (size_t) C * (size_t) B * sizeof(float);
+    const uintptr_t d0 = (uintptr_t) dst_final;
+    const uintptr_t d1 = d0 + (size_t) C * (size_t) T * (size_t) B * sizeof(float);
+    const bool overlaps_padded = (p0 < d1 && d0 < p1);
+    ggml_cuda_pool_alloc<float> tmp_dst;
+    float * dst_d = dst_final;
+    if (overlaps_padded) {
+        try {
+            tmp_dst.alloc(ctx.pool(), (size_t) C * (size_t) T * (size_t) B);
+        } catch (const ggml_cuda_pool_alloc_failure &) {
+            return false;
+        }
+        dst_d = tmp_dst.get();
+    }
 
     if (T < 32) {
         const int64_t gx = (C + 255) / 256;
@@ -5699,6 +5717,10 @@ bool ggml_cuda_op_ple_conv1d_dw_silu(
             else            { launch_s(float{}, std::false_type{}); }
         }
         CUDA_CHECK(cudaGetLastError());
+        if (overlaps_padded) {
+            CUDA_CHECK(cudaMemcpyAsync(dst_final, dst_d, (size_t) C * (size_t) T * (size_t) B * sizeof(float),
+                cudaMemcpyDeviceToDevice, stream));
+        }
         return true;
     }
 
@@ -5736,5 +5758,9 @@ bool ggml_cuda_op_ple_conv1d_dw_silu(
         }
     }
     CUDA_CHECK(cudaGetLastError());
+    if (overlaps_padded) {
+        CUDA_CHECK(cudaMemcpyAsync(dst_final, dst_d, (size_t) C * (size_t) T * (size_t) B * sizeof(float),
+            cudaMemcpyDeviceToDevice, stream));
+    }
     return true;
 }
