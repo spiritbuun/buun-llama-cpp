@@ -796,7 +796,7 @@ static __global__ void router_gemv_multi_topk_bf16_mma(
         const void        * __restrict__ shexp_gate_w,
         float             * __restrict__ piggy_shgate,
         const bool                       shexp_bf16) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+#ifdef AMPERE_MMA_AVAILABLE
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
     const int tid  = warp * WARP_SIZE + lane;

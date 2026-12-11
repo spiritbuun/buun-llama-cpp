@@ -259,7 +259,7 @@ dflash2_greedy_selector_kernel(
     }
     __syncthreads();
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     // Prefetch all candidate succ_tbl rows (and prev-step pred_tbl rows) into L2 in parallel
     // across all 256 threads before the sequential step loop starts (hides 7x serial DRAM stalls!).
     {

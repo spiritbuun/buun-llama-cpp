@@ -397,7 +397,7 @@ static __global__ __launch_bounds__(64, 8) void conv_state_concat_k4_t8(
         sum += 0.0f;
         out[0] = ggml_cuda_op_silu_single(sum);
         float * state_row = slots.slots[0].data + seq * slots.slots[0].seq_stride + channel * 3;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
         __stcs(&state_row[0], w1);
         __stcs(&state_row[1], w2);
         __stcs(&state_row[2], cur);
@@ -454,7 +454,7 @@ static __global__ __launch_bounds__(64, 8) void conv_state_concat_k4_t8(
         const float v0 = s_win[off + 0][tid];
         const float v1 = s_win[off + 1][tid];
         const float v2 = s_win[off + 2][tid];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
         __stcs(&state_row[0], v0);
         __stcs(&state_row[1], v1);
         __stcs(&state_row[2], v2);
