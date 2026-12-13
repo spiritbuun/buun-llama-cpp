@@ -1409,6 +1409,19 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+// The IQ2/3 MMA layout stores adjacent halves of an eight-value grid.
+// On RDNA4 give the compiler a single aligned LDS write for both halves.
+template <int J, int stride>
+static __device__ __forceinline__ void mmq_store_iq_pair(int * dst, int lo, int hi) {
+#if defined(RDNA4) && defined(AMD_WMMA_AVAILABLE)
+    static_assert(J % 2 == 0 && stride % 2 == 0);
+    *reinterpret_cast<int2 *>(dst) = make_int2(lo, hi);
+#else
+    dst[0] = lo;
+    dst[1] = hi;
+#endif
+}
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq2_xxs(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
@@ -1452,8 +1465,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const int grid1 = iq_signed_grid<4>(grid_pos.y, signs);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid0;
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = grid1;
+            mmq_store_iq_pair<J, sram_stride>(x_qs + i*sram_stride + 8*kqsx + 2*l, grid0, grid1);
 #else
             x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*kqsx + (2*l + 0)] = grid0;
             x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*kqsx + (2*l + 1)] = grid1;
@@ -1512,8 +1524,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const int grid_h = iq_signed_grid<4>(grid_pos.y, signs);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = grid_h;
+            mmq_store_iq_pair<J, sram_stride>(x_qs + i*sram_stride + 8*kqsx + 2*l, grid_l, grid_h);
 #else
             x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*kqsx + (2*l + 0)] = grid_l;
             x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*kqsx + (2*l + 1)] = grid_h;
@@ -1577,8 +1588,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const int grid_h = iq_signed_grid<4>(grid_pos[1], signs_packed_8[l]);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = grid_h;
+            mmq_store_iq_pair<J, sram_stride>(x_qs + i*sram_stride + 8*kqsx + 2*l, grid_l, grid_h);
 #else
             x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*kqsx + (2*l + 0)] = grid_l;
             x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*kqsx + (2*l + 1)] = grid_h;
@@ -1657,8 +1667,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const int grid_h = iq_signed_grid<4>(grid_pos.y, signs);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
-            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = grid_h;
+            mmq_store_iq_pair<J, sram_stride>(x_qs + i*sram_stride + 8*kqsx + 2*l, grid_l, grid_h);
 #else
             x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*kqsx + (2*l + 0)] = grid_l;
             x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*kqsx + (2*l + 1)] = grid_h;
@@ -1723,8 +1732,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             const int grid_h = iq_signed_grid<4>(grid_pos.y, signs_packed_8[l]);
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-            x_qs[i*sram_stride + 8*kqsx + (2*l+0)] = grid_l;
-            x_qs[i*sram_stride + 8*kqsx + (2*l+1)] = grid_h;
+            mmq_store_iq_pair<J, sram_stride>(x_qs + i*sram_stride + 8*kqsx + 2*l, grid_l, grid_h);
 #else
             x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*kqsx + (2*l+0)] = grid_l;
             x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*kqsx + (2*l+1)] = grid_h;
