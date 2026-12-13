@@ -18037,6 +18037,41 @@ static int ggml_cuda_try_fuse_ple_conv1d_dw_silu(
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Fold a dense residual into the existing five-values-per-thread RMS kernel.
+// Publish both F32 outputs: the residual also feeds a later layer.
+static bool ggml_cuda_fuse_residual_rms(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i, int end) {
+    auto * sum = graph->nodes[i];
+    if (ctx.has_concurrent_events || i + 2 >= end || sum->ne[0] != 5120 || sum->ne[1] < 128 ||
+        ggml_cuda_info().devices[ctx.device].cc != 860 || !ggml_is_matrix(sum) ||
+        !ggml_can_fuse_subgraph(graph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, { i, i + 2 })) {
+        return false;
+    }
+    auto * rms = graph->nodes[i + 1];
+    auto * dst = graph->nodes[i + 2];
+    auto * w   = dst->src[1];
+    if (rms->src[0] != sum || dst->src[0] != rms || w->type != GGML_TYPE_F32 ||
+        ggml_nelements(w) != sum->ne[0] || w->ne[0] != sum->ne[0] || !ggml_is_contiguous(w) ||
+        ggml_cuda_tensors_overlap(sum, dst) || ggml_cuda_tensors_overlap(sum, w) || ggml_cuda_tensors_overlap(dst, w)) {
+        return false;
+    }
+    for (auto * x : { sum, rms, dst, sum->src[0], sum->src[1] }) {
+        if (x->type != GGML_TYPE_F32 || !ggml_are_same_shape(x, sum) || !ggml_is_contiguous(x) ||
+            ctx.is_retained_bf16_activation(x) || ctx.bf16_glu_outputs.count(x)) {
+            return false;
+        }
+    }
+    // A thread may overwrite its own input, but not a neighboring thread's.
+    for (auto * x : { sum->src[0], sum->src[1] }) {
+        for (auto * out : { sum, dst }) {
+            if (x->data != out->data && ggml_cuda_tensors_overlap(out, x)) {
+                return false;
+            }
+        }
+    }
+    ggml_cuda_residual_rms_mul(ctx, dst);
+    return true;
+}
+
 // In dense prefill, consume both F32 projections directly while packing the
 // down projection's Q8 input. No F32 SwiGLU intermediate needs to hit VRAM.
 static bool ggml_cuda_fuse_swiglu_mmq(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i, int end) {
@@ -18102,6 +18137,9 @@ static int ggml_cuda_try_fuse(
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (cgraph->nodes[i]->op == GGML_OP_ADD && ggml_cuda_fuse_residual_rms(*cuda_ctx, cgraph, i, fuse_end)) {
+        return 2;
+    }
     if (cgraph->nodes[i]->op == GGML_OP_GLU && ggml_cuda_fuse_swiglu_mmq(*cuda_ctx, cgraph, i, fuse_end)) {
         return 1;
     }

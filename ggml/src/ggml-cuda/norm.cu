@@ -259,14 +259,20 @@ static __global__ void rms_norm_f32(const float * x,
     }
 }
 
+struct rms_residual_input {
+    const float * x;
+    const float * y;
+    float * sum;
+};
+
 // Lean fast-path for the common fused rms_norm+mul: `mul` is a contiguous per-column
 // weight broadcast across all rows/channels/samples, with no add. The minimal parameter
 // list keeps register pressure low (recovering occupancy on the 1024-thread block that the
 // general rms_norm_f32 loses), and indexing mul[col] directly drops the per-element
 // fastmodulo. Reduction is the identical block_reduce<SUM> as the general kernel, so output
 // is bit-for-bit the same in this case.
-template <int block_size, typename dst_t = float, int cached_values = 0>
-static __global__ void rms_norm_mul_bcast_f32(const float * x,
+template <int block_size, typename dst_t = float, int cached_values = 0, typename input_t = const float *>
+static __global__ void rms_norm_mul_bcast_f32(input_t       input,
                                               const float * mul,
                                               dst_t       * dst,
                                               const int     ncols,
@@ -284,7 +290,15 @@ static __global__ void rms_norm_mul_bcast_f32(const float * x,
     const int sample  = blockIdx.z;
     const int tid     = threadIdx.x;
 
-    x   += sample*stride_sample + channel*stride_channel + row*stride_row;
+    constexpr bool residual = std::is_same_v<input_t, rms_residual_input>;
+    const int64_t offset = sample*stride_sample + channel*stride_channel + row*stride_row;
+    const float * x;
+    if constexpr (residual) {
+        static_assert(cached_values > 0);
+        x = input.x + offset;
+    } else {
+        x = input + offset;
+    }
     mul += int64_t(row)*mul_stride_row;
     dst += ((sample*nchannels + channel)*nrows + row)*ncols;
 
@@ -299,6 +313,10 @@ static __global__ void rms_norm_mul_bcast_f32(const float * x,
             const int col = tid + i*block_size;
             if (col < ncols) {
                 values[i] = x[col];
+                if constexpr (residual) {
+                    values[i] += input.y[offset + col];
+                    input.sum[offset + col] = values[i];
+                }
                 gains[i] = mul[col];
                 tmp += values[i] * values[i];
             }
@@ -330,6 +348,21 @@ static __global__ void rms_norm_mul_bcast_f32(const float * x,
         }
     }
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+void ggml_cuda_residual_rms_mul(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    auto * rms = dst->src[0];
+    auto * sum = rms->src[0];
+    float eps;
+    memcpy(&eps, rms->op_params, sizeof(eps));
+    const rms_residual_input input{static_cast<const float *>(sum->src[0]->data),
+                                   static_cast<const float *>(sum->src[1]->data), static_cast<float *>(sum->data)};
+    const ggml_cuda_kernel_launch_params launch{dim3(sum->ne[1]), dim3(1024), 32*sizeof(float), ctx.stream()};
+    ggml_cuda_kernel_launch(rms_norm_mul_bcast_f32<1024, float, 5, rms_residual_input>, launch, input,
+        static_cast<const float *>(dst->src[1]->data), static_cast<float *>(dst->data),
+        int(sum->ne[0]), sum->ne[0], int64_t(0), int64_t(0), eps, int64_t(0));
+}
+#endif
 
 // RMS-normalize each [ncols] HC stream independently, then apply the flattened
 // [nrows*ncols] gamma used by the reshaped HC representation. Keep the two
