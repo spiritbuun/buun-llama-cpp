@@ -1597,6 +1597,23 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+// The eight IQ3 index bytes start on a half-word boundary. Three aligned
+// words cover them, including at most the scale before qs and four bytes
+// of metadata after the last group. Never read outside the weight block.
+template <typename Block>
+static __device__ __forceinline__ int2 mmq_load_iq3_indices(const Block * block, int group) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static_assert(offsetof(Block, qs) == 2 && sizeof(Block) >= 2 + QK_K/4 + 4);
+    const auto * p = reinterpret_cast<const uint8_t *>(block) + offsetof(Block, qs) + 8*group;
+    const int offset = uintptr_t(p) & 2;
+    const auto * words = reinterpret_cast<const uint32_t *>(p - offset);
+    const int select = offset ? 0x5432 : 0x3210;
+    return make_int2(__byte_perm(words[0], words[1], select), __byte_perm(words[1], words[2], select));
+#else
+    return make_int2(get_int_b2(block->qs, 2*group), get_int_b2(block->qs, 2*group + 1));
+#endif
+}
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq3_xxs(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
@@ -1627,7 +1644,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_iq3_xxs * bxi = (const block_iq3_xxs *) x + kbx0 + i*stride;
 
-        const int2 q3_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
+        const int2 q3_packed = mmq_load_iq3_indices(bxi, kqsx);
         const uint8_t * q3 = (const uint8_t *) &q3_packed;
         const uint32_t aux32 = get_int_b2(bxi->qs, QK_K/16 + kqsx);
 
@@ -1688,7 +1705,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_iq3_s * bxi = (const block_iq3_s *) x + kbx0 + i*stride;
 
-        const int2      qs_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
+        const int2      qs_packed = mmq_load_iq3_indices(bxi, kqsx);
         const uint8_t * qs        = (const uint8_t *) &qs_packed;
 
         const int qh = bxi->qh[kqsx];
