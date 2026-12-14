@@ -152,7 +152,12 @@ void __launch_bounds__(nt) encode(const float * __restrict__ src0,
 
     const float * cb_enc  = innerq_is_k ? d_tcq_rank_k : d_tcq_rank_v;
     uint8_t *     outputs = (uint8_t *) x;
-    uint32_t *    hist    = prefill ? scratch + block * tcq_history_words<bits, prefill>() : bt_shared_words;
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    uint32_t * hist = prefill ? scratch + block * tcq_history_words<bits, prefill>() : bt_shared_words;
+#else
+    uint32_t * hist = bt_shared_words;
+    (void) scratch;
+#endif
     if (d_tcq_dump_max > 0 && group < d_tcq_dump_max && sid < 128) {
         d_tcq_dump_x_buf[group * 128 + sid] = x[sid];
     }
@@ -208,7 +213,11 @@ void __launch_bounds__(nt) encode(const float * __restrict__ src0,
                 for (int j = 0; j < 4; j++) {
                     const int   key   = sid + nt * j;
                     const bool  first = z[j][1] < z[j][0], second = z[j][3] < z[j][2];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                    const float lo = fminf(z[j][0], z[j][1]), hi = fminf(z[j][2], z[j][3]);
+#else
                     const float lo = first ? z[j][1] : z[j][0], hi = second ? z[j][3] : z[j][2];
+#endif
                     const bool  upper                       = hi < lo;
                     const int   choice                      = upper ? 2 + int(second) : int(first);
                     cost_pages[t & 1][rank_cost_index(key)] = upper ? -hi : lo;
@@ -261,6 +270,9 @@ void __launch_bounds__(nt) encode(const float * __restrict__ src0,
         rank_sync();
         if (sid == 0) {
             int k = shared_initial_state;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#pragma unroll 16
+#endif
             for (int t = 127; t > 0; t--) {
                 outputs[t]    = uint8_t(k >> 7);
                 uint32_t word = hist[(t >> 4) * 512 + k];
@@ -277,35 +289,79 @@ void __launch_bounds__(nt) encode(const float * __restrict__ src0,
         constexpr int owned_preds = contexts / nt;
         constexpr int per_word    = 32 / bits;
         static_assert(nt * fan >= contexts && contexts % nt == 0);
-        __shared__ float pages[bits == 2 ? 2 : 1][contexts];
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+        constexpr bool double_buffer = bits == 2;
+#else
+        // Alternate cost pages to remove the read/write barrier and unroll
+        // a whole word of decisions so the packed offsets are constants.
+        constexpr bool double_buffer = true;
+#endif
+#if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        constexpr bool wide = bits == 3 && prefill && __CUDA_ARCH__ >= 800;
+#else
+        constexpr bool wide = false;
+#endif
+        __shared__ __align__(16) float pages[double_buffer ? 2 : 1][contexts];
         float *          min_cost = pages[0];
         float            labels[owned_preds][fan];
         uint32_t         packed_bt[owned_preds] = {};
 #pragma unroll
         for (int j = 0; j < owned_preds; ++j) {
-            const int pred                  = sid + j * nt;
-            min_cost[rank_cost_index(pred)] = 0.0f;
+            const int pred = sid + j * nt;
+            min_cost[rank_cost_index<wide>(pred)] = 0.0f;
 #pragma unroll
             for (int p = 0; p < fan; ++p) {
                 labels[j][p] = cb_enc[(pred << bits) | p];
             }
         }
         rank_sync();
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#pragma unroll per_word
+#endif
         for (int t = 1; t < 128; ++t) {
             float       next_min[owned_preds];
             int         best_p[owned_preds] = {};
             const float xt                  = x[t - 1];
+            if constexpr (wide) {
+                // The four keys owned by this thread share eight costs. Aligned
+                // four-wide loads keep the bank permutation outside each quad.
+                alignas(16) float in[8];
 #pragma unroll
-            for (int p = 0; p < fan; ++p) {
-                const float incoming = min_cost[rank_cost_index(((sid << bits) | p) & mask)];
+                for (int p = 0; p < 8; p += 4) {
+                    memcpy(in + p, min_cost + rank_cost_index<wide>(((sid << 3) | p) & mask), 4 * sizeof(float));
+                }
 #pragma unroll
                 for (int j = 0; j < owned_preds; ++j) {
-                    float dist    = xt - labels[j][p];
-                    dist          = dist * dist;
-                    const float c = incoming + dist;
-                    if (p == 0 || c < next_min[j]) {
-                        next_min[j] = c;
-                        best_p[j]   = p;
+                    float z[8];
+#pragma unroll
+                    for (int p = 0; p < 8; ++p) {
+                        const float d = xt - labels[j][p];
+                        z[p] = in[p] + d * d;
+                    }
+                    // Resolve ties to the first predecessor, as in the scalar scan.
+                    const float a = fminf(z[0], z[1]), b = fminf(z[2], z[3]);
+                    const float c = fminf(z[4], z[5]), d = fminf(z[6], z[7]);
+                    const float lo = fminf(a, b), hi = fminf(c, d);
+                    const bool upper = hi < lo;
+                    const float best = fminf(lo, hi);
+                    const bool second = (upper ? c : a) > best;
+                    const float even = upper ? (second ? z[6] : z[4]) : (second ? z[2] : z[0]);
+                    next_min[j] = best;
+                    best_p[j] = 4 * upper + 2 * second + (even > best);
+                }
+            } else {
+#pragma unroll
+                for (int p = 0; p < fan; ++p) {
+                    const float incoming = min_cost[rank_cost_index(((sid << bits) | p) & mask)];
+#pragma unroll
+                    for (int j = 0; j < owned_preds; ++j) {
+                        float dist    = xt - labels[j][p];
+                        dist          = dist * dist;
+                        const float c = incoming + dist;
+                        if (p == 0 || c < next_min[j]) {
+                            next_min[j] = c;
+                            best_p[j]   = p;
+                        }
                     }
                 }
             }
@@ -317,14 +373,14 @@ void __launch_bounds__(nt) encode(const float * __restrict__ src0,
                     packed_bt[j]                                   = 0;
                 }
             }
-            if constexpr (bits == 2) {
+            if constexpr (double_buffer) {
                 min_cost = pages[t & 1];
             } else {
                 rank_sync();
             }
 #pragma unroll
             for (int j = 0; j < owned_preds; ++j) {
-                min_cost[rank_cost_index(sid + j * nt)] = next_min[j];
+                min_cost[rank_cost_index<wide>(sid + j * nt)] = next_min[j];
             }
             rank_sync();
         }
@@ -333,13 +389,37 @@ void __launch_bounds__(nt) encode(const float * __restrict__ src0,
         if (sid < reduce_nt) {
             float my_cost = 3.4028234663852886e38f;
             int   my_idx  = 0;
-            for (int s = sid; s < states; s += reduce_nt) {
-                float dist = x[127] - cb_enc[s];
-                dist       = dist * dist;
-                float c    = min_cost[rank_cost_index(s & mask)] + dist;
-                if (c < my_cost) {
-                    my_cost = c;
-                    my_idx  = s;
+            if constexpr (wide) {
+                // All 32 final labels in a lane use the same four costs.
+                // Separate the minimum from its index so the label reads
+                // can overlap. Walk backwards to keep the first equal cost.
+                float costs[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    costs[i] = min_cost[rank_cost_index<wide>(sid + i * reduce_nt)];
+                }
+                float z[32];
+#pragma unroll
+                for (int j = 0; j < 32; ++j) {
+                    const float d = x[127] - cb_enc[sid + j * reduce_nt];
+                    z[j] = costs[j & 3] + d * d;
+                    my_cost = fminf(my_cost, z[j]);
+                }
+                int win = 31;
+#pragma unroll
+                for (int j = 30; j >= 0; --j) {
+                    win = z[j] == my_cost ? j : win;
+                }
+                my_idx = sid + reduce_nt * win;
+            } else {
+                for (int s = sid; s < states; s += reduce_nt) {
+                    float dist = x[127] - cb_enc[s];
+                    dist       = dist * dist;
+                    float c    = min_cost[rank_cost_index<wide>(s & mask)] + dist;
+                    if (c < my_cost) {
+                        my_cost = c;
+                        my_idx  = s;
+                    }
                 }
             }
 #pragma unroll

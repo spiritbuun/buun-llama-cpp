@@ -31,8 +31,9 @@ static __device__ __attribute__((target("wavefrontsize64"), always_inline, conve
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
 }
 
+template <bool wide = false>
 static __device__ __attribute__((target("wavefrontsize64"), always_inline)) int rank_cost_index(int s) {
-    return s ^ ((s >> 5) & 31);
+    return s ^ (wide ? ((s >> 5) & 7) << 2 : (s >> 5) & 31);
 }
 
 // A per-function wave64 target must not inherit wave32 helper lane IDs.
@@ -140,8 +141,9 @@ static __device__ __forceinline__ void rank_sync() {
     __syncthreads();
 }
 
+template <bool wide = false>
 static __device__ __forceinline__ int rank_cost_index(int s) {
-    return s ^ ((s >> 5) & 31);
+    return s ^ (wide ? ((s >> 5) & 7) << 2 : (s >> 5) & 31);
 }
 
 static __device__ __forceinline__ uint2 rank_divmod(uint32_t n, uint3 fd) {

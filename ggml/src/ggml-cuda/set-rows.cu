@@ -975,6 +975,17 @@ static void launch_tcq_rank(ggml_backend_cuda_context & ctx, const float * src, 
     init_tcq_error_dump(ctx.device);
 
     cudaStream_t stream = ctx.stream();
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Keep traceback on-chip on CUDA. Use fewer threads for single-token
+    // latency, then amortize the same search over more groups at prefill.
+    if (nrows <= 28) {
+        constexpr size_t shared = tcq_history_words<bits, false>() * sizeof(uint32_t);
+        tcq_native::encode<bits, 256><<<groups, 256, shared, stream>>>(src, ids, dst, rows, 0, nullptr);
+    } else {
+        constexpr size_t shared = tcq_history_words<bits, true>() * sizeof(uint32_t);
+        tcq_native::encode<bits, 128><<<groups, 128, shared, stream>>>(src, ids, dst, rows, 0, nullptr);
+    }
+#else
     constexpr size_t shared = tcq_history_words<bits, false>() * sizeof(uint32_t);
     if (nrows <= 28) {
         if (bits == 3 && nrows > 14) {
@@ -997,6 +1008,7 @@ static void launch_tcq_rank(ggml_backend_cuda_context & ctx, const float * src, 
         tcq_native::encode<bits, 128><<<count, 128, 0, stream>>>(src, ids, dst, rows, first, scratch.get());
 #endif
     }
+#endif
 }
 
 template<typename idx_t>
