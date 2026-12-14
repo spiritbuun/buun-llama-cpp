@@ -351,7 +351,13 @@ source_spec map_target(
     }};
     for (const auto & [canonical, source] : head) {
         if (target == canonical) {
-            source_spec result { std::string(geometry.model_prefix) + "." + std::string(source) };
+            const std::string full = std::string(geometry.model_prefix) + "." + std::string(source);
+            if (canonical != std::string_view("output_hc_norm.weight") && ends_with(full, ".weight")) {
+                if (auto binding = quant.bind_exl3_dequant(full.substr(0, full.size() - 7))) {
+                    return { binding->primary, std::move(binding) };
+                }
+            }
+            source_spec result { full };
             if (canonical == std::string_view("output_hc_norm.weight")) {
                 result.transforms.push_back(transform_kind::OFFSET_NORM);
             }
@@ -396,7 +402,13 @@ source_spec map_target(
     }};
     for (const name_pair & name : hc) {
         if (suffix == name.target) {
-            source_spec result { prefix + std::string(name.source) };
+            const std::string full = prefix + std::string(name.source);
+            if (!name.offset_norm && ends_with(full, ".weight")) {
+                if (auto binding = quant.bind_exl3_dequant(full.substr(0, full.size() - 7))) {
+                    return { binding->primary, std::move(binding) };
+                }
+            }
+            source_spec result { full };
             if (name.offset_norm) {
                 result.transforms.push_back(transform_kind::OFFSET_NORM);
             }
@@ -632,7 +644,13 @@ source_spec map_target(
     }};
     for (const auto & [canonical, source] : ple) {
         if (suffix == canonical) {
-            source_spec result { prefix + std::string(source) };
+            const std::string full = prefix + std::string(source);
+            if (suffix == "ple_key.weight" || suffix == "ple_value.weight") {
+                if (auto binding = quant.bind_exl3_dequant(full.substr(0, full.size() - 7))) {
+                    return { binding->primary, std::move(binding) };
+                }
+            }
+            source_spec result { full };
             if (suffix.rfind("ple_norm_", 0) == 0) {
                 result.transforms.push_back(transform_kind::OFFSET_NORM);
             }
@@ -720,7 +738,13 @@ source_spec map_target(
             const std::string tail = suffix == "nextn.hc_head_norm.weight" ? "hc_norm.weight" :
                 suffix == "nextn.hc_head_down.weight" ? "input_mix_weight_down.weight" :
                                                         "input_mix_weight_up.weight";
-            source_spec result { "mtp.hyper_connection_mixer." + tail };
+            const std::string full = "mtp.hyper_connection_mixer." + tail;
+            if (suffix != "nextn.hc_head_norm.weight") {
+                if (auto binding = quant.bind_exl3_dequant(full.substr(0, full.size() - 7))) {
+                    return { binding->primary, std::move(binding) };
+                }
+            }
+            source_spec result { full };
             if (suffix == "nextn.hc_head_norm.weight") {
                 result.transforms.push_back(transform_kind::OFFSET_NORM);
             }

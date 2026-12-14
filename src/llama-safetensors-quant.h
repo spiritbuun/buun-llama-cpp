@@ -55,6 +55,8 @@ enum class llama_safetensors_quant_materialization {
     MXFP4_REPACK,
     AWQ_REPACK,
     EXL3_REPACK,
+    EXL3_EMBED_DEQUANT,
+    EXL3_LINEAR_DEQUANT,
     QUARK_W4A16_REPACK,
     GPTQ_REPACK,
     GPTQ8_REPACK,
@@ -107,6 +109,8 @@ class llama_safetensors_quant_adapters {
 
     std::optional<llama_safetensors_quant_binding> bind(
         const std::string & module, llama_safetensors_quant_role role) const;
+    std::optional<llama_safetensors_quant_binding> bind_exl3_dequant(
+        const std::string & module) const;
     bool applies(const std::string & module) const;
     const llama_safetensors_quant_summary & summary() const;
     uint32_t file_type() const;

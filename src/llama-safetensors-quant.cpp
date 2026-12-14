@@ -7,6 +7,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 
 namespace {
 
@@ -641,6 +642,32 @@ std::optional<llama_safetensors_quant_binding> llama_safetensors_quant_adapters:
 
     if (group->format == llama_safetensors_quant_format::EXL3) {
         const auto & trellis = require_tensor(registry_, module + ".trellis");
+        // ExLlamaV3 quantized token embeddings: 2D .trellis [vocab, groups*(1+16*K)] + .signs [groups, 256]
+        if (trellis.shape.size() == 2 && registry_.find(module + ".signs") != nullptr) {
+            if (role != llama_safetensors_quant_role::WEIGHT) {
+                return std::nullopt;
+            }
+            const auto & signs = require_tensor(registry_, module + ".signs");
+            if (trellis.dtype != llama_safetensors_dtype::I16 || signs.shape.size() != 2 ||
+                    signs.shape[1] != 256 || signs.shape[0] == 0 ||
+                    trellis.shape[1] % signs.shape[0] != 0) {
+                throw std::runtime_error("unsupported EXL3 quantized embedding geometry for '" + module + "'");
+            }
+            const uint64_t per_group = trellis.shape[1] / signs.shape[0];
+            if (per_group < 17 || (per_group - 1) % 16 != 0) {
+                throw std::runtime_error("unsupported EXL3 quantized embedding bitrate for '" + module + "'");
+            }
+            const uint64_t K = (per_group - 1) / 16;
+            if (K < 1 || K > 8) {
+                throw std::runtime_error("unsupported EXL3 quantized embedding K for '" + module + "'");
+            }
+            result.primary         = module + ".trellis";
+            result.auxiliaries     = { module + ".signs" };
+            result.target_type     = GGML_TYPE_BF16;
+            result.target_shape    = { int64_t(signs.shape[0] * 256), int64_t(trellis.shape[0]) };
+            result.materialization = llama_safetensors_quant_materialization::EXL3_EMBED_DEQUANT;
+            return result;
+        }
         if (trellis.shape.size() != 3 || trellis.dtype != llama_safetensors_dtype::I16 ||
                 trellis.shape[2] % 8 != 0 || trellis.shape[2] < 16 || trellis.shape[2] > 128 ||
                 (trellis.shape[0] * 16) % 128 != 0 || (trellis.shape[1] * 16) % 128 != 0) {
@@ -947,6 +974,42 @@ std::optional<llama_safetensors_quant_binding> llama_safetensors_quant_adapters:
             llama_safetensors_quant_materialization::FP8_BLOCK_SCALE_E8M0 :
             llama_safetensors_quant_materialization::FP8_BLOCK_SCALE;
     }
+    return result;
+}
+
+std::optional<llama_safetensors_quant_binding> llama_safetensors_quant_adapters::bind_exl3_dequant(
+        const std::string & module) const {
+    if (registry_.find(module + ".weight") != nullptr) {
+        return std::nullopt;
+    }
+    const auto * trellis = registry_.find(module + ".trellis");
+    const auto * suh     = registry_.find(module + ".suh");
+    const auto * svh     = registry_.find(module + ".svh");
+    if (trellis == nullptr || suh == nullptr || svh == nullptr) {
+        return std::nullopt;
+    }
+    if (trellis->shape.size() != 3 || trellis->dtype != llama_safetensors_dtype::I16 ||
+            trellis->shape[2] % 8 != 0 || trellis->shape[2] < 16 || trellis->shape[2] > 128 ||
+            (trellis->shape[0] * 16) % 128 != 0 || (trellis->shape[1] * 16) % 128 != 0) {
+        throw std::runtime_error("unsupported EXL3 dequant trellis geometry for '" + module + "'");
+    }
+    const int64_t k = int64_t(trellis->shape[0]) * 16;
+    const int64_t n = int64_t(trellis->shape[1]) * 16;
+    if (suh->shape.size() != 1 || int64_t(suh->shape[0]) != k ||
+            svh->shape.size() != 1 || int64_t(svh->shape[0]) != n) {
+        throw std::runtime_error("invalid EXL3 dequant sign vectors for '" + module + "'");
+    }
+    llama_safetensors_quant_binding result;
+    result.primary         = module + ".trellis";
+    result.auxiliaries     = { module + ".suh", module + ".svh" };
+    if (registry_.find(module + ".mul1") != nullptr) {
+        result.auxiliaries.push_back(module + ".mul1");
+    } else if (registry_.find(module + ".mcg") != nullptr) {
+        result.auxiliaries.push_back(module + ".mcg");
+    }
+    result.target_type     = GGML_TYPE_BF16;
+    result.target_shape    = { k, n };
+    result.materialization = llama_safetensors_quant_materialization::EXL3_LINEAR_DEQUANT;
     return result;
 }
 
@@ -1753,18 +1816,36 @@ void llama_safetensors_quant_adapters::validate() {
                 throw std::runtime_error("invalid 128x128 block-scale contract for source tensor '" + tensor.name + "'");
             }
         } else if (expected == llama_safetensors_quant_format::EXL3) {
-            const std::string suh_name = module + ".suh";
-            const std::string svh_name = module + ".svh";
-            const auto & suh = require_tensor(registry_, suh_name);
-            const auto & svh = require_tensor(registry_, svh_name);
-            dependencies_[tensor.name] = { suh_name, svh_name };
-            if (tensor.dtype != llama_safetensors_dtype::I16 || tensor.shape.size() != 3 ||
-                tensor.shape[2] % 8 != 0 || tensor.shape[2] < 16 || tensor.shape[2] > 128 ||
-                ((tensor.shape[2] % 16 != 0) && (tensor.shape[2] != 40 && tensor.shape[2] != 56)) ||
-                suh.dtype != llama_safetensors_dtype::F16 || svh.dtype != llama_safetensors_dtype::F16 ||
-                suh.shape != std::vector<uint64_t>({ tensor.shape[0] * 16 }) ||
-                svh.shape != std::vector<uint64_t>({ tensor.shape[1] * 16 })) {
-                throw std::runtime_error("invalid EXL3 trellis contract for source tensor '" + tensor.name + "'");
+            if (tensor.shape.size() == 2 && registry_.find(module + ".signs") != nullptr) {
+                const std::string signs_name = module + ".signs";
+                const auto & signs = require_tensor(registry_, signs_name);
+                dependencies_[tensor.name] = { signs_name };
+                const bool signs_dtype_ok = signs.dtype == llama_safetensors_dtype::F16 ||
+                                            signs.dtype == llama_safetensors_dtype::BF16 ||
+                                            signs.dtype == llama_safetensors_dtype::F32;
+                const bool geom_ok = tensor.dtype == llama_safetensors_dtype::I16 &&
+                                     signs_dtype_ok && signs.shape.size() == 2 &&
+                                     signs.shape[0] > 0 && signs.shape[1] == 256 &&
+                                     tensor.shape[1] % signs.shape[0] == 0;
+                const uint64_t per_group = geom_ok ? (tensor.shape[1] / signs.shape[0]) : 0;
+                const uint64_t K = (per_group >= 17 && (per_group - 1) % 16 == 0) ? ((per_group - 1) / 16) : 0;
+                if (!geom_ok || K < 1 || K > 8) {
+                    throw std::runtime_error("invalid EXL3 quantized embedding contract for '" + tensor.name + "'");
+                }
+            } else {
+                const std::string suh_name = module + ".suh";
+                const std::string svh_name = module + ".svh";
+                const auto & suh = require_tensor(registry_, suh_name);
+                const auto & svh = require_tensor(registry_, svh_name);
+                dependencies_[tensor.name] = { suh_name, svh_name };
+                if (tensor.dtype != llama_safetensors_dtype::I16 || tensor.shape.size() != 3 ||
+                    tensor.shape[2] % 8 != 0 || tensor.shape[2] < 16 || tensor.shape[2] > 128 ||
+                    ((tensor.shape[2] % 16 != 0) && (tensor.shape[2] != 40 && tensor.shape[2] != 56)) ||
+                    suh.dtype != llama_safetensors_dtype::F16 || svh.dtype != llama_safetensors_dtype::F16 ||
+                    suh.shape != std::vector<uint64_t>({ tensor.shape[0] * 16 }) ||
+                    svh.shape != std::vector<uint64_t>({ tensor.shape[1] * 16 })) {
+                    throw std::runtime_error("invalid EXL3 trellis contract for source tensor '" + tensor.name + "'");
+                }
             }
         } else {
             const std::string scale_name = module + ".weight_scale";
@@ -3205,6 +3286,255 @@ std::vector<uint8_t> llama_safetensors_quant_adapters::read(
         const source_bytes weight(registry_, primary);
         const source_bytes scale(registry_, auxiliary);
         return repack_mxfp4(primary, weight.data(), auxiliary, scale.data());
+    }
+    if (binding.materialization == llama_safetensors_quant_materialization::EXL3_EMBED_DEQUANT) {
+        // ExLlamaV3 TableEmbedding: 2D trellis [vocab, groups*(1+16*K)] + signs [groups, 256]
+        // Decode each 256-wide mul1 tail-biting ring, apply orthonormal 256-pt FWHT, multiply by signs.
+        const llama_safetensors_tensor & desc       = require_tensor(registry_, binding.primary);
+        const llama_safetensors_tensor & signs_desc = require_tensor(registry_, binding.auxiliaries.at(0));
+        const source_bytes trellis_buf(registry_, desc);
+        const source_bytes signs_buf(registry_, signs_desc);
+        const size_t n_rows     = static_cast<size_t>(desc.shape[0]);
+        const size_t row_words  = static_cast<size_t>(desc.shape[1]);
+        const size_t n_groups   = static_cast<size_t>(signs_desc.shape[0]);
+        const size_t grp_words  = row_words / n_groups;
+        const int    K          = static_cast<int>((grp_words - 1) / 16);
+        const size_t stream_w   = grp_words - 1;
+        const size_t hidden     = n_groups * 256;
+
+        // Decode signs [n_groups, 256] to F32
+        std::vector<float> signs_f32(hidden);
+        if (signs_desc.dtype == llama_safetensors_dtype::F16) {
+            const auto * src = reinterpret_cast<const uint16_t *>(signs_buf.data());
+            for (size_t i = 0; i < hidden; ++i) signs_f32[i] = ggml_fp16_to_fp32(src[i]);
+        } else if (signs_desc.dtype == llama_safetensors_dtype::BF16) {
+            const auto * src = reinterpret_cast<const ggml_bf16_t *>(signs_buf.data());
+            for (size_t i = 0; i < hidden; ++i) signs_f32[i] = ggml_bf16_to_fp32(src[i]);
+        } else {
+            std::memcpy(signs_f32.data(), signs_buf.data(), hidden * sizeof(float));
+        }
+
+        // Precompute exact mul1 65536-entry FP16-rounded codebook (matches ngram_codec.py)
+        std::vector<float> cb(65536);
+        const float k_inv  = ggml_fp16_to_fp32(0x1eee);
+        const float k_bias = ggml_fp16_to_fp32(0xc931);
+        for (uint32_t s = 0; s < 65536; ++s) {
+            const uint32_t prod = s * 0x83DCD12Du;
+            const uint32_t bsum = (prod & 255u) + ((prod >> 8) & 255u) +
+                                  ((prod >> 16) & 255u) + ((prod >> 24) & 255u);
+            const float val = (1024.0f + float(bsum)) * k_inv + k_bias;
+            cb[s] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(val));
+        }
+
+        std::vector<uint8_t> result(n_rows * hidden * sizeof(ggml_bf16_t));
+        const auto * trellis_u16 = reinterpret_cast<const uint16_t *>(trellis_buf.data());
+        auto * dst_bf16          = reinterpret_cast<ggml_bf16_t *>(result.data());
+
+        const size_t n_threads = std::max<size_t>(1, std::min<size_t>(std::thread::hardware_concurrency(), 32));
+        const uint32_t sym_mask = (1u << K) - 1u;
+        const int n_hist = (15 + K) / K;
+        std::vector<std::thread> workers;
+        workers.reserve(n_threads);
+        for (size_t th = 0; th < n_threads; ++th) {
+            const size_t r0 = n_rows * th / n_threads;
+            const size_t r1 = n_rows * (th + 1) / n_threads;
+            workers.emplace_back([&, r0, r1]() {
+                uint32_t syms[256];
+                float buf[256];
+                for (size_t r = r0; r < r1; ++r) {
+                    const uint16_t * row_in = trellis_u16 + r * row_words;
+                    ggml_bf16_t * row_out   = dst_bf16 + r * hidden;
+                    for (size_t g = 0; g < n_groups; ++g) {
+                        const uint16_t * ring = row_in + g * grp_words;
+                        const float scale = ggml_fp16_to_fp32(ring[0]);
+                        const uint16_t * stream = ring + 1;
+                        for (int i = 0; i < 256; ++i) {
+                            const int bit = i * K;
+                            const size_t w0 = static_cast<size_t>(bit >> 4);
+                            const size_t w1 = (w0 + 1 == stream_w) ? 0 : (w0 + 1);
+                            const uint32_t win = uint32_t(stream[w0]) | (uint32_t(stream[w1]) << 16);
+                            syms[i] = (win >> (bit & 15)) & sym_mask;
+                        }
+                        for (int i = 0; i < 256; ++i) {
+                            uint32_t st = 0;
+                            for (int j = 0; j < n_hist; ++j) {
+                                st |= syms[(i - j) & 255] << (j * K);
+                            }
+                            buf[i] = cb[st & 0xFFFFu] * scale;
+                        }
+                        // Orthonormal 256-point Walsh-Hadamard transform (butterfly order)
+                        for (int h = 1; h < 256; h <<= 1) {
+                            for (int i = 0; i < 256; i += (h << 1)) {
+                                for (int j = 0; j < h; ++j) {
+                                    const float a = buf[i + j];
+                                    const float b = buf[i + j + h];
+                                    buf[i + j]     = a + b;
+                                    buf[i + j + h] = a - b;
+                                }
+                            }
+                        }
+                        const float * sg = signs_f32.data() + g * 256;
+                        ggml_bf16_t * out_g = row_out + g * 256;
+                        for (int i = 0; i < 256; ++i) {
+                            out_g[i] = ggml_fp32_to_bf16(buf[i] * 0.0625f * sg[i]);
+                        }
+                    }
+                }
+            });
+        }
+        for (auto & w : workers) w.join();
+        return result;
+    }
+    if (binding.materialization == llama_safetensors_quant_materialization::EXL3_LINEAR_DEQUANT) {
+        // Dequantize a 3D EXL3 trellis linear layer (.trellis + .suh + .svh, any codebook 3inst/mcg/mul1)
+        // directly to dense BF16 [n, k] (GGML shape {k, n}) for consumers that require dense weights
+        // (e.g. hyper_connection projections or PLE key/value projections).
+        const llama_safetensors_tensor & desc     = require_tensor(registry_, binding.primary);
+        const llama_safetensors_tensor & suh_desc = require_tensor(registry_, binding.auxiliaries.at(0));
+        const llama_safetensors_tensor & svh_desc = require_tensor(registry_, binding.auxiliaries.at(1));
+        const source_bytes trellis_buf(registry_, desc);
+        const source_bytes suh_buf(registry_, suh_desc);
+        const source_bytes svh_buf(registry_, svh_desc);
+
+        const std::string module = binding.primary.substr(0, binding.primary.size() - std::string_view(".trellis").size());
+        const int codebook = registry_.find(module + ".mul1") != nullptr ? 2 :
+                             registry_.find(module + ".mcg")  != nullptr ? 1 : 0;
+
+        const size_t k_tiles = static_cast<size_t>(desc.shape[0]);
+        const size_t n_tiles = static_cast<size_t>(desc.shape[1]);
+        const int    k2      = static_cast<int>(desc.shape[2] / 8);
+        const size_t k       = k_tiles * 16;
+        const size_t n       = n_tiles * 16;
+        const size_t nw      = static_cast<size_t>(4 * k2);
+        const size_t tile_bytes = static_cast<size_t>(desc.shape[2]) * sizeof(uint16_t);
+
+        auto load_vec_f32 = [](const llama_safetensors_tensor & tdesc, const uint8_t * ptr, size_t len) {
+            std::vector<float> out(len);
+            if (tdesc.dtype == llama_safetensors_dtype::F16) {
+                const auto * s = reinterpret_cast<const uint16_t *>(ptr);
+                for (size_t i = 0; i < len; ++i) out[i] = ggml_fp16_to_fp32(s[i]);
+            } else if (tdesc.dtype == llama_safetensors_dtype::BF16) {
+                const auto * s = reinterpret_cast<const ggml_bf16_t *>(ptr);
+                for (size_t i = 0; i < len; ++i) out[i] = ggml_bf16_to_fp32(s[i]);
+            } else {
+                std::memcpy(out.data(), ptr, len * sizeof(float));
+            }
+            return out;
+        };
+        const std::vector<float> suh = load_vec_f32(suh_desc, suh_buf.data(), k);
+        const std::vector<float> svh = load_vec_f32(svh_desc, svh_buf.data(), n);
+
+        // Precompute exact 65536-entry codebook LUT (matches exl3-dq.cuh bit-for-bit)
+        std::vector<float> cb_lut(65536);
+        if (codebook == 2) {
+            const float k_inv  = ggml_fp16_to_fp32(0x1eee);
+            const float k_bias = ggml_fp16_to_fp32(0xc931);
+            for (uint32_t s = 0; s < 65536; ++s) {
+                const uint32_t prod = s * 0x83DCD12Du;
+                const uint32_t bsum = (prod & 255u) + ((prod >> 8) & 255u) +
+                                      ((prod >> 16) & 255u) + ((prod >> 24) & 255u);
+                const float val = (1024.0f + float(bsum)) * k_inv + k_bias;
+                cb_lut[s] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(val));
+            }
+        } else {
+            for (uint32_t s = 0; s < 65536; ++s) {
+                uint32_t x = (codebook == 1) ? (s * 0xCBAC1FEDu) : (s * 89226354u + 64248484u);
+                x = (x & 0x8fff8fffu) ^ 0x3b603b60u;
+                const float lo = ggml_fp16_to_fp32(static_cast<uint16_t>(x & 0xFFFFu));
+                const float hi = ggml_fp16_to_fp32(static_cast<uint16_t>(x >> 16));
+                cb_lut[s] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(lo + hi));
+            }
+        }
+
+        // Step 1: decode all 16x16 tiles into float W[n][k]
+        std::vector<float> w_f32(n * k);
+        const int R = 128 * k2;
+        const bool is_half = (k2 & 1) != 0;
+        const int ka = k2 / 2;
+        const size_t n_blocks = n / 128;
+        const size_t k_blocks = k / 128;
+        const size_t n_threads = std::max<size_t>(1, std::min<size_t>(std::thread::hardware_concurrency(), n_blocks));
+        const float had_scale = 0.08838834764831845f; // 1 / sqrt(128)
+
+        auto had128_inplace = [](float * buf) {
+            for (int h = 1; h < 128; h <<= 1) {
+                for (int i = 0; i < 128; i += (h << 1)) {
+                    for (int j = 0; j < h; ++j) {
+                        const float a = buf[i + j];
+                        const float b = buf[i + j + h];
+                        buf[i + j]     = a + b;
+                        buf[i + j + h] = a - b;
+                    }
+                }
+            }
+        };
+
+        std::vector<uint8_t> result(n * k * sizeof(ggml_bf16_t));
+        auto * dst_bf16 = reinterpret_cast<ggml_bf16_t *>(result.data());
+
+        // Parallelize across 128-row blocks along n (each 128-row block is completely independent
+        // for tile decode, row-wise H_128*suh, col-wise H_128*svh, and BF16 conversion!)
+        std::vector<std::thread> workers;
+        workers.reserve(n_threads);
+        for (size_t th = 0; th < n_threads; ++th) {
+            const size_t nb0 = n_blocks * th / n_threads;
+            const size_t nb1 = n_blocks * (th + 1) / n_threads;
+            workers.emplace_back([&, nb0, nb1]() {
+                float col_buf[128];
+                for (size_t nb = nb0; nb < nb1; ++nb) {
+                    const size_t r_base = nb * 128;
+                    // Decode 8 n-tiles x k_tiles for this 128-row strip
+                    for (size_t nt = nb * 8; nt < (nb + 1) * 8; ++nt) {
+                        for (size_t kt = 0; kt < k_tiles; ++kt) {
+                            const uint32_t * tp = reinterpret_cast<const uint32_t *>(
+                                trellis_buf.data() + (kt * n_tiles + nt) * tile_bytes);
+                            for (int idx = 0; idx < 256; ++idx) {
+                                const int b1 = is_half
+                                    ? (R + (idx >> 1) * k2 + ((idx & 1) ? k2 : ka))
+                                    : (R + (idx + 1) * ka);
+                                const int b0 = b1 - 16;
+                                const int i0 = b0 >> 5;
+                                const int i1 = (b1 - 1) >> 5;
+                                const int s0 = ((i1 + 1) << 5) - b1;
+                                const uint32_t a = tp[static_cast<size_t>(i0) % nw];
+                                const uint32_t b = tp[static_cast<size_t>(i1) % nw];
+                                const uint32_t w0 = static_cast<uint32_t>(((uint64_t(a) << 32) | uint64_t(b)) >> s0) & 0xFFFFu;
+                                const int t = idx >> 3;
+                                const int j = idx & 7;
+                                const int r = (t & 3) * 2 + (j & 1) + ((j & 2) ? 8 : 0);
+                                const int c = (t >> 2) + ((j & 4) ? 8 : 0);
+                                w_f32[(nt * 16 + static_cast<size_t>(c)) * k + (kt * 16 + static_cast<size_t>(r))] = cb_lut[w0];
+                            }
+                        }
+                    }
+                    // Apply H_128 along k + multiply by suh for all 128 rows
+                    for (size_t r = 0; r < 128; ++r) {
+                        float * row = w_f32.data() + (r_base + r) * k;
+                        for (size_t kb = 0; kb < k_blocks; ++kb) {
+                            float * blk = row + kb * 128;
+                            had128_inplace(blk);
+                            const float * sh = suh.data() + kb * 128;
+                            for (size_t j = 0; j < 128; ++j) {
+                                blk[j] *= had_scale * sh[j];
+                            }
+                        }
+                    }
+                    // Apply H_128 along n + multiply by svh, and write BF16
+                    for (size_t col = 0; col < k; ++col) {
+                        for (size_t r = 0; r < 128; ++r) {
+                            col_buf[r] = w_f32[(r_base + r) * k + col];
+                        }
+                        had128_inplace(col_buf);
+                        for (size_t r = 0; r < 128; ++r) {
+                            dst_bf16[(r_base + r) * k + col] =
+                                ggml_fp32_to_bf16(col_buf[r] * had_scale * svh[r_base + r]);
+                        }
+                    }
+                }
+            });
+        }
+        for (auto & w : workers) w.join();
+        return result;
     }
     if (binding.materialization == llama_safetensors_quant_materialization::EXL3_REPACK) {
         // [k/16][n/16][tile] -> [n/16][k/16][tile] so each 16-row group is contiguous.
