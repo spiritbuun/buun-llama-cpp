@@ -642,19 +642,23 @@ std::optional<llama_safetensors_quant_binding> llama_safetensors_quant_adapters:
     if (group->format == llama_safetensors_quant_format::EXL3) {
         const auto & trellis = require_tensor(registry_, module + ".trellis");
         if (trellis.shape.size() != 3 || trellis.dtype != llama_safetensors_dtype::I16 ||
-                trellis.shape[2] % 16 != 0 || trellis.shape[2] / 16 < 1 || trellis.shape[2] / 16 > 8 ||
+                trellis.shape[2] % 8 != 0 || trellis.shape[2] < 16 || trellis.shape[2] > 128 ||
                 (trellis.shape[0] * 16) % 128 != 0 || (trellis.shape[1] * 16) % 128 != 0) {
             throw std::runtime_error("unsupported EXL3 trellis geometry for '" + module + "'");
         }
         // per-module codebook marker: .mul1 (2), .mcg (1), neither = original 3inst (0)
-        const int codebook = registry_.find(module + ".mul1") != nullptr ? 2 :
-                             registry_.find(module + ".mcg")  != nullptr ? 1 : 0;
+        const int codebook  = registry_.find(module + ".mul1") != nullptr ? 2 :
+                              registry_.find(module + ".mcg")  != nullptr ? 1 : 0;
+        const int half_bits = int(trellis.shape[2] / 8);
+        const bool half_int = (half_bits & 1) != 0;
+        if (half_int && (codebook != 2 || (half_bits != 5 && half_bits != 7))) {
+            throw std::runtime_error("unsupported EXL3 half-integer bitrate for '" + module + "'");
+        }
         const int64_t k = int64_t(trellis.shape[0]) * 16;
         const int64_t n = int64_t(trellis.shape[1]) * 16;
-        const int bits  = int(trellis.shape[2] / 16);
         if (role == llama_safetensors_quant_role::WEIGHT) {
             result.primary         = module + ".trellis";
-            result.target_type     = ggml_exl3_type(int(bits), codebook);
+            result.target_type     = ggml_exl3_type_half_bits(half_bits, codebook);
             result.target_shape    = { k, n };
             result.materialization = llama_safetensors_quant_materialization::EXL3_REPACK;
             return result;
@@ -1755,7 +1759,8 @@ void llama_safetensors_quant_adapters::validate() {
             const auto & svh = require_tensor(registry_, svh_name);
             dependencies_[tensor.name] = { suh_name, svh_name };
             if (tensor.dtype != llama_safetensors_dtype::I16 || tensor.shape.size() != 3 ||
-                tensor.shape[2] % 16 != 0 || tensor.shape[2] < 16 || tensor.shape[2] > 128 ||
+                tensor.shape[2] % 8 != 0 || tensor.shape[2] < 16 || tensor.shape[2] > 128 ||
+                ((tensor.shape[2] % 16 != 0) && (tensor.shape[2] != 40 && tensor.shape[2] != 56)) ||
                 suh.dtype != llama_safetensors_dtype::F16 || svh.dtype != llama_safetensors_dtype::F16 ||
                 suh.shape != std::vector<uint64_t>({ tensor.shape[0] * 16 }) ||
                 svh.shape != std::vector<uint64_t>({ tensor.shape[1] * 16 })) {

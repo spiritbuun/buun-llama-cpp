@@ -6879,13 +6879,25 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), 2*ne_get_rows);
 
-    std::vector<int32_t> tokens_per_expert(ne02);
+    const bool exl3_mix = ggml_cuda_is_exl3_mixed(src0->type);
+    const int64_t n_expert_eff = exl3_mix ? dst->src[3]->ne[1] : ne02;
+    const int64_t k_eff        = exl3_mix ? dst->src[4]->ne[0] : ne00;
+    const int64_t n_eff        = exl3_mix ? dst->src[3]->ne[0] : ne01;
+
+    std::vector<int32_t> tokens_per_expert(n_expert_eff);
 
     ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
     ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), (ne_get_rows + 1)*ne0*ts_dst_sorted);
 
     std::vector<char> ids_host(ggml_nbytes(ids));
     CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
+    std::vector<uint64_t> mix_entries;
+    if (exl3_mix) {
+        mix_entries.resize(size_t(n_expert_eff));
+        CUDA_CHECK(cudaMemcpyAsync(mix_entries.data(),
+            (const char *) src0->data + sizeof(ggml_exl3_mix_header),
+            mix_entries.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     // O(T * n_used + n_experts) 2-pass counting sort: count and scatter every valid (token, slot) pair
@@ -6894,15 +6906,15 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         const char * row_ptr = ids_host.data() + i12 * ids->nb[1];
         for (int64_t iex = 0; iex < n_expert_used; ++iex) {
             const int32_t expert_to_use = *(const int32_t *)(row_ptr + iex * ids->nb[0]);
-            if (expert_to_use < 0 || expert_to_use >= ne02) {
+            if (expert_to_use < 0 || expert_to_use >= n_expert_eff) {
                 continue; // negative/foreign slot or out-of-range id: masked to zero sentinel row
             }
             tokens_per_expert[expert_to_use]++;
         }
     }
-    std::vector<int32_t> expert_offsets(ne02, 0);
+    std::vector<int32_t> expert_offsets(n_expert_eff, 0);
     int64_t ne_active_rows = 0;
-    for (int64_t i02 = 0; i02 < ne02; ++i02) {
+    for (int64_t i02 = 0; i02 < n_expert_eff; ++i02) {
         expert_offsets[i02] = int32_t(ne_active_rows);
         ne_active_rows += tokens_per_expert[i02];
     }
@@ -6912,7 +6924,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         const char * row_ptr = ids_host.data() + i12 * ids->nb[1];
         for (int64_t iex = 0; iex < n_expert_used; ++iex) {
             const int32_t expert_to_use = *(const int32_t *)(row_ptr + iex * ids->nb[0]);
-            if (expert_to_use < 0 || expert_to_use >= ne02) {
+            if (expert_to_use < 0 || expert_to_use >= n_expert_eff) {
                 continue;
             }
             const int32_t pos = expert_offsets[expert_to_use]++;
@@ -6969,6 +6981,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
 
     const bool exl3_prefill_done =
+        !exl3_mix &&
         ggml_cuda_is_exl3(src0->type) &&
         type_src1_sorted == GGML_TYPE_F32 &&
         type_dst_sorted == GGML_TYPE_F32 &&
@@ -6981,19 +6994,33 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if (!exl3_prefill_done) {
     char * src1_data_cur = (char *) src1_sorted.ptr;
     char *  dst_data_cur = (char *)  dst_sorted.ptr;
-    for (int64_t i02 = 0; i02 < ne02; ++i02) {
+    for (int64_t i02 = 0; i02 < n_expert_eff; ++i02) {
         if (tokens_per_expert[i02] == 0) {
             continue;
         }
 
         ggml_tensor src0_slice = *src0;
-        src0_slice.ne[2]    = 1;
-        src0_slice.ne[3]    = 1;
-        src0_slice.nb[2]    = src0_slice.nb[1] * (size_t) src0_slice.ne[1];
-        src0_slice.nb[3]    = src0_slice.nb[2];
         src0_slice.op       = GGML_OP_VIEW;
         src0_slice.view_src = dst->src[0]; // non-const pointer to src0
-        src0_slice.data     = (char *) src0->data + i02*nb02;
+        if (exl3_mix) {
+            const uint64_t entry = mix_entries[size_t(i02)];
+            src0_slice.type  = ggml_exl3_type_half_bits(int(entry & 0xFFu), 2);
+            src0_slice.ne[0] = k_eff;
+            src0_slice.ne[1] = n_eff;
+            src0_slice.ne[2] = 1;
+            src0_slice.ne[3] = 1;
+            src0_slice.nb[0] = ggml_type_size(src0_slice.type);
+            src0_slice.nb[1] = ggml_row_size(src0_slice.type, k_eff);
+            src0_slice.nb[2] = src0_slice.nb[1] * n_eff;
+            src0_slice.nb[3] = src0_slice.nb[2];
+            src0_slice.data  = (char *) src0->data + (entry >> 8);
+        } else {
+            src0_slice.ne[2] = 1;
+            src0_slice.ne[3] = 1;
+            src0_slice.nb[2] = src0_slice.nb[1] * (size_t) src0_slice.ne[1];
+            src0_slice.nb[3] = src0_slice.nb[2];
+            src0_slice.data  = (char *) src0->data + i02*nb02;
+        }
 
         ggml_tensor src1_slice;
         memset(&src1_slice, 0, sizeof(src1_slice));
@@ -24838,10 +24865,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     }
 #endif
                     if (op->op == GGML_OP_MUL_MAT_ID) {
+                        if (ggml_cuda_is_exl3_mixed(a->type)) {
+                            return op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                                op->src[1]->ne[0] % 128 == 0;
+                        }
                         // per-expert dispatch through the EXL3 mul_mat; validate scales src[3]/src[4]
                         return ggml_cuda_exl3_supports_mul_mat_id(op, /*allow_bare_probe=*/true);
                     }
-                    return op->op == GGML_OP_MUL_MAT && ggml_cuda_exl3_supports_mul_mat_batched(op);
+                    return !ggml_cuda_is_exl3_mixed(a->type) && op->op == GGML_OP_MUL_MAT && ggml_cuda_exl3_supports_mul_mat_batched(op);
                 }
                 if (op->op == GGML_OP_MUL_MAT && op->src[3] != nullptr) {
 #if defined(GGML_USE_HIP)

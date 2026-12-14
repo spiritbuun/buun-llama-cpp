@@ -495,34 +495,85 @@ extern "C" {
         GGML_TYPE_F8_E8M0 = 92, // OCP MX E8M0 power-of-two scale (2^(x-127)), one byte per element
         GGML_TYPE_TURBO3_TCQ = 93, // rank L12, 3-bit KV
         GGML_TYPE_TURBO2_TCQ = 94, // rank L12, 2-bit KV
-        GGML_TYPE_COUNT   = 95,
+        // mul1 half-integer EXL3 rates (MASK=0xAAAA): 2.5 bpw (80 B/tile), 3.5 bpw (112 B/tile)
+        GGML_TYPE_EXL3_2_5 = 95,
+        GGML_TYPE_EXL3_3_5 = 96,
+        // mixed-K mul1 EXL3 expert stack: 1D byte buffer starting with 128-byte-aligned
+        // ggml_exl3_mix_header + entries[n_expert] followed by tightly packed expert tiles
+        GGML_TYPE_EXL3_MIX = 97,
+        // exllamav3 n-gram embedding rows for 128-wide heads (Qwen4-35B PLE)
+        GGML_TYPE_EXL3N128_2 = 98,
+        GGML_TYPE_EXL3N128_3 = 99,
+        GGML_TYPE_EXL3N128_4 = 100,
+        GGML_TYPE_EXL3N128_5 = 101,
+        GGML_TYPE_EXL3N128_6 = 102,
+        GGML_TYPE_EXL3N128_7 = 103,
+        GGML_TYPE_EXL3N128_8 = 104,
+        GGML_TYPE_COUNT      = 105,
     };
+
+    #define GGML_EXL3_MIX_MAGIC 0x334C5845u // "EXL3"
+    struct ggml_exl3_mix_header {
+        uint32_t magic;
+        uint32_t n_expert;
+        uint32_t k;
+        uint32_t n;
+        // followed immediately by uint64_t entries[n_expert]:
+        //   entry = (byte_offset << 8) | half_bits
+        // where byte_offset is 128-byte aligned from buffer start and half_bits = 2*K.
+    };
+    static inline size_t ggml_exl3_mix_header_bytes(uint32_t n_expert) {
+        const size_t raw = sizeof(struct ggml_exl3_mix_header) + (size_t) n_expert * sizeof(uint64_t);
+        return (raw + 127u) & ~(size_t) 127u;
+    }
 
     // EXL3 helpers: the type encodes the bit width and the codebook.
     // GGML_TYPE_EXL3_* = mul1 (codebook 2), EXL3M_* = mcg (1), EXL3T_* = 3inst (0)
+    static inline bool ggml_type_is_exl3_mixed(enum ggml_type type) {
+        return type == GGML_TYPE_EXL3_MIX;
+    }
     static inline bool ggml_type_is_exl3(enum ggml_type type) {
-        return type >= GGML_TYPE_EXL3_1 && type <= GGML_TYPE_EXL3T_8;
+        return (type >= GGML_TYPE_EXL3_1 && type <= GGML_TYPE_EXL3T_8) ||
+               type == GGML_TYPE_EXL3_2_5 || type == GGML_TYPE_EXL3_3_5 ||
+               type == GGML_TYPE_EXL3_MIX;
+    }
+    static inline int ggml_exl3_half_bits(enum ggml_type type) {
+        if (type == GGML_TYPE_EXL3_2_5) return 5;
+        if (type == GGML_TYPE_EXL3_3_5) return 7;
+        return (((int) type - (int) GGML_TYPE_EXL3_1) % 8 + 1) * 2;
     }
     // Q2_0 and Q2_0_G128 (PQ2) share packed ternary codes and differ only in group size
     static inline bool ggml_type_is_q2_0(enum ggml_type type) {
         return type == GGML_TYPE_Q2_0 || type == GGML_TYPE_Q2_0_G128;
     }
     static inline int ggml_exl3_bits(enum ggml_type type) {
-        return ((int) type - (int) GGML_TYPE_EXL3_1) % 8 + 1;
+        return ggml_exl3_half_bits(type) / 2;
     }
     static inline int ggml_exl3_codebook(enum ggml_type type) {
+        if (type == GGML_TYPE_EXL3_2_5 || type == GGML_TYPE_EXL3_3_5 || type == GGML_TYPE_EXL3_MIX) {
+            return 2;
+        }
         const int family = ((int) type - (int) GGML_TYPE_EXL3_1) / 8;
         return family == 0 ? 2 : family == 1 ? 1 : 0;
     }
     static inline bool ggml_type_is_exl3_ngram(enum ggml_type type) {
-        return type >= GGML_TYPE_EXL3N_2 && type <= GGML_TYPE_EXL3N_8;
+        return (type >= GGML_TYPE_EXL3N_2 && type <= GGML_TYPE_EXL3N_8) ||
+               (type >= GGML_TYPE_EXL3N128_2 && type <= GGML_TYPE_EXL3N128_8);
     }
     static inline int ggml_exl3_ngram_bits(enum ggml_type type) {
+        if (type >= GGML_TYPE_EXL3N128_2 && type <= GGML_TYPE_EXL3N128_8) {
+            return (int) type - (int) GGML_TYPE_EXL3N128_2 + 2;
+        }
         return (int) type - (int) GGML_TYPE_EXL3N_2 + 2;
     }
     static inline enum ggml_type ggml_exl3_type(int bits, int codebook) {
         const int family = codebook == 2 ? 0 : codebook == 1 ? 1 : 2;
         return (enum ggml_type) ((int) GGML_TYPE_EXL3_1 + family * 8 + bits - 1);
+    }
+    static inline enum ggml_type ggml_exl3_type_half_bits(int half_bits, int codebook) {
+        if (half_bits == 5) return GGML_TYPE_EXL3_2_5;
+        if (half_bits == 7) return GGML_TYPE_EXL3_3_5;
+        return ggml_exl3_type(half_bits / 2, codebook);
     }
 
     // Serialized auxiliary for GGML_TYPE_BNB_{NF4,FP4}. Offsets are from the

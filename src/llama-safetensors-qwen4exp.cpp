@@ -1138,9 +1138,9 @@ gguf_context * llama_safetensors_qwen4exp_importer::build_metadata() const {
         sink.set_u32(arch + ".ple.ngram_size", text.at("ngram_size").get<uint32_t>());
         sink.set_u32(arch + ".ple.heads_per_ngram", text.at("heads_per_ngram").get<uint32_t>());
         sink.set_u32(arch + ".ple.conv_kernel", text.at("ple_conv_kernel_size").get<uint32_t>());
-        const uint32_t eos = llama_safetensors_first_token_id(
-            generation_.contains("eos_token_id") ? generation_.at("eos_token_id") : text.at("eos_token_id"), "eos_token_id");
-        sink.set_u32(arch + ".ple.eos_token_id", eos);
+        const uint32_t ple_eos = llama_safetensors_first_token_id(
+            text.contains("eos_token_id") ? text.at("eos_token_id") : generation_.at("eos_token_id"), "eos_token_id");
+        sink.set_u32(arch + ".ple.eos_token_id", ple_eos);
         if (config_.contains("image_token_id")) sink.set_u32(arch + ".ple.image_token_id", config_.at("image_token_id").get<uint32_t>());
         const std::string ple = model_prefix_ + ".layers." + std::to_string(ple_layer_) + ".ple.ple_embedding.";
         // source table: BF16/F8 shards (.weight) or exllamav3's row-trellis shards (.trellis, 160 wide)
@@ -1150,7 +1150,14 @@ gguf_context * llama_safetensors_qwen4exp_importer::build_metadata() const {
         if (first_shard.shape.size() != 2 || first_shard.shape[1] == 0 || first_shard.shape[1] > UINT32_MAX) {
             throw std::runtime_error("Qwen4 PLE shard has an invalid row dimension");
         }
-        sink.set_u32(arch + ".embedding_length_per_layer_input", trellis ? EXL3_NGRAM_DIM : static_cast<uint32_t>(first_shard.shape[1]));
+        uint32_t trellis_row_dim = static_cast<uint32_t>(EXL3_NGRAM_DIM);
+        if (trellis) {
+            if (const auto * bias = registry_.find(ple + "ngram_embedding.head_bias");
+                    bias != nullptr && bias->shape.size() == 2) {
+                trellis_row_dim = static_cast<uint32_t>(bias->shape[1]);
+            }
+        }
+        sink.set_u32(arch + ".embedding_length_per_layer_input", trellis ? trellis_row_dim : static_cast<uint32_t>(first_shard.shape[1]));
         const std::string aux = trellis ? ple + "ngram_embedding." : ple;
         const auto multipliers = read_u64_vector(registry_, aux + "layer_multipliers");
         const auto offsets = read_u64_vector(registry_, aux + (trellis ? "head_offsets" : "ngram_heads_offsets"));
@@ -1209,7 +1216,17 @@ bool llama_safetensors_qwen4exp_importer::describe(
         const std::string prefix = model_prefix_ + ".layers." + std::to_string(ple_layer_) +
             ".ple.ple_embedding.ngram_embedding.shard_";
         if (registry_.find(prefix + "0.trellis") != nullptr) {
-            // exl3_ngram_trellis rows: [rows, 1 + 10K] int16 per shard
+            // exl3_ngram_trellis rows: [rows, 1 + (row_dim/16)*K] int16 per shard
+            // row_dim is 128 (Qwen4-35B) or 160 (Qwen4-122B/397B), taken from head_bias.shape[1]
+            const std::string bias_key = model_prefix_ + ".layers." + std::to_string(ple_layer_) +
+                ".ple.ple_embedding.ngram_embedding.head_bias";
+            int64_t row_dim = EXL3_NGRAM_DIM;
+            if (const auto * bias = registry_.find(bias_key); bias != nullptr && bias->shape.size() == 2) {
+                row_dim = static_cast<int64_t>(bias->shape[1]);
+            }
+            if (row_dim != 128 && row_dim != 160) {
+                throw std::runtime_error("unsupported Qwen4 EXL3 n-gram row width");
+            }
             uint64_t words = 0;
             for (uint32_t i = 0; i < ple_shards_; ++i) {
                 const auto & shard = require_tensor(registry_, prefix + std::to_string(i) + ".trellis");
@@ -1219,12 +1236,14 @@ bool llama_safetensors_qwen4exp_importer::describe(
                 }
                 words = shard.shape[1]; rows += shard.shape[0];
             }
-            const int K = int((words - 1) * 16 / EXL3_NGRAM_DIM);
-            if (K < 2 || K > 8 || uint64_t(1 + 10 * K) != words || rows > INT64_MAX) {
+            const uint64_t step = static_cast<uint64_t>(row_dim / 16);
+            const int K = int((words - 1) / step);
+            if (K < 2 || K > 8 || uint64_t(1 + step * K) != words || rows > INT64_MAX) {
                 throw std::runtime_error("unsupported Qwen4 EXL3 n-gram bit width");
             }
-            type  = static_cast<ggml_type>(int(GGML_TYPE_EXL3N_2) + K - 2);
-            shape = std::vector<int64_t>{ int64_t(EXL3_NGRAM_DIM), static_cast<int64_t>(rows) };
+            const int base_t = row_dim == 128 ? int(GGML_TYPE_EXL3N128_2) : int(GGML_TYPE_EXL3N_2);
+            type  = static_cast<ggml_type>(base_t + K - 2);
+            shape = std::vector<int64_t>{ row_dim, static_cast<int64_t>(rows) };
             if (shape.size() > GGML_MAX_DIMS) return false;
             ne.fill(1);
             std::copy(shape.begin(), shape.end(), ne.begin());
@@ -1267,17 +1286,40 @@ bool llama_safetensors_qwen4exp_importer::describe(
         shape = { 1 };
     } else if (!spec.stack_exl3.empty()) {
         const auto & first = spec.stack_exl3.front();
+        bool uniform_type = true;
+        bool all_exl3_mul1 = true;
         for (const auto & item : spec.stack_exl3) {
-            if (item.target_type != first.target_type || item.target_shape != first.target_shape) {
-                throw std::runtime_error("stacked experts must share quantized type and shape");
+            if (item.target_shape != first.target_shape) {
+                throw std::runtime_error("stacked experts must share shape");
+            }
+            if (item.target_type != first.target_type) {
+                uniform_type = false;
+            }
+            if (!ggml_type_is_exl3(item.target_type) || ggml_type_is_exl3_mixed(item.target_type) ||
+                    ggml_exl3_codebook(item.target_type) != 2) {
+                all_exl3_mul1 = false;
             }
         }
-        type  = first.target_type;
-        shape = first.target_shape;   // [k, n] weights, [n] / [k] side vectors, or [1] scalars
-        if (shape == std::vector<int64_t>{ 1 }) {
-            shape = { static_cast<int64_t>(spec.stack_exl3.size()) };   // scalar per expert -> [n_expert]
+        if (uniform_type) {
+            type  = first.target_type;
+            shape = first.target_shape;   // [k, n] weights, [n] / [k] side vectors, or [1] scalars
+            if (shape == std::vector<int64_t>{ 1 }) {
+                shape = { static_cast<int64_t>(spec.stack_exl3.size()) };   // scalar per expert -> [n_expert]
+            } else {
+                shape.push_back(static_cast<int64_t>(spec.stack_exl3.size()));
+            }
         } else {
-            shape.push_back(static_cast<int64_t>(spec.stack_exl3.size()));
+            if (!all_exl3_mul1 || first.target_shape.size() != 2 ||
+                    first.target_shape[0] % 128 != 0 || first.target_shape[1] % 128 != 0) {
+                throw std::runtime_error("mixed-bitrate stacked experts require 128-aligned EXL3 mul1 weights");
+            }
+            const size_t n_tiles = size_t(first.target_shape[0] / 16) * size_t(first.target_shape[1] / 16);
+            size_t total_bytes = ggml_exl3_mix_header_bytes(static_cast<uint32_t>(spec.stack_exl3.size()));
+            for (const auto & item : spec.stack_exl3) {
+                total_bytes += n_tiles * 16u * size_t(ggml_exl3_half_bits(item.target_type));
+            }
+            type  = GGML_TYPE_EXL3_MIX;
+            shape = { static_cast<int64_t>(total_bytes) };
         }
     } else if (!spec.stack_quant_weights.empty()) {
         const auto & first = spec.stack_quant_weights.front();
@@ -1608,6 +1650,22 @@ std::vector<uint8_t> llama_safetensors_qwen4exp_importer::materialize(
             for (auto & worker : workers) worker.join();
             if (error) std::rethrow_exception(error);
             result.reserve(target_size);
+            if (target_type == GGML_TYPE_EXL3_MIX) {
+                const size_t hdr_bytes = ggml_exl3_mix_header_bytes(static_cast<uint32_t>(n_expert));
+                result.resize(hdr_bytes, 0);
+                auto * hdr = reinterpret_cast<ggml_exl3_mix_header *>(result.data());
+                hdr->magic    = GGML_EXL3_MIX_MAGIC;
+                hdr->n_expert = static_cast<uint32_t>(n_expert);
+                hdr->k        = static_cast<uint32_t>(spec.stack_exl3.front().target_shape[0]);
+                hdr->n        = static_cast<uint32_t>(spec.stack_exl3.front().target_shape[1]);
+                auto * entries = reinterpret_cast<uint64_t *>(result.data() + sizeof(ggml_exl3_mix_header));
+                uint64_t offset = hdr_bytes;
+                for (size_t i = 0; i < n_expert; ++i) {
+                    const uint64_t hb = static_cast<uint64_t>(ggml_exl3_half_bits(spec.stack_exl3[i].target_type));
+                    entries[i] = (offset << 8) | hb;
+                    offset += parts[i].size();
+                }
+            }
             for (const auto & bytes : parts) {
                 result.insert(result.end(), bytes.begin(), bytes.end());
             }

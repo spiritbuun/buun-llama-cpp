@@ -1463,9 +1463,19 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                 // Used for either MoE expert routing or embedded adapter routing
                 const int n_ids_used = hparams.router_layer >= 0 ? 1 : hparams.n_expert_used_max();
                 GGML_ASSERT(n_ids_used > 0);
-                ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[0], n_ids_used, 512);
-                ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids_used, 512);
-                op_tensor = ggml_mul_mat_id(ctx, w, b, ids);
+                if (ggml_type_is_exl3_mixed(w->type)) {
+                    ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hparams.n_embd, n_ids_used, 512);
+                    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids_used, 512);
+                    op_tensor = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hparams.n_embd, n_ids_used, 512);
+                    op_tensor->op     = GGML_OP_MUL_MAT_ID;
+                    op_tensor->src[0] = w;
+                    op_tensor->src[1] = b;
+                    op_tensor->src[2] = ids;
+                } else {
+                    ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[0], n_ids_used, 512);
+                    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids_used, 512);
+                    op_tensor = ggml_mul_mat_id(ctx, w, b, ids);
+                }
             } break;
         case GGML_OP_ADD:
             {
@@ -1947,7 +1957,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        if (flags & TENSOR_ALLOW_RESHAPE) {
+        const bool exl3_mix_blob = ggml_type_is_exl3_mixed(type);
+        if (exl3_mix_blob) {
+            // Mixed-K EXL3 expert stack is stored as a 1D tightly-packed byte blob with a self-describing header.
+            if (source_ne[0] <= 0 || source_ne[1] != 1 || source_ne[2] != 1 || source_ne[3] != 1) {
+                throw std::runtime_error(format("invalid EXL3_MIX shape for tensor '%s'", tn.str().c_str()));
+            }
+        } else if (flags & TENSOR_ALLOW_RESHAPE) {
             int64_t expected_elements = 1;
             int64_t metadata_elements = 1;
             for (size_t dim = 0; dim < GGML_MAX_DIMS; ++dim) {
@@ -1978,7 +1994,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         memset(&t_meta, 0, sizeof(ggml_tensor));
         t_meta.type = type;
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
-            t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
+            t_meta.ne[dim] = exl3_mix_blob ? source_ne[dim] : (dim < ne.size() ? ne.begin()[dim] : 1);
             GGML_ASSERT(t_meta.ne[dim] >= 1);
             if (dim == 0) {
                 t_meta.nb[dim] = ggml_type_size(type);

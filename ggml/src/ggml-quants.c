@@ -638,45 +638,66 @@ static inline float ggml_exl3_mul1_value(uint32_t state) {
     return GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(h * k_inv + k_bias));
 }
 
-static void dequantize_row_exl3n(const uint16_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k, int K) {
-    const int words = 1 + 10 * K;
-    for (int64_t r = 0; r < k / QK_EXL3N; ++r) {
+static void dequantize_row_exl3n_dim(const uint16_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k, int K, int row_dim) {
+    const int words = 1 + (row_dim / 16) * K;
+    for (int64_t r = 0; r < k / row_dim; ++r) {
         const uint16_t * row = x + r * words;
         const float scale = GGML_FP16_TO_FP32(row[0]);
         const uint16_t * bits = row + 1;
-        for (int i = 0; i < QK_EXL3N; ++i) {
-            // state bit m comes from position (i - m/K) (mod 160), bit m%K of its K-bit chunk
+        for (int i = 0; i < row_dim; ++i) {
+            // state bit m comes from position (i - m/K) (mod row_dim), bit m%K of its K-bit chunk
             uint32_t state = 0;
             for (int m = 0; m < 16; ++m) {
                 int pos = i - m / K;
-                if (pos < 0) pos += QK_EXL3N;
+                if (pos < 0) pos += row_dim;
                 const int b = pos * K + m % K;
                 state |= (uint32_t) ((bits[b >> 4] >> (b & 15)) & 1) << m;
             }
-            y[r * QK_EXL3N + i] = ggml_exl3_mul1_value(state) * scale;
+            y[r * row_dim + i] = ggml_exl3_mul1_value(state) * scale;
         }
     }
 }
 void dequantize_row_exl3n_2(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    dequantize_row_exl3n((const uint16_t *) x, y, k, 2);
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 2, QK_EXL3N);
 }
 void dequantize_row_exl3n_3(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    dequantize_row_exl3n((const uint16_t *) x, y, k, 3);
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 3, QK_EXL3N);
 }
 void dequantize_row_exl3n_4(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    dequantize_row_exl3n((const uint16_t *) x, y, k, 4);
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 4, QK_EXL3N);
 }
 void dequantize_row_exl3n_5(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    dequantize_row_exl3n((const uint16_t *) x, y, k, 5);
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 5, QK_EXL3N);
 }
 void dequantize_row_exl3n_6(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    dequantize_row_exl3n((const uint16_t *) x, y, k, 6);
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 6, QK_EXL3N);
 }
 void dequantize_row_exl3n_7(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    dequantize_row_exl3n((const uint16_t *) x, y, k, 7);
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 7, QK_EXL3N);
 }
 void dequantize_row_exl3n_8(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    dequantize_row_exl3n((const uint16_t *) x, y, k, 8);
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 8, QK_EXL3N);
+}
+void dequantize_row_exl3n128_2(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 2, QK_EXL3N128);
+}
+void dequantize_row_exl3n128_3(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 3, QK_EXL3N128);
+}
+void dequantize_row_exl3n128_4(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 4, QK_EXL3N128);
+}
+void dequantize_row_exl3n128_5(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 5, QK_EXL3N128);
+}
+void dequantize_row_exl3n128_6(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 6, QK_EXL3N128);
+}
+void dequantize_row_exl3n128_7(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 7, QK_EXL3N128);
+}
+void dequantize_row_exl3n128_8(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 8, QK_EXL3N128);
 }
 
 void dequantize_row_q4_a32(const block_q4_a32 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {

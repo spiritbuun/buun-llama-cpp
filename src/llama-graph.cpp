@@ -2369,16 +2369,34 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     }
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
 
-    ggml_tensor * res = ggml_mul_mat_id(ctx0, w, cur_mm, ids);
-
-    if (ggml_type_is_exl3(w->type)) {
-        // EXL3 experts: per-expert output scales (svh, F16 [n, n_expert]) and input signs
-        // (suh, F16 [k, n_expert]) ride on the op as src[3] / src[4]; the executor applies them.
-        GGML_ASSERT(w_s && w_s->type == GGML_TYPE_F16 && w_s->ne[0] == w->ne[1] && w_s->ne[1] == w->ne[2]);
-        GGML_ASSERT(w_in_s && w_in_s->type == GGML_TYPE_F16 && w_in_s->ne[0] == w->ne[0] && w_in_s->ne[1] == w->ne[2]);
+    ggml_tensor * res = nullptr;
+    if (ggml_type_is_exl3_mixed(w->type)) {
+        // Mixed-K EXL3 expert stack: w is a flat 1D byte blob with header + per-expert offsets/k2;
+        // dimensions [k, n, n_expert] come from suh (w_in_s [k, n_expert]) and svh (w_s [n, n_expert]).
+        GGML_ASSERT(w_s && w_s->type == GGML_TYPE_F16 && w_s->ne[2] == 1 && w_s->ne[3] == 1);
+        GGML_ASSERT(w_in_s && w_in_s->type == GGML_TYPE_F16 && w_in_s->ne[1] == w_s->ne[1] && w_in_s->ne[2] == 1);
+        GGML_ASSERT(cur_mm->ne[0] == w_in_s->ne[0] && ids->type == GGML_TYPE_I32);
+        GGML_ASSERT(ids->ne[1] == cur_mm->ne[2] && ids->ne[0] % cur_mm->ne[1] == 0);
+        res = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, w_s->ne[0], ids->ne[0], cur_mm->ne[2]);
+        res->op     = GGML_OP_MUL_MAT_ID;
+        res->src[0] = w;
+        res->src[1] = cur_mm;
+        res->src[2] = ids;
         res->src[3] = w_s;
         res->src[4] = w_in_s;
         w_s = nullptr;
+    } else {
+        res = ggml_mul_mat_id(ctx0, w, cur_mm, ids);
+
+        if (ggml_type_is_exl3(w->type)) {
+            // EXL3 experts: per-expert output scales (svh, F16 [n, n_expert]) and input signs
+            // (suh, F16 [k, n_expert]) ride on the op as src[3] / src[4]; the executor applies them.
+            GGML_ASSERT(w_s && w_s->type == GGML_TYPE_F16 && w_s->ne[0] == w->ne[1] && w_s->ne[1] == w->ne[2]);
+            GGML_ASSERT(w_in_s && w_in_s->type == GGML_TYPE_F16 && w_in_s->ne[0] == w->ne[0] && w_in_s->ne[1] == w->ne[2]);
+            res->src[3] = w_s;
+            res->src[4] = w_in_s;
+            w_s = nullptr;
+        }
     }
 
     if (prec_policy) {

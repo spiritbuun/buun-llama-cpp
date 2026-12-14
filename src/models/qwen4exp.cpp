@@ -469,7 +469,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             for (llm_tensor tensor : { LLM_TENSOR_ATTN_QKV, LLM_TENSOR_ATTN_Q,
                     LLM_TENSOR_ATTN_K, LLM_TENSOR_ATTN_V, LLM_TENSOR_ATTN_OUT,
                     LLM_TENSOR_FFN_GATE_SHEXP, LLM_TENSOR_FFN_DOWN_SHEXP,
-                    LLM_TENSOR_FFN_UP_SHEXP, LLM_TENSOR_NEXTN_EH_PROJ }) {
+                    LLM_TENSOR_FFN_UP_SHEXP, LLM_TENSOR_NEXTN_EH_PROJ,
+                    LLM_TENSOR_NEXTN_EH_PROJ_EMBD, LLM_TENSOR_NEXTN_EH_PROJ_HIDDEN }) {
                 skip_scale(tensor, "scale");
                 skip_scale(tensor, "input_scale");
             }

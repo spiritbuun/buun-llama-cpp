@@ -11,6 +11,14 @@ static inline bool ggml_cuda_is_exl3(ggml_type type) {
     return ggml_type_is_exl3(type);
 }
 
+static inline bool ggml_cuda_is_exl3_mixed(ggml_type type) {
+    return ggml_type_is_exl3_mixed(type);
+}
+
+static inline int ggml_cuda_exl3_half_bits(ggml_type type) {
+    return ggml_exl3_half_bits(type);
+}
+
 static inline int ggml_cuda_exl3_bits(ggml_type type) {
     return ggml_exl3_bits(type);
 }

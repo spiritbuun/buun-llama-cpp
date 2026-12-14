@@ -251,8 +251,11 @@ static_assert(sizeof(block_q4_1) == 2 * sizeof(ggml_half) + QK4_1 / 2, "wrong q4
 // segment of a tile (2*K bytes) so row sizes stay exact for any k that is a multiple of 16.
 #define QK_EXL3 16
 #define GGML_EXL3_TILE_BYTES(K) (2 * (K))
+#define GGML_EXL3_TILE_BYTES_HB(HB) (HB)
 #define QK_EXL3N 160
 #define GGML_EXL3N_ROW_BYTES(K) (2 * (1 + 10 * (K)))
+#define QK_EXL3N128 128
+#define GGML_EXL3N128_ROW_BYTES(K) (2 * (1 + 8 * (K)))
 typedef struct {
     uint16_t d[QK4_A32 / QG4_A32]; // BF16 scales
     uint8_t  z[QK4_A32 / QG4_A32 / 2]; // two 4-bit zero points per byte
