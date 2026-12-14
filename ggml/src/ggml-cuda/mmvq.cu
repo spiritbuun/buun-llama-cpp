@@ -2777,13 +2777,13 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
             // Tag types keep the flags compile-time, so __launch_bounds__ matches what is launched.
             const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {
-                constexpr bool c_small_k = decltype(small_k_tag)::value;
+                static constexpr bool c_small_k = decltype(small_k_tag)::value;
                 // Types the table does not promote would compile a second, identical kernel.
-                constexpr bool c_promoted =
+                static constexpr bool c_promoted =
                     calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, true) !=
                     calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, false);
 
-                constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
+                static constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
 
                 const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst + (fusion.shared_up != nullptr),
                                                                               nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters);
@@ -3573,7 +3573,7 @@ static __global__ void nvfp4_moe_gemv_f32(
                     r_gt = nvfp4_load_4blk(w_gate + kb, gth, 0ULL);
                 }
                 auto step_blk = [&](auto blk_tag) {
-                    constexpr int B = decltype(blk_tag)::value;
+                    static constexpr int B = decltype(blk_tag)::value;
                     uint8_t d; uint32_t q0, q1;
                     nvfp4_unpack_4blk_k<B>(r_up, gth, d, q0, q1);
                     const float4 * xp = reinterpret_cast<const float4 *>(x + (kb + B) * 64 + gth * 16);
@@ -4076,7 +4076,7 @@ static __global__ __launch_bounds__(4 * 32, 6) void nvfp4_moe_gate_up_t8_mma(
                 }
                 const int kb = q4 * 4;
                 auto step_blk = [&](auto blk_tag) {
-                    constexpr int B = decltype(blk_tag)::value;
+                    static constexpr int B = decltype(blk_tag)::value;
                     uint8_t r0_d, r1_d;
                     uint32_t r0_q0, r0_q1, r1_q0, r1_q1;
                     nvfp4_unpack_4blk_k<B>(cur.r0, gth, r0_d, r0_q0, r0_q1);
@@ -4629,7 +4629,7 @@ static __global__ void q8_0_moe_grouped_dp4a(
     const int n_blocks = ncols_x / QK8_0;
 
     auto run_fixed = [&](auto C_tag) {
-        constexpr int C = decltype(C_tag)::value;
+        static constexpr int C = decltype(C_tag)::value;
         int toks[C];
         int slots[C];
         const block_q8_1 * y_ptrs[C];
@@ -4998,9 +4998,9 @@ bool ggml_cuda_nvfp4_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
     const bool has_r     = args.sc.res != nullptr;
     const bool multi_tok = args.sc.Ts > 1 || args.sc.kw != 1;
     auto launch_down = [&](auto st_tag, auto sf_tag, auto r_tag) {
-        constexpr bool ST = decltype(st_tag)::value;
-        constexpr bool SF = decltype(sf_tag)::value;
-        constexpr bool R  = decltype(r_tag)::value;
+        static constexpr bool ST = decltype(st_tag)::value;
+        static constexpr bool SF = decltype(sf_tag)::value;
+        static constexpr bool R  = decltype(r_tag)::value;
         if (multi_tok) {
             ggml_cuda_kernel_launch(nvfp4_moe_down_reduce_short_conv_f32<ROWS_PER_CTA, ST, SF, R, true>, params,
                 down_w->data, (const float *) down_x->data, (const int32_t *) down_ids->data,
@@ -5187,7 +5187,7 @@ bool ggml_cuda_mul_mat_vec_q_mul_in_sc(ggml_backend_cuda_context & ctx,
     const int64_t stride_row_x_bytes = (int64_t) src0->nb[1];
 
     auto launch = [&](auto type_tag) {
-        constexpr ggml_type T = decltype(type_tag)::value;
+        static constexpr ggml_type T = decltype(type_tag)::value;
         const int nwarps = calc_nwarps(T, 1, table_id, false, false);
         const int rows_per_block = calc_rows_per_block(1, table_id, false, nwarps);
         const dim3 grid((unsigned) ((nrows_x + rows_per_block - 1) / rows_per_block), 1, 1);
@@ -5447,20 +5447,20 @@ bool ggml_cuda_mmvq_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
     const bool has_r  = args.sc.res != nullptr;
 
     auto dispatch_type = [&](auto type_tag) -> bool {
-        constexpr ggml_type T = decltype(type_tag)::value;
-        constexpr int kqs_per_block = ggml_cuda_type_traits<T>::qi / get_vdr_mmvq(T);
+        static constexpr ggml_type T = decltype(type_tag)::value;
+        static constexpr int kqs_per_block = ggml_cuda_type_traits<T>::qi / get_vdr_mmvq(T);
         if ((base_nwarps * 32) % kqs_per_block != 0) {
             return false;
         }
         auto launch_nw = [&](auto nw_tag) -> bool {
-            constexpr int NW = decltype(nw_tag)::value;
+            static constexpr int NW = decltype(nw_tag)::value;
             if constexpr ((NW * 32) % kqs_per_block != 0) {
                 return false;
             } else {
                 auto launch = [&](auto st_tag, auto sf_tag, auto r_tag) {
-                    constexpr bool ST = decltype(st_tag)::value;
-                    constexpr bool SF = decltype(sf_tag)::value;
-                    constexpr bool R  = decltype(r_tag)::value;
+                    static constexpr bool ST = decltype(st_tag)::value;
+                    static constexpr bool SF = decltype(sf_tag)::value;
+                    static constexpr bool R  = decltype(r_tag)::value;
                     ggml_cuda_kernel_launch(mmvq_moe_down_reduce_short_conv_f32<T, NW, ST, SF, R>, lp,
                         down_w->data, (const block_q8_1 *) src1_q8_1.get(), (const int32_t *) down_ids->data,
                         (int) ncols_x, (int) nrows_x, (int) ne11,
@@ -5749,8 +5749,8 @@ static void ggml_cuda_mul_mat_vec_q_impl(
                 nrows_x >= 128 && (nrows_x % 128) == 0 && ggml_is_contiguous(dst);
             const bool nt2 = (ne2 > 8);
             auto launch_gu_mma = [&](auto act_tag, auto bf16_out_tag) {
-                constexpr nvfp4_moe_act ACT = decltype(act_tag)::value;
-                constexpr bool OUT_BF16 = decltype(bf16_out_tag)::value;
+                static constexpr nvfp4_moe_act ACT = decltype(act_tag)::value;
+                static constexpr bool OUT_BF16 = decltype(bf16_out_tag)::value;
                 if (nt2) {
                     ggml_cuda_kernel_launch((nvfp4_moe_gate_up_t16_mma<ACT, OUT_BF16, 2>), params,
                         vx_data, fusion_local.gate, src1_f32, ids_d, xs, gs, dst_d,
@@ -5791,9 +5791,9 @@ static void ggml_cuda_mul_mat_vec_q_impl(
             return;
         }
         auto launch_nvfp4 = [&](auto subwarp_tag, auto act_tag) {
-            constexpr int SW = decltype(subwarp_tag)::value;
-            constexpr nvfp4_moe_act ACT = decltype(act_tag)::value;
-            constexpr int RPB = 128 / SW;
+            static constexpr int SW = decltype(subwarp_tag)::value;
+            static constexpr nvfp4_moe_act ACT = decltype(act_tag)::value;
+            static constexpr int RPB = 128 / SW;
             const dim3 grid((unsigned) ((nrows_x + RPB - 1) / RPB), (unsigned) ne1, (unsigned) ne2);
             const ggml_cuda_kernel_launch_params params(grid, dim3(128, 1, 1), 0, stream);
             ggml_cuda_kernel_launch(nvfp4_moe_gemv_f32<SW, ACT>, params,
@@ -6463,7 +6463,7 @@ static __global__ void nvfp4_moe_down_reduce_f32(
                 if (row < nrows_x) {
                     const nvfp4_4blk_raw raw = nvfp4_load_4blk(w_exp + (int64_t) row * stride_row_x, gth, 0ULL);
                     auto step_blk = [&](auto blk_tag) {
-                        constexpr int B = decltype(blk_tag)::value;
+                        static constexpr int B = decltype(blk_tag)::value;
                         uint8_t d; uint32_t q0, q1;
                         nvfp4_unpack_4blk_k<B>(raw, gth, d, q0, q1);
                         const float4 * xp = reinterpret_cast<const float4 *>(x + B * 64 + gth * 16);
@@ -6546,7 +6546,7 @@ static __global__ void nvfp4_moe_down_reduce_f32(
                     if (row < nrows_x) {
                         const nvfp4_4blk_raw raw = nvfp4_load_4blk(w_exp + (int64_t) row * stride_row_x + kb, gth, 0ULL);
                         auto step_blk = [&](auto blk_tag) {
-                            constexpr int B = decltype(blk_tag)::value;
+                            static constexpr int B = decltype(blk_tag)::value;
                             uint8_t d; uint32_t q0, q1;
                             nvfp4_unpack_4blk_k<B>(raw, gth, d, q0, q1);
                             const float4 * xp = reinterpret_cast<const float4 *>(x + (kb + B) * 64 + gth * 16);
@@ -6932,7 +6932,7 @@ static __global__ __launch_bounds__(4 * 32, 6) void nvfp4_moe_down_reduce_t8_mma
                 return;
             }
             auto step_blk = [&](auto blk_tag) {
-                constexpr int B = decltype(blk_tag)::value;
+                static constexpr int B = decltype(blk_tag)::value;
                 uint8_t r0_d, r1_d;
                 uint32_t r0_q0, r0_q1, r1_q0, r1_q1;
                 nvfp4_unpack_4blk_k<B>(cur_w.r0, gth, r0_d, r0_q0, r0_q1);
@@ -8249,10 +8249,10 @@ bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
     }
 
     auto launch = [&](auto sh_tag, auto bf16_tag, auto hc_tag, auto pre_tag) {
-        constexpr bool HS  = decltype(sh_tag)::value;
-        constexpr bool SB  = decltype(bf16_tag)::value;
-        constexpr bool HHC = decltype(hc_tag)::value;
-        constexpr bool PRE = decltype(pre_tag)::value;
+        static constexpr bool HS  = decltype(sh_tag)::value;
+        static constexpr bool SB  = decltype(bf16_tag)::value;
+        static constexpr bool HHC = decltype(hc_tag)::value;
+        static constexpr bool PRE = decltype(pre_tag)::value;
         if (use_t8_mma) {
             if constexpr (!PRE) {
                 if (use_4blk_down) {
@@ -8261,7 +8261,7 @@ bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
                     const dim3 block_su(WARP_SIZE, 4, 1);
                     const ggml_cuda_kernel_launch_params params_su(grid_su, block_su, 0, ctx.stream());
                     auto launch_4blk = [&](auto xint_tag) {
-                        constexpr bool XINT = decltype(xint_tag)::value;
+                        static constexpr bool XINT = decltype(xint_tag)::value;
                         if (k_quads == 1) {
                             ggml_cuda_kernel_launch((nvfp4_moe_down_reduce_t8_mma_4blk<HS, SB, HHC, XINT, 1>), params_su,
                                 down_w->data, (const float *) down_x->data, ids_d,
@@ -8307,8 +8307,8 @@ bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
             const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
             const bool nt2 = (n_tokens > 8);
             auto launch_down_mma = [&](auto xint_tag, auto nt_tag) {
-                constexpr bool XINT = decltype(xint_tag)::value;
-                constexpr int  NT   = decltype(nt_tag)::value;
+                static constexpr bool XINT = decltype(xint_tag)::value;
+                static constexpr int  NT   = decltype(nt_tag)::value;
                 if constexpr (NT == 2) {
                     ggml_cuda_kernel_launch((nvfp4_moe_down_reduce_t16_mma<HS, SB, HHC, PRE, XINT, 2>), params,
                         down_w->data, (const float *) down_x->data, ids_d,
@@ -8381,7 +8381,7 @@ bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
         } else {
             if constexpr (!PRE) {
                 if (!blackwell_mma_available(cc_down) && cc_down < 890 && ne00 == 256 && aligned_4blk_top) {
-                    constexpr int RPB8 = 8;
+                    static constexpr int RPB8 = 8;
                     const dim3 grid8((unsigned) ((nrows_x + RPB8 - 1) / RPB8), (unsigned) n_tokens, 1);
                     const dim3 block8(WARP_SIZE, (unsigned) n_expert_used, 1);
                     const ggml_cuda_kernel_launch_params params8(grid8, block8, 0, ctx.stream());
@@ -8401,7 +8401,7 @@ bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
                     return;
                 }
             }
-            constexpr int RPB = 4;
+            static constexpr int RPB = 4;
             const dim3 grid((unsigned) ((nrows_x + RPB - 1) / RPB), (unsigned) n_tokens, 1);
             const dim3 block(WARP_SIZE, (unsigned) n_expert_used, 1);
             const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());

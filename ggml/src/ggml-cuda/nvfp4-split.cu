@@ -3047,7 +3047,7 @@ bool ggml_cuda_nvfp4_split_moe_down_reduce(
     }
 
     auto launch_all = [&](auto sh_tag) {
-        constexpr bool HS = decltype(sh_tag)::value;
+        static constexpr bool HS = decltype(sh_tag)::value;
         if (n_tokens == 1 && !x_is_fp16_compact) {
             const dim3 grid((unsigned) ((M + 15) / 16), 1, 1);
             const dim3 block(WARP_SIZE, (unsigned) n_used, 1);
@@ -3071,10 +3071,10 @@ bool ggml_cuda_nvfp4_split_moe_down_reduce(
                 s11 == K && s12 == 8 * K &&
                 expert_scale_table != nullptr;
             auto launch_t8 = [&](auto hc_tag, auto xfp16_tag, auto fast_tag, auto l2_tag) {
-                constexpr bool HC    = decltype(hc_tag)::value;
-                constexpr bool XFP16 = decltype(xfp16_tag)::value;
-                constexpr bool FAST  = decltype(fast_tag)::value;
-                constexpr bool L2B   = decltype(l2_tag)::value;
+                static constexpr bool HC    = decltype(hc_tag)::value;
+                static constexpr bool XFP16 = decltype(xfp16_tag)::value;
+                static constexpr bool FAST  = decltype(fast_tag)::value;
+                static constexpr bool L2B   = decltype(l2_tag)::value;
                 if (K == 256) {
                     nvfp4_split_moe_down_t8_mma<HS, HC, XFP16, 2, FAST, L2B><<<grid, block, 0, ctx.stream()>>>(
                         (const uint8_t *) down_w->data, down_x_d, ids_d,
