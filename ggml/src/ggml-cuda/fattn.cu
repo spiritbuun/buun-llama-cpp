@@ -907,13 +907,9 @@ static __global__ void k_turbo3_tcq_dequant_f16(
 
     const float norm = __half2float(blk->norm) * alpha;
 
-    // Sliding window decode: read 9-bit state from bitstream at bit offset t*3
-    const int bit_pos = t * 3;
-    const int byte_idx = bit_pos / 8;
-    const int bit_off = bit_pos % 8;
-    const uint16_t raw = (uint16_t)blk->qs[byte_idx] | ((uint16_t)blk->qs[byte_idx + 1] << 8);
-    const int state = (raw >> bit_off) & 0x1FF;
-    const float val = (is_v ? d_turbo3_tcq_codebook_v_fattn : d_turbo3_tcq_codebook_fattn)[state] * norm;
+    // Sliding window decode: read 12-bit state from bitstream at bit offset t*3
+    const int state = tcq_rank_state(blk->qs, t * 3);
+    const float val = (is_v ? d_tcq_rank_v : d_tcq_rank_k)[state] * norm;
 
     dst[strm * (ne1 * ne2 * ne0) + row * (ne2 * ne0) + head * ne0 + j] = __float2half(val);
 }
@@ -936,13 +932,9 @@ static __global__ void k_turbo2_tcq_dequant_f16(
 
     const float norm = __half2float(blk->norm) * alpha;
 
-    // Sliding window decode: read 8-bit state from bitstream at bit offset t*2
-    const int bit_pos = t * 2;
-    const int byte_idx = bit_pos / 8;
-    const int bit_off = bit_pos % 8;
-    const uint16_t raw = (uint16_t)blk->qs[byte_idx] | ((uint16_t)blk->qs[byte_idx + 1] << 8);
-    const int state = (raw >> bit_off) & 0xFF;
-    const float val = (is_v ? d_turbo2_tcq_codebook_v_fattn : d_turbo2_tcq_codebook_fattn)[state] * norm;
+    // Sliding window decode: read 12-bit state from bitstream at bit offset t*2
+    const int state = tcq_rank_state(blk->qs, t * 2);
+    const float val = (is_v ? d_tcq_rank_v : d_tcq_rank_k)[state] * norm;
 
     dst[strm * (ne1 * ne2 * ne0) + row * (ne2 * ne0) + head * ne0 + j] = __float2half(val);
 }
@@ -1403,88 +1395,57 @@ static __global__ void k_turbo2_dequant_f16_inv_fwht(
     }
 }
 
-// turbo3_tcq K dequant with inverse FWHT: produces K in original (unrotated) domain.
-// 128 threads per block, loops over 128-element TCQ blocks (1 block per FWHT group).
-static __global__ void k_turbo3_tcq_dequant_f16_inv_fwht(
+// One logical warp per row. Keep the four quarters in registers for the
+// inverse FWHT, preserving the butterfly addition order and FP16 store.
+template<int bits>
+static __global__ void k_tcq_rank_inv_fwht(
         const char * __restrict__ src, half * __restrict__ dst,
         const int64_t ne0, const int64_t ne1, const int64_t ne2,
         const size_t nb1, const size_t nb2, const size_t nb3,
         const float alpha, const int is_v = 0) {
-    const int64_t row  = blockIdx.x;
-    const int64_t head = blockIdx.y;
-    const int64_t strm = blockIdx.z;
-    const int tid = threadIdx.x;
-
+    using packet = std::conditional_t<bits == 2, block_turbo2_tcq, block_turbo3_tcq>;
+    const float * cb = is_v ? d_tcq_rank_v : d_tcq_rank_k;
+    const int lane = threadIdx.x & 31;
+    const int64_t row = int64_t(blockIdx.x) * 4 + threadIdx.x / 32;
+    if (row >= ne1) return; // Whole warp inactive; there are no block barriers.
+    const int64_t head = blockIdx.y, strm = blockIdx.z;
     const char * src_row = src + strm * nb3 + head * nb2 + row * nb1;
     const int64_t dst_base = strm * (ne1 * ne2 * ne0) + row * (ne2 * ne0) + head * ne0;
-
-    __shared__ float smem[128];
-
-    const float * s1 = d_turbo_wht_signs1_fattn;
-    const float * s2 = d_turbo_wht_signs2_fattn;
     constexpr float inv_sqrt_128 = 0.08838834764831845f;
-
-    const int n_blocks = (int)(ne0 / QK_TURBO3_TCQ);
-
-    for (int blk_idx = 0; blk_idx < n_blocks; blk_idx++) {
-        const block_turbo3_tcq * blk = (const block_turbo3_tcq *)src_row + blk_idx;
+    for (int blk_idx = 0; blk_idx < ne0 / 128; ++blk_idx) {
+        const auto * blk = reinterpret_cast<const packet *>(src_row) + blk_idx;
         const float norm = __half2float(blk->norm) * alpha;
-
-        // Sliding window decode: read 9-bit state from bitstream at bit offset tid*3
-        const int bit_pos = tid * 3;
-        const int byte_idx = bit_pos / 8;
-        const int bit_off = bit_pos % 8;
-        const uint16_t raw = (uint16_t)blk->qs[byte_idx] | ((uint16_t)blk->qs[byte_idx + 1] << 8);
-        const int state = (raw >> bit_off) & 0x1FF;
-        const float c = (is_v ? d_turbo3_tcq_codebook_v_fattn : d_turbo3_tcq_codebook_fattn)[state];
-
-        float val = fwht128_butterfly_inplace(c * s2[tid], smem);
-
-        val = val * inv_sqrt_128 * s1[tid] * d_innerq_channel_scale_inv_fattn[tid] * norm;
-        fwht128_store_half(val, dst + dst_base + blk_idx * 128);
-        __syncthreads();
-    }
-}
-
-// turbo2_tcq K dequant with inverse FWHT: produces K in original (unrotated) domain.
-static __global__ void k_turbo2_tcq_dequant_f16_inv_fwht(
-        const char * __restrict__ src, half * __restrict__ dst,
-        const int64_t ne0, const int64_t ne1, const int64_t ne2,
-        const size_t nb1, const size_t nb2, const size_t nb3,
-        const float alpha, const int is_v = 0) {
-    const int64_t row  = blockIdx.x;
-    const int64_t head = blockIdx.y;
-    const int64_t strm = blockIdx.z;
-    const int tid = threadIdx.x;
-
-    const char * src_row = src + strm * nb3 + head * nb2 + row * nb1;
-    const int64_t dst_base = strm * (ne1 * ne2 * ne0) + row * (ne2 * ne0) + head * ne0;
-
-    __shared__ float smem[128];
-
-    const float * s1 = d_turbo_wht_signs1_fattn;
-    const float * s2 = d_turbo_wht_signs2_fattn;
-    constexpr float inv_sqrt_128 = 0.08838834764831845f;
-
-    const int n_blocks = (int)(ne0 / QK_TURBO2_TCQ);
-
-    for (int blk_idx = 0; blk_idx < n_blocks; blk_idx++) {
-        const block_turbo2_tcq * blk = (const block_turbo2_tcq *)src_row + blk_idx;
-        const float norm = __half2float(blk->norm) * alpha;
-
-        // Sliding window decode: read 8-bit state from bitstream at bit offset tid*2
-        const int bit_pos = tid * 2;
-        const int byte_idx = bit_pos / 8;
-        const int bit_off = bit_pos % 8;
-        const uint16_t raw = (uint16_t)blk->qs[byte_idx] | ((uint16_t)blk->qs[byte_idx + 1] << 8);
-        const int state = (raw >> bit_off) & 0xFF;
-        const float c = (is_v ? d_turbo2_tcq_codebook_v_fattn : d_turbo2_tcq_codebook_fattn)[state];
-
-        float val = fwht128_butterfly_inplace(c * s2[tid], smem);
-
-        val = val * inv_sqrt_128 * s1[tid] * d_innerq_channel_scale_inv_fattn[tid] * norm;
-        fwht128_store_half(val, dst + dst_base + blk_idx * 128);
-        __syncthreads();
+        float v[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int tid = lane + 32 * q;
+            v[q] = cb[tcq_rank_state(blk->qs, tid * bits)] * d_turbo_wht_signs2_fattn[tid];
+        }
+#pragma unroll
+        for (int h = 1; h <= 16; h *= 2) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float other = __shfl_xor_sync(~0u, v[q], h, 32);
+                v[q] = (lane & h) ? (other - v[q]) : (v[q] + other);
+            }
+        }
+        float a = v[0], b = v[1], c = v[2], d = v[3];
+        v[0] = a + b; v[1] = a - b;
+        v[2] = c + d; v[3] = c - d;
+        a = v[0]; b = v[1]; c = v[2]; d = v[3];
+        v[0] = a + c; v[1] = b + d;
+        v[2] = a - c; v[3] = b - d;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int tid = lane + 32 * q;
+            const float val = v[q] * inv_sqrt_128 * d_turbo_wht_signs1_fattn[tid]
+                            * d_innerq_channel_scale_inv_fattn[tid] * norm;
+            const float neighbor = __shfl_xor_sync(~0u, val, 1, 32);
+            if ((lane & 1) == 0) {
+                *reinterpret_cast<half2 *>(dst + dst_base + blk_idx * 128 + tid) =
+                    __floats2half2_rn(val, neighbor);
+            }
+        }
     }
 }
 
@@ -1644,13 +1605,13 @@ void vbr_dequant_turbo_to_f32(const char * src, ggml_type src_type, ggml_type ty
                 src, scratch_f16, ne0, n_cells, 1, nb1, nb1, nb1);
             break;
         case GGML_TYPE_TURBO3_TCQ:
-            turbo_tcq_load_kv_decode();          // idempotent codebook staging (K+V)
-            k_turbo3_tcq_dequant_f16_inv_fwht<<<grid, 128, 0, stream>>>(
+            tcq_rank_load();          // idempotent codebook staging (K+V)
+            k_tcq_rank_inv_fwht<3><<<dim3((n_cells + 3) / 4), 128, 0, stream>>>(
                 src, scratch_f16, ne0, n_cells, 1, nb1, nb1, nb1, alpha, iv);
             break;
         case GGML_TYPE_TURBO2_TCQ:
-            turbo2_tcq_load_kv_decode();
-            k_turbo2_tcq_dequant_f16_inv_fwht<<<grid, 128, 0, stream>>>(
+            tcq_rank_load();
+            k_tcq_rank_inv_fwht<2><<<dim3((n_cells + 3) / 4), 128, 0, stream>>>(
                 src, scratch_f16, ne0, n_cells, 1, nb1, nb1, nb1, alpha, iv);
             break;
         case GGML_TYPE_TURBO1_TCQ:
@@ -1974,29 +1935,15 @@ static void ggml_cuda_turbo_prefill_attend(ggml_backend_cuda_context & ctx, ggml
             k_turbo3_dequant_f16<<<grid_k, K->ne[0], 0, stream>>>(
                 (const char *)K->data, k_fp16, K->ne[0], K->ne[1], K->ne[2], K->nb[1], K->nb[2], K->nb[3]);
         } else if (K->type == GGML_TYPE_TURBO3_TCQ) {
-            {
-                static bool tcq_fattn_k_cb_loaded[GGML_CUDA_MAX_DEVICES] = {};
-                static int tcq_hot_k = -1; if (tcq_hot_k < 0) tcq_hot_k = getenv("TURBO_TCQ_HOTSWAP") ? 1 : 0;
-                if (!tcq_fattn_k_cb_loaded[device] || tcq_hot_k) {
-                    tcq_fattn_k_cb_loaded[device] = true;
-                    turbo_tcq_load_kv_decode();
-                }
-            }
+            tcq_rank_load();
             // TCQ K quality is sensitive to where the FWHT roundtrip is rounded. Decode to the
             // original domain here, matching the decode-side dequant path, instead of rotating Q
             // and consuming rotated-domain K in the F16 MMA kernel.
-            k_turbo3_tcq_dequant_f16_inv_fwht<<<grid_k, 128, 0, stream>>>(
+            k_tcq_rank_inv_fwht<3><<<dim3((K->ne[1] + 3) / 4, K->ne[2], K->ne[3]), 128, 0, stream>>>(
                 (const char *)K->data, k_fp16, K->ne[0], K->ne[1], K->ne[2], K->nb[1], K->nb[2], K->nb[3], d_tcq_decode_alpha_k);
         } else if (K->type == GGML_TYPE_TURBO2_TCQ) {
-            {
-                static bool tcq2_fattn_k_cb_loaded[GGML_CUDA_MAX_DEVICES] = {};
-                static int tcq2_hot_k = -1; if (tcq2_hot_k < 0) tcq2_hot_k = getenv("TURBO_TCQ_HOTSWAP") ? 1 : 0;
-                if (!tcq2_fattn_k_cb_loaded[device] || tcq2_hot_k) {
-                    tcq2_fattn_k_cb_loaded[device] = true;
-                    turbo2_tcq_load_kv_decode();
-                }
-            }
-            k_turbo2_tcq_dequant_f16_inv_fwht<<<grid_k, 128, 0, stream>>>(
+            tcq_rank_load();
+            k_tcq_rank_inv_fwht<2><<<dim3((K->ne[1] + 3) / 4, K->ne[2], K->ne[3]), 128, 0, stream>>>(
                 (const char *)K->data, k_fp16, K->ne[0], K->ne[1], K->ne[2], K->nb[1], K->nb[2], K->nb[3], d_tcq_decode_alpha_k);
         } else if (K->type == GGML_TYPE_TURBO4_0) {
             // turbo4 K: inverse FWHT dequant → produces K in original domain (no Q rotation needed)
@@ -2031,10 +1978,8 @@ static void ggml_cuda_turbo_prefill_attend(ggml_backend_cuda_context & ctx, ggml
         // Coupled K==V cache (dsv4 latent / gemma4 attention_k_eq_v: build_attn gets the SAME
         // tensor for K and V): the shared tensor was encoded ONCE through the K path (set-rows
         // keys the trellis codebook off the cache_k_ tensor name), so this V-side read must
-        // decode with the K codebook + K decode-alpha. t2/t3's separately-trained K/V books are
-        // near-identical (corr>0.998), which masked the mismatch as a small quality tax;
-        // turbo1_tcq's K/V books are unrelated (different training seeds), so the V book
-        // decodes K-encoded trellis bits as noise -> incoherent output.
+        // decode with the K codebook + K decode-alpha. L12 ranks have different
+        // state orders for K and V; TCQ1 uses two separately trained books.
         const bool v_is_k_encoded = V->data == K->data && V->type == K->type;
         if (V->type == GGML_TYPE_TURBO2_0) {
             k_turbo2_dequant_f16<<<grid_v, V->ne[0], 0, stream>>>(
@@ -2044,27 +1989,13 @@ static void ggml_cuda_turbo_prefill_attend(ggml_backend_cuda_context & ctx, ggml
                 (const char *)V->data, v_fp16, V->ne[0], V->ne[1], V->ne[2], V->nb[1], V->nb[2], V->nb[3], 1);
         } else if (V->type == GGML_TYPE_TURBO3_TCQ) {
             // Runtime codebook loading for 3-bit V decode (in case K is a different type)
-            {
-                static bool tcq_fattn_v_cb_loaded[GGML_CUDA_MAX_DEVICES] = {};
-                static int tcq_hot_v = -1; if (tcq_hot_v < 0) tcq_hot_v = getenv("TURBO_TCQ_HOTSWAP") ? 1 : 0;
-                if (!tcq_fattn_v_cb_loaded[device] || tcq_hot_v) {
-                    tcq_fattn_v_cb_loaded[device] = true;
-                    turbo_tcq_load_kv_decode();
-                }
-            }
+            tcq_rank_load();
             k_turbo3_tcq_dequant_f16<<<grid_v, V->ne[0], 0, stream>>>(
                 (const char *)V->data, v_fp16, V->ne[0], V->ne[1], V->ne[2], V->nb[1], V->nb[2], V->nb[3],
                 v_is_k_encoded ? d_tcq_decode_alpha_k : tcq_compute_alpha_v(V->type, V->ne[1]), v_is_k_encoded ? 0 : 1);
         } else if (V->type == GGML_TYPE_TURBO2_TCQ) {
             // Runtime codebook loading for 2-bit V decode (in case K is a different type)
-            {
-                static bool tcq2_fattn_v_cb_loaded[GGML_CUDA_MAX_DEVICES] = {};
-                static int tcq2_hot_v = -1; if (tcq2_hot_v < 0) tcq2_hot_v = getenv("TURBO_TCQ_HOTSWAP") ? 1 : 0;
-                if (!tcq2_fattn_v_cb_loaded[device] || tcq2_hot_v) {
-                    tcq2_fattn_v_cb_loaded[device] = true;
-                    turbo2_tcq_load_kv_decode();
-                }
-            }
+            tcq_rank_load();
             k_turbo2_tcq_dequant_f16<<<grid_v, V->ne[0], 0, stream>>>(
                 (const char *)V->data, v_fp16, V->ne[0], V->ne[1], V->ne[2], V->nb[1], V->nb[2], V->nb[3],
                 v_is_k_encoded ? d_tcq_decode_alpha_k : tcq_compute_alpha_v(V->type, V->ne[1]), v_is_k_encoded ? 0 : 1);
@@ -3165,7 +3096,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const bool turbo4_matched_wide = K->type == GGML_TYPE_TURBO4_0 && V->type == GGML_TYPE_TURBO4_0 &&
         Q->ne[0] == 256 && V->ne[0] == 256 && Q->ne[1] >= 5 && Q->ne[1] <= t4_mma_fused_max_q && wide_ok;
 
-    if (!has_bias && !per_head_mask && turbo_mma_fused && (turbo_matched || turbo_fused_asym || turbo1_tcq_matched) &&
+    // An aliased V was encoded as K. Only the materialized path below
+    // selects the K order and K alpha for both reads.
+    const bool coupled_tcq = K->data == V->data && K->type == V->type &&
+        (K->type == GGML_TYPE_TURBO3_TCQ || K->type == GGML_TYPE_TURBO2_TCQ || K->type == GGML_TYPE_TURBO1_TCQ);
+    if (!has_bias && !per_head_mask && !coupled_tcq && turbo_mma_fused && (turbo_matched || turbo_fused_asym || turbo1_tcq_matched) &&
         (Q->ne[1] <= 4 || turbo4_matched_wide) &&
         (Q->ne[0] == 128 || Q->ne[0] == 256) &&
         (turing_mma_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) ||
@@ -3177,22 +3112,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         int device;
         CUDA_CHECK(cudaGetDevice(&device));
 
-        // Load TCQ codebooks for fused kernel (constant memory used by inline dequant)
-        if (K->type == GGML_TYPE_TURBO3_TCQ || V->type == GGML_TYPE_TURBO3_TCQ) {
-            static bool tcq3_fused_loaded[GGML_CUDA_MAX_DEVICES] = {};
-            static int tcq_hot_f = -1; if (tcq_hot_f < 0) tcq_hot_f = getenv("TURBO_TCQ_HOTSWAP") ? 1 : 0;
-            if (!tcq3_fused_loaded[device] || tcq_hot_f) {
-                tcq3_fused_loaded[device] = true;
-                turbo_tcq_load_kv_decode();
-            }
-        }
-        if (K->type == GGML_TYPE_TURBO2_TCQ || V->type == GGML_TYPE_TURBO2_TCQ) {
-            static bool tcq2_fused_loaded[GGML_CUDA_MAX_DEVICES] = {};
-            static int tcq2_hot_f = -1; if (tcq2_hot_f < 0) tcq2_hot_f = getenv("TURBO_TCQ_HOTSWAP") ? 1 : 0;
-            if (!tcq2_fused_loaded[device] || tcq2_hot_f) {
-                tcq2_fused_loaded[device] = true;
-                turbo2_tcq_load_kv_decode();
-            }
+        if (K->type == GGML_TYPE_TURBO3_TCQ || V->type == GGML_TYPE_TURBO3_TCQ ||
+            K->type == GGML_TYPE_TURBO2_TCQ || V->type == GGML_TYPE_TURBO2_TCQ) {
+            tcq_rank_load();
         }
 
         // Pre-rotate Q: ALL fused turbo K types (incl. turbo1_tcq since 2026-07-02) keep K in the
@@ -3299,21 +3221,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             vec_alpha_pushed[ctx.device] = true;
         }
 
-        // Load runtime codebooks for TCQ types (needed by both dequant and native VEC paths)
-        if (K->type == GGML_TYPE_TURBO3_TCQ || V->type == GGML_TYPE_TURBO3_TCQ) {
-            static bool tcq3_cb_loaded[GGML_CUDA_MAX_DEVICES] = {};
-            if (!tcq3_cb_loaded[ctx.device]) {
-                tcq3_cb_loaded[ctx.device] = true;
-                turbo_tcq_load_kv_decode();
-            }
-        }
-        if (K->type == GGML_TYPE_TURBO2_TCQ || V->type == GGML_TYPE_TURBO2_TCQ) {
-            static bool tcq2_cb_loaded[GGML_CUDA_MAX_DEVICES] = {};
-            static int tcq2_hot_d = -1; if (tcq2_hot_d < 0) tcq2_hot_d = getenv("TURBO_TCQ_HOTSWAP") ? 1 : 0;
-            if (!tcq2_cb_loaded[ctx.device] || tcq2_hot_d) {
-                tcq2_cb_loaded[ctx.device] = true;
-                turbo2_tcq_load_kv_decode();
-            }
+        if (K->type == GGML_TYPE_TURBO3_TCQ || V->type == GGML_TYPE_TURBO3_TCQ ||
+            K->type == GGML_TYPE_TURBO2_TCQ || V->type == GGML_TYPE_TURBO2_TCQ) {
+            tcq_rank_load();
         }
 
         cudaStream_t stream = ctx.stream();
@@ -3455,11 +3365,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 } else if (K->type == GGML_TYPE_TURBO1_TCQ) {
                     k_turbo1_tcq_dequant_f16<<<grid_k, 128, 0, stream>>>(
                         (const char *)K->data, k_fp16_dec, K->ne[0], K->ne[1], K->ne[2], K->nb[1], K->nb[2], K->nb[3], d_tcq_decode_alpha_k, 0);
-        } else if (K->type == GGML_TYPE_TURBO3_TCQ) {
-                    k_turbo3_tcq_dequant_f16_inv_fwht<<<grid_k, 128, 0, stream>>>(
+                } else if (K->type == GGML_TYPE_TURBO3_TCQ) {
+                    k_tcq_rank_inv_fwht<3><<<dim3((K->ne[1] + 3) / 4, K->ne[2], K->ne[3]), 128, 0, stream>>>(
                         (const char *)K->data, k_fp16_dec, K->ne[0], K->ne[1], K->ne[2], K->nb[1], K->nb[2], K->nb[3], d_tcq_decode_alpha_k);
                 } else if (K->type == GGML_TYPE_TURBO2_TCQ) {
-                    k_turbo2_tcq_dequant_f16_inv_fwht<<<grid_k, 128, 0, stream>>>(
+                    k_tcq_rank_inv_fwht<2><<<dim3((K->ne[1] + 3) / 4, K->ne[2], K->ne[3]), 128, 0, stream>>>(
                         (const char *)K->data, k_fp16_dec, K->ne[0], K->ne[1], K->ne[2], K->nb[1], K->nb[2], K->nb[3], d_tcq_decode_alpha_k);
                 } else if (K->type == GGML_TYPE_Q8_0) {
                     // Q8_0 K dequant: only fires at D=512 when V is turbo (no F16/Q8_0 D=512

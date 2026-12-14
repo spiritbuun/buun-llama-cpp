@@ -318,13 +318,14 @@ void llama_kv_cache::vbr_shared_scratch_registration::reset() {
 // vars so that loading a cache created with a different codebook is detected.
 // The fingerprint is a CRC32 of the codebook FILE CONTENTS (not the path),
 // so the check is relocatable — only the actual data matters.
-static uint32_t turbo_tcq_codebook_crc32(const char * path, size_t n_floats) {
+static uint32_t turbo_tcq_codebook_crc32(const char * path) {
     if (!path || !path[0]) {
         return 0; // no custom codebook → use compiled-in default → hash 0
     }
     FILE * f = fopen(path, "rb");
     if (!f) { return 0; }
-    float buf[512];
+    float buf[4096];
+    constexpr size_t n_floats = sizeof(buf) / sizeof(buf[0]);
     size_t n = fread(buf, sizeof(float), n_floats, f);
     fclose(f);
     if (n != n_floats) { return 0; }
@@ -332,11 +333,12 @@ static uint32_t turbo_tcq_codebook_crc32(const char * path, size_t n_floats) {
 }
 
 static uint32_t turbo_tcq_fingerprint(void) {
-    const char * cb3 = getenv("TURBO_TCQ_CB");
-    const char * cb2 = getenv("TURBO_TCQ_CB2");
-    uint32_t h3 = turbo_tcq_codebook_crc32(cb3, 512);
-    uint32_t h2 = turbo_tcq_codebook_crc32(cb2, 256);
-    return h3 ^ (h2 * 0x9E3779B9); // mix both hashes
+    const char * common = getenv("TURBO_TCQ_CB");
+    const char * k = getenv("TURBO_TCQ_CB_K");
+    const char * v = getenv("TURBO_TCQ_CB_V");
+    const uint32_t hk = turbo_tcq_codebook_crc32(k ? k : common);
+    const uint32_t hv = turbo_tcq_codebook_crc32(v ? v : common);
+    return hk ^ (hv * 0x9E3779B9);
 }
 
 static bool ggml_type_is_turbo_tcq(enum ggml_type t) {
@@ -13484,7 +13486,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     }
 
     // Turbo TCQ safety footer: embed codebook fingerprint so loading a cache
-    // saved with a different TURBO_TCQ_CB/CB2 is detected at load time.
+    // saved with different K/V codebooks is detected at load time.
     bool has_tcq = false;
     for (const auto & layer : layers) {
         if (ggml_type_is_turbo_tcq(layer.k_stream[cr.strm]->type)) { has_tcq = true; break; }
@@ -13901,7 +13903,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         const uint32_t fp_now = turbo_tcq_fingerprint();
         if (fp_ref != fp_now) {
             LLAMA_LOG_ERROR("%s: turbo TCQ codebook mismatch — cache was saved with fingerprint "
-                            "0x%08X but current TURBO_TCQ_CB/CB2 gives 0x%08X. "
+                            "0x%08X but current K/V codebooks give 0x%08X. "
                             "Set the same codebook env vars as when the cache was created.\n",
                             __func__, fp_ref, fp_now);
             return false;

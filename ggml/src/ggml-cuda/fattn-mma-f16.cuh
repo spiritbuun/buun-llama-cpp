@@ -715,7 +715,7 @@ static __device__ __forceinline__ void flash_attn_ext_turbo8_load_tile(
 // (3) half-typed smem codebook (bank rows 8 -> 4): +0.6% t/s for +0.29% PPL — reverted, the
 //     LUT gather serialization is also not binding; and warp-per-row at its best config
 //     (nbatch_fa=32 + half cb) reached only 27.6 vs the incumbent's 28.3-28.5.
-template <ggml_type turbo_type, int D, int stride_tile, int nbatch_fa, int nthreads, bool oob_check, bool is_value>
+template <ggml_type turbo_type, int D, int stride_tile, int nbatch_fa, int nthreads, bool oob_check, bool is_value, bool depth_tile>
 static __device__ __forceinline__ void flash_attn_ext_turbo_load_tile(
         const char * __restrict__ raw,
         half2      * __restrict__ tile,
@@ -724,6 +724,44 @@ static __device__ __forceinline__ void flash_attn_ext_turbo_load_tile(
         const int i_sup) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int tid = threadIdx.y * warp_size + threadIdx.x;
+
+    if constexpr (turbo_type == GGML_TYPE_TURBO2_TCQ || turbo_type == GGML_TYPE_TURBO3_TCQ) {
+        constexpr int bits = turbo_type == GGML_TYPE_TURBO2_TCQ ? 2 : 3;
+        using packet = std::conditional_t<bits == 2, block_turbo2_tcq, block_turbo3_tcq>;
+        // Split a D256 row across two lanes only for the TCQ2 depth tile.
+        constexpr int lanes = depth_tile && D == 256 && bits == 2 ? 2 : 1;
+        const float alpha = is_value ? d_tcq_decode_alpha_v_fattn : d_tcq_decode_alpha_k_fattn;
+        for (int row = tid / lanes; row < nbatch_fa; row += nthreads / lanes) {
+#pragma unroll
+            for (int i = tid % lanes; i < D / 128; i += lanes) {
+                half2 * out = tile + row * stride_tile + i * 64;
+                if (oob_check && row >= i_sup) {
+#pragma unroll
+                    for (int b = 0; b < 64; ++b) out[b] = make_half2(0.f, 0.f);
+                    continue;
+                }
+                const char * data = raw + int64_t(row) * stride_bytes + i * sizeof(packet);
+                const float norm = __half2float(reinterpret_cast<const packet *>(data)->norm) * alpha;
+#pragma unroll 16
+                for (int b = 0; b < 64; ++b) {
+                    // A pair spans 12 + bits bits. Count from the norm so
+                    // word loads never run beyond the final packet word.
+                    const int bp = 16 + 2 * b * bits;
+                    const int shift = bp % 32;
+                    const char * word = data + 4 * (bp / 32);
+                    uint32_t w;
+                    memcpy(&w, word, 4);
+                    uint32_t pair = w >> shift;
+                    if (shift + 12 + bits > 32) {
+                        memcpy(&w, word + 4, 4);
+                        pair |= w << (32 - shift);
+                    }
+                    out[b] = __floats2half2_rn(cb[pair & 4095] * norm, cb[(pair >> bits) & 4095] * norm);
+                }
+            }
+        }
+        return;
+    }
 
     for (int row = tid; row < nbatch_fa; row += nthreads) {
         if (oob_check && row >= i_sup) {
@@ -784,28 +822,6 @@ static __device__ __forceinline__ void flash_attn_ext_turbo_load_tile(
                         __halves2half2(cn_h[idx0], cn_h[idx1]);
                 }
             }
-        } else if constexpr (turbo_type == GGML_TYPE_TURBO3_TCQ) {
-            const float alpha = is_value ? d_tcq_decode_alpha_v_fattn : d_tcq_decode_alpha_k_fattn;
-            constexpr int blocks_per_row = D / QK_TURBO3_TCQ;
-#pragma unroll
-            for (int blk_idx = 0; blk_idx < blocks_per_row; ++blk_idx) {
-                const block_turbo3_tcq * blk = (const block_turbo3_tcq *)(row_ptr) + blk_idx;
-                const float norm = __half2float(blk->norm) * alpha;
-#pragma unroll
-                for (int b = 0; b < QK_TURBO3_TCQ/2; ++b) {
-                    const int t0 = b * 2;
-                    const int t1 = t0 + 1;
-                    const int bp0 = t0 * 3;
-                    const uint16_t raw0 = (uint16_t)blk->qs[bp0/8] | ((uint16_t)blk->qs[bp0/8+1] << 8);
-                    const int state0 = (raw0 >> (bp0%8)) & 0x1FF;
-                    const int bp1 = t1 * 3;
-                    const uint16_t raw1 = (uint16_t)blk->qs[bp1/8] | ((uint16_t)blk->qs[bp1/8+1] << 8);
-                    const int state1 = (raw1 >> (bp1%8)) & 0x1FF;
-                    tile[row * stride_tile + blk_idx * (QK_TURBO3_TCQ/2) + b] =
-                        __halves2half2(__float2half(cb[state0] * norm),
-                                       __float2half(cb[state1] * norm));
-                }
-            }
         } else if constexpr (turbo_type == GGML_TYPE_TURBO1_TCQ) {
             // turbo1_tcq in the row-per-thread shape that wins for all cheap LUT decodes —
             // unrolled b keeps the window byte/shift arithmetic compile-time constant. This
@@ -826,28 +842,6 @@ static __device__ __forceinline__ void flash_attn_ext_turbo_load_tile(
                     const uint16_t raw1 = (uint16_t)blk->qs[t1/8] | ((uint16_t)blk->qs[t1/8+1] << 8);
                     const int state1 = (raw1 >> (t1%8)) & 0xFF;
                     tile[row * stride_tile + blk_idx * (QK_TURBO1_TCQ/2) + b] =
-                        __halves2half2(__float2half(cb[state0] * norm),
-                                       __float2half(cb[state1] * norm));
-                }
-            }
-        } else if constexpr (turbo_type == GGML_TYPE_TURBO2_TCQ) {
-            const float alpha = is_value ? d_tcq_decode_alpha_v_fattn : d_tcq_decode_alpha_k_fattn;
-            constexpr int blocks_per_row = D / QK_TURBO2_TCQ;
-#pragma unroll
-            for (int blk_idx = 0; blk_idx < blocks_per_row; ++blk_idx) {
-                const block_turbo2_tcq * blk = (const block_turbo2_tcq *)(row_ptr) + blk_idx;
-                const float norm = __half2float(blk->norm) * alpha;
-#pragma unroll
-                for (int b = 0; b < QK_TURBO2_TCQ/2; ++b) {
-                    const int t0 = b * 2;
-                    const int t1 = t0 + 1;
-                    const int bp0 = t0 * 2;
-                    const uint16_t raw0 = (uint16_t)blk->qs[bp0/8] | ((uint16_t)blk->qs[bp0/8+1] << 8);
-                    const int state0 = (raw0 >> (bp0%8)) & 0xFF;
-                    const int bp1 = t1 * 2;
-                    const uint16_t raw1 = (uint16_t)blk->qs[bp1/8] | ((uint16_t)blk->qs[bp1/8+1] << 8);
-                    const int state1 = (raw1 >> (bp1%8)) & 0xFF;
-                    tile[row * stride_tile + blk_idx * (QK_TURBO2_TCQ/2) + b] =
                         __halves2half2(__float2half(cb[state0] * norm),
                                        __float2half(cb[state1] * norm));
                 }
@@ -1237,7 +1231,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     "only q8_0, turbo1-4 and TCQ K supported on the compressed MMA path");
                 const char * K_raw = (const char *)K_h2;
                 constexpr int nthreads_turbo = nwarps * ggml_cuda_get_physical_warp_size();
-                flash_attn_ext_turbo_load_tile<type_K, DKQ, stride_tile_K, nbatch_fa, nthreads_turbo, oob_check, false>(
+                flash_attn_ext_turbo_load_tile<type_K, DKQ, stride_tile_K, nbatch_fa, nthreads_turbo, oob_check, false, ncols1 == 2 && ncols2 == 8>(
                     K_raw + int64_t(k_VKQ_0) * stride_K, tile_K, smem_cb, stride_K, k_VKQ_sup);
             }
             __syncthreads();
@@ -1661,7 +1655,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                         V_base = raw_V + V_off;
                     }
                 }
-                flash_attn_ext_turbo_load_tile<type_V, DV, stride_tile_V, nbatch_fa, nthreads_turbo, oob_check, true>(
+                flash_attn_ext_turbo_load_tile<type_V, DV, stride_tile_V, nbatch_fa, nthreads_turbo, oob_check, true, ncols1 == 2 && ncols2 == 8>(
                     V_base, tile_V, smem_cb_v, V_pitch, k_VKQ_sup);
                 __syncthreads();
             }
@@ -1943,31 +1937,21 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         __syncthreads();
     }
 
-    constexpr int cb_size_k = type_K == GGML_TYPE_TURBO3_TCQ ? 512 :
-                              type_K == GGML_TYPE_TURBO2_TCQ || type_K == GGML_TYPE_TURBO1_TCQ ? 256 : 0;
-    constexpr int cb_size_v = type_V == GGML_TYPE_TURBO3_TCQ ? 512 :
-                              type_V == GGML_TYPE_TURBO2_TCQ || type_V == GGML_TYPE_TURBO1_TCQ ? 256 : 0;
-    __shared__ float smem_cb  [cb_size_k > 0 ? cb_size_k : 1];
-    __shared__ float smem_cb_v[cb_size_v > 0 ? cb_size_v : 1];
-    if constexpr (cb_size_k > 0) {
-        const float * cb_src_k = type_K == GGML_TYPE_TURBO3_TCQ ? d_turbo3_tcq_codebook_fattn :
-                                     type_K == GGML_TYPE_TURBO2_TCQ ? d_turbo2_tcq_codebook_fattn :
-                                                                      d_turbo1_tcq_codebook;
-        for (int i = threadIdx.y * warp_size + threadIdx.x; i < cb_size_k; i += nwarps * warp_size) {
-            smem_cb[i] = cb_src_k[i];
+    // Stage the small TCQ1 books only. Two full L12 tables would add
+    // 32 KiB per block and displace the attention tiles.
+    constexpr bool stage_k = type_K == GGML_TYPE_TURBO1_TCQ;
+    constexpr bool stage_v = type_V == GGML_TYPE_TURBO1_TCQ;
+    __shared__ float small_k[stage_k ? 256 : 1];
+    __shared__ float small_v[stage_v ? 256 : 1];
+    if constexpr (stage_k || stage_v) {
+        for (int i = threadIdx.y * warp_size + threadIdx.x; i < 256; i += nwarps * warp_size) {
+            if constexpr (stage_k) small_k[i] = d_turbo1_tcq_codebook[i];
+            if constexpr (stage_v) small_v[i] = d_turbo1_tcq_codebook_v[i];
         }
-    }
-    if constexpr (cb_size_v > 0) {
-        const float * cb_src_v = type_V == GGML_TYPE_TURBO3_TCQ ? d_turbo3_tcq_codebook_v_fattn :
-                                     type_V == GGML_TYPE_TURBO2_TCQ ? d_turbo2_tcq_codebook_v_fattn :
-                                                                      d_turbo1_tcq_codebook_v;
-        for (int i = threadIdx.y * warp_size + threadIdx.x; i < cb_size_v; i += nwarps * warp_size) {
-            smem_cb_v[i] = cb_src_v[i];
-        }
-    }
-    if constexpr (cb_size_k > 0 || cb_size_v > 0) {
         __syncthreads();
     }
+    const float * smem_cb   = stage_k ? small_k : d_tcq_rank_k;
+    const float * smem_cb_v = stage_v ? small_v : d_tcq_rank_v;
 
     T_B_KQ    Q_B[(Q_in_reg ? DKQ/(2*T_B_KQ::J) : 1)];
 #if defined(TURING_MMA_AVAILABLE)

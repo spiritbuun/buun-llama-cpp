@@ -1,7 +1,7 @@
-# TCQ Codebook Binaries
+# Legacy TCQ codebooks
 
-Raw float32 arrays. 3-bit = 512 floats (2048 bytes), 2-bit = 256 floats (1024 bytes).
-Load at runtime via `TURBO_TCQ_CB=<path>` (3-bit) or `TURBO_TCQ_CB2=<path>` (2-bit).
+These benchmark results and binaries are for the former 512-state TCQ3 and 256-state TCQ2
+codecs. Do not load them into the current L12 codecs. See the [current codebook format](../README.md#custom-codebooks).
 
 ## Best codebooks
 

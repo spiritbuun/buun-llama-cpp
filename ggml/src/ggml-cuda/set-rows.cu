@@ -1,6 +1,7 @@
 #include "set-rows.cuh"
 #include "cpy-utils.cuh"
 #include "turbo-quant-cuda.cuh"
+#include "tcq-rank12-encode.cuh"
 #include "turbo-tcq-alpha.cuh"
 #include <cstring>
 #include <cerrno>
@@ -134,8 +135,6 @@ static void init_tcq_error_dump(int device) {
     if (n <= 0 || n > 500000) return;
     // Only allocate dump buffers on the first device that requests them
     if (tcq_dump_device >= 0) {
-        // Already allocated on another device — just set the symbol pointers for this device
-        cudaMemcpyToSymbol(d_tcq_dump_max, &n, sizeof(int));
         return;
     }
     tcq_dump_n = n;
@@ -968,25 +967,36 @@ static int ragged_tcq1_shared_bt(int device) {
     return use_shared[device];
 }
 
-template<typename idx_t>
-static int ragged_tcq2_shared_bt(int device) {
-    static int use_shared[GGML_CUDA_MAX_DEVICES] = {};
-    static bool checked[GGML_CUDA_MAX_DEVICES] = {};
-    if (checked[device]) return use_shared[device];
-    checked[device] = true;
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    const char * env = getenv("TURBO_TCQ_SHARED_BT");
-    if (!env || atoi(env) != 0) {
-        constexpr int bytes = 128 * 64;
-        int max_shared_optin = 0;
-        CUDA_CHECK(cudaDeviceGetAttribute(&max_shared_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-        if (max_shared_optin >= bytes) {
-            CUDA_SET_SHARED_MEMORY_LIMIT(k_set_rows_turbo2_tcq<idx_t>, bytes);
-            use_shared[device] = 1;
+template<int bits, typename idx_t, typename block_t>
+static void launch_tcq_rank(ggml_backend_cuda_context & ctx, const float * src, const idx_t * ids,
+                            block_t * dst, int64_t groups, int64_t nrows, tcq_rank_rows rows) {
+    tcq_rank_load();
+    load_tcq_norm_alpha(ctx.device);
+    init_tcq_error_dump(ctx.device);
+
+    cudaStream_t stream = ctx.stream();
+    constexpr size_t shared = tcq_history_words<bits, false>() * sizeof(uint32_t);
+    if (nrows <= 28) {
+        if (bits == 3 && nrows > 14) {
+            tcq_native::encode<bits, 256><<<groups, 256, shared, stream>>>(src, ids, dst, rows, 0, nullptr);
+        } else {
+            tcq_native::encode<bits, 512><<<groups, 512, shared, stream>>>(src, ids, dst, rows, 0, nullptr);
         }
+        return;
     }
+
+    // Keep enough CTAs in flight for prefill without scaling backtrace
+    // storage with context/batch size. Reuse on the same stream (<=52 MiB).
+    constexpr int64_t batch = 2048;
+    ggml_cuda_pool_alloc<uint32_t> scratch(ctx.pool(), std::min(groups, batch) * tcq_history_words<bits, true>());
+    for (int64_t first = 0; first < groups; first += batch) {
+        const int count = std::min(groups - first, batch);
+#if defined(GGML_USE_HIP)
+        tcq_wave64::encode<bits, 128><<<count, 128, 0, stream>>>(src, ids, dst, rows, first, scratch.get());
+#else
+        tcq_native::encode<bits, 128><<<count, 128, 0, stream>>>(src, ids, dst, rows, first, scratch.get());
 #endif
-    return use_shared[device];
+    }
 }
 
 template<typename idx_t>
@@ -1021,12 +1031,8 @@ static __global__ void k_ragged_turbo3_tcq_overlay(
     float xr[128];
     const float norm = __half2float(blk->norm) * alpha;
     for (int t = 0; t < 128; t++) {
-        const int bit_pos = t * 3;
-        const int byte_idx = bit_pos / 8;
-        const int bit_off = bit_pos % 8;
-        const uint16_t raw = (uint16_t)blk->qs[byte_idx] | ((uint16_t)blk->qs[byte_idx + 1] << 8);
-        const int state = (raw >> bit_off) & 0x1FF;
-        xr[t] = (is_k ? d_turbo3_tcq_codebook : d_turbo3_tcq_codebook_v)[state];
+        const int state = tcq_rank_state(blk->qs, t * 3);
+        xr[t] = (is_k ? d_tcq_rank_k : d_tcq_rank_v)[state];
     }
     if (!is_k && v_rotated) {
         for (int j = 0; j < 128; j++) dst_blk[j] = __float2half(xr[j] * norm);
@@ -1072,12 +1078,8 @@ static __global__ void k_ragged_turbo2_tcq_overlay(
     float xr[128];
     const float norm = __half2float(blk->norm) * alpha;
     for (int t = 0; t < 128; t++) {
-        const int bit_pos = t * 2;
-        const int byte_idx = bit_pos / 8;
-        const int bit_off = bit_pos % 8;
-        const uint16_t raw = (uint16_t)blk->qs[byte_idx] | ((uint16_t)blk->qs[byte_idx + 1] << 8);
-        const int state = (raw >> bit_off) & 0xFF;
-        xr[t] = (is_k ? d_turbo2_tcq_codebook : d_turbo2_tcq_codebook_v)[state];
+        const int state = tcq_rank_state(blk->qs, t * 2);
+        xr[t] = (is_k ? d_tcq_rank_k : d_tcq_rank_v)[state];
     }
     if (!is_k && v_rotated) {
         for (int j = 0; j < 128; j++) dst_blk[j] = __float2half(xr[j] * norm);
@@ -1537,52 +1539,14 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
                     }
 
                     if (ragged_has_turbo3_tcq[ctx.device]) {
-                        static bool tcq3_cb_loaded[GGML_CUDA_MAX_DEVICES] = {};
-                        static int tcq3_hot_e = -1; if (tcq3_hot_e < 0) tcq3_hot_e = getenv("TURBO_TCQ_HOTSWAP") ? 1 : 0;
-                        if (!tcq3_cb_loaded[ctx.device] || tcq3_hot_e) {
-                            turbo_tcq_load_kv_encode();
-                            if (!tcq3_cb_loaded[ctx.device]) {
-                                tcq3_cb_loaded[ctx.device] = true;
-                                load_tcq_norm_alpha(ctx.device);
-                                init_tcq_error_dump(ctx.device);
-                            }
-                        }
                         const int64_t qs1 = bpr * (int64_t) sizeof(block_turbo3_tcq);
                         const int64_t qs2 = ne1 * qs1;
                         const int64_t qs3 = ne2 * qs2;
                         ensure_ragged_tmp(ctx.device, &ragged_tcq_tmp3[ctx.device], &ragged_tcq_tmp3_bytes[ctx.device],
                                 tmp_groups * (int64_t) sizeof(block_turbo3_tcq));
-#if defined(GGML_USE_HIP)
-                        ensure_tcq_bt_buf(ctx.device, n_blk_total * 128 * 64);
-                        // gfx1201 A/B: 512 threads wins small decode batches, 256 wins the
-                        // middle range, and 128 wins large batches/fill.
-                        const bool tcq3_rdna4 = GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc);
-                        if (tcq3_rdna4 && ne01 <= 14) {
-                            k_set_rows_turbo3_tcq<512, idx_t><<<(int)n_blk_total, 512, 0, stream>>>(
-                                (const float *) src0_d, src1_d, (block_turbo3_tcq *) ragged_tcq_tmp3[ctx.device],
-                                n_blk_total, tcq_bt_buf[ctx.device], 0, ne00, ne01, ne02, ne10, ne11, ne12, ne13,
-                                s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, rg_is_k, kvmean_mu, qs1, qs2, qs3,
-                                ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
-                        } else if (tcq3_rdna4 && ne01 <= 28) {
-                            k_set_rows_turbo3_tcq<256, idx_t><<<(int)n_blk_total, 256, 0, stream>>>(
-                                (const float *) src0_d, src1_d, (block_turbo3_tcq *) ragged_tcq_tmp3[ctx.device],
-                                n_blk_total, tcq_bt_buf[ctx.device], 0, ne00, ne01, ne02, ne10, ne11, ne12, ne13,
-                                s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, rg_is_k, kvmean_mu, qs1, qs2, qs3,
-                                ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
-                        } else {
-                            k_set_rows_turbo3_tcq<128, idx_t><<<(int)n_blk_total, 128, 0, stream>>>(
-                                (const float *) src0_d, src1_d, (block_turbo3_tcq *) ragged_tcq_tmp3[ctx.device],
-                                n_blk_total, tcq_bt_buf[ctx.device], 0, ne00, ne01, ne02, ne10, ne11, ne12, ne13,
-                                s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, rg_is_k, kvmean_mu, qs1, qs2, qs3,
-                                ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
-                        }
-#else
-                        k_set_rows_turbo3_tcq_warp<idx_t><<<(int)n_blk_total, 32, 0, stream>>>(
-                            (const float *) src0_d, src1_d, (block_turbo3_tcq *) ragged_tcq_tmp3[ctx.device],
-                            n_blk_total, ne00, ne01, ne02, ne10, ne11, ne12, ne13,
-                            s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, rg_is_k, kvmean_mu, qs1, qs2, qs3,
-                            ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
-#endif
+                        launch_tcq_rank<3>(ctx, (const float *) src0_d, src1_d, (block_turbo3_tcq *) ragged_tcq_tmp3[ctx.device],
+                                n_blk_total, ne01, {s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, qs1, qs2, qs3,
+                                ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd, rg_is_k, kvmean_mu});
                         k_ragged_turbo3_tcq_overlay<idx_t><<<num_blocks, CUDA_SET_ROWS_BLOCK_SIZE, 0, stream>>>(
                             src1_d, (const block_turbo3_tcq *) ragged_tcq_tmp3[ctx.device], (half *) dst->data, n_blk_total,
                             s10_i, s11_i, s12_i, qs1, qs2, qs3, s1, s2, s3,
@@ -1591,28 +1555,14 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
                     }
 
                     if (ragged_has_turbo2_tcq[ctx.device]) {
-                        static bool tcq2_cb_loaded[GGML_CUDA_MAX_DEVICES] = {};
-                        static int tcq2_hot_e = -1; if (tcq2_hot_e < 0) tcq2_hot_e = getenv("TURBO_TCQ_HOTSWAP") ? 1 : 0;
-                        if (!tcq2_cb_loaded[ctx.device] || tcq2_hot_e) {
-                            turbo2_tcq_load_kv_encode();
-                            if (!tcq2_cb_loaded[ctx.device]) {
-                                tcq2_cb_loaded[ctx.device] = true;
-                                load_tcq_norm_alpha(ctx.device);
-                                init_tcq_error_dump(ctx.device);
-                            }
-                        }
                         const int64_t qs1 = bpr * (int64_t) sizeof(block_turbo2_tcq);
                         const int64_t qs2 = ne1 * qs1;
                         const int64_t qs3 = ne2 * qs2;
                         ensure_ragged_tmp(ctx.device, &ragged_tcq_tmp2[ctx.device], &ragged_tcq_tmp2_bytes[ctx.device],
                                 tmp_groups * (int64_t) sizeof(block_turbo2_tcq));
-                        const int use_shared = ragged_tcq2_shared_bt<idx_t>(ctx.device);
-                        if (!use_shared) ensure_tcq_bt_buf(ctx.device, n_blk_total * 128 * 64);
-                        k_set_rows_turbo2_tcq<idx_t><<<(int)n_blk_total, 256, use_shared ? 128 * 64 : 0, stream>>>(
-                            (const float *) src0_d, src1_d, (block_turbo2_tcq *) ragged_tcq_tmp2[ctx.device],
-                            n_blk_total, tcq_bt_buf[ctx.device], use_shared, ne00, ne01, ne02, ne10, ne11, ne12, ne13,
-                            s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, rg_is_k, kvmean_mu, qs1, qs2, qs3,
-                            ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
+                        launch_tcq_rank<2>(ctx, (const float *) src0_d, src1_d, (block_turbo2_tcq *) ragged_tcq_tmp2[ctx.device],
+                                n_blk_total, ne01, {s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, qs1, qs2, qs3,
+                                ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd, rg_is_k, kvmean_mu});
                         k_ragged_turbo2_tcq_overlay<idx_t><<<num_blocks, CUDA_SET_ROWS_BLOCK_SIZE, 0, stream>>>(
                             src1_d, (const block_turbo2_tcq *) ragged_tcq_tmp2[ctx.device], (half *) dst->data, n_blk_total,
                             s10_i, s11_i, s12_i, qs1, qs2, qs3, s1, s2, s3,
@@ -1801,149 +1751,22 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
                 ne00, ne01, ne02, ne03, ne10, ne11, ne12, ne13,
                 nb01, nb02, nb03, nb10, nb11, nb12, nb1, nb2, nb3, stream, turbo_tap_mu(ctx, dst, ne00));
         }
-    } else if (dst->type == GGML_TYPE_TURBO3_TCQ) {
-        GGML_ASSERT(ne00 % QK_TURBO3_TCQ == 0);
-        const int64_t ne_total_groups = (ne00 * ne01 * ne02 * ne03) / QK_TURBO3_TCQ;
-        // Runtime codebook loading: TURBO_TCQ_CB overrides compiled-in codebook (per-device)
-        {
-            static bool tcq_cb_loaded[GGML_CUDA_MAX_DEVICES] = {};
-            static int tcq_hot_e = -1; if (tcq_hot_e < 0) tcq_hot_e = getenv("TURBO_TCQ_HOTSWAP") ? 1 : 0;
-            if (!tcq_cb_loaded[ctx.device] || tcq_hot_e) {
-                turbo_tcq_load_kv_encode();                 // self-gates on mtime under hotswap
-                if (!tcq_cb_loaded[ctx.device]) {
-                    tcq_cb_loaded[ctx.device] = true;
-                    load_tcq_norm_alpha(ctx.device);
-                    init_tcq_error_dump(ctx.device);
-                }
-            }
-            {   // TURBO_TCQ_TIEHI tie-break probe (this TU's __device__ flag)
-                static bool tiehi_set[GGML_CUDA_MAX_DEVICES] = {};
-                if (!tiehi_set[ctx.device]) {
-                    tiehi_set[ctx.device] = true;
-                    static const int tiehi = getenv("TURBO_TCQ_TIEHI") ? 1 : 0;
-                    if (tiehi) {
-                        cudaMemcpyToSymbol(d_tcq_tiehi, &tiehi, sizeof(int));
-                        fprintf(stderr, "TCQ encode: tie-break probe ON (prefer-high predecessor)\n");
-                    }
-                }
-            }
-        }
-        // TCQ Viterbi encode: one warp per group on CUDA, width-tuned block kernel on HIP.
-        const int64_t s01_f = nb01/sizeof(float); const int64_t s02_f = nb02/sizeof(float); const int64_t s03_f = nb03/sizeof(float);
-        const int64_t s10_i = nb10/sizeof(idx_t); const int64_t s11_i = nb11/sizeof(idx_t); const int64_t s12_i = nb12/sizeof(idx_t);
-        const int iq_is_k = (strncmp(dst->name, "cache_k_", 8) == 0) ? 1 : 0;
-        if (ne_total_groups > 0 && ne00 > 0 && ne01 > 0 && ne02 > 0 && ne11 > 0 && ne12 > 0) {
-            const uint3 ne00_fd = init_fastdiv_values((uint32_t) ne00);
-            const uint3 ne01_fd = init_fastdiv_values((uint32_t) ne01);
-            const uint3 ne02_fd = init_fastdiv_values((uint32_t) ne02);
-            const uint3 ne11_fd = init_fastdiv_values((uint32_t) ne11);
-            const uint3 ne12_fd = init_fastdiv_values((uint32_t) ne12);
-            const float * kvmean_mu = nullptr;
-            if (strncmp(dst->name, "cache_k_l", 9) == 0 || strncmp(dst->name, "cache_v_l", 9) == 0) {
-                const int pf_layer = atoi(dst->name + 9);
-                if (pf_layer >= 0 && pf_layer < PFHEAD_MAX_L && ne00 <= PFHEAD_MAX_C) {
-                    const int model_id = turbo_meansub_id_from_name(dst->name);
-                    const float * tbl = iq_is_k ? turbo_kmean_table(ctx.device, stream, model_id)
-                                               : turbo_vmean_table_enc(ctx.device, stream, model_id);
-                    if (tbl) kvmean_mu = tbl + (size_t) pf_layer * PFHEAD_MAX_C;
-                }
-            }
-#if defined(GGML_USE_HIP)
-            ensure_tcq_bt_buf(ctx.device, ne_total_groups * 128 * 64);
-            // gfx1201 A/B: 512 threads wins small decode batches, 256 wins the
-            // middle range, and 128 wins large batches/fill.
-            const bool tcq3_rdna4 = GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc);
-            if (tcq3_rdna4 && ne01 <= 14) {
-                k_set_rows_turbo3_tcq<512, idx_t><<<(int)ne_total_groups, 512, 0, stream>>>(
-                    src0_d, src1_d, (block_turbo3_tcq *)dst->data,
-                    ne_total_groups, tcq_bt_buf[ctx.device], 0, ne00, ne01, ne02, ne10, ne11, ne12, ne13,
-                    s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, iq_is_k, kvmean_mu, nb1, nb2, nb3,
-                    ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
-            } else if (tcq3_rdna4 && ne01 <= 28) {
-                k_set_rows_turbo3_tcq<256, idx_t><<<(int)ne_total_groups, 256, 0, stream>>>(
-                    src0_d, src1_d, (block_turbo3_tcq *)dst->data,
-                    ne_total_groups, tcq_bt_buf[ctx.device], 0, ne00, ne01, ne02, ne10, ne11, ne12, ne13,
-                    s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, iq_is_k, kvmean_mu, nb1, nb2, nb3,
-                    ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
+    } else if (dst->type == GGML_TYPE_TURBO3_TCQ || dst->type == GGML_TYPE_TURBO2_TCQ) {
+        GGML_ASSERT(ne00 % 128 == 0);
+        const int64_t groups = (ne00 / 128) * ne01 * ne02 * ne03;
+        if (groups > 0 && ne11 > 0 && ne12 > 0) {
+            const tcq_rank_rows rows = {
+                int64_t(nb01 / sizeof(float)), int64_t(nb02 / sizeof(float)), int64_t(nb03 / sizeof(float)),
+                int64_t(nb10 / sizeof(idx_t)), int64_t(nb11 / sizeof(idx_t)), int64_t(nb12 / sizeof(idx_t)),
+                int64_t(nb1), int64_t(nb2), int64_t(nb3), init_fastdiv_values(ne00), init_fastdiv_values(ne01),
+                init_fastdiv_values(ne02), init_fastdiv_values(ne11), init_fastdiv_values(ne12),
+                strncmp(dst->name, "cache_k_", 8) == 0, turbo_tap_mu(ctx, dst, ne00)
+            };
+            if (dst->type == GGML_TYPE_TURBO3_TCQ) {
+                launch_tcq_rank<3>(ctx, (const float *) src0_d, src1_d, (block_turbo3_tcq *) dst->data, groups, ne01, rows);
             } else {
-                k_set_rows_turbo3_tcq<128, idx_t><<<(int)ne_total_groups, 128, 0, stream>>>(
-                    src0_d, src1_d, (block_turbo3_tcq *)dst->data,
-                    ne_total_groups, tcq_bt_buf[ctx.device], 0, ne00, ne01, ne02, ne10, ne11, ne12, ne13,
-                    s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, iq_is_k, kvmean_mu, nb1, nb2, nb3,
-                    ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
+                launch_tcq_rank<2>(ctx, (const float *) src0_d, src1_d, (block_turbo2_tcq *) dst->data, groups, ne01, rows);
             }
-#else
-            k_set_rows_turbo3_tcq_warp<idx_t><<<(int)ne_total_groups, 32, 0, stream>>>(
-                src0_d, src1_d, (block_turbo3_tcq *)dst->data,
-                ne_total_groups, ne00, ne01, ne02, ne10, ne11, ne12, ne13,
-                s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, iq_is_k, kvmean_mu, nb1, nb2, nb3,
-                ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
-#endif
-        }
-    } else if (dst->type == GGML_TYPE_TURBO2_TCQ) {
-        GGML_ASSERT(ne00 % QK_TURBO2_TCQ == 0);
-        const int64_t ne_total_groups = (ne00 * ne01 * ne02 * ne03) / QK_TURBO2_TCQ;
-        // Runtime codebook loading: TURBO_TCQ_CB_K/_V (?? TURBO_TCQ_CB) override the compiled-in
-        // 2-bit K/V codebooks (per-device). V defaults to a copy of the compiled-in K book.
-        {
-            static bool tcq2_cb_loaded[GGML_CUDA_MAX_DEVICES] = {};
-            static int tcq2_hot_e = -1; if (tcq2_hot_e < 0) tcq2_hot_e = getenv("TURBO_TCQ_HOTSWAP") ? 1 : 0;
-            if (!tcq2_cb_loaded[ctx.device] || tcq2_hot_e) {
-                turbo2_tcq_load_kv_encode();                // self-gates on mtime under hotswap
-                if (!tcq2_cb_loaded[ctx.device]) {
-                    tcq2_cb_loaded[ctx.device] = true;
-                    load_tcq_norm_alpha(ctx.device);
-                    init_tcq_error_dump(ctx.device);
-                }
-            }
-        }
-        // 2-bit TCQ Viterbi encode: 256 threads per block. Compressed backtrace
-        // stores one predecessor per 64 low-state groups per step (same as turbo3_tcq).
-        const int64_t s01_f = nb01/sizeof(float); const int64_t s02_f = nb02/sizeof(float); const int64_t s03_f = nb03/sizeof(float);
-        const int64_t s10_i = nb10/sizeof(idx_t); const int64_t s11_i = nb11/sizeof(idx_t); const int64_t s12_i = nb12/sizeof(idx_t);
-        const int iq_is_k = (strncmp(dst->name, "cache_k_", 8) == 0) ? 1 : 0;
-        if (ne_total_groups > 0 && ne00 > 0 && ne01 > 0 && ne02 > 0 && ne11 > 0 && ne12 > 0) {
-            static int tcq2_use_shared_bt[GGML_CUDA_MAX_DEVICES] = {};
-            static bool tcq2_bt_checked[GGML_CUDA_MAX_DEVICES] = {};
-            constexpr int tcq2_bt_shared_bytes = 128 * 64;
-            if (!tcq2_bt_checked[ctx.device]) {
-                tcq2_bt_checked[ctx.device] = true;
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-                const char * tcq_shared_bt_env = getenv("TURBO_TCQ_SHARED_BT");
-                if (!tcq_shared_bt_env || atoi(tcq_shared_bt_env) != 0) {
-                    int max_shared_optin = 0;
-                    CUDA_CHECK(cudaDeviceGetAttribute(&max_shared_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, ctx.device));
-                    if (max_shared_optin >= tcq2_bt_shared_bytes) {
-                        CUDA_SET_SHARED_MEMORY_LIMIT(k_set_rows_turbo2_tcq<idx_t>, tcq2_bt_shared_bytes);
-                        tcq2_use_shared_bt[ctx.device] = 1;
-                    }
-                }
-#endif
-            }
-            if (!tcq2_use_shared_bt[ctx.device]) {
-                ensure_tcq_bt_buf(ctx.device, ne_total_groups * 128 * 64);
-            }
-            const uint3 ne00_fd = init_fastdiv_values((uint32_t) ne00);
-            const uint3 ne01_fd = init_fastdiv_values((uint32_t) ne01);
-            const uint3 ne02_fd = init_fastdiv_values((uint32_t) ne02);
-            const uint3 ne11_fd = init_fastdiv_values((uint32_t) ne11);
-            const uint3 ne12_fd = init_fastdiv_values((uint32_t) ne12);
-            const int shared_bytes = tcq2_use_shared_bt[ctx.device] ? tcq2_bt_shared_bytes : 0;
-            const float * kvmean_mu = nullptr;
-            if (strncmp(dst->name, "cache_k_l", 9) == 0 || strncmp(dst->name, "cache_v_l", 9) == 0) {
-                const int pf_layer = atoi(dst->name + 9);
-                if (pf_layer >= 0 && pf_layer < PFHEAD_MAX_L && ne00 <= PFHEAD_MAX_C) {
-                    const int model_id = turbo_meansub_id_from_name(dst->name);
-                    const float * tbl = iq_is_k ? turbo_kmean_table(ctx.device, stream, model_id)
-                                               : turbo_vmean_table_enc(ctx.device, stream, model_id);
-                    if (tbl) kvmean_mu = tbl + (size_t) pf_layer * PFHEAD_MAX_C;
-                }
-            }
-            k_set_rows_turbo2_tcq<idx_t><<<(int)ne_total_groups, 256, shared_bytes, stream>>>(
-                src0_d, src1_d, (block_turbo2_tcq *)dst->data,
-                ne_total_groups, tcq_bt_buf[ctx.device], tcq2_use_shared_bt[ctx.device], ne00, ne01, ne02, ne10, ne11, ne12, ne13,
-                s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, iq_is_k, kvmean_mu, nb1, nb2, nb3,
-                ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
         }
     } else if (dst->type == GGML_TYPE_TURBO1_TCQ) {
         GGML_ASSERT(ne00 % QK_TURBO1_TCQ == 0);

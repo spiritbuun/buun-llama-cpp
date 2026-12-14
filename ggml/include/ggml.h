@@ -435,8 +435,7 @@ extern "C" {
         GGML_TYPE_TURBO3_0 = 43, // TurboQuant 3-bit KV cache: 2-bit PolarQuant + 1-bit QJL
         GGML_TYPE_TURBO4_0 = 44, // TurboQuant 4-bit KV cache: 3-bit PolarQuant + 1-bit QJL
         GGML_TYPE_TURBO2_0 = 45, // TurboQuant 2-bit KV cache: 2-bit PolarQuant, no QJL
-        GGML_TYPE_TURBO3_TCQ = 46, // TurboQuant 3-bit KV cache: TCQ (Trellis-Coded Quantization)
-        GGML_TYPE_TURBO2_TCQ = 47, // TurboQuant 2-bit KV cache: TCQ (k=2, L=8, 256 states)
+        // 46/47 reserved: legacy L9/L8 TCQ packets are not L12-compatible.
         GGML_TYPE_TURBO8_0 = 48, // TurboQuant 8-bit KV cache: FWHT + uniform 256-level grid + per-block absmax, no QJL
         GGML_TYPE_TURBO1   = 49, // RESERVED (codec removed 2026-07-05; slot kept for gguf type-id stability)
         GGML_TYPE_TURBO1_NSN = 50, // RESERVED (codec removed 2026-07-05)
@@ -494,7 +493,9 @@ extern "C" {
         GGML_TYPE_EXL3N_8 = 90,
         GGML_TYPE_PTQ1_0 = 91, // Prism ternary group-128; GGUF wire id 143
         GGML_TYPE_F8_E8M0 = 92, // OCP MX E8M0 power-of-two scale (2^(x-127)), one byte per element
-        GGML_TYPE_COUNT   = 93,
+        GGML_TYPE_TURBO3_TCQ = 93, // rank L12, 3-bit KV
+        GGML_TYPE_TURBO2_TCQ = 94, // rank L12, 2-bit KV
+        GGML_TYPE_COUNT   = 95,
     };
 
     // EXL3 helpers: the type encodes the bit width and the codebook.

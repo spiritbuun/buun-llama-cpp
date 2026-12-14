@@ -1079,6 +1079,8 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_turbo2_0,
         .from_float_ref           = (ggml_from_float_t) quantize_row_turbo2_0_ref,
     },
+    [46] = { .type_name = "DEPRECATED" }, // former turbo3_tcq (L9)
+    [47] = { .type_name = "DEPRECATED" }, // former turbo2_tcq (L8)
     [GGML_TYPE_TURBO3_TCQ] = {
         .type_name                = "turbo3_tcq",
         .blck_size                = QK_TURBO3_TCQ,

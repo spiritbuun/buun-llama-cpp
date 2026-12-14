@@ -8,8 +8,8 @@ extern "C" {
 
 // Fork wire namespace: upstream 8 has different op/type IDs. The high bit
 // prevents either peer from treating the other's tensors as compatible.
-// Bumped for GGML_OP_KQ_MASK_POS / GGML_OP_HOST_FEED opcode table so mixed-dialect RPC peers fail cleanly at HELLO.
-#define RPC_PROTO_MAJOR_VERSION    (0x80 | 9)
+// L12 TCQ2/TCQ3 use new type IDs and incompatible packet layouts.
+#define RPC_PROTO_MAJOR_VERSION    (0x80 | 10)
 #define RPC_PROTO_MINOR_VERSION    0
 // HELLO checks major/minor only. An enum/layout change must bump a checked
 // version, not merely this informational patch field.
@@ -17,7 +17,7 @@ extern "C" {
 
 #ifdef  __cplusplus
 static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT changed - review fork RPC wire version");
-static_assert(GGML_TYPE_COUNT == 93, "GGML_TYPE_COUNT changed - review fork RPC wire version");
+static_assert(GGML_TYPE_COUNT == 95, "GGML_TYPE_COUNT changed - review fork RPC wire version");
 #endif
 
 #define GGML_RPC_MAX_SERVERS       16

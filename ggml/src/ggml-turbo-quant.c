@@ -334,7 +334,7 @@ void quantize_row_turbo3_tcq_ref(const float * GGML_RESTRICT x, block_turbo3_tcq
         float norm = 0.0f;
         for (int j = 0; j < QK_TURBO3_TCQ; j++) norm += x[i*QK_TURBO3_TCQ + j] * x[i*QK_TURBO3_TCQ + j];
         y[i].norm = GGML_FP32_TO_FP16(sqrtf(norm));
-        memset(y[i].qs, 0, 49);
+        memset(y[i].qs, 0, sizeof(y[i].qs));
     }
 }
 
@@ -375,7 +375,7 @@ void quantize_row_turbo2_tcq_ref(const float * GGML_RESTRICT x, block_turbo2_tcq
 		float norm = 0.0f;
 		for (int j = 0; j < QK_TURBO2_TCQ; j++) norm += x[i*QK_TURBO2_TCQ + j] * x[i*QK_TURBO2_TCQ + j];
 		y[i].norm = GGML_FP32_TO_FP16(sqrtf(norm));
-		memset(y[i].qs, 0, 33);
+		memset(y[i].qs, 0, sizeof(y[i].qs));
 	}
 }
 
