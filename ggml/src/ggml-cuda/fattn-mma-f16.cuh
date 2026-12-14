@@ -715,7 +715,7 @@ static __device__ __forceinline__ void flash_attn_ext_turbo8_load_tile(
 // (3) half-typed smem codebook (bank rows 8 -> 4): +0.6% t/s for +0.29% PPL — reverted, the
 //     LUT gather serialization is also not binding; and warp-per-row at its best config
 //     (nbatch_fa=32 + half cb) reached only 27.6 vs the incumbent's 28.3-28.5.
-template <ggml_type turbo_type, int D, int stride_tile, int nbatch_fa, int nthreads, bool oob_check, bool is_value, bool depth_tile>
+template <ggml_type turbo_type, int D, int stride_tile, int nbatch_fa, int nthreads, bool oob_check, bool is_value, int ncols1, int ncols2>
 static __device__ __forceinline__ void flash_attn_ext_turbo_load_tile(
         const char * __restrict__ raw,
         half2      * __restrict__ tile,
@@ -728,8 +728,10 @@ static __device__ __forceinline__ void flash_attn_ext_turbo_load_tile(
     if constexpr (turbo_type == GGML_TYPE_TURBO2_TCQ || turbo_type == GGML_TYPE_TURBO3_TCQ) {
         constexpr int bits = turbo_type == GGML_TYPE_TURBO2_TCQ ? 2 : 3;
         using packet = std::conditional_t<bits == 2, block_turbo2_tcq, block_turbo3_tcq>;
-        // Split a D256 row across two lanes only for the TCQ2 depth tile.
-        constexpr int lanes = depth_tile && D == 256 && bits == 2 ? 2 : 1;
+        // Ampere's 1x8 decode tile and the RDNA TCQ2 depth tile can
+        // assign a whole 128-value packet to each of two adjacent lanes.
+        constexpr bool dual = D == 256 && ncols2 == 8 && ((ncols1 == 2 && bits == 2) || ncols1 == 1);
+        constexpr int lanes = dual ? 2 : 1;
         const float alpha = is_value ? d_tcq_decode_alpha_v_fattn : d_tcq_decode_alpha_k_fattn;
         for (int row = tid / lanes; row < nbatch_fa; row += nthreads / lanes) {
 #pragma unroll
@@ -742,21 +744,31 @@ static __device__ __forceinline__ void flash_attn_ext_turbo_load_tile(
                 }
                 const char * data = raw + int64_t(row) * stride_bytes + i * sizeof(packet);
                 const float norm = __half2float(reinterpret_cast<const packet *>(data)->norm) * alpha;
+                // Write four consecutive pairs per instruction on the
+                // 1x8 tile to reduce shared-memory bank conflicts.
+                constexpr int pairs = dual && ncols1 == 1 ? 4 : 1;
+                static_assert(stride_tile % pairs == 0);
 #pragma unroll 16
-                for (int b = 0; b < 64; ++b) {
-                    // A pair spans 12 + bits bits. Count from the norm so
-                    // word loads never run beyond the final packet word.
-                    const int bp = 16 + 2 * b * bits;
-                    const int shift = bp % 32;
-                    const char * word = data + 4 * (bp / 32);
-                    uint32_t w;
-                    memcpy(&w, word, 4);
-                    uint32_t pair = w >> shift;
-                    if (shift + 12 + bits > 32) {
-                        memcpy(&w, word + 4, 4);
-                        pair |= w << (32 - shift);
+                for (int base = 0; base < 64; base += pairs) {
+                    half2 values[pairs];
+#pragma unroll
+                    for (int j = 0; j < pairs; ++j) {
+                        const int b = base + j;
+                        // A pair spans 12 + bits bits. Count from the norm so
+                        // word loads never run beyond the final packet word.
+                        const int bp = 16 + 2 * b * bits;
+                        const int shift = bp % 32;
+                        const char * word = data + 4 * (bp / 32);
+                        uint32_t w;
+                        memcpy(&w, word, 4);
+                        uint32_t pair = w >> shift;
+                        if (shift + 12 + bits > 32) {
+                            memcpy(&w, word + 4, 4);
+                            pair |= w << (32 - shift);
+                        }
+                        values[j] = __floats2half2_rn(cb[pair & 4095] * norm, cb[(pair >> bits) & 4095] * norm);
                     }
-                    out[b] = __floats2half2_rn(cb[pair & 4095] * norm, cb[(pair >> bits) & 4095] * norm);
+                    memcpy(out + base, values, sizeof(values));
                 }
             }
         }
@@ -1231,7 +1243,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     "only q8_0, turbo1-4 and TCQ K supported on the compressed MMA path");
                 const char * K_raw = (const char *)K_h2;
                 constexpr int nthreads_turbo = nwarps * ggml_cuda_get_physical_warp_size();
-                flash_attn_ext_turbo_load_tile<type_K, DKQ, stride_tile_K, nbatch_fa, nthreads_turbo, oob_check, false, ncols1 == 2 && ncols2 == 8>(
+                flash_attn_ext_turbo_load_tile<type_K, DKQ, stride_tile_K, nbatch_fa, nthreads_turbo, oob_check, false, ncols1, ncols2>(
                     K_raw + int64_t(k_VKQ_0) * stride_K, tile_K, smem_cb, stride_K, k_VKQ_sup);
             }
             __syncthreads();
@@ -1655,7 +1667,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                         V_base = raw_V + V_off;
                     }
                 }
-                flash_attn_ext_turbo_load_tile<type_V, DV, stride_tile_V, nbatch_fa, nthreads_turbo, oob_check, true, ncols1 == 2 && ncols2 == 8>(
+                flash_attn_ext_turbo_load_tile<type_V, DV, stride_tile_V, nbatch_fa, nthreads_turbo, oob_check, true, ncols1, ncols2>(
                     V_base, tile_V, smem_cb_v, V_pitch, k_VKQ_sup);
                 __syncthreads();
             }
@@ -1842,8 +1854,15 @@ template<int DKQ, int ncols> struct mma_tile_sizes {
 };
 #endif // defined(TURING_MMA_AVAILABLE)
 
+// A block can process three fixup specializations. Allocate its tables
+// once, not once per specialization.
+static __device__ __forceinline__ float * tcq_rank_tile_tables() {
+    __shared__ float labels[2 * 4096];
+    return labels;
+}
+
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool V_is_K_view, bool needs_fixup, bool is_fixup, bool sparse_mask,
-    ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, bool use_sparse = false>
+    ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, bool use_sparse = false, bool stage_rank = false>
 static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const float2 * const __restrict__ Q_f2,
         const half2  * const __restrict__ K_h2,
@@ -1937,8 +1956,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         __syncthreads();
     }
 
-    // Stage the small TCQ1 books only. Two full L12 tables would add
-    // 32 KiB per block and displace the attention tiles.
+    // The small TCQ1 books are always staged.
     constexpr bool stage_k = type_K == GGML_TYPE_TURBO1_TCQ;
     constexpr bool stage_v = type_V == GGML_TYPE_TURBO1_TCQ;
     __shared__ float small_k[stage_k ? 256 : 1];
@@ -1952,6 +1970,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     }
     const float * smem_cb   = stage_k ? small_k : d_tcq_rank_k;
     const float * smem_cb_v = stage_v ? small_v : d_tcq_rank_v;
+    if constexpr (stage_rank) {
+        float * labels = tcq_rank_tile_tables();
+        for (int i = threadIdx.y * warp_size + threadIdx.x; i < 4096; i += nwarps * warp_size) {
+            labels[i]        = d_tcq_rank_k[i];
+            labels[i + 4096] = d_tcq_rank_v[i];
+        }
+        __syncthreads();
+        smem_cb   = labels;
+        smem_cb_v = labels + 4096;
+    }
 
     T_B_KQ    Q_B[(Q_in_reg ? DKQ/(2*T_B_KQ::J) : 1)];
 #if defined(TURING_MMA_AVAILABLE)
@@ -2582,7 +2610,7 @@ static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_u
 
 template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool sparse_mask,
     ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, bool use_sparse = false,
-    bool ordered_indices = false>
+    bool ordered_indices = false, bool stage_rank = false>
 __launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
 static __global__ void flash_attn_ext_f16(
         const char * Q_ptr,
@@ -2736,12 +2764,12 @@ static __global__ void flash_attn_ext_f16(
         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         if (kb0_start == 0) {
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
-            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, sparse_mask, type_K, type_V, indexed>
+            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, sparse_mask, type_K, type_V, indexed, stage_rank>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
-            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, sparse_mask, type_K, type_V, indexed>
+            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, sparse_mask, type_K, type_V, indexed, stage_rank>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
         }
@@ -2785,7 +2813,7 @@ static __global__ void flash_attn_ext_f16(
 
     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     constexpr bool needs_fixup = false;
-    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, sparse_mask, type_K, type_V, indexed>
+    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, sparse_mask, type_K, type_V, indexed, stage_rank>
         (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
          ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
 #else
