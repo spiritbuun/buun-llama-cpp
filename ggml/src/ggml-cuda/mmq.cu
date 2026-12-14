@@ -136,7 +136,8 @@ static ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_tensor * src0, const ggm
 
 static void ggml_cuda_mul_mat_q_impl(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src0_pair,
-        const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, ggml_tensor * dst_pair) {
+        const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, ggml_tensor * dst_pair,
+        bool fuse_swiglu = false) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -230,6 +231,14 @@ static void ggml_cuda_mul_mat_q_impl(
             const int64_t s11 = src1->nb[1] / ts_src1;
             const int64_t s12 = src1->nb[2] / ts_src1;
             const int64_t s13 = src1->nb[3] / ts_src1;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (fuse_swiglu) {
+                GGML_ASSERT(ne10 == ne10_padded);
+                quantize_mmq_swiglu_q8_1_cuda(src1, src1_q8_1, mmq_get_q8_1_ds_layout(src0->type), stream);
+            } else
+#else
+            GGML_UNUSED(fuse_swiglu);
+#endif
             if (use_native_fp4) {
                 static constexpr size_t align_float8 = 32;
                 const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
@@ -369,6 +378,12 @@ void ggml_cuda_mul_mat_q(
         const ggml_tensor * ids, ggml_tensor * dst) {
     ggml_cuda_mul_mat_q_impl(ctx, src0, nullptr, src1, ids, dst, nullptr);
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+void ggml_cuda_mul_mat_q_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_mul_mat_q_impl(ctx, dst->src[0], nullptr, dst->src[1], nullptr, dst, nullptr, true);
+}
+#endif
 
 void ggml_cuda_mul_mat_q_pair(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src0_pair,

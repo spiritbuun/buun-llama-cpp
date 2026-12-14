@@ -47,6 +47,10 @@ void quantize_row_fp8_q8_1_cuda(
         int64_t width, int64_t padded_width, int64_t rows, cudaStream_t stream);
 #endif
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+void quantize_mmq_swiglu_q8_1_cuda(const ggml_tensor * glu, void * vy, mmq_q8_1_ds_layout layout, cudaStream_t stream);
+#endif
+
 void quantize_mmq_q8_1_cuda(
         const float * x, const int32_t * ids, void * vy,
         ggml_type type_src0, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,

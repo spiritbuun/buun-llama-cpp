@@ -1,4 +1,5 @@
 #include "quantize.cuh"
+#include "unary.cuh"
 #include <cstdint>
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
@@ -825,11 +826,11 @@ static __global__ void quantize_mmq_mxfp4(const float * x,
 }
 
 // scatter: grid over tokens, quantize once, write to all the token's compact rows
-template <mmq_q8_1_ds_layout ds_layout, bool scatter, bool quantized_sum = false>
+template <mmq_q8_1_ds_layout ds_layout, bool scatter, bool quantized_sum = false, bool swiglu = false>
 static __global__ void quantize_mmq_q8_1(
         const float * x, const int32_t * ids, void * vy,
         const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int ne1, const int ne2, const int n_expert_used) {
+        const int64_t ne0, const int ne1, const int ne2, const int n_expert_used, const float * up = nullptr) {
 
     constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
@@ -860,7 +861,12 @@ static __global__ void quantize_mmq_q8_1(
     const int64_t iqs     = i0 % QK8_1_MMQ; // quant index in block
 
     // Load 4 floats per thread and calculate max. abs. value between them:
-    const float4 xi = i0 < ne00 ? x4[(base_idx + i00)/4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 xi = i0 < ne00 ? x4[(base_idx + i00)/4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if constexpr (swiglu) {
+        const float4 u = reinterpret_cast<const float4 *>(up)[(base_idx + i00)/4];
+        xi = make_float4(ggml_cuda_op_silu_single(xi.x) * u.x, ggml_cuda_op_silu_single(xi.y) * u.y,
+                         ggml_cuda_op_silu_single(xi.z) * u.z, ggml_cuda_op_silu_single(xi.w) * u.w);
+    }
     float amax = fabsf(xi.x);
     amax = fmaxf(amax, fabsf(xi.y));
     amax = fmaxf(amax, fabsf(xi.z));
@@ -992,6 +998,27 @@ void quantize_row_q8_1_multi_cuda(
     const ggml_cuda_kernel_launch_params launch_params(num_blocks, block_size, 0, stream);
     ggml_cuda_kernel_launch(quantize_q8_1_multi, launch_params, args, ne00, ne0, (uint32_t) ne1);
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+void quantize_mmq_swiglu_q8_1_cuda(const ggml_tensor * glu, void * vy, mmq_q8_1_ds_layout layout, cudaStream_t stream) {
+    // Dense, unpadded rows only. The two inputs have the same layout as the intermediate.
+    const int64_t cols = glu->ne[0];
+    const int64_t rows = glu->ne[1];
+    GGML_ASSERT(cols % (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ) == 0);
+    const dim3 grid(rows, cols / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ));
+    const auto * gate = static_cast<const float *>(glu->src[0]->data);
+    const auto * up   = static_cast<const float *>(glu->src[1]->data);
+    if (layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+        // Q4_K needs the original activation sums for its minimum correction.
+        quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4, false, false, true>
+            <<<grid, CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 0, stream>>>(gate, nullptr, vy, cols, cols, 0, 0, cols, rows, 1, 0, up);
+    } else {
+        GGML_ASSERT(layout == MMQ_Q8_1_DS_LAYOUT_D4);
+        quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, false, false, true>
+            <<<grid, CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 0, stream>>>(gate, nullptr, vy, cols, cols, 0, 0, cols, rows, 1, 0, up);
+    }
+}
+#endif
 
 void quantize_mmq_q8_1_cuda(
         const float * x, const int32_t * ids, void * vy, const ggml_type type_src0,

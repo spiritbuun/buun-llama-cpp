@@ -6181,6 +6181,17 @@ __global__ void dequantize_quanto_f8_bf16(
 
 #endif
 
+static bool ggml_cuda_mmq_batch_allowed(int cc, int64_t batch) {
+    static const int64_t limit = [] {
+        const char * value = std::getenv("GGML_CUDA_MMQ_MAX_BATCH");
+        return value ? std::atoll(value) : int64_t(INT64_MIN);
+    }();
+    const bool datacenter_bf16 = GGML_CUDA_CC_IS_NVIDIA(cc) &&
+        (cc == GGML_CUDA_CC_AMPERE || cc == GGML_CUDA_CC_HOPPER || (cc >= 1000 && cc < GGML_CUDA_CC_BLACKWELL));
+    const int64_t max_batch = limit != INT64_MIN ? limit : (datacenter_bf16 ? 128 : -1);
+    return max_batch < 0 || batch <= max_batch;
+}
+
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -6587,14 +6598,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // 27B: crossover near 192 rows, 1.5-2x faster at 512-2048) -> default 128
     // there. Consumer parts have a far lower BF16 GEMM rate relative to their
     // int8 MMQ rate: RTX 3090 pp2048 is 1.27-1.55x faster on MMQ -> default -1.
-    static const int64_t mmq_max_batch_env = [] {
-        const char * env = std::getenv("GGML_CUDA_MMQ_MAX_BATCH");
-        return env != nullptr ? std::atoll(env) : int64_t(INT64_MIN);
-    }();
-    const bool datacenter_bf16 = GGML_CUDA_CC_IS_NVIDIA(cc) &&
-        (cc == GGML_CUDA_CC_AMPERE || cc == GGML_CUDA_CC_HOPPER || (cc >= 1000 && cc < GGML_CUDA_CC_BLACKWELL));
-    const int64_t mmq_max_batch = mmq_max_batch_env != INT64_MIN ? mmq_max_batch_env : (datacenter_bf16 ? 128 : -1);
-    if (src0_block_aligned && (mmq_max_batch < 0 || ne11 <= mmq_max_batch) &&
+    if (src0_block_aligned && ggml_cuda_mmq_batch_allowed(cc, ne11) &&
             ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
         return;
@@ -18032,6 +18036,56 @@ static int ggml_cuda_try_fuse_ple_conv1d_dw_silu(
     return 0;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// In dense prefill, consume both F32 projections directly while packing the
+// down projection's Q8 input. No F32 SwiGLU intermediate needs to hit VRAM.
+static bool ggml_cuda_fuse_swiglu_mmq(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i, int end) {
+    auto * glu = graph->nodes[i];
+    if (ctx.has_concurrent_events || i + 1 >= end || graph->nodes[i + 1]->op != GGML_OP_MUL_MAT ||
+        glu->ne[1] < 128 || glu->ne[0] % MATRIX_ROW_PADDING || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
+        ggml_get_op_params_i32(glu, 1) || !glu->src[1]) {
+        return false;
+    }
+    auto * dst = graph->nodes[i + 1];
+    const auto * w = dst->src[0];
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (cc != 860 || dst->src[1] != glu || dst->src[2] || dst->src[3] || dst->type != GGML_TYPE_F32 ||
+        glu->type != GGML_TYPE_F32 || !ggml_is_matrix(glu) || !ggml_is_matrix(w) ||
+        !ggml_is_contiguous(glu) || !ggml_is_contiguous(dst) || !ggml_is_contiguous(w) ||
+        !ggml_backend_buft_is_cuda(w->buffer->buft) ||
+        ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+        !ggml_cuda_quantized_layout_aligned(w) || ctx.bf16_glu_outputs.count(glu) ||
+        !ggml_cuda_mmq_batch_allowed(cc, glu->ne[1])) {
+        return false;
+    }
+    switch (w->type) {
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q6_K:
+            break;
+        default:
+            return false;
+    }
+    for (const auto * x : { glu->src[0], glu->src[1] }) {
+        if (x->type != GGML_TYPE_F32 || !ggml_are_same_shape(x, glu) || !ggml_is_contiguous(x) ||
+            !ggml_cuda_is_aligned(x, 16) || ctx.is_retained_bf16_activation(x) || ctx.bf16_glu_outputs.count(x)) {
+            return false;
+        }
+    }
+    if (!ggml_cuda_should_use_mmq(w->type, cc, glu->ne[1], 0) ||
+        !ggml_can_fuse_subgraph(graph, i, { GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 1 })) {
+        return false;
+    }
+    ggml_cuda_mul_mat_q_swiglu(ctx, dst);
+    return true;
+}
+
+#endif
+
 static int ggml_cuda_try_fuse(
         ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,
         int fuse_end = -1, bool strict_bounded = false) {
@@ -18047,6 +18101,11 @@ static int ggml_cuda_try_fuse(
         return 0;
     }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (cgraph->nodes[i]->op == GGML_OP_GLU && ggml_cuda_fuse_swiglu_mmq(*cuda_ctx, cgraph, i, fuse_end)) {
+        return 1;
+    }
+#endif
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i, fuse_end)) {
         return n;
     }
