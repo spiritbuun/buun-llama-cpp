@@ -12,7 +12,6 @@ Baked as `__constant__` literals into:
 - encode: `ggml/src/ggml-cuda/turbo-quant-cuda.cuh` (`d_turbo1_tcq_codebook` / `_v`)
 - decode: `ggml/src/ggml-cuda/fattn.cu` (`d_turbo1_tcq_cb_fattn` / `_v_fattn`)
 Encode/decode arrays are bit-identical; faithful to these .bin to 7.45e-9 (float32 %.8f ULP).
-`TURBO1_TCQ_CB_K` / `TURBO1_TCQ_CB_V` env still override at runtime for future sweeps.
 
 ## Sweep method (deterministic KLD; teacher-forced, no sampling)
 1. Harvested 312.5k unit-norm post-FWHT K/V records (TURBO_EXTRACT, no tap) → 156k K / 156k V.
