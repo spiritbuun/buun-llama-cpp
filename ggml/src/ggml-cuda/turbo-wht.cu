@@ -1,28 +1,23 @@
 #include "turbo-wht.cuh"
+#include "turbo-wht-signs.cuh"
 
-// Sign arrays for FWHT rotation (from turbo-wht.h, seed=42)
-static __constant__ float d_turbo_wht_s1[128] = {
-    -1, 1, 1,-1,-1, 1,-1, 1,-1,-1, 1, 1, 1, 1, 1, 1, 1,-1, 1,-1, 1,-1,-1, 1, 1, 1,-1, 1, 1,-1,-1,-1,
-    -1, 1, 1,-1, 1, 1,-1, 1,-1, 1, 1,-1,-1, 1,-1, 1, 1, 1, 1,-1,-1,-1,-1,-1, 1,-1, 1, 1, 1, 1,-1, 1,
-    -1,-1, 1,-1,-1,-1, 1,-1,-1,-1, 1,-1,-1,-1, 1, 1, 1,-1,-1, 1, 1, 1,-1,-1, 1, 1,-1, 1, 1,-1, 1,-1,
-    -1, 1, 1,-1, 1,-1, 1,-1, 1, 1, 1, 1,-1, 1,-1, 1, 1,-1, 1, 1,-1,-1,-1,-1,-1, 1, 1,-1, 1, 1,-1, 1};
-static __constant__ float d_turbo_wht_s2[128] = {
-     1, 1, 1, 1,-1, 1, 1,-1, 1,-1,-1,-1, 1,-1,-1,-1, 1, 1,-1,-1, 1,-1, 1,-1, 1,-1,-1, 1,-1, 1, 1, 1,
-     1, 1,-1,-1,-1, 1,-1,-1,-1,-1,-1,-1, 1, 1, 1,-1, 1,-1, 1, 1, 1,-1,-1, 1,-1,-1,-1,-1,-1,-1, 1, 1,
-     1,-1, 1,-1,-1,-1,-1, 1,-1, 1,-1, 1,-1,-1, 1, 1,-1, 1,-1, 1, 1,-1, 1,-1,-1,-1,-1, 1,-1,-1, 1,-1,
-     1,-1, 1, 1, 1,-1,-1, 1,-1, 1,-1, 1, 1,-1,-1, 1,-1, 1,-1, 1, 1,-1, 1,-1, 1,-1,-1,-1,-1,-1, 1,-1};
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "unary.cuh"
+#endif
 
 // One block per 128-element group. 128 threads per block.
+template <bool gated>
 static __global__ void k_turbo_wht(
-        const float * __restrict__ src, float * __restrict__ dst,
-        const int64_t n_elements, const int direction) {
+        const float * src, float * dst, const int64_t n_elements, const int direction,
+        const float * mu = nullptr, const float * gate = nullptr, int64_t cols = 0,
+        size_t head_stride = 0, size_t token_stride = 0) {
 
     const int64_t group = blockIdx.x;
     const int64_t offset = group * 128;
     if (offset >= n_elements) return;
 
-    const float * s_first  = (direction == 0) ? d_turbo_wht_s1 : d_turbo_wht_s2;
-    const float * s_second = (direction == 0) ? d_turbo_wht_s2 : d_turbo_wht_s1;
+    const float * s_first  = (direction == 0) ? d_turbo_wht_signs1 : d_turbo_wht_signs2;
+    const float * s_second = (direction == 0) ? d_turbo_wht_signs2 : d_turbo_wht_signs1;
 
     __shared__ float buf[128];
 
@@ -44,9 +39,17 @@ static __global__ void k_turbo_wht(
 
     // Normalize and apply second signs, write output
     constexpr float inv_sqrt_128 = 0.08838834764831845f; // 1/sqrt(128)
-    if (threadIdx.x < 128) {
-        dst[offset + threadIdx.x] = buf[threadIdx.x] * inv_sqrt_128 * s_second[threadIdx.x];
+    float value = buf[threadIdx.x] * inv_sqrt_128 * s_second[threadIdx.x];
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (gated) {
+        const int64_t col = offset % cols + threadIdx.x;
+        const float g = gate[(offset / cols)*token_stride + (col / 256)*head_stride + col % 256];
+        // Round the WHT output before adding the mean, as in the standalone ops.
+        value = __fadd_rn(value, mu[col]);
+        value *= ggml_cuda_op_sigmoid_single(g);
     }
+#endif
+    dst[offset + threadIdx.x] = value;
 }
 
 void ggml_cuda_op_turbo_wht(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -64,5 +67,15 @@ void ggml_cuda_op_turbo_wht(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const int64_t n_elements = ggml_nelements(src0);
     const int64_t n_groups = n_elements / 128;
 
-    k_turbo_wht<<<(int)n_groups, 128, 0, stream>>>(src_d, dst_d, n_elements, direction);
+    k_turbo_wht<false><<<(int)n_groups, 128, 0, stream>>>(src_d, dst_d, n_elements, direction);
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+void ggml_cuda_op_turbo_wht_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * x,
+                                 const ggml_tensor * mu, const ggml_tensor * gate, ggml_tensor * dst) {
+    const int64_t n = ggml_nelements(x);
+    k_turbo_wht<true><<<n / 128, 128, 0, ctx.stream()>>>(
+        (const float *) x->data, (float *) dst->data, n, 1, (const float *) mu->data, (const float *) gate->data,
+        x->ne[0], gate->nb[1] / sizeof(float), gate->nb[2] / sizeof(float));
+}
+#endif

@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "turbo-wht-signs.cuh"
 #include "turbo-tcq-alpha.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
@@ -1019,8 +1020,8 @@ static __global__ void k_turbo3_dequant_f16_inv_fwht(
 
     __shared__ float smem[128];
 
-    const float * s1 = d_turbo_wht_signs1_fattn;
-    const float * s2 = d_turbo_wht_signs2_fattn;
+    const float * s1 = d_turbo_wht_signs1;
+    const float * s2 = d_turbo_wht_signs2;
     constexpr float inv_sqrt_128 = 0.08838834764831845f;
 
     // ne0 in elements, FWHT group = 128 elements = 4 turbo3 blocks of 32
@@ -1070,8 +1071,8 @@ static __global__ void k_turbo4_dequant_f16_inv_fwht(
 
     __shared__ float smem[128];
 
-    const float * s1 = d_turbo_wht_signs1_fattn;
-    const float * s2 = d_turbo_wht_signs2_fattn;
+    const float * s1 = d_turbo_wht_signs1;
+    const float * s2 = d_turbo_wht_signs2;
     constexpr float inv_sqrt_128 = 0.08838834764831845f;
 
     const int n_blocks = (int)(ne0 / QK_TURBO4);
@@ -1108,8 +1109,8 @@ static __global__ void k_turbo4_dequant_f16_kv_inv_fwht(
 
     __shared__ float smem[128];
 
-    const float * s1 = d_turbo_wht_signs1_fattn;
-    const float * s2 = d_turbo_wht_signs2_fattn;
+    const float * s1 = d_turbo_wht_signs1;
+    const float * s2 = d_turbo_wht_signs2;
     constexpr float inv_sqrt_128 = 0.08838834764831845f;
 
     for (int group = 0; group < ne0 / 128; ++group) {
@@ -1165,8 +1166,8 @@ static __global__ void k_turbo8_dequant_f16_inv_fwht(
 
     __shared__ float smem[128];
 
-    const float * s1 = d_turbo_wht_signs1_fattn;
-    const float * s2 = d_turbo_wht_signs2_fattn;
+    const float * s1 = d_turbo_wht_signs1;
+    const float * s2 = d_turbo_wht_signs2;
     constexpr float inv_sqrt_128 = 0.08838834764831845f;
 
     const int n_blocks = (int)(ne0 / QK_TURBO8);
@@ -1300,8 +1301,8 @@ static __global__ void k_turbo1_tcq_dequant_f16(
     const int64_t dst_base = strm * (ne1 * ne2 * ne0) + row * (ne2 * ne0) + head * ne0;
 
     __shared__ float smem[128];
-    const float * s1 = d_turbo_wht_signs1_fattn;
-    const float * s2 = d_turbo_wht_signs2_fattn;
+    const float * s1 = d_turbo_wht_signs1;
+    const float * s2 = d_turbo_wht_signs2;
     const float * cb = is_v ? d_turbo1_tcq_cb_v_fattn : d_turbo1_tcq_cb_fattn;
     constexpr float inv_sqrt_128 = 0.08838834764831845f;
     const int n_blocks = (int)(ne0 / QK_TURBO1_TCQ);
@@ -1369,8 +1370,8 @@ static __global__ void k_turbo2_dequant_f16_inv_fwht(
 
     __shared__ float smem[128];
 
-    const float * s1 = d_turbo_wht_signs1_fattn;
-    const float * s2 = d_turbo_wht_signs2_fattn;
+    const float * s1 = d_turbo_wht_signs1;
+    const float * s2 = d_turbo_wht_signs2;
     constexpr float inv_sqrt_128 = 0.08838834764831845f;
 
     const int n_groups = (int)(ne0 / 128);
@@ -1419,7 +1420,7 @@ static __global__ void k_tcq_rank_inv_fwht(
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const int tid = lane + 32 * q;
-            v[q] = cb[tcq_rank_state(blk->qs, tid * bits)] * d_turbo_wht_signs2_fattn[tid];
+            v[q] = cb[tcq_rank_state(blk->qs, tid * bits)] * d_turbo_wht_signs2[tid];
         }
 #pragma unroll
         for (int h = 1; h <= 16; h *= 2) {
@@ -1438,7 +1439,7 @@ static __global__ void k_tcq_rank_inv_fwht(
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const int tid = lane + 32 * q;
-            const float val = v[q] * inv_sqrt_128 * d_turbo_wht_signs1_fattn[tid]
+            const float val = v[q] * inv_sqrt_128 * d_turbo_wht_signs1[tid]
                             * d_innerq_channel_scale_inv_fattn[tid] * norm;
             const float neighbor = __shfl_xor_sync(~0u, val, 1, 32);
             if ((lane & 1) == 0) {
@@ -1517,8 +1518,8 @@ static __global__ void k_turbo_fwht_forward(
     const int64_t offset = blockIdx.x * 128;
     if (offset >= n_elements) return;
 
-    const float * s1 = d_turbo_wht_signs1_fattn;
-    const float * s2 = d_turbo_wht_signs2_fattn;
+    const float * s1 = d_turbo_wht_signs1;
+    const float * s2 = d_turbo_wht_signs2;
 
     __shared__ float buf[128];
 

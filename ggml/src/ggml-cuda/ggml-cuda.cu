@@ -18119,6 +18119,50 @@ static bool ggml_cuda_fuse_swiglu_mmq(ggml_backend_cuda_context & ctx, ggml_cgra
     return true;
 }
 
+// Qwen gated attention: restore the V mean and apply the strided gate as
+// each inverse WHT group is written. The two intervening views do no work.
+static bool ggml_cuda_fuse_turbo_gate(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i, int end) {
+    if (ctx.has_concurrent_events || i + 6 >= end ||
+        graph->nodes[i + 1]->op != GGML_OP_VIEW || graph->nodes[i + 4]->op != GGML_OP_VIEW) {
+        return false;
+    }
+    const int nodes[] = { i, i + 2, i + 3, i + 5, i + 6 };
+    const int out[] = { i + 6 };
+    const ggml_op ops[] = { GGML_OP_TURBO_WHT, GGML_OP_ADD, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL };
+    if (!ggml_can_fuse_subgraph_ext(graph, nodes, 5, ops, out, 1)) {
+        return false;
+    }
+
+    auto * wht = graph->nodes[i];
+    auto * sum = graph->nodes[i + 2];
+    auto * view = graph->nodes[i + 3];
+    auto * gate = graph->nodes[i + 4];
+    auto * act = graph->nodes[i + 5];
+    auto * dst = graph->nodes[i + 6];
+    if (wht->op_params[0] != 1 || sum->src[0] != wht || view->src[0] != sum ||
+        act->src[0] != gate || ggml_get_unary_op(act) != GGML_UNARY_OP_SIGMOID ||
+        dst->src[0] != view || dst->src[1] != act || !ggml_are_same_shape(view, gate)) {
+        return false;
+    }
+
+    const auto * x = wht->src[0];
+    const auto * mu = sum->src[1];
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (cc != 860 || x->type != GGML_TYPE_F32 || mu->type != GGML_TYPE_F32 ||
+        gate->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(mu) || !ggml_is_contiguous(dst) ||
+        mu->ne[0] != x->ne[0] || ggml_nelements(mu) != x->ne[0] ||
+        gate->ne[0] != 256 || gate->ne[3] != 1 || gate->nb[0] != sizeof(float) ||
+        gate->nb[1] % sizeof(float) || gate->nb[2] % sizeof(float) ||
+        x->ne[0] != gate->ne[0]*gate->ne[1] ||
+        (dst->data != x->data && ggml_cuda_tensors_overlap(dst, x)) ||
+        ggml_cuda_tensors_overlap(dst, mu) || ggml_cuda_tensors_overlap(dst, gate) ||
+        ggml_cuda_find_bf16_projection_input(graph, dst, cc)) {
+        return false;
+    }
+    ggml_cuda_op_turbo_wht_gate(ctx, x, mu, gate, dst);
+    return true;
+}
 #endif
 
 static int ggml_cuda_try_fuse(
@@ -18142,6 +18186,9 @@ static int ggml_cuda_try_fuse(
     }
     if (cgraph->nodes[i]->op == GGML_OP_GLU && ggml_cuda_fuse_swiglu_mmq(*cuda_ctx, cgraph, i, fuse_end)) {
         return 1;
+    }
+    if (cgraph->nodes[i]->op == GGML_OP_TURBO_WHT && ggml_cuda_fuse_turbo_gate(*cuda_ctx, cgraph, i, fuse_end)) {
+        return 6;
     }
 #endif
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i, fuse_end)) {
