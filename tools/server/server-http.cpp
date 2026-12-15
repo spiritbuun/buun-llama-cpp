@@ -517,9 +517,10 @@ bool server_http_context::init_listener(const common_params & params) {
             srv->Get(params.api_prefix + "/index.html", serve_asset_cached("index.html", true, cache_revalidate));
 
             // All remaining assets registered directly from the embedded asset table.
-            // PWA revalidation files (sw.js, manifest, version.json) use no-cache;
+            // PWA revalidation files (service workers, manifest, version.json) use no-cache;
             // everything else is immutable.
             static const std::unordered_set<std::string> no_cache_names = {
+                "service-worker.js",
                 "sw.js",
                 "manifest.webmanifest",
                 "_app/version.json",
