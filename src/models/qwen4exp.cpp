@@ -1194,7 +1194,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         ggml_tensor *                           inp_pos,
         ggml_tensor *                           kq_mask,
         int *                                   sections,
-        int                                     il) {
+        int                                     il,
+        ggml_tensor *                           k_raw_in,
+        ggml_tensor *                           q_idx_in) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
     const int64_t idx_dim = hparams.indexer_head_size;
@@ -1205,7 +1207,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
 
     // cache rows store raw key | pooled key: pooling precedes norm and rotation, so the raw key gets neither
-    ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur,
+    ggml_tensor * k_raw = k_raw_in ? k_raw_in : build_lora_mm(model.layers[il].index_k_proj, cur,
             model.layers[il].index_k_proj_s, model.layers[il].index_k_proj_in_s);
     cb(k_raw, "indexer_k_raw", il);
 
@@ -1252,7 +1254,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
 
-    ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur,
+    ggml_tensor * q = q_idx_in ? q_idx_in : build_lora_mm(model.layers[il].index_q_proj, cur,
             model.layers[il].index_q_proj_s, model.layers[il].index_q_proj_in_s);
     q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
     q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
@@ -1492,23 +1494,63 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const bool qsa = inp_kpool != nullptr &&
                      hparams.dsv4_compress_ratios[il] > 0;
 
-    ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, inp->get_kq_mask(), sections, il) : nullptr;
+    static const bool qsa_bundle_idx = [] {
+        const char * e = std::getenv("LLAMA_QSA_BUNDLE_IDX");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
 
-    // Qwen3Next uses a single Q projection that outputs query + gate
-    ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s, model.layers[il].wq_in_s); // [ (n_embd_head * 2) * n_head, n_tokens ]
-    cb(Qcur_full, "Qcur_full", il);
+    ggml_tensor * k_raw_pre = nullptr;
+    ggml_tensor * q_idx_pre = nullptr;
+    ggml_tensor * Qcur_full = nullptr;
+    ggml_tensor * Kcur      = nullptr;
+    ggml_tensor * Vcur      = nullptr;
+    ggml_tensor * sel       = nullptr;
 
-    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s, model.layers[il].wk_in_s);
-    cb(Kcur, "Kcur", il);
+    if (qsa && qsa_bundle_idx && n_tokens <= 16) {
+        // Schedule indexer k (+ indexer q when sparse) contiguously with Q/K/V so multi-GEMV
+        // fusion executes all 4-5 shared-input projections in a single kernel launch.
+        k_raw_pre = build_lora_mm(model.layers[il].index_k_proj, cur,
+                model.layers[il].index_k_proj_s, model.layers[il].index_k_proj_in_s);
+        const bool need_q_idx = (uint64_t) hparams.indexer_top_k + inp_kpool->kpool - 1 < inp_kpool->n_kv;
+        if (need_q_idx) {
+            q_idx_pre = build_lora_mm(model.layers[il].index_q_proj, cur,
+                    model.layers[il].index_q_proj_s, model.layers[il].index_q_proj_in_s);
+        }
+        Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s, model.layers[il].wq_in_s);
+        cb(Qcur_full, "Qcur_full", il);
+        Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s, model.layers[il].wk_in_s);
+        cb(Kcur, "Kcur", il);
+        Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s, model.layers[il].wv_in_s);
+        cb(Vcur, "Vcur", il);
 
-    ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s, model.layers[il].wv_in_s);
-    cb(Vcur, "Vcur", il);
-
-    if (n_tokens <= 16) {
-        // Schedule Q/K/V projections contiguously for decode/verify multi-GEMV fusion.
+        ggml_build_forward_expand(gf, k_raw_pre);
+        if (q_idx_pre) {
+            ggml_build_forward_expand(gf, q_idx_pre);
+        }
         ggml_build_forward_expand(gf, Qcur_full);
         ggml_build_forward_expand(gf, Kcur);
         ggml_build_forward_expand(gf, Vcur);
+
+        sel = build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, inp->get_kq_mask(), sections, il, k_raw_pre, q_idx_pre);
+    } else {
+        sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, inp->get_kq_mask(), sections, il) : nullptr;
+
+        // Qwen3Next uses a single Q projection that outputs query + gate
+        Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s, model.layers[il].wq_in_s); // [ (n_embd_head * 2) * n_head, n_tokens ]
+        cb(Qcur_full, "Qcur_full", il);
+
+        Kcur = build_lora_mm(model.layers[il].wk, cur, model.layers[il].wk_s, model.layers[il].wk_in_s);
+        cb(Kcur, "Kcur", il);
+
+        Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s, model.layers[il].wv_in_s);
+        cb(Vcur, "Vcur", il);
+
+        if (n_tokens <= 16) {
+            // Schedule Q/K/V projections contiguously for decode/verify multi-GEMV fusion.
+            ggml_build_forward_expand(gf, Qcur_full);
+            ggml_build_forward_expand(gf, Kcur);
+            ggml_build_forward_expand(gf, Vcur);
+        }
     }
 
     ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,

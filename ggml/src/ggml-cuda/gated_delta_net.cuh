@@ -33,6 +33,7 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
 // GGML_CUDA_GDN_CHUNK: this GATED_DELTA_NET runs the fused chunked kernel (reads its state rows in place safely)
 bool ggml_cuda_gdn_chunk_applies(const ggml_tensor * gdn);
 bool ggml_cuda_gdn_chunk_rms_fold();
+bool ggml_cuda_gdn_dec1_rms_applies(int cc, bool kda, int K, int64_t S_v, int64_t H, int64_t n_tokens, int64_t n_seqs);
 void ggml_cuda_op_gated_delta_net_tree(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 // same op, but writes the snapshot(s) into the cache instead of dst (see ggml_cuda_try_gdn_cache_fusion)

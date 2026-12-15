@@ -469,3 +469,193 @@ void ggml_cuda_op_qsa_kpool_update(
             GGML_ABORT("unsupported k_cache type");
     }
 }
+
+namespace {
+
+template <typename T, int NT>
+static __device__ __forceinline__ void qsa_fill_neg_inf(T * dst_row, int n_kv, T neg_inf, int tid) {
+    if constexpr (sizeof(T) == 2) {
+        if ((((uintptr_t) dst_row & 15) == 0) && ((n_kv & 7) == 0)) {
+            const uint32_t u32 = 0xFC00FC00u;
+            const uint4 u4 = make_uint4(u32, u32, u32, u32);
+            uint4 * d4 = reinterpret_cast<uint4 *>(dst_row);
+            const int n4 = n_kv >> 3;
+            for (int c = tid; c < n4; c += NT) {
+                d4[c] = u4;
+            }
+            return;
+        }
+    } else if constexpr (sizeof(T) == 4) {
+        if ((((uintptr_t) dst_row & 15) == 0) && ((n_kv & 3) == 0)) {
+            const uint32_t u32 = 0xFF800000u;
+            const uint4 u4 = make_uint4(u32, u32, u32, u32);
+            uint4 * d4 = reinterpret_cast<uint4 *>(dst_row);
+            const int n4 = n_kv >> 2;
+            for (int c = tid; c < n4; c += NT) {
+                d4[c] = u4;
+            }
+            return;
+        }
+    }
+    for (int c = tid; c < n_kv; c += NT) {
+        dst_row[c] = neg_inf;
+    }
+}
+
+template <typename T, bool STAGED, int NT>
+static __global__ void __launch_bounds__(NT) qsa_sel_mask_kernel(
+        const int32_t * sel_idx,
+        const float   * score,
+        const int32_t * top_k,
+        const T       * kq_mask,
+        T             * dst,
+        const T neg_inf,
+        const int n_kv,
+        const int n_sel,
+        const int n_pool,
+        const int n_top_pool,
+        const int kpool,
+        const int kpool_shift,
+        const int n_tps,
+        const int64_t s_sel1,
+        const int64_t s_score1,
+        const int64_t s_topk1,
+        const int64_t s_kq1,
+        const int64_t s_kq3,
+        const int64_t s_dst1,
+        const int64_t s_dst3) {
+    const int t   = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int it  = t % n_tps;
+    const int is  = t / n_tps;
+
+    T * dst_row       = dst     + (int64_t) it * s_dst1 + (int64_t) is * s_dst3;
+    const T * kq_row  = kq_mask + (int64_t) it * s_kq1  + (int64_t) is * s_kq3;
+
+    const int32_t * sel_row  = sel_idx + (int64_t) t * s_sel1;
+    const float   * sc_row   = score   + (int64_t) t * s_score1;
+    const int32_t * topk_row = top_k   + (int64_t) t * s_topk1;
+    const int n_pool_cells = kpool * n_top_pool;
+
+    if constexpr (STAGED) {
+        // Phase 1: stage live (cell, val) in conflict-free shared memory (zero local spills)
+        // before modifying dst (safe even when dst aliases inputs at T=1).
+        __shared__ int32_t s_cells[4096];
+        __shared__ T       s_vals[4096];
+        for (int s = tid; s < n_sel; s += NT) {
+            const int32_t cell = sel_row[s];
+            int32_t out_cell = -1;
+            if (cell >= 0 && cell < n_kv) {
+                bool live = true;
+                if (s < n_pool_cells) {
+                    const int p = (kpool_shift >= 0) ? (s >> kpool_shift) : (s / kpool);
+                    const int32_t pool = topk_row[p];
+                    live = (pool >= 0 && pool < n_pool) && (sc_row[pool] >= 0.0f);
+                }
+                if (live) {
+                    out_cell  = cell;
+                    s_vals[s] = kq_row[cell];
+                }
+            }
+            s_cells[s] = out_cell;
+        }
+        __syncthreads();
+
+        // Phase 2: vectorized -inf fill of dst.
+        qsa_fill_neg_inf<T, NT>(dst_row, n_kv, neg_inf, tid);
+        __syncthreads();
+
+        // Phase 3: scatter live values.
+        for (int s = tid; s < n_sel; s += NT) {
+            const int32_t cell = s_cells[s];
+            if (cell >= 0) {
+                dst_row[cell] = s_vals[s];
+            }
+        }
+    } else {
+        qsa_fill_neg_inf<T, NT>(dst_row, n_kv, neg_inf, tid);
+        __syncthreads();
+
+        for (int s = tid; s < n_sel; s += NT) {
+            const int32_t cell = sel_row[s];
+            if (cell < 0 || cell >= n_kv) {
+                continue;
+            }
+            bool live = true;
+            if (s < n_pool_cells) {
+                const int p = (kpool_shift >= 0) ? (s >> kpool_shift) : (s / kpool);
+                const int32_t pool = topk_row[p];
+                live = (pool >= 0 && pool < n_pool) && (sc_row[pool] >= 0.0f);
+            }
+            if (live) {
+                dst_row[cell] = kq_row[cell];
+            }
+        }
+    }
+}
+
+} // namespace
+
+void ggml_cuda_op_qsa_sel_mask(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * sel_idx,
+        const ggml_tensor * score,
+        const ggml_tensor * top_k,
+        const ggml_tensor * kq_mask,
+        ggml_tensor * dst,
+        int kpool) {
+    const int n_kv       = (int) dst->ne[0];
+    const int n_tps      = (int) dst->ne[1];
+    const int n_stream   = (int) dst->ne[3];
+    const int n_tokens   = n_tps * n_stream;
+    const int n_sel      = (int) sel_idx->ne[0];
+    const int n_pool     = (int) score->ne[0];
+    const int n_top_pool = (int) top_k->ne[0];
+    const int kpool_shift = (kpool > 0 && (kpool & (kpool - 1)) == 0) ? __builtin_ctz(kpool) : -1;
+
+    const int64_t s_sel1   = sel_idx->nb[1] / sizeof(int32_t);
+    const int64_t s_score1 = score->nb[1]   / sizeof(float);
+    const int64_t s_topk1  = top_k->nb[1]   / sizeof(int32_t);
+    const size_t  esz      = ggml_type_size(dst->type);
+    const int64_t s_kq1    = kq_mask->nb[1] / esz;
+    const int64_t s_kq3    = kq_mask->nb[3] / esz;
+    const int64_t s_dst1   = dst->nb[1]     / esz;
+    const int64_t s_dst3   = dst->nb[3]     / esz;
+
+    cudaStream_t stream = ctx.stream();
+    const dim3 grid(n_tokens, 1, 1);
+    const bool staged = (n_tokens == 1 && n_sel <= 4096);
+
+    if (dst->type == GGML_TYPE_F16) {
+        const half neg_inf = ggml_cuda_cast<half>(-INFINITY);
+        if (staged) {
+            qsa_sel_mask_kernel<half, true, 1024><<<grid, dim3(1024, 1, 1), 0, stream>>>(
+                (const int32_t *) sel_idx->data, (const float *) score->data, (const int32_t *) top_k->data,
+                (const half *) kq_mask->data, (half *) dst->data, neg_inf,
+                n_kv, n_sel, n_pool, n_top_pool, kpool, kpool_shift, n_tps,
+                s_sel1, s_score1, s_topk1, s_kq1, s_kq3, s_dst1, s_dst3);
+        } else {
+            qsa_sel_mask_kernel<half, false, 256><<<grid, dim3(256, 1, 1), 0, stream>>>(
+                (const int32_t *) sel_idx->data, (const float *) score->data, (const int32_t *) top_k->data,
+                (const half *) kq_mask->data, (half *) dst->data, neg_inf,
+                n_kv, n_sel, n_pool, n_top_pool, kpool, kpool_shift, n_tps,
+                s_sel1, s_score1, s_topk1, s_kq1, s_kq3, s_dst1, s_dst3);
+        }
+    } else if (dst->type == GGML_TYPE_F32) {
+        if (staged) {
+            qsa_sel_mask_kernel<float, true, 1024><<<grid, dim3(1024, 1, 1), 0, stream>>>(
+                (const int32_t *) sel_idx->data, (const float *) score->data, (const int32_t *) top_k->data,
+                (const float *) kq_mask->data, (float *) dst->data, -INFINITY,
+                n_kv, n_sel, n_pool, n_top_pool, kpool, kpool_shift, n_tps,
+                s_sel1, s_score1, s_topk1, s_kq1, s_kq3, s_dst1, s_dst3);
+        } else {
+            qsa_sel_mask_kernel<float, false, 256><<<grid, dim3(256, 1, 1), 0, stream>>>(
+                (const int32_t *) sel_idx->data, (const float *) score->data, (const int32_t *) top_k->data,
+                (const float *) kq_mask->data, (float *) dst->data, -INFINITY,
+                n_kv, n_sel, n_pool, n_top_pool, kpool, kpool_shift, n_tps,
+                s_sel1, s_score1, s_topk1, s_kq1, s_kq3, s_dst1, s_dst3);
+        }
+    } else {
+        GGML_ABORT("unsupported qsa_sel_mask type");
+    }
+}

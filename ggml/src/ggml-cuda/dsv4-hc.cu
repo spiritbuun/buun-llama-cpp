@@ -2564,6 +2564,98 @@ static __device__ __forceinline__ float dsv4_hc_mix_post_pv(
     return pv;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Non-volatile streaming 16B load so the compiler can overlap multiple weight rows in flight.
+static __device__ __forceinline__ uint4 dsv4_hc_ldcs_u4(const uint4 * p) {
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+// 4-row warp sum in 6 shuffles: lanes 0..3 return the full warp sums of (a0, a1, a2, a3).
+static __device__ __forceinline__ float dsv4_hc_warp_sum4(float a0, float a1, float a2, float a3) {
+    const int lane = threadIdx.x;
+    const float p01 = ((lane & 1) == 0 ? a0 : a1) + __shfl_xor_sync(0xffffffff, (lane & 1) == 0 ? a1 : a0, 1);
+    const float p23 = ((lane & 1) == 0 ? a2 : a3) + __shfl_xor_sync(0xffffffff, (lane & 1) == 0 ? a3 : a2, 1);
+    float q = ((lane & 2) == 0 ? p01 : p23) + __shfl_xor_sync(0xffffffff, (lane & 2) == 0 ? p23 : p01, 2);
+    q += __shfl_xor_sync(0xffffffff, q, 4);
+    q += __shfl_xor_sync(0xffffffff, q, 8);
+    q += __shfl_xor_sync(0xffffffff, q, 16);
+    return q;
+}
+
+// Contiguous 4-stream T=1 BF16 dsv4_hc_mix up kernel:
+// 512 CTAs x 4 warps (1 warp/stream), reads 4 CONTIGUOUS rows of w_up per warp via non-volatile
+// ld.global.cs (eliminating the 1 MiB power-of-2 stride), reduces 4 rows in 6 shuffles via
+// dsv4_hc_warp_sum4, reads L2-hot lo[r] directly, and writes coalesced 4-float outputs.
+static __global__ __launch_bounds__(DSV4_HC * WARP_SIZE) void dsv4_hc_mix_up_bf16_t1_contig(
+        const float * __restrict__ x,
+        const float * __restrict__ gamma,
+        const float * __restrict__ rs,
+        const float * __restrict__ lo,
+        const uint4 * __restrict__ w_up,
+        float * __restrict__ mixed,
+        const int n_embd,
+        const int r,
+        const int64_t sw_up,
+        const float scale) {
+    ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
+
+    const int lane   = threadIdx.x; // 0..31
+    const int s      = threadIdx.y; // 0..3
+    const int d0_idx = blockIdx.x * 4;
+    const int base_r = s * n_embd + d0_idx;
+
+    const uint4  * wu0 = w_up + (int64_t) (base_r + 0) * sw_up;
+    const uint4  * wu1 = w_up + (int64_t) (base_r + 1) * sw_up;
+    const uint4  * wu2 = w_up + (int64_t) (base_r + 2) * sw_up;
+    const uint4  * wu3 = w_up + (int64_t) (base_r + 3) * sw_up;
+    const float4 * lo4 = reinterpret_cast<const float4 *>(lo);
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    const int n_chunks = r / 256;
+    for (int ch = 0; ch < n_chunks; ++ch) {
+        const int j = ch * WARP_SIZE + lane;
+        const uint4 u0 = dsv4_hc_ldcs_u4(wu0 + j);
+        const uint4 u1 = dsv4_hc_ldcs_u4(wu1 + j);
+        const uint4 u2 = dsv4_hc_ldcs_u4(wu2 + j);
+        const uint4 u3 = dsv4_hc_ldcs_u4(wu3 + j);
+        const float4 lo_a = lo4[2 * j + 0];
+        const float4 lo_b = lo4[2 * j + 1];
+
+        float wf[8];
+        dsv4_hc_bf16x8(u0, wf);
+        acc0 += wf[0]*lo_a.x + wf[1]*lo_a.y + wf[2]*lo_a.z + wf[3]*lo_a.w
+              + wf[4]*lo_b.x + wf[5]*lo_b.y + wf[6]*lo_b.z + wf[7]*lo_b.w;
+        dsv4_hc_bf16x8(u1, wf);
+        acc1 += wf[0]*lo_a.x + wf[1]*lo_a.y + wf[2]*lo_a.z + wf[3]*lo_a.w
+              + wf[4]*lo_b.x + wf[5]*lo_b.y + wf[6]*lo_b.z + wf[7]*lo_b.w;
+        dsv4_hc_bf16x8(u2, wf);
+        acc2 += wf[0]*lo_a.x + wf[1]*lo_a.y + wf[2]*lo_a.z + wf[3]*lo_a.w
+              + wf[4]*lo_b.x + wf[5]*lo_b.y + wf[6]*lo_b.z + wf[7]*lo_b.w;
+        dsv4_hc_bf16x8(u3, wf);
+        acc3 += wf[0]*lo_a.x + wf[1]*lo_a.y + wf[2]*lo_a.z + wf[3]*lo_a.w
+              + wf[4]*lo_b.x + wf[5]*lo_b.y + wf[6]*lo_b.z + wf[7]*lo_b.w;
+    }
+
+    const float g = dsv4_hc_warp_sum4(acc0, acc1, acc2, acc3);
+
+    __shared__ float s_p[DSV4_HC][4];
+    if (lane < 4) {
+        const int ih = base_r + lane;
+        const float xn = rs[s] * x[ih] * gamma[ih];
+        s_p[s][lane] = __fmul_rn(xn, 1.0f / (1.0f + expf(-g)));
+    }
+    __syncthreads();
+
+    if (s == 0 && lane < 4) {
+        mixed[d0_idx + lane] = scale * __fadd_rn(__fadd_rn(__fadd_rn(s_p[0][lane], s_p[1][lane]), s_p[2][lane]), s_p[3][lane]);
+    }
+}
+#endif
+
 static __global__ void dsv4_hc_mix_norm_bf16_kernel(
         const float * x_ptr,
         const float * gamma_ptr,
@@ -5404,9 +5496,14 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ((uintptr_t) w_down->data & 15) == 0 && ((uintptr_t) w_up->data & 15) == 0 &&
             (w_down->nb[1] & 15) == 0 && (w_up->nb[1] & 15) == 0 &&
             (!w_inject || (((uintptr_t) w_inject->data & 15) == 0 && (w_inject->nb[1] & 15) == 0))) {
+        static const bool use_contig_up_env = [] {
+            const char * e = std::getenv("GGML_CUDA_HC_MIX_T1_CONTIG");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
         const int n_rows = r + (w_inject ? hc : 0);
         const bool use_splitk_down = (cc >= GGML_CUDA_CC_BLACKWELL) &&
             (n_embd % (8 * WARP_SIZE * DSV4_HC_MIX_T1_KS)) == 0;
+        const bool use_contig_up = use_contig_up_env && (n_embd % 4) == 0;
         ggml_cuda_pool_alloc<float> lo_t1;
         ggml_cuda_pool_alloc<float> rs_t1;
         ggml_cuda_pool_alloc<float> partials_t1;
@@ -5452,11 +5549,19 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                     n_embd, r, swd, swi, eps, scale);
             }
 
-            const ggml_cuda_kernel_launch_params p_up(
-                dim3(n_embd / 2), dim3(WARP_SIZE, 2), 0, stream);
-            ggml_cuda_kernel_launch(dsv4_hc_mix_up_bf16_t1_fast, p_up,
-                (const float *) x->data, (const float *) w_norm->data, rs_t1.get(),
-                lo_t1.get(), (const uint4 *) w_up->data, mixed, n_embd, r, swu, scale);
+            if (use_contig_up) {
+                const ggml_cuda_kernel_launch_params p_up(
+                    dim3(n_embd / 4), dim3(WARP_SIZE, DSV4_HC), 0, stream);
+                ggml_cuda_kernel_launch(dsv4_hc_mix_up_bf16_t1_contig, p_up,
+                    (const float *) x->data, (const float *) w_norm->data, rs_t1.get(),
+                    lo_t1.get(), (const uint4 *) w_up->data, mixed, n_embd, r, swu, scale);
+            } else {
+                const ggml_cuda_kernel_launch_params p_up(
+                    dim3(n_embd / 2), dim3(WARP_SIZE, 2), 0, stream);
+                ggml_cuda_kernel_launch(dsv4_hc_mix_up_bf16_t1_fast, p_up,
+                    (const float *) x->data, (const float *) w_norm->data, rs_t1.get(),
+                    lo_t1.get(), (const uint4 *) w_up->data, mixed, n_embd, r, swu, scale);
+            }
 
             CUDA_CHECK(cudaGetLastError());
             return;

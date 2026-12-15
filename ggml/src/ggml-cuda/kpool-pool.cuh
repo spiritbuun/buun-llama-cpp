@@ -22,3 +22,15 @@ void ggml_cuda_op_qsa_kpool_update(
         const ggml_tensor * rms_node,
         const ggml_tensor * rope_node,
         int kpool);
+
+// Fused QSA selection mask builder (Qwen4Exp):
+// Replaces the unfused mask_all/zeros/live/dump/cumsum/set_rows/add chain with a single
+// launch that fills dst with -inf and copies kq_mask[cell, t] for every live selected cell.
+void ggml_cuda_op_qsa_sel_mask(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * sel_idx,
+        const ggml_tensor * score,
+        const ggml_tensor * top_k,
+        const ggml_tensor * kq_mask,
+        ggml_tensor * dst,
+        int kpool);

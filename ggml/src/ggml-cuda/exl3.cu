@@ -955,6 +955,144 @@ static bool exl3_int8_multi_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
     return true;
 }
 
+#if !defined(GGML_USE_HIP)
+static bool exl3_int8_multi_mix56_launch(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
+        ggml_tensor * sigmoid_dst) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const int k  = int(mms[0]->src[0]->ne[0]);
+    if (cc < GGML_CUDA_CC_AMPERE || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE || (k % 128) != 0) {
+        return false;
+    }
+    const size_t cap = std::min(exl3_int8_smem_cap(ctx.device),
+            size_t(ggml_cuda_info().devices[ctx.device].smpbo) - exl3_int8::COLS * sizeof(float) - 4096);
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+
+    int colblocks[exl3_int8::EXL3_MULTI_MAX];
+    size_t total_colblocks = 0;
+    for (int p = 0; p < n_mats; ++p) {
+        const int np = int(mms[p]->ne[0]);
+        if ((np % 128) != 0) {
+            return false;
+        }
+        colblocks[p] = np / 128;
+        total_colblocks += size_t(colblocks[p]);
+    }
+    const int kslices = k / 16;
+    const int target = 6 * nsm;
+    int ksplit_shared = std::max(1, (target + int(total_colblocks) - 1) / int(total_colblocks));
+    int nrows_shared  = std::max(8, ((kslices + ksplit_shared - 1) / ksplit_shared + 7) / 8 * 8);
+    nrows_shared = std::min(nrows_shared, 256);
+    ksplit_shared = (kslices + nrows_shared - 1) / nrows_shared;
+    constexpr int SD = 4;
+    const size_t max_smem = (size_t(4) * SD * 16 * 6 + size_t(nrows_shared) * 16) * sizeof(uint32_t);
+    size_t total_partials = 0;
+    int total_blocks = 0;
+    for (int p = 0; p < n_mats; ++p) {
+        if (ksplit_shared > 1) {
+            total_partials += size_t(ksplit_shared) * size_t(mms[p]->ne[0]);
+        }
+        total_blocks += colblocks[p] * ksplit_shared;
+    }
+    if (total_colblocks > EXL3_INT8_COUNTERS || max_smem > cap || total_blocks <= 0) {
+        return false;
+    }
+
+    auto ranges_overlap = [](const void * a, size_t na, const void * b, size_t nb) {
+        const char * pa = static_cast<const char *>(a);
+        const char * pb = static_cast<const char *>(b);
+        return pa < pb + nb && pb < pa + na;
+    };
+    const float * staged_srcs[exl3_int8::EXL3_MULTI_MAX] = {};
+    int slot_stage_idx[exl3_int8::EXL3_MULTI_MAX];
+    int n_stage = 0;
+    for (int p = 0; p < n_mats; ++p) {
+        slot_stage_idx[p] = -1;
+        const ggml_tensor * in_p = mms[p]->src[1];
+        const size_t in_bytes = ggml_nbytes(in_p);
+        bool aliased = false;
+        for (int q = 0; q < n_mats; ++q) {
+            const ggml_tensor * out_q = (q == n_mats - 1 && sigmoid_dst) ? sigmoid_dst : mms[q];
+            if (ranges_overlap(out_q->data, ggml_nbytes(out_q), in_p->data, in_bytes)) {
+                aliased = true;
+                break;
+            }
+        }
+        if (aliased) {
+            if (((uintptr_t) in_p->data & 15) != 0 || (k % 4) != 0) {
+                return false;
+            }
+            const float * ptr = static_cast<const float *>(in_p->data);
+            int idx = -1;
+            for (int s = 0; s < n_stage; ++s) {
+                if (staged_srcs[s] == ptr) {
+                    idx = s;
+                    break;
+                }
+            }
+            if (idx < 0) {
+                idx = n_stage++;
+                staged_srcs[idx] = ptr;
+            }
+            slot_stage_idx[p] = idx;
+        }
+    }
+
+    ggml_cuda_pool_alloc<float> partials(ctx.pool(), total_partials + size_t(n_stage) * size_t(k));
+    float * stage_base = partials.get() + total_partials;
+    if (n_stage > 0) {
+        exl3_stage_x_args sa {};
+        sa.n4 = k / 4;
+        for (int s = 0; s < n_stage; ++s) {
+            sa.src[s] = staged_srcs[s];
+            sa.dst[s] = stage_base + size_t(s) * size_t(k);
+        }
+        const ggml_cuda_kernel_launch_params slp(dim3(n_stage), dim3(256), 0, ctx.stream());
+        ggml_cuda_kernel_launch(exl3_stage_x_f32_vec4, slp, sa);
+    }
+    int * counters = exl3_int8_counters(ctx);
+
+    exl3_int8::multi_args ma {};
+    ma.n_proj       = n_mats;
+    ma.sigmoid_last = sigmoid_dst != nullptr;
+    size_t part_off = 0;
+    size_t cnt_off  = 0;
+    int    blk_acc  = 0;
+    for (int p = 0; p < n_mats; ++p) {
+        const int np = int(mms[p]->ne[0]);
+        const bool is_last = (p == n_mats - 1);
+        ma.weights[p]  = static_cast<const uint8_t *>(mms[p]->src[0]->data);
+        ma.x[p]        = slot_stage_idx[p] >= 0
+            ? (stage_base + size_t(slot_stage_idx[p]) * size_t(k))
+            : static_cast<const float *>(mms[p]->src[1]->data);
+        ma.suh[p]      = static_cast<const half *>(mms[p]->src[3]->data);
+        ma.svh[p]      = static_cast<const half *>(mms[p]->src[2]->data);
+        ma.output[p]   = static_cast<float *>((is_last && sigmoid_dst) ? sigmoid_dst->data : mms[p]->data);
+        ma.partials[p] = partials.get() + part_off;
+        ma.counters[p] = counters + cnt_off;
+        ma.n[p]        = np;
+        ma.nrows[p]    = nrows_shared;
+        ma.ksplit[p]   = ksplit_shared;
+        ma.bits[p]     = uint8_t(ggml_cuda_exl3_bits(mms[p]->src[0]->type));
+        blk_acc       += colblocks[p] * ksplit_shared;
+        ma.block_end[p] = blk_acc;
+        if (ksplit_shared > 1) {
+            part_off += size_t(ksplit_shared) * size_t(np);
+        }
+        cnt_off += size_t(colblocks[p]);
+    }
+    for (int p = n_mats; p < exl3_int8::EXL3_MULTI_MAX; ++p) {
+        ma.block_end[p] = blk_acc;
+    }
+    for (int p = 0; p < n_mats; ++p) {
+        const ggml_tensor * out_p = (p == n_mats - 1 && sigmoid_dst) ? sigmoid_dst : mms[p];
+        ggml_cuda_q8_cache_invalidate_range(ctx, out_p->data, ggml_cuda_tensor_span_bytes(out_p));
+    }
+    exl3_int8::gemv_int8_128_m1_mix56_kernel<SD><<<unsigned(total_blocks), 128, max_smem, ctx.stream()>>>(k, ma);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+#endif
+
 bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
         ggml_tensor * sigmoid_dst) {
     if (n_mats < 2 || n_mats > GGML_CUDA_EXL3_MULTI_MAX || exl3_int8_mode() == 0) {
@@ -968,17 +1106,29 @@ bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const *
     if (!ggml_cuda_is_exl3(ref_type) || ggml_cuda_exl3_codebook(ref_type) != 2) {
         return false;
     }
-    const int bits = ggml_cuda_exl3_bits(ref_type);
-    const int k    = int(mms[0]->src[0]->ne[0]);
+    const int ref_bits = ggml_cuda_exl3_bits(ref_type);
+    const int k        = int(mms[0]->src[0]->ne[0]);
+    bool uniform_type  = true;
+    bool all_56        = (ref_bits == 5 || ref_bits == 6);
     for (int p = 0; p < n_mats; ++p) {
         const ggml_tensor * mm = mms[p];
-        if (!mm || mm->ne[1] != 1 || mm->src[0]->type != ref_type || int(mm->src[0]->ne[0]) != k ||
+        if (!mm || mm->ne[1] != 1 || !ggml_cuda_is_exl3(mm->src[0]->type) ||
+                ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 || int(mm->src[0]->ne[0]) != k ||
                 !ggml_cuda_exl3_supports_mul_mat(mm) ||
                 !mm->src[2] || !mm->src[3] ||
                 mm->ne[0] > 32768 ||
                 !ggml_cuda_tensor_is_immutable_weights(mm->src[0]) ||
-                !exl3_int8_applicable(bits, 1, k, int(mm->ne[0]), cc) ||
                 strcmp(mm->src[0]->name, "output.weight") == 0) {
+            return false;
+        }
+        const int bp = ggml_cuda_exl3_bits(mm->src[0]->type);
+        if (mm->src[0]->type != ref_type) {
+            uniform_type = false;
+        }
+        if (bp != 5 && bp != 6) {
+            all_56 = false;
+        }
+        if (!exl3_int8_applicable(bp, 1, k, int(mm->ne[0]), cc)) {
             return false;
         }
         const ggml_tensor * out_p = (p == n_mats - 1 && sigmoid_dst) ? sigmoid_dst : mm;
@@ -995,6 +1145,19 @@ bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const *
             return false;
         }
     }
+    if (!uniform_type) {
+#if !defined(GGML_USE_HIP)
+        static const bool mix_en = [] {
+            const char * e = std::getenv("GGML_CUDA_EXL3_MULTI_MIX");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        if (mix_en && all_56 && !exl3_int8_resid(5, false) && !exl3_int8_resid(6, false)) {
+            return exl3_int8_multi_mix56_launch(ctx, mms, n_mats, sigmoid_dst);
+        }
+#endif
+        return false;
+    }
+    const int bits = ref_bits;
     const bool resid = exl3_int8_resid(bits, false);
     if (resid) {
         switch (bits) {
@@ -1039,7 +1202,7 @@ bool ggml_cuda_exl3_mul_mat_hc_post(ggml_backend_cuda_context & ctx, const ggml_
     const int k = int(src0->ne[0]);
     const int n = int(src0->ne[1]);
     if ((k % 128) != 0 || (n % 128) != 0 || n / 128 > int(EXL3_INT8_COUNTERS) ||
-            src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) ||
+            src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) || ggml_nelements(src1) != k ||
             mm->src[2]->type != GGML_TYPE_F16 || mm->src[3]->type != GGML_TYPE_F16 ||
             mm->src[2]->nb[0] != sizeof(half) || mm->src[3]->nb[0] != sizeof(half) ||
             mm->src[2]->ne[0] != n || mm->src[3]->ne[0] != k ||
