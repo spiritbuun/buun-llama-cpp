@@ -329,6 +329,35 @@ static std::string common_vbr_lower(std::string s) {
     return s;
 }
 
+static const std::vector<ggml_type> idx_cache_types = {
+    GGML_TYPE_F32,
+    GGML_TYPE_F16,
+    GGML_TYPE_BF16,
+    GGML_TYPE_Q8_0,
+    GGML_TYPE_Q5_1,
+    GGML_TYPE_Q5_0,
+    GGML_TYPE_Q4_1,
+    GGML_TYPE_Q4_0,
+};
+
+static ggml_type idx_cache_type_from_str(const std::string & s_raw) {
+    const std::string s = common_vbr_lower(s_raw);
+    for (const auto & type : idx_cache_types) {
+        if (ggml_type_name(type) == s) {
+            return type;
+        }
+    }
+    throw std::runtime_error("Unsupported indexer cache type: " + s);
+}
+
+static std::string get_all_idx_cache_types() {
+    std::ostringstream msg;
+    for (const auto & type : idx_cache_types) {
+        msg << ggml_type_name(type) << (&type == &idx_cache_types.back() ? "" : ", ");
+    }
+    return msg.str();
+}
+
 static ggml_type kv_cache_type_from_str(const std::string & s_raw, bool allow_vbr = true) {
     const std::string s = common_vbr_lower(s_raw);
     if (allow_vbr && s == "vbr") {
@@ -3400,6 +3429,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_type_v = kv_cache_type_from_str(value);
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
+    add_opt(common_arg(
+        {"-cti", "--cache-type-idx"}, "TYPE",
+        string_format(
+            "KV cache data type for sparse-attention indexer\n"
+            "allowed values: %s\n"
+            "(default: %s)",
+            get_all_idx_cache_types().c_str(),
+            ggml_type_name(params.cache_type_idx)
+        ),
+        [](common_params & params, const std::string & value) {
+            params.cache_type_idx = idx_cache_type_from_str(value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_TYPE_IDX"));
     add_opt(common_arg(
         {"--vbr-bits", "--vbr-budget"}, "VALUE",
         "VBR target budget: dynamic/auto = runtime degrade controller (starts at --vbr-entry, F16 by default, and degrades down the measured price order as the KV VRAM budget fills; see --vbr-vram/--vbr-floor); or a fixed tier f16, 8/t8, 4/t4, 3/t3, 2/t2, 1/t1; or numeric bits/value with --vbr-policy (default: dynamic when cache type is vbr)",

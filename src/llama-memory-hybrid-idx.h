@@ -41,7 +41,8 @@ public:
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
     const layer_filter_cb & filter_idx,
-    const llama_memory_vbr_params & vbr = {});
+    const llama_memory_vbr_params & vbr = {},
+                ggml_type   type_idx = GGML_TYPE_F16);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();

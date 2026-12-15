@@ -76,7 +76,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
     const layer_filter_cb & filter_idx,
-    const llama_memory_vbr_params & vbr) :
+    const llama_memory_vbr_params & vbr,
+                ggml_type   type_idx) :
     llama_memory_hybrid(
         model,
         type_k, type_v, v_trans, kv_size, n_pad, n_swa, swa_type,
@@ -99,12 +100,14 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
 
-        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
+        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells, type = %s\n",
+                __func__, kv_size, ggml_type_name(type_idx));
 
         // QSA index keys come from a separate learned projection and are consumed by ordinary
-        // selection matmuls. They are fixed F16 state, never attention Turbo/VBR storage.
+        // selection matmuls. They are fixed-type state (default F16, configurable via -cti),
+        // never attention Turbo/VBR storage.
         return new llama_kv_cache(
-            model, hparams_idx, GGML_TYPE_F16, GGML_TYPE_F16, v_trans, offload, unified,
+            model, hparams_idx, type_idx, type_idx, v_trans, offload, unified,
             kv_size, n_seq_max, n_pad, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {
