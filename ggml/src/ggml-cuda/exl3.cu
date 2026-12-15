@@ -1832,7 +1832,11 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
     if (!turing_mma_available(cc) || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_TURING) {
         return false;
     }
-    if (src0 == nullptr || dst == nullptr || src0->type != ggml_exl3_type(4, 2)) {
+    if (src0 == nullptr || dst == nullptr) {
+        return false;
+    }
+    const bool mixed = ggml_cuda_is_exl3_mixed(src0->type);
+    if (!mixed && src0->type != ggml_exl3_type(4, 2)) {
         return false;
     }
     if (src0->buffer && ggml_backend_buffer_is_host(src0->buffer)) {
@@ -1847,8 +1851,8 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
     if (svh == nullptr || suh == nullptr) {
         return false;
     }
-    const int64_t k = src0->ne[0];
-    const int64_t n = src0->ne[1];
+    const int64_t k = mixed ? suh->ne[0] : src0->ne[0];
+    const int64_t n = mixed ? svh->ne[0] : src0->ne[1];
     if (k <= 0 || n <= 0 || k % 128 != 0 || n % 128 != 0 || n_experts <= 0) {
         return false;
     }
@@ -1867,10 +1871,13 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
         return false;
     }
 
-    // Partition active experts by the exact per-expert arithmetic policy of exl3_mul_mat_plane:
-    // the FP16-activation experts it would run on the tiled GEMM run in one grouped tensor-core
-    // launch, and every other expert (INT8 activation or not) runs through it.
+    // Partition active experts: for EXL3_MIX run all active experts in one grouped tensor-core
+    // launch (eliminating hundreds of tiny per-expert launches); for uniform K4 match
+    // exl3_mul_mat_plane's exact FP16/INT8 policy.
     auto grouped = [&](int32_t m_e) {
+        if (mixed) {
+            return m_e > 0;
+        }
         return m_e > 0 && !exl3_int8_applicable(4, m_e, int(k), int(n), cc) &&
             exl3_tile_gemm_applicable(cc, m_e, int(n), int(k));
     };
@@ -1952,7 +1959,18 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
             xh.get(), int(k), int(fp16_rows));
 
         const uint8_t * w_base = static_cast<const uint8_t *>(src0->data);
-        if (bm == 32) {
+        if (mixed) {
+            if (bm == 32) {
+                exl3_gemm_grouped_mix_kernel<32, 3><<<unsigned(total_blocks), 256, 0, stream>>>(
+                    w_base, xh.get(), dst_sorted, tasks, int(k), int(n));
+            } else if (bm == 64) {
+                exl3_gemm_grouped_mix_kernel<64, 2><<<unsigned(total_blocks), 256, 0, stream>>>(
+                    w_base, xh.get(), dst_sorted, tasks, int(k), int(n));
+            } else {
+                exl3_gemm_grouped_mix_kernel<128, 2><<<unsigned(total_blocks), 256, 0, stream>>>(
+                    w_base, xh.get(), dst_sorted, tasks, int(k), int(n));
+            }
+        } else if (bm == 32) {
             exl3_gemm_grouped_kernel<4, 2, 32, 3><<<unsigned(total_blocks), 256, 0, stream>>>(
                 w_base, src0->nb[2], xh.get(), dst_sorted, tasks, int(k), int(n));
         } else if (bm == 64) {

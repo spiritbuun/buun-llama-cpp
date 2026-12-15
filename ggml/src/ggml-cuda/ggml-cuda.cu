@@ -6997,7 +6997,6 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
 
     const bool exl3_prefill_done =
-        !exl3_mix &&
         ggml_cuda_is_exl3(src0->type) &&
         type_src1_sorted == GGML_TYPE_F32 &&
         type_dst_sorted == GGML_TYPE_F32 &&
@@ -7005,7 +7004,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             ctx, src0, dst,
             reinterpret_cast<const float *>(src1_sorted.ptr),
             reinterpret_cast<float *>(dst_sorted.ptr),
-            tokens_per_expert.data(), ne02, ne_active_rows);
+            tokens_per_expert.data(), n_expert_eff, ne_active_rows);
 
     if (!exl3_prefill_done) {
     char * src1_data_cur = (char *) src1_sorted.ptr;
