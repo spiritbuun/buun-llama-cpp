@@ -8249,12 +8249,13 @@ bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
     }
 
     auto launch = [&](auto sh_tag, auto bf16_tag, auto hc_tag, auto pre_tag) {
-        constexpr bool HS  = decltype(sh_tag)::value;
-        constexpr bool SB  = decltype(bf16_tag)::value;
-        constexpr bool HHC = decltype(hc_tag)::value;
-        constexpr bool PRE = decltype(pre_tag)::value;
+        // MSVC cannot use captured outer constexpr locals as template arguments in nested lambdas.
+        using HS  = decltype(sh_tag);
+        using SB  = decltype(bf16_tag);
+        using HHC = decltype(hc_tag);
+        using PRE = decltype(pre_tag);
         if (use_t8_mma) {
-            if constexpr (!PRE) {
+            if constexpr (!PRE::value) {
                 if (use_4blk_down) {
                     const int k_quads = (int) (ne00 / 256);
                     const dim3 grid_su((unsigned) n_tiles_top, (unsigned) split_u, 1);
@@ -8263,7 +8264,7 @@ bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
                     auto launch_4blk = [&](auto xint_tag) {
                         constexpr bool XINT = decltype(xint_tag)::value;
                         if (k_quads == 1) {
-                            ggml_cuda_kernel_launch((nvfp4_moe_down_reduce_t8_mma_4blk<HS, SB, HHC, XINT, 1>), params_su,
+                            ggml_cuda_kernel_launch((nvfp4_moe_down_reduce_t8_mma_4blk<HS::value, SB::value, HHC::value, XINT, 1>), params_su,
                                 down_w->data, (const float *) down_x->data, ids_d,
                                 expert_scale_table ? (const float *) expert_scale_table->data : nullptr,
                                 weights_d,
@@ -8278,7 +8279,7 @@ bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
                                 s01_blk, s02_blk, s11_f32, s12_f32, s1_ids_eff,
                                 stride_shgate_x, stride_shexp_out, hc_inj_sp0, hc_inj_sp1, hc_inject_scale);
                         } else {
-                            ggml_cuda_kernel_launch((nvfp4_moe_down_reduce_t8_mma_4blk<HS, SB, HHC, XINT, 2>), params_su,
+                            ggml_cuda_kernel_launch((nvfp4_moe_down_reduce_t8_mma_4blk<HS::value, SB::value, HHC::value, XINT, 2>), params_su,
                                 down_w->data, (const float *) down_x->data, ids_d,
                                 expert_scale_table ? (const float *) expert_scale_table->data : nullptr,
                                 weights_d,
@@ -8310,7 +8311,7 @@ bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
                 constexpr bool XINT = decltype(xint_tag)::value;
                 constexpr int  NT   = decltype(nt_tag)::value;
                 if constexpr (NT == 2) {
-                    ggml_cuda_kernel_launch((nvfp4_moe_down_reduce_t16_mma<HS, SB, HHC, PRE, XINT, 2>), params,
+                    ggml_cuda_kernel_launch((nvfp4_moe_down_reduce_t16_mma<HS::value, SB::value, HHC::value, PRE::value, XINT, 2>), params,
                         down_w->data, (const float *) down_x->data, ids_d,
                         expert_scale_table ? (const float *) expert_scale_table->data : nullptr,
                         weights_d,
@@ -8325,7 +8326,7 @@ bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
                         s01_blk, s02_blk, s11_f32, s12_f32, s1_ids_eff,
                         stride_shgate_x, stride_shexp_out, hc_inj_sp0, hc_inj_sp1, hc_inject_scale);
                 } else if (dg == 2) {
-                    ggml_cuda_kernel_launch((nvfp4_moe_down_reduce_t8_mma<HS, SB, HHC, PRE, XINT, 2>), params,
+                    ggml_cuda_kernel_launch((nvfp4_moe_down_reduce_t8_mma<HS::value, SB::value, HHC::value, PRE::value, XINT, 2>), params,
                         down_w->data, (const float *) down_x->data, ids_d,
                         expert_scale_table ? (const float *) expert_scale_table->data : nullptr,
                         weights_d,
@@ -8340,7 +8341,7 @@ bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
                         s01_blk, s02_blk, s11_f32, s12_f32, s1_ids_eff,
                         stride_shgate_x, stride_shexp_out, hc_inj_sp0, hc_inj_sp1, hc_inject_scale);
                 } else if (dg == 3) {
-                    ggml_cuda_kernel_launch((nvfp4_moe_down_reduce_t8_mma<HS, SB, HHC, PRE, XINT, 3>), params,
+                    ggml_cuda_kernel_launch((nvfp4_moe_down_reduce_t8_mma<HS::value, SB::value, HHC::value, PRE::value, XINT, 3>), params,
                         down_w->data, (const float *) down_x->data, ids_d,
                         expert_scale_table ? (const float *) expert_scale_table->data : nullptr,
                         weights_d,
@@ -8355,7 +8356,7 @@ bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
                         s01_blk, s02_blk, s11_f32, s12_f32, s1_ids_eff,
                         stride_shgate_x, stride_shexp_out, hc_inj_sp0, hc_inj_sp1, hc_inject_scale);
                 } else {
-                    ggml_cuda_kernel_launch((nvfp4_moe_down_reduce_t8_mma<HS, SB, HHC, PRE, XINT, 4>), params,
+                    ggml_cuda_kernel_launch((nvfp4_moe_down_reduce_t8_mma<HS::value, SB::value, HHC::value, PRE::value, XINT, 4>), params,
                         down_w->data, (const float *) down_x->data, ids_d,
                         expert_scale_table ? (const float *) expert_scale_table->data : nullptr,
                         weights_d,
@@ -8379,13 +8380,13 @@ bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
                 else     { launch_down_mma(std::false_type{}, std::integral_constant<int, 1>{}); }
             }
         } else {
-            if constexpr (!PRE) {
+            if constexpr (!PRE::value) {
                 if (!blackwell_mma_available(cc_down) && cc_down < 890 && ne00 == 256 && aligned_4blk_top) {
                     constexpr int RPB8 = 8;
                     const dim3 grid8((unsigned) ((nrows_x + RPB8 - 1) / RPB8), (unsigned) n_tokens, 1);
                     const dim3 block8(WARP_SIZE, (unsigned) n_expert_used, 1);
                     const ggml_cuda_kernel_launch_params params8(grid8, block8, 0, ctx.stream());
-                    ggml_cuda_kernel_launch(nvfp4_moe_down_reduce_f32<RPB8, HS, SB, HHC, false>, params8,
+                    ggml_cuda_kernel_launch(nvfp4_moe_down_reduce_f32<RPB8, HS::value, SB::value, HHC::value, false>, params8,
                         down_w->data, (const float *) down_x->data, ids_d,
                         expert_scale_table ? (const float *) expert_scale_table->data : nullptr,
                         weights_d,
@@ -8405,7 +8406,7 @@ bool ggml_cuda_nvfp4_moe_down_reduce(ggml_backend_cuda_context & ctx,
             const dim3 grid((unsigned) ((nrows_x + RPB - 1) / RPB), (unsigned) n_tokens, 1);
             const dim3 block(WARP_SIZE, (unsigned) n_expert_used, 1);
             const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
-            ggml_cuda_kernel_launch(nvfp4_moe_down_reduce_f32<RPB, HS, SB, HHC, PRE>, params,
+            ggml_cuda_kernel_launch(nvfp4_moe_down_reduce_f32<RPB, HS::value, SB::value, HHC::value, PRE::value>, params,
                 down_w->data, (const float *) down_x->data, ids_d,
                 expert_scale_table ? (const float *) expert_scale_table->data : nullptr,
                 weights_d,
