@@ -483,6 +483,35 @@ template <int bits, int cb, int M, bool RESID, bool GROUPED, bool GLU = false>
 void exl3_gemv_int8_launch(ggml_backend_cuda_context & ctx, const uint8_t * B, const float * x, const half * suh, const half * svh,
         float * y, int k, int n, int pairs, exl3_int8::grouped_args ga, cudaStream_t stream, exl3_int8::glu_args glu = {},
         int geometry_pairs = 0) {
+#if !defined(GGML_USE_HIP)
+    if constexpr (cb == 2 && M == 1 && !RESID && !GROUPED && !GLU && (bits == 5 || bits == 6)) {
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (cc >= GGML_CUDA_CC_AMPERE && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE &&
+                pairs == 1 && n % 128 == 0 && k % 128 == 0 && n / 128 <= int(EXL3_INT8_COUNTERS)) {
+            const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+            const int colblocks = n / 128;
+            const int kslices   = k / 16;
+            const int target    = 6 * nsm;
+            int ksplit = std::max(1, (target + colblocks - 1) / colblocks);
+            int nrows  = std::max(8, ((kslices + ksplit - 1) / ksplit + 7) / 8 * 8);
+            nrows = std::min(nrows, 256); // sh_gs[32] holds up to 32 groups = 256 slices
+            ksplit = (kslices + nrows - 1) / nrows;
+            constexpr int SD = 3;
+            const size_t smem = (size_t(4) * SD * 16 * bits + size_t(nrows) * 16) * sizeof(uint32_t);
+            float * parts = nullptr;
+            ggml_cuda_pool_alloc<float> partials(ctx.pool());
+            if (ksplit > 1) {
+                partials.alloc(size_t(ksplit) * n);
+                parts = partials.get();
+            }
+            int * counters = exl3_int8_counters(ctx);
+            exl3_int8::gemv_int8_128_m1_kernel<bits, SD, false><<<dim3(colblocks, ksplit, 1), 128, smem, stream>>>(
+                B, x, suh, svh, y, parts, counters, k, n, nrows);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+#endif
     const auto kernel = exl3_int8::gemv_int8_kernel<bits, cb, M, RESID, GROUPED, false, exl3_int8::input_mode::inline_quantize, GLU>;
     const size_t cap = M > exl3_int8::MAX_M
         ? std::min(exl3_int8_smem_cap(ctx.device),
@@ -752,6 +781,22 @@ static bool exl3_int8_multi_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
             size_t(ggml_cuda_info().devices[ctx.device].smpbo) - exl3_int8::COLS * sizeof(float) - 4096);
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
 
+    bool use_narrow128 = false;
+#if !defined(GGML_USE_HIP)
+    if constexpr (!RESID && (bits == 5 || bits == 6)) {
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (cc >= GGML_CUDA_CC_AMPERE && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE && (k % 128) == 0) {
+            use_narrow128 = true;
+            for (int p = 0; p < n_mats; ++p) {
+                if ((int(mms[p]->ne[0]) % 128) != 0) {
+                    use_narrow128 = false;
+                    break;
+                }
+            }
+        }
+    }
+#endif
+
     int colblocks[exl3_int8::EXL3_MULTI_MAX];
     int splits[exl3_int8::EXL3_MULTI_MAX];
     int rows[exl3_int8::EXL3_MULTI_MAX];
@@ -759,15 +804,38 @@ static bool exl3_int8_multi_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
     size_t total_partials  = 0;
     size_t max_smem        = 0;
     int    total_blocks    = 0;
-    for (int p = 0; p < n_mats; ++p) {
-        const int np = int(mms[p]->ne[0]);
-        colblocks[p] = (np + exl3_int8::COLS - 1) / exl3_int8::COLS;
-        total_colblocks += size_t(colblocks[p]);
-        size_t smp = 0;
-        exl3_int8_geometry(bits, nacc, 1, k, colblocks[p], 1, exl3_int8_smem_cap(ctx.device), splits[p], rows[p], smp, nsm);
-        max_smem = std::max(max_smem, smp);
-        total_partials += size_t(splits[p]) * size_t(np);
-        total_blocks += colblocks[p] * splits[p];
+    if (use_narrow128) {
+        const int kslices = k / 16;
+        for (int p = 0; p < n_mats; ++p) {
+            colblocks[p] = int(mms[p]->ne[0]) / 128;
+            total_colblocks += size_t(colblocks[p]);
+        }
+        const int target = 6 * nsm;
+        int ksplit_shared = std::max(1, (target + int(total_colblocks) - 1) / int(total_colblocks));
+        int nrows_shared  = std::max(8, ((kslices + ksplit_shared - 1) / ksplit_shared + 7) / 8 * 8);
+        nrows_shared = std::min(nrows_shared, 256);
+        ksplit_shared = (kslices + nrows_shared - 1) / nrows_shared;
+        constexpr int SD = 3;
+        max_smem = (size_t(4) * SD * 16 * bits + size_t(nrows_shared) * 16) * sizeof(uint32_t);
+        for (int p = 0; p < n_mats; ++p) {
+            splits[p] = ksplit_shared;
+            rows[p]   = nrows_shared;
+            if (ksplit_shared > 1) {
+                total_partials += size_t(ksplit_shared) * size_t(mms[p]->ne[0]);
+            }
+            total_blocks += colblocks[p] * ksplit_shared;
+        }
+    } else {
+        for (int p = 0; p < n_mats; ++p) {
+            const int np = int(mms[p]->ne[0]);
+            colblocks[p] = (np + exl3_int8::COLS - 1) / exl3_int8::COLS;
+            total_colblocks += size_t(colblocks[p]);
+            size_t smp = 0;
+            exl3_int8_geometry(bits, nacc, 1, k, colblocks[p], 1, exl3_int8_smem_cap(ctx.device), splits[p], rows[p], smp, nsm);
+            max_smem = std::max(max_smem, smp);
+            total_partials += size_t(splits[p]) * size_t(np);
+            total_blocks += colblocks[p] * splits[p];
+        }
     }
     if (total_colblocks > EXL3_INT8_COUNTERS || max_smem > cap || total_blocks <= 0) {
         return false;
@@ -868,6 +936,16 @@ static bool exl3_int8_multi_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
     for (int p = 0; p < n_mats; ++p) {
         const ggml_tensor * out_p = (p == n_mats - 1 && sigmoid_dst) ? sigmoid_dst : mms[p];
         ggml_cuda_q8_cache_invalidate_range(ctx, out_p->data, ggml_cuda_tensor_span_bytes(out_p));
+    }
+    if (use_narrow128) {
+#if !defined(GGML_USE_HIP)
+        if constexpr (!RESID && (bits == 5 || bits == 6)) {
+            exl3_int8::gemv_int8_128_m1_kernel<bits, 3, true><<<unsigned(total_blocks), 128, max_smem, ctx.stream()>>>(
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, k, 0, 0, ma);
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
+#endif
     }
     const ggml_cuda_kernel_launch_params launch_params(dim3(total_blocks), dim3(exl3_int8::THREADS), max_smem, ctx.stream());
     ggml_cuda_kernel_launch(kernel, launch_params,
