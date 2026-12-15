@@ -1,5 +1,6 @@
 #include "ggml-impl.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -28,6 +29,22 @@ static bool ggml_uncaught_exception_init = []{
     std::set_terminate(ggml_uncaught_exception);
     return true;
 }();
+
+// Parallel EXL3 n-gram gathers can race on first use. Publish the immutable
+// table through C++ local-static initialization, once for all row formats.
+const float * ggml_exl3_mul1_lut(void) {
+    static const auto lut = [] {
+        std::array<float, 4 * 255 + 1> values;
+        const float k_inv  = GGML_FP16_TO_FP32(0x1eee);
+        const float k_bias = GGML_FP16_TO_FP32(0xc931);
+        for (size_t s = 0; s < values.size(); ++s) {
+            const float h = (float) (1024 + s);
+            values[s] = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(h * k_inv + k_bias));
+        }
+        return values;
+    }();
+    return lut.data();
+}
 
 // host feed (GGML_OP_HOST_FEED): waits on another host thread or a device, so it yields first and then
 // sleeps; false after ~30 s
