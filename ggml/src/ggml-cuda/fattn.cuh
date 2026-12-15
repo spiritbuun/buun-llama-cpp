@@ -22,3 +22,9 @@ void ggml_cuda_fattn_scratch_free(ggml_backend_cuda_context & ctx);
 
 // Grow the lazily allocated Q-rotation scratch to fit every turbo-K attention node of cgraph.
 void ggml_cuda_fattn_scratch_reserve(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
+
+// a5: GGML_A5_FA_SPARSE (default 1 on Ampere+), QSA prefill takes the packed 2-stage sparse gather
+bool ggml_cuda_a5_fa_sparse();
+int ggml_cuda_a5_fa_sparse_mode();
+int ggml_cuda_a5_fa_group(int64_t n_kv);
+bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2);

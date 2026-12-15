@@ -33,7 +33,7 @@ static __global__ void qwen35_recurrent_gates_f16(
         if (is_beta) beta[index] = 1.0f / (1.0f + expf(-sum));
         else {
             const float biased = sum + dt[row];
-            const float softplus = biased > 20.0f ? biased : logf(1.0f + expf(biased));
+            const float softplus = biased > 20.0f ? biased : log1pf(expf(biased));
             gate[index] = softplus * a[row];
         }
     }
@@ -1972,7 +1972,7 @@ static __global__ void qwen35_recurrent_gate_epilogue(
     const int row = i % nrows;
     const float alpha_biased = alpha[i] + dt[row];
     const float alpha_softplus = alpha_biased > 20.0f
-        ? alpha_biased : logf(1.0f + expf(alpha_biased));
+        ? alpha_biased : log1pf(expf(alpha_biased));
     gate[i] = alpha_softplus * a[row];
     beta[i] = 1.0f / (1.0f + expf(-beta_input[i]));
 }
@@ -2018,7 +2018,7 @@ static __global__ void qwen35_recurrent_gate_epilogue_combined(
     const int64_t base = token * 2 * nrows;
     const float alpha_biased = mixed[base + nrows + row] + dt[row];
     const float alpha_softplus = alpha_biased > 20.0f
-        ? alpha_biased : logf(1.0f + expf(alpha_biased));
+        ? alpha_biased : log1pf(expf(alpha_biased));
     gate[i] = alpha_softplus * a[row];
     beta[i] = 1.0f / (1.0f + expf(-mixed[base + row]));
 }

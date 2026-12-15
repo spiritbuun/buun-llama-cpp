@@ -1729,6 +1729,10 @@ struct ggml_cuda_gdn_deferred_conv {
     float         norm_post_scale       = 1.0f;
     bool          norm_rms              = false;
     bool          norm_sum_eps          = false;
+    // multi-sequence deferral (GGML_CUDA_GDN_CHUNK_CONV, chunked kernel only): per-sequence strides in floats
+    int64_t       prefix_seq_stride     = 0;
+    int64_t       body_seq_stride       = 0;
+    int64_t       state_out_seq_stride  = 0;
 };
 
 struct ggml_cuda_non_nvfp4_layout_lease;
@@ -2062,6 +2066,34 @@ struct ggml_backend_cuda_context {
     const ggml_tensor * prev_nvfp4_moe_gemv_dst = nullptr;
     const ggml_tensor * last_nvfp4_moe_bf16_dst = nullptr;
     int                 last_nvfp4_moe_gemv_stream = -1;
+
+    // Auxiliary stream (stream 1) fork/join state for overlapping independent
+    // subgraphs (e.g. qwen35_recurrent_gates vs qkvz + conv) inside CUDA graphs.
+    cudaEvent_t         aux_fork_ev    = nullptr;
+    cudaEvent_t         aux_join_ev    = nullptr;
+    const ggml_tensor * aux_pending_t0 = nullptr;
+    const ggml_tensor * aux_pending_t1 = nullptr;
+
+    void ensure_aux_events() {
+        if (aux_fork_ev == nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaEventCreateWithFlags(&aux_fork_ev, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&aux_join_ev, cudaEventDisableTiming));
+            (void) stream(device, 1);
+        }
+    }
+
+    bool has_aux_pending() const {
+        return aux_pending_t0 != nullptr;
+    }
+
+    void join_aux_stream() {
+        if (aux_pending_t0 != nullptr) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream(device, 0), aux_join_ev));
+            aux_pending_t0 = nullptr;
+            aux_pending_t1 = nullptr;
+        }
+    }
 
     explicit ggml_backend_cuda_context(int device) :
         device(device),

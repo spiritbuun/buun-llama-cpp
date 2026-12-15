@@ -1154,18 +1154,25 @@ static __global__ void __launch_bounds__(256) qsa_kpool_update_f16(
         const bool is_neox,
         const mrope_sections sections,
         const bool is_mrope,
-        const bool is_imrope) {
+        const bool is_imrope,
+        const int phases = 3) {
+    // phases 3: one CTA does both phases (the original form). a5 grid form (GGML_A5_KPOOL_ROWS=1, beyond 64 tokens or 16 new
+    // pools): a launch with phases 1 scatters 8 tokens per CTA, then a launch with phases 2 pools 2 new pools per CTA
     const int tid  = threadIdx.x; // 0..255
     const int warp = tid >> 5;    // 0..7
     const int lane = tid & 31;    // 0..31
     ggml_cuda_pdl_sync();
     ggml_cuda_pdl_lc();
+    const int t_begin  = phases == 1 ? (int) blockIdx.x * 8 : 0;
+    const int t_end    = phases == 1 ? min(n_tokens, t_begin + 8) : n_tokens;
+    const int pb_begin = phases == 2 ? (int) blockIdx.x * 2 : 0;
+    const int pb_end   = phases == 2 ? min(n_new, pb_begin + 2) : n_new;
 
     // Phase 1: 8 warps scatter up to 8 tokens in parallel (32 lanes x 4 floats = 128 dims/warp)
     const uint2 hzero2 = make_uint2(0u, 0u);
     const bool vec_ok = (((uintptr_t) k_raw & 15u) == 0u) && ((k_raw_stride & 3) == 0) &&
                         (((uintptr_t) k_cache_bytes & 7u) == 0u) && ((k_row_stride_bytes & 7u) == 0u);
-    for (int t = warp; t < n_tokens; t += 8) {
+    for (int t = t_begin + warp; t < t_end && (phases & 1); t += 8) {
         const int64_t row_dst = k_idxs[t];
         if (row_dst >= 0) {
             half * dst_row = reinterpret_cast<half *>(k_cache_bytes + row_dst * k_row_stride_bytes);
@@ -1204,9 +1211,9 @@ static __global__ void __launch_bounds__(256) qsa_kpool_update_f16(
     const int ltid  = tid & 127;  // 0..127
     const int lwarp = ltid >> 5;  // 0..3
 
-    for (int pb = 0; pb < n_new; pb += 2) {
+    for (int pb = pb_begin; pb < pb_end && (phases & 2); pb += 2) {
         const int p = pb + grp;
-        const int64_t rep_row = (p < n_new) ? new_pool_rep[p] : -1;
+        const int64_t rep_row = (p < pb_end) ? new_pool_rep[p] : -1;
         float val = 0.0f;
         if (rep_row >= 0) {
             const int32_t * pidxs = new_pool_idxs + 4 * p;
@@ -1308,7 +1315,10 @@ bool ggml_cuda_op_qsa_kpool_update(
     }
     const int64_t n_tokens = k_raw->ne[1];
     const int64_t n_new    = new_pool_rep->ne[0];
-    if (k_raw->type != GGML_TYPE_F32 || k_raw->ne[0] != 128 || n_tokens < 1 || n_tokens > 64 ||
+    static const bool a5_grid = []() { const char * e = getenv("GGML_A5_KPOOL_ROWS"); return e == nullptr || atoi(e) != 0; }();
+    const int64_t max_tokens = a5_grid ? 256 : 64;
+    const int64_t max_new    = a5_grid ? 256 : 16;
+    if (k_raw->type != GGML_TYPE_F32 || k_raw->ne[0] != 128 || n_tokens < 1 || n_tokens > max_tokens ||
             k_raw->ne[2] != 1 || k_raw->ne[3] != 1 || k_raw->nb[0] != sizeof(float) ||
             (k_raw->nb[1] % sizeof(float)) != 0 ||
             k_idxs->type != GGML_TYPE_I64 || !ggml_is_contiguous(k_idxs) || ggml_nelements(k_idxs) != n_tokens ||
@@ -1318,7 +1328,7 @@ bool ggml_cuda_op_qsa_kpool_update(
             k_cache_set2->nb[0] != sizeof(half) || k_cache_set2->nb[1] != k_cache_set1->nb[1] ||
             (const char *) k_cache_set2->data != (const char *) k_cache_set1->data + 128 * sizeof(half) ||
             new_pool_idxs->type != GGML_TYPE_I32 || !ggml_is_contiguous(new_pool_idxs) ||
-            n_new < 1 || n_new > 16 || ggml_nelements(new_pool_idxs) != 4 * n_new ||
+            n_new < 1 || n_new > max_new || ggml_nelements(new_pool_idxs) != 4 * n_new ||
             new_pool_rep->type != GGML_TYPE_I64 || !ggml_is_contiguous(new_pool_rep) ||
             ggml_nelements(new_pool_rep) != n_new ||
             norm_w->type != GGML_TYPE_F32 || !ggml_is_contiguous(norm_w) ||
@@ -1376,29 +1386,38 @@ bool ggml_cuda_op_qsa_kpool_update(
     ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims.v);
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
 
-    const ggml_cuda_kernel_launch_params params(dim3(1, 1, 1), dim3(256, 1, 1), 0, ctx.stream());
-    ggml_cuda_kernel_launch(qsa_kpool_update_f16, params,
-        (const float *) k_raw->data,
-        (const int64_t *) k_idxs->data,
-        (char *) k_cache_set1->data,
-        (const int32_t *) new_pool_idxs->data,
-        (const float *) norm_w->data,
-        (const int32_t *) rope->src[1]->data,
-        (const int64_t *) new_pool_rep->data,
-        (int) n_tokens,
-        (int) n_new,
-        (int64_t) (k_raw->nb[1] / sizeof(float)),
-        k_cache_set1->nb[1],
-        eps,
-        n_dims,
-        freq_scale,
-        ext_factor,
-        attn_factor,
-        corr_dims,
-        theta_scale,
-        is_neox,
-        sections,
-        is_mrope,
-        is_imrope);
+    auto launch_phases = [&](const unsigned n_cta, const int phases) {
+        const ggml_cuda_kernel_launch_params params(dim3(n_cta, 1, 1), dim3(256, 1, 1), 0, ctx.stream());
+        ggml_cuda_kernel_launch(qsa_kpool_update_f16, params,
+            (const float *) k_raw->data,
+            (const int64_t *) k_idxs->data,
+            (char *) k_cache_set1->data,
+            (const int32_t *) new_pool_idxs->data,
+            (const float *) norm_w->data,
+            (const int32_t *) rope->src[1]->data,
+            (const int64_t *) new_pool_rep->data,
+            (int) n_tokens,
+            (int) n_new,
+            (int64_t) (k_raw->nb[1] / sizeof(float)),
+            k_cache_set1->nb[1],
+            eps,
+            n_dims,
+            freq_scale,
+            ext_factor,
+            attn_factor,
+            corr_dims,
+            theta_scale,
+            is_neox,
+            sections,
+            is_mrope,
+            is_imrope,
+            phases);
+    };
+    if (n_tokens <= 64 && n_new <= 16) {
+        launch_phases(1u, 3);
+    } else {
+        launch_phases((unsigned) ((n_tokens + 7) / 8), 1);
+        launch_phases((unsigned) ((n_new + 1) / 2), 2);
+    }
     return true;
 }

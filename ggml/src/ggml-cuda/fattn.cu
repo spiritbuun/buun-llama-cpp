@@ -8,6 +8,7 @@
 #include "fattn-vec.cuh"
 #include "fattn-wmma-f16.cuh"
 #include "fattn.cuh"
+#include "a5-dec-attn.cuh"
 #include "qsa-attn-q8.cuh"
 #include "ggml-backend-impl.h"
 
@@ -85,7 +86,7 @@ bool ggml_cuda_flash_attn_ext_ordered(ggml_backend_cuda_context & ctx, ggml_tens
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // one list per group of ncols1 queries: a column is selected if any query of the group can see it
-template <int ncols1, bool oob>
+template <int ncols1, bool oob, bool packed = false>
 __launch_bounds__(256, 1)
 static __global__ void flash_attn_mask_to_sparse_indices(
         const half * mask_ptr, int32_t * indices_ptr, int32_t * counts_ptr, const int ne30, const int n_queries,
@@ -116,18 +117,23 @@ static __global__ void flash_attn_mask_to_sparse_indices(
 
     for (int i0 = 0; i0 < ne30; i0 += blockDim.x*values_per_lane) {
         uint32_t selected_warp[values_per_lane];
+        uint32_t qbits_item[values_per_lane];
+        GGML_UNUSED(qbits_item);
         int warp_count = 0;
 #pragma unroll
         for (int item = 0; item < values_per_lane; ++item) {
             const int i = i0 + (warp*values_per_lane + item)*WARP_SIZE + lane;
-            bool selected = false;
+            uint32_t qbits = 0;
             if (i < ne30) {
 #pragma unroll
                 for (int q = 0; q < ncols1; ++q) {
-                    selected |= (!oob || q < q1 - q0) && isfinite(__half2float(mask[q*s31 + i]));
+                    qbits |= uint32_t((!oob || q < q1 - q0) && isfinite(__half2float(mask[q*s31 + i]))) << q;
                 }
             }
-            selected_warp[item] = __ballot_sync(0xFFFFFFFF, selected);
+            if constexpr (packed) {
+                qbits_item[item] = qbits;
+            }
+            selected_warp[item] = __ballot_sync(0xFFFFFFFF, qbits != 0);
             warp_count += __popc(selected_warp[item]);
         }
 
@@ -155,7 +161,7 @@ static __global__ void flash_attn_mask_to_sparse_indices(
             const int i = i0 + (warp*values_per_lane + item)*WARP_SIZE + lane;
             const int dst = row_count + warp_offsets[warp] + warp_item_offset + __popc(selected_warp[item] & lane_mask);
             if ((selected_warp[item] & (uint32_t(1) << lane)) && dst < n_kv_max) {
-                indices[dst] = i;
+                indices[dst] = packed ? int32_t(uint32_t(i) | (qbits_item[item] << 24)) : i;
             }
             warp_item_offset += __popc(selected_warp[item]);
         }
@@ -169,7 +175,7 @@ static __global__ void flash_attn_mask_to_sparse_indices(
 
     const int count = min(row_count, n_kv_max);
     for (int i = count + tid; i < n_kv_max; i += blockDim.x) {
-        indices[i] = -1;
+        indices[i] = packed ? 0 : -1;
     }
     if (tid == 0) {
         counts_ptr[int64_t(sequence)*gridDim.x + group] = count;
@@ -182,9 +188,10 @@ static __global__ void flash_attn_mask_to_sparse_indices(
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 void ggml_cuda_flash_attn_ext_compact_mask(
-        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream) {
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream,
+        bool packed) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-    GGML_UNUSED_VARS(mask, indices, counts, n_queries, ncols1, n_kv_max, stream);
+    GGML_UNUSED_VARS(mask, indices, counts, n_queries, ncols1, n_kv_max, stream, packed);
     GGML_ABORT("sparse flash attention is only supported on NVIDIA CUDA");
 #else
     const int64_t s31 = mask->nb[1] / sizeof(half);
@@ -193,14 +200,35 @@ void ggml_cuda_flash_attn_ext_compact_mask(
     const dim3 block_dim(256, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
     // the last group of queries is partial only if ncols1 does not divide n_queries
-    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
-    const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false> :
+    GGML_ASSERT(ncols1 == 1 || ncols1 == 8 || (packed && ncols1 == 4));
+    const auto kernel = packed && ncols1 == 4 ? (n_queries % 4 != 0 ? flash_attn_mask_to_sparse_indices<4, true, true> :
+                                                                      flash_attn_mask_to_sparse_indices<4, false, true>) :
+                        packed ? (n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true, true> :
+                                                       flash_attn_mask_to_sparse_indices<8, false, true>) :
+                        ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false> :
                         n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true>  :
                                              flash_attn_mask_to_sparse_indices<8, false>;
     ggml_cuda_kernel_launch(kernel, launch_params,
         (const half *) mask->data, indices, counts, int(mask->ne[0]), n_queries, n_kv_max, s31, s33);
     CUDA_CHECK(cudaGetLastError());
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+}
+
+// 0 off, 1 packed lists + 2-stage gather (default on Ampere+), 2 dense-mask gather
+int ggml_cuda_a5_fa_sparse_mode() {
+    static const int v = []() { const char * e = getenv("GGML_A5_FA_SPARSE"); return e != nullptr ? atoi(e) : 1; }();
+    return v;
+}
+
+bool ggml_cuda_a5_fa_sparse() {
+    return ggml_cuda_a5_fa_sparse_mode() != 0;
+}
+
+// queries per packed list / FA tile for a cache view of n_kv cells: GGML_A5_FA_Q = 4 or 8 forces one;
+// by default 4 from 16384 cells (union 1.6-1.8x vs 2.0-2.4x, wins once lists are long)
+int ggml_cuda_a5_fa_group(int64_t n_kv) {
+    static const int v = []() { const char * e = getenv("GGML_A5_FA_Q"); return e != nullptr ? atoi(e) : 0; }();
+    return v == 4 || v == 8 ? v : (n_kv >= 16384 ? 4 : 8);
 }
 
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
@@ -222,10 +250,19 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
+    // a5: GGML_A5_FA_SPARSE=1 takes the 4/8-query packed gather for QSA prefill once cache length clearly exceeds dense causal work
+    const bool a5_force = cc >= GGML_CUDA_CC_AMPERE && ncols1 == ggml_cuda_a5_fa_group(K->ne[1]) &&
+                          ggml_cuda_a5_fa_sparse() && K->ne[1] > n_kv_max &&
+                          (cc >= GGML_CUDA_CC_BLACKWELL || K->ne[1] >= 4096);
+
+    if (ncols1 == 4 && !(cc >= GGML_CUDA_CC_AMPERE && ggml_cuda_a5_fa_sparse_mode() == 1 && ggml_cuda_a5_fa_group(K->ne[1]) == 4)) {
+        return false;
+    }
+
     return GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
-        K->ne[1] >= std::max<int64_t>(4096, 2*n_gather);
+        (a5_force || K->ne[1] >= std::max<int64_t>(4096, 2*n_gather));
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 }
 
@@ -353,6 +390,18 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (DKQ == 256 && DV == 256 && ncols2 == 8 && !V_is_K_view) {
+        // a5: packed sparse lists of 4 queries (GGML_A5_FA_Q=4 or n_kv >= 16384)
+        if (cc >= GGML_CUDA_CC_AMPERE && ggml_cuda_a5_fa_sparse_mode() == 1 &&
+                ggml_cuda_a5_fa_group(dst->src[1]->ne[1]) == 4 && Q->ne[1] > 4 &&
+                ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 4, 8)) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 4, ncols2, V_is_K_view>(ctx, dst);
+            return;
+        }
+    }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
     if constexpr (ncols2 <= 8) {
         if (turing_mma_available(cc) && Q->ne[1] <= 8/ncols2) {
@@ -2967,6 +3016,9 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    if (ggml_cuda_a5_dec_attn(ctx, dst)) {
+        return;
+    }
     turbo_vanilla_cb_load_fattn();  // TURBO_CB_T2/3/4/8 vanilla-book override (this TU's copies)
     turbo1_tcq_load_cb_fattn();  // E7: turbo1_tcq K/V decode codebooks (TURBO1_TCQ_CB_K/_V, cold-start = turbo2 anchor)
 

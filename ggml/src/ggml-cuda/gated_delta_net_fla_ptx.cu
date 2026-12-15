@@ -3,6 +3,7 @@
 
 #if !defined(GGML_USE_HIP)
 
+#include "gdn-chunk-prefill.cuh"
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -720,6 +721,14 @@ static void launch(CUfunction fn, dim3 grid, dim3 block, unsigned shared, CUstre
 
 } // namespace
 
+static int ggml_cuda_gdn_pf_mode() {
+    static const int use_pf = [] {
+        const char * e = std::getenv("GGML_CUDA_GDN_PF"); // default 2 on sm_80+; 0 = FLA cubins, 1 = v1, 2 = v2
+        return e != nullptr ? std::atoi(e) : 2;
+    }();
+    return use_pf;
+}
+
 bool ggml_cuda_gdn_fla_ptx_supported(
         int cc, bool kda, bool keep_rs, int64_t S_v, int64_t H, int64_t H_k,
         int64_t n_tokens, int64_t n_seqs) {
@@ -730,13 +739,14 @@ bool ggml_cuda_gdn_fla_ptx_supported(
 #endif
     static const bool external_available = std::getenv("GGML_CUDA_GDN_FLA_PTX_DIR") != nullptr;
     const bool available = embedded_available || external_available;
-    const bool supported_device = available && (cc == 800 || cc == 860 || cc == 1200);
-    const bool supported_length = cc == 1200 ? n_tokens >= 508 :
+    const bool pf_ok = ggml_cuda_gdn_pf_mode() > 0 && cc >= 800;
+    const bool supported_device = pf_ok || (available && (cc == 800 || cc == 860 || cc == 1200));
+    const bool supported_length = (pf_ok || cc == 1200) ? n_tokens >= 508 :
                                   n_tokens >= 512 && n_tokens % GDN_BT == 0;
-    // SM120 supports 3:1 (H=48, HK=16) and 2:1 (H=32, HK=16). Ampere (SM80/SM86) also supports
+    // SM120 supports 3:1 (H=48, HK=16) and 2:1 (H=32, HK=16). Ampere (SM80/SM86) and PF also support
     // both 3:1 and 2:1 ratios (e.g. Qwen4-35B-A3B H=32/HK=16 on 1x GPU and H=16/HK=8 on 2x TP),
     // zero-padding the unused 3rd v-head slot of each group via gdn_h_fla().
-    const bool supported_heads = cc == 1200
+    const bool supported_heads = (!pf_ok && cc == 1200)
         ? (H_k == GDN_HK && (H == GDN_H || H == 2 * GDN_HK))
         : (H > 0 && H_k > 0 && (H == 3 * H_k || H == 2 * H_k) && 3 * H_k <= GDN_H && H % 2 == 0);
     return supported_device && !kda && !keep_rs && S_v == GDN_D &&
@@ -782,7 +792,8 @@ void ggml_cuda_gdn_fla_ptx(
         bool rms_output_int8, float * rms_output_scale, float rms_eps, bool rms_gate_sigmoid,
         const ggml_cuda_gdn_deferred_conv * deferred_conv) {
     cudaStream_t stream = ctx.stream();
-    fla_modules & m = get_modules(ctx.device, cc);
+    const int use_pf = ggml_cuda_gdn_pf_mode();
+    const bool pf = use_pf > 0 && cc >= 800;
 
     GGML_ASSERT(n_tokens > 0 && n_tokens <= INT_MAX);
     GGML_ASSERT(H64 > 0 && HK64 > 0 && H64 % HK64 == 0 && H64 <= 3 * HK64 && 3 * HK64 <= GDN_H && H64 % 2 == 0);
@@ -800,21 +811,11 @@ void ggml_cuda_gdn_fla_ptx(
     ggml_cuda_pool_alloc<nv_bfloat16> q_p(ctx.pool(), n_qk);
     ggml_cuda_pool_alloc<nv_bfloat16> k_p(ctx.pool(), n_qk);
     ggml_cuda_pool_alloc<nv_bfloat16> v_p(ctx.pool(), n_v);
-    ggml_cuda_pool_alloc<float>       g_cum(ctx.pool(), n_g);
-    ggml_cuda_pool_alloc<float>       A(ctx.pool(), n_A);
-    ggml_cuda_pool_alloc<nv_bfloat16> Ai(ctx.pool(), n_A);
-    ggml_cuda_pool_alloc<nv_bfloat16> w(ctx.pool(), n_v);
-    ggml_cuda_pool_alloc<nv_bfloat16> u(ctx.pool(), n_v);
-    ggml_cuda_pool_alloc<nv_bfloat16> v_new(ctx.pool(), n_v);
-    ggml_cuda_pool_alloc<nv_bfloat16> h(ctx.pool(), n_h);
     ggml_cuda_pool_alloc<nv_bfloat16> out(ctx.pool(), n_v);
     ggml_cuda_pool_alloc<float>       g_p(ctx.pool(), n_g);
     ggml_cuda_pool_alloc<float>       beta_p(ctx.pool(), n_g);
     ggml_cuda_pool_alloc<float>       state_in_p(ctx.pool(), n_state);
     ggml_cuda_pool_alloc<float>       state_out_p(ctx.pool(), n_state);
-    ggml_cuda_pool_alloc<int>         cu_seqlens(ctx.pool(), 2);
-    ggml_cuda_pool_alloc<int>         chunk_indices(ctx.pool(), 2 * n_chunks);
-    ggml_cuda_pool_alloc<int64_t>     chunk_offsets(ctx.pool(), 2);
 
     if (H < H_fla) {
         // Zero-pad unused v-head slots (e.g. slot 2 of each 3-head group for 2:1 models)
@@ -876,33 +877,73 @@ void ggml_cuda_gdn_fla_ptx(
             g, beta, state_in, g_p.get(), beta_p.get(), state_in_p.get(), int(n_tokens), H, HK);
     }
     CUDA_CHECK(cudaGetLastError());
-    init_gdn_varlen_metadata<<<1, 256, 0, stream>>>(
-        cu_seqlens.get(), chunk_indices.get(), chunk_offsets.get(), int(n_tokens), n_chunks);
-    CUDA_CHECK(cudaGetLastError());
-    void * null_ptr = nullptr;
-    int T = int(n_tokens);
-    float scale = 1.0f / sqrtf(float(GDN_D));
-    CUstream cu_stream = (CUstream) stream;
-
-    void * cumsum_args[] = { &g_p.ptr, &g_cum.ptr, &cu_seqlens.ptr, &chunk_indices.ptr, &T, &null_ptr, &null_ptr };
-    const bool sm80 = cc == 800;
-    const unsigned Hu = (unsigned) H_fla;
     const bool sm120 = cc == 1200;
-    launch(m.funcs[K_CUMSUM], {(unsigned) n_chunks, Hu, 1}, {sm120 ? 64u : sm80 ? 128u : 256u, 1, 1}, 8, cu_stream, cumsum_args);
-    void * kkt_args[] = { &k_p.ptr, &beta_p.ptr, &g_cum.ptr, &A.ptr, &cu_seqlens.ptr, &chunk_indices.ptr, &T, &null_ptr, &null_ptr };
-    launch(m.funcs[K_KKT], {(unsigned) n_chunks, Hu, 1}, {sm80 || sm120 ? 128u : 256u, 1, 1}, sm80 ? 8192 : 16384, cu_stream, kkt_args);
-    CUDA_CHECK(cudaMemsetAsync(Ai.get(), 0, n_A * sizeof(nv_bfloat16), stream));
-    void * solve_args[] = { &A.ptr, &Ai.ptr, &cu_seqlens.ptr, &chunk_indices.ptr, &T, &null_ptr, &null_ptr };
-    launch(m.funcs[K_SOLVE], {(unsigned) n_chunks, Hu, 1}, {sm80 || sm120 ? 64u : 128u, 1, 1}, 10240, cu_stream, solve_args);
-    void * recompute_args[] = { &k_p.ptr, &v_p.ptr, &beta_p.ptr, &w.ptr, &u.ptr, &Ai.ptr, &g_cum.ptr,
-                                &cu_seqlens.ptr, &chunk_indices.ptr, &T, &null_ptr, &null_ptr };
-    launch(m.funcs[K_RECOMPUTE], {(unsigned) n_chunks, Hu, 1}, {sm80 ? 64u : 128u, 1, 1}, sm120 ? 20480 : sm80 ? 36864 : 32768, cu_stream, recompute_args);
-    void * state_args[] = { &k_p.ptr, &u.ptr, &w.ptr, &v_new.ptr, &g_cum.ptr, &h.ptr,
-                            &state_in_p.ptr, &state_out_p.ptr, &cu_seqlens.ptr, &chunk_offsets.ptr, &T, &null_ptr, &null_ptr };
-    launch(m.funcs[K_STATE], {2, Hu, 1}, {128, 1, 1}, sm80 || sm120 ? 90632 : 49412, cu_stream, state_args);
-    void * output_args[] = { &q_p.ptr, &k_p.ptr, &v_new.ptr, &h.ptr, &g_cum.ptr, &out.ptr,
-                             &cu_seqlens.ptr, &chunk_indices.ptr, &scale, &T, &null_ptr, &null_ptr };
-    launch(m.funcs[K_OUTPUT], {sm120 ? 2u : sm80 ? 1u : 4u, (unsigned) n_chunks, Hu}, {sm80 || sm120 ? 128u : 64u, 1, 1}, sm120 ? 24576 : sm80 ? 32768 : 20480, cu_stream, output_args);
+    if (pf) {
+        const int64_t Tpad = int64_t(n_chunks) * GDN_BT; // multiple of gdn_pf::BT
+        ggml_cuda_pool_alloc<nv_bfloat16> pW(ctx.pool(), use_pf == 1 ? Tpad * H * GDN_D : 1);
+        ggml_cuda_pool_alloc<nv_bfloat16> pU(ctx.pool(), use_pf == 1 ? Tpad * H * GDN_D : 1);
+        ggml_cuda_pool_alloc<nv_bfloat16> pP(ctx.pool(), Tpad * H * gdn_pf::BT);
+        ggml_cuda_pool_alloc<float>       pG(ctx.pool(), Tpad * H);
+        if (use_pf == 2) {
+            ggml_cuda_pool_alloc<nv_bfloat16> pTw(ctx.pool(), Tpad * H * gdn_pf::BT);
+            ggml_cuda_pool_alloc<nv_bfloat16> pTu(ctx.pool(), Tpad * H * gdn_pf::BT);
+            gdn_pf::args2 pa{};
+            pa.qp = q_p.get(); pa.kp = k_p.get(); pa.vp = v_p.get(); pa.gp = g_p.get(); pa.betap = beta_p.get();
+            pa.state_in = state_in_p.get(); pa.state_out = state_out_p.get(); pa.out = out.get();
+            pa.Tw = pTw.get(); pa.Tu = pTu.get(); pa.P = pP.get(); pa.G = pG.get();
+            pa.T = int(n_tokens); pa.Tpad = int(Tpad); pa.H = H; pa.HK = HK;
+            pa.scale = 1.0f / sqrtf(float(GDN_D));
+            gdn_pf::launch2(pa, stream);
+        } else {
+            gdn_pf::args pa{};
+            pa.qp = q_p.get(); pa.kp = k_p.get(); pa.vp = v_p.get(); pa.gp = g_p.get(); pa.betap = beta_p.get();
+            pa.state_in = state_in_p.get(); pa.state_out = state_out_p.get(); pa.out = out.get();
+            pa.W = pW.get(); pa.U = pU.get(); pa.P = pP.get(); pa.G = pG.get();
+            pa.T = int(n_tokens); pa.Tpad = int(Tpad); pa.H = H; pa.HK = HK;
+            pa.scale = 1.0f / sqrtf(float(GDN_D));
+            gdn_pf::launch(pa, stream);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        ggml_cuda_pool_alloc<float>       g_cum(ctx.pool(), n_g);
+        ggml_cuda_pool_alloc<float>       A(ctx.pool(), n_A);
+        ggml_cuda_pool_alloc<nv_bfloat16> Ai(ctx.pool(), n_A);
+        ggml_cuda_pool_alloc<nv_bfloat16> w(ctx.pool(), n_v);
+        ggml_cuda_pool_alloc<nv_bfloat16> u(ctx.pool(), n_v);
+        ggml_cuda_pool_alloc<nv_bfloat16> v_new(ctx.pool(), n_v);
+        ggml_cuda_pool_alloc<nv_bfloat16> h(ctx.pool(), n_h);
+        ggml_cuda_pool_alloc<int>         cu_seqlens(ctx.pool(), 2);
+        ggml_cuda_pool_alloc<int>         chunk_indices(ctx.pool(), 2 * n_chunks);
+        ggml_cuda_pool_alloc<int64_t>     chunk_offsets(ctx.pool(), 2);
+
+        fla_modules & m = get_modules(ctx.device, cc);
+        init_gdn_varlen_metadata<<<1, 256, 0, stream>>>(
+            cu_seqlens.get(), chunk_indices.get(), chunk_offsets.get(), int(n_tokens), n_chunks);
+        CUDA_CHECK(cudaGetLastError());
+        void * null_ptr = nullptr;
+        int T = int(n_tokens);
+        float scale = 1.0f / sqrtf(float(GDN_D));
+        CUstream cu_stream = (CUstream) stream;
+
+        void * cumsum_args[] = { &g_p.ptr, &g_cum.ptr, &cu_seqlens.ptr, &chunk_indices.ptr, &T, &null_ptr, &null_ptr };
+        const bool sm80 = cc == 800;
+        const unsigned Hu = (unsigned) H_fla;
+        launch(m.funcs[K_CUMSUM], {(unsigned) n_chunks, Hu, 1}, {sm120 ? 64u : sm80 ? 128u : 256u, 1, 1}, 8, cu_stream, cumsum_args);
+        void * kkt_args[] = { &k_p.ptr, &beta_p.ptr, &g_cum.ptr, &A.ptr, &cu_seqlens.ptr, &chunk_indices.ptr, &T, &null_ptr, &null_ptr };
+        launch(m.funcs[K_KKT], {(unsigned) n_chunks, Hu, 1}, {sm80 || sm120 ? 128u : 256u, 1, 1}, sm80 ? 8192 : 16384, cu_stream, kkt_args);
+        CUDA_CHECK(cudaMemsetAsync(Ai.get(), 0, n_A * sizeof(nv_bfloat16), stream));
+        void * solve_args[] = { &A.ptr, &Ai.ptr, &cu_seqlens.ptr, &chunk_indices.ptr, &T, &null_ptr, &null_ptr };
+        launch(m.funcs[K_SOLVE], {(unsigned) n_chunks, Hu, 1}, {sm80 || sm120 ? 64u : 128u, 1, 1}, 10240, cu_stream, solve_args);
+        void * recompute_args[] = { &k_p.ptr, &v_p.ptr, &beta_p.ptr, &w.ptr, &u.ptr, &Ai.ptr, &g_cum.ptr,
+                                    &cu_seqlens.ptr, &chunk_indices.ptr, &T, &null_ptr, &null_ptr };
+        launch(m.funcs[K_RECOMPUTE], {(unsigned) n_chunks, Hu, 1}, {sm80 ? 64u : 128u, 1, 1}, sm120 ? 20480 : sm80 ? 36864 : 32768, cu_stream, recompute_args);
+        void * state_args[] = { &k_p.ptr, &u.ptr, &w.ptr, &v_new.ptr, &g_cum.ptr, &h.ptr,
+                                &state_in_p.ptr, &state_out_p.ptr, &cu_seqlens.ptr, &chunk_offsets.ptr, &T, &null_ptr, &null_ptr };
+        launch(m.funcs[K_STATE], {2, Hu, 1}, {128, 1, 1}, sm80 || sm120 ? 90632 : 49412, cu_stream, state_args);
+        void * output_args[] = { &q_p.ptr, &k_p.ptr, &v_new.ptr, &h.ptr, &g_cum.ptr, &out.ptr,
+                                 &cu_seqlens.ptr, &chunk_indices.ptr, &scale, &T, &null_ptr, &null_ptr };
+        launch(m.funcs[K_OUTPUT], {sm120 ? 2u : sm80 ? 1u : 4u, (unsigned) n_chunks, Hu}, {sm80 || sm120 ? 128u : 64u, 1, 1}, sm120 ? 24576 : sm80 ? 32768 : 20480, cu_stream, output_args);
+    }
     if (rms_output != nullptr) {
         GGML_ASSERT(rms_weight != nullptr);
         if (rms_output_int8) {

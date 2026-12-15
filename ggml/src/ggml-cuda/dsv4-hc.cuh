@@ -21,7 +21,8 @@ void ggml_cuda_op_dsv4_hc_post_rms_norm_inject(
         const ggml_tensor * w_inject = nullptr,
         ggml_tensor * inject_dst = nullptr,
         void * xn_dst_override = nullptr,
-        float * inject_tmp = nullptr);
+        float * inject_tmp = nullptr,
+        bool r16 = false);
 void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * hc_post = nullptr);
 bool ggml_cuda_dsv4_hc_mix_supported(const ggml_tensor * op);
 bool ggml_cuda_dsv4_hc_pre_fused_supported(const ggml_tensor * rms, const ggml_tensor * mm, const ggml_tensor * params);

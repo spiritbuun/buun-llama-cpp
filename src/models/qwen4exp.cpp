@@ -723,6 +723,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     const int64_t hc     = hparams.dsv4_hc_mult;
     const int64_t hc_dim = hc * n_embd;
     const int64_t nt     = x->ne[2];
+    if (x->type != GGML_TYPE_F32) {
+        // BF16 residual (GGML_QWEN4_HC_R16): CUDA folds this cast into the HC post + norm fusion
+        x = ggml_cast(ctx0, x, GGML_TYPE_F32);
+    }
 
     // the fused op has no LoRA hook, so adapters keep the unfused matmuls;
     // supports uniform BF16/Q8_0/FP8 projections as well as mixed Q8_0 down + Q6_K up
@@ -915,6 +919,17 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
             ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
             n_embd, hc, n_tokens, 1);
+    // GGML_QWEN4_HC_R16 (opt-in =1 for >= 1024 tokens on GPU; default off because EXL3 fused HC_POST stays F32): keep 4-stream HC residual in BF16
+    {
+        static const bool r16_env = [] { const char * e = std::getenv("GGML_QWEN4_HC_R16"); return e != nullptr && std::atoi(e) != 0; }();
+        static const int64_t r16_min = [] { const char * e = std::getenv("GGML_QWEN4_HC_R16_MIN"); return (int64_t) (e ? std::atoll(e) : 1024); }();
+        const bool gpu_resident = n_layer > 0 && model.layers[0].hc_attn_norm != nullptr &&
+            model.layers[0].hc_attn_norm->buffer != nullptr &&
+            !ggml_backend_buffer_is_host(model.layers[0].hc_attn_norm->buffer);
+        if (r16_env && gpu_resident && n_tokens >= r16_min && n_embd == 2048 && hc == 4) {
+            res_hc = ggml_cast(ctx0, res_hc, GGML_TYPE_BF16);
+        }
+    }
     cb(res_hc, "hc_init", -1);
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
@@ -975,6 +990,10 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);
+    }
+
+    if (res_hc->type != GGML_TYPE_F32) {
+        res_hc = ggml_cast(ctx0, res_hc, GGML_TYPE_F32);
     }
 
     // MTP consumes the wide HC residual before the final output mixer collapses
@@ -1633,7 +1652,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
 
-    ggml_tensor * state = build_rs_in(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+    ggml_tensor * state = build_rs_in(inp, ssm_states_all, hparams.n_embd_s(), n_seqs, /*multi_token_view =*/ true);
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
 
@@ -2416,7 +2435,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     };
 
     key = grouped_norm(key, model.layers[il].ple_norm_key);
-    ggml_tensor * query = grouped_norm(hidden, model.layers[il].ple_norm_query);
+    ggml_tensor * query = grouped_norm(hidden->type == GGML_TYPE_F32 ? hidden : ggml_cast(ctx0, hidden, GGML_TYPE_F32),
+            model.layers[il].ple_norm_query);
 
     // per-stream dot product, then a signed square root before the sigmoid
     ggml_tensor * s = ggml_sum_rows(ctx0, ggml_mul(ctx0, key, query));

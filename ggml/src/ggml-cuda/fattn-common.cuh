@@ -1644,7 +1644,20 @@ static __global__ void flash_attn_combine_results(
 
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts,
-        int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
+        int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream, bool packed = false);
+
+// a5: GGML_A5_FA_SPARSE (fattn.cu)
+bool ggml_cuda_a5_fa_sparse();
+int ggml_cuda_a5_fa_sparse_mode();
+int ggml_cuda_a5_fa_group(int64_t n_kv);
+
+// a5: the 4/8-query D256 sparse gather takes packed lists: entry = cell | (bit per query of the tile) << 24,
+// padded with 0 (cell 0, no query) to whole KV tiles, so the kernel needs neither the dense mask nor bounds checks.
+template <int DV, int ncols1, int ncols2>
+static bool ggml_cuda_a5_fa_sparse_packed(const bool V_is_K_view, const int64_t n_kv) {
+    return DV == 256 && (ncols1 == 8 || ncols1 == 4) && ncols1 == ggml_cuda_a5_fa_group(n_kv) && ncols2 == 8 && !V_is_K_view &&
+        ggml_cuda_a5_fa_sparse_mode() == 1;
+}
 
 template <int DV, int ncols1, int ncols2>
 void launch_fattn(
@@ -1778,11 +1791,16 @@ void launch_fattn(
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
         GGML_ASSERT(n_kv_max_query > 0);
         n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
+        const bool sparse_packed = ggml_cuda_a5_fa_sparse_packed<DV, ncols1, ncols2>(V_is_K_view, K->ne[1]);
+        if (sparse_packed) {
+            n_kv_max = GGML_PAD(n_kv_max, nbatch_fa);
+        }
 
         const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
 
         KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream,
+            sparse_packed);
     }
 
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.

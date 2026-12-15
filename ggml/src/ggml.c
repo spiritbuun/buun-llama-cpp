@@ -7460,7 +7460,8 @@ struct ggml_tensor * ggml_dsv4_hc_post(
         struct ggml_tensor  * post,
         struct ggml_tensor  * comb) {
     GGML_ASSERT(x->type == GGML_TYPE_F32);
-    GGML_ASSERT(residual->type == GGML_TYPE_F32);
+    // residual F32, or BF16 (GGML_QWEN4_HC_R16): the output takes the residual's type
+    GGML_ASSERT(residual->type == GGML_TYPE_F32 || residual->type == GGML_TYPE_BF16);
     GGML_ASSERT(post->type == GGML_TYPE_F32);
 
     const int64_t n_embd   = x->ne[0];
@@ -7488,7 +7489,7 @@ struct ggml_tensor * ggml_dsv4_hc_post(
         GGML_ASSERT(comb->ne[3] == 1);
     }
 
-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, residual->type, n_embd, hc, n_tokens);
 
     result->op     = GGML_OP_DSV4_HC_POST;
     result->src[0] = x;

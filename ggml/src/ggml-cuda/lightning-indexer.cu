@@ -2,6 +2,7 @@
 #include "lightning-indexer.cuh"
 #include "fattn-common.cuh"
 #include "convert.cuh"
+#include "cp-async.cuh"
 
 // the K row of key i_kv, read through the gather list when K is the ungathered source
 static __device__ __forceinline__ int64_t k_row_idx(const int32_t * K_idx, int64_t i_kv) {
@@ -536,6 +537,194 @@ static __global__ void lightning_indexer_kernel_tile(
     }
 }
 
+// a5 (GGML_A5_IDX_MMA, default on for sm_80+): 4-head 128-dim lightning indexer on f16 tensor cores
+// with q split into f16 hi + lo so scores match the f32 tile kernel to f32 summation order.
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#define A5_IDX_TOK 32
+#define A5_IDX_KEYS 64
+#define A5_IDX_KT 8
+#define A5_IDX_KSTRIDE 136 // halves per staged key row (128 + 8: conflict-free b-fragment reads)
+
+static __device__ __forceinline__ void a5_mma_16816(float (&c)[4], const uint32_t (&a)[4], const uint32_t b0, const uint32_t b1) {
+#if defined(TURING_MMA_AVAILABLE)
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    GGML_UNUSED_VARS(c, a, b0, b1);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static __device__ __forceinline__ void a5_split_h2(const float2 v, uint32_t & hi, uint32_t & lo) {
+    const half2 h = __floats2half2_rn(v.x, v.y);
+    const float2 hf = __half22float2(h);
+    const half2 l = __floats2half2_rn(v.x - hf.x, v.y - hf.y);
+    hi = *reinterpret_cast<const uint32_t *>(&h);
+    lo = *reinterpret_cast<const uint32_t *>(&l);
+}
+
+static __device__ __forceinline__ void a5_idx_stage_keys(half * k_buf, const char * K, const int32_t * K_idx,
+        const int64_t key0, const int64_t n_kv, const size_t nbk2, const size_t nbk3, const int64_t i_stream, const int tid) {
+#if defined(CP_ASYNC_AVAILABLE)
+    const unsigned base = ggml_cuda_cvta_generic_to_shared(k_buf);
+#pragma unroll
+    for (int i = tid; i < A5_IDX_KEYS * 16; i += 256) {
+        const int r = i >> 4, c = i & 15;
+        if (key0 + r < n_kv) {
+            cp_async_cg_16<0>(base + (r*A5_IDX_KSTRIDE + 8*c)*sizeof(half),
+                (const uint4 *) (K + k_row_idx(K_idx, key0 + r)*nbk2 + i_stream*nbk3) + c);
+        } else {
+            *(uint4 *) (k_buf + r*A5_IDX_KSTRIDE + 8*c) = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(k_buf, K, K_idx, key0, n_kv, nbk2, nbk3, i_stream, tid);
+#endif
+}
+
+static __global__ void __launch_bounds__(256) a5_lightning_indexer_mma(
+        const float * Q, const char * K, const int32_t * K_idx, const float * W, const half * M, float * dst,
+        int64_t n_batch, int64_t n_kv,
+        size_t nb1, size_t nb3, size_t nbq1, size_t nbq2, size_t nbq3, size_t nbk2, size_t nbk3,
+        size_t nbw1, size_t nbw3, size_t nbm1, size_t nbm3, int64_t nem1, int64_t nem3) {
+#if defined(TURING_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE)
+    __shared__ __align__(16) half k_s[2][A5_IDX_KEYS * A5_IDX_KSTRIDE];
+    __shared__ float s_s[A5_IDX_TOK][A5_IDX_KEYS + 4];
+    __shared__ float w_s[A5_IDX_TOK][4];
+
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int g = lane >> 2, t = lane & 3;
+    const int64_t tok0     = (int64_t) blockIdx.y * A5_IDX_TOK;
+    const int64_t i_stream = blockIdx.z;
+    const int64_t m_repeat = n_batch / nem1;
+    const int64_t key_base = (int64_t) blockIdx.x * A5_IDX_KT * A5_IDX_KEYS;
+    const int     n_kt     = (int) min((int64_t) A5_IDX_KT, (n_kv - key_base + A5_IDX_KEYS - 1) / A5_IDX_KEYS);
+
+    a5_idx_stage_keys(k_s[0], K, K_idx, key_base, n_kv, nbk2, nbk3, i_stream, tid);
+
+    if (tid < A5_IDX_TOK * 4) {
+        const int64_t tk = tok0 + tid / 4;
+        w_s[tid / 4][tid % 4] = tk < n_batch ? ((const float *) ((const char *) W + tk*nbw1 + i_stream*nbw3))[tid % 4] : 0.0f;
+    }
+
+    uint32_t a_hi[8][4], a_lo[8][4];
+    {
+        const int64_t tk_a = tok0 + 4*warp + (g >> 2);
+        const int64_t tk_b = tok0 + 4*warp + 2 + (g >> 2);
+        const int     h    = g & 3;
+        const float * qa = (const float *) ((const char *) Q + h*nbq1 + tk_a*nbq2 + i_stream*nbq3);
+        const float * qb = (const float *) ((const char *) Q + h*nbq1 + tk_b*nbq2 + i_stream*nbq3);
+#pragma unroll
+        for (int kc = 0; kc < 8; ++kc) {
+            const int d = 16*kc + 2*t;
+            const float2 z = make_float2(0.0f, 0.0f);
+            a5_split_h2(tk_a < n_batch ? *(const float2 *) (qa + d)     : z, a_hi[kc][0], a_lo[kc][0]);
+            a5_split_h2(tk_b < n_batch ? *(const float2 *) (qb + d)     : z, a_hi[kc][1], a_lo[kc][1]);
+            a5_split_h2(tk_a < n_batch ? *(const float2 *) (qa + d + 8) : z, a_hi[kc][2], a_lo[kc][2]);
+            a5_split_h2(tk_b < n_batch ? *(const float2 *) (qb + d + 8) : z, a_hi[kc][3], a_lo[kc][3]);
+        }
+    }
+
+    const int     e_tok = tid >> 3;
+    const int     e_k0  = 8 * (tid & 7);
+    const int64_t e_tk  = tok0 + e_tok;
+    const half * m_row  = (const half *) ((const char *) M + (e_tk < n_batch ? e_tk / m_repeat : 0)*nbm1 + (i_stream % nem3)*nbm3);
+    float * d_row       = (float *) ((char *) dst + (e_tk < n_batch ? e_tk : 0)*nb1 + i_stream*nb3);
+    const bool vec_m    = (nbm1 % 16) == 0 && (nbm3 % 16) == 0 && ((uintptr_t) M % 16) == 0;
+    const bool vec_d    = (nb1 % 16) == 0 && (nb3 % 16) == 0 && ((uintptr_t) dst % 16) == 0;
+
+    for (int kt = 0; kt < n_kt; ++kt) {
+        const int64_t key0 = key_base + (int64_t) kt * A5_IDX_KEYS;
+        const bool full = e_tk < n_batch && key0 + e_k0 + 8 <= n_kv;
+        half m_reg[8];
+        if (full && vec_m) {
+            *(uint4 *) m_reg = *(const uint4 *) (m_row + key0 + e_k0);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int64_t kk = key0 + e_k0 + j;
+                m_reg[j] = (e_tk < n_batch && kk < n_kv) ? m_row[kk] : __ushort_as_half(0xFC00u);
+            }
+        }
+        bool live = false;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            live |= __half_as_ushort(m_reg[j]) != 0xFC00u;
+        }
+        cp_async_wait_all();
+        const bool any = __syncthreads_or(live) != 0;
+        if (kt + 1 < n_kt) {
+            a5_idx_stage_keys(k_s[(kt + 1) & 1], K, K_idx, key0 + A5_IDX_KEYS, n_kv, nbk2, nbk3, i_stream, tid);
+        }
+        float out[8];
+        if (any) {
+            const half * k_cur = k_s[kt & 1];
+#pragma unroll
+            for (int nb = 0; nb < A5_IDX_KEYS / 8; ++nb) {
+                float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                const half * kb = k_cur + (8*nb + g)*A5_IDX_KSTRIDE + 2*t;
+#pragma unroll
+                for (int kc = 0; kc < 8; ++kc) {
+                    const uint32_t b0 = *(const uint32_t *) (kb + 16*kc);
+                    const uint32_t b1 = *(const uint32_t *) (kb + 16*kc + 8);
+                    a5_mma_16816(c, a_hi[kc], b0, b1);
+                    a5_mma_16816(c, a_lo[kc], b0, b1);
+                }
+                const int h = g & 3;
+                const int tl_a = 4*warp + (g >> 2), tl_b = tl_a + 2;
+                float v0 = fmaxf(c[0], 0.0f) * w_s[tl_a][h];
+                float v1 = fmaxf(c[1], 0.0f) * w_s[tl_a][h];
+                float v2 = fmaxf(c[2], 0.0f) * w_s[tl_b][h];
+                float v3 = fmaxf(c[3], 0.0f) * w_s[tl_b][h];
+#pragma unroll
+                for (int o = 4; o <= 8; o <<= 1) {
+                    v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, o);
+                    v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, o);
+                    v2 += __shfl_xor_sync(0xFFFFFFFFu, v2, o);
+                    v3 += __shfl_xor_sync(0xFFFFFFFFu, v3, o);
+                }
+                if (h == 0) {
+                    *(float2 *) &s_s[tl_a][8*nb + 2*t] = make_float2(v0, v1);
+                    *(float2 *) &s_s[tl_b][8*nb + 2*t] = make_float2(v2, v3);
+                }
+            }
+            __syncthreads();
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                out[j] = s_s[e_tok][e_k0 + j] + __half2float(m_reg[j]);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                out[j] = -INFINITY;
+            }
+        }
+        if (full && vec_d) {
+            *(float4 *) (d_row + key0 + e_k0)     = make_float4(out[0], out[1], out[2], out[3]);
+            *(float4 *) (d_row + key0 + e_k0 + 4) = make_float4(out[4], out[5], out[6], out[7]);
+        } else if (e_tk < n_batch) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (key0 + e_k0 + j < n_kv) {
+                    d_row[key0 + e_k0 + j] = out[j];
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(Q, K, K_idx, W, M, dst, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem1, nem3);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static bool a5_idx_mma_enabled() {
+    static const bool v = []() { const char * e = getenv("GGML_A5_IDX_MMA"); return e == nullptr || atoi(e) != 0; }();
+    return v;
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 #define LIGHTNING_INDEXER_CASE(lightning_indexer_kernel, n_embd, n_head, K, type_K)         \
     if (K->type == (type_K)) {                                                              \
         lightning_indexer_kernel<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K> \
@@ -703,6 +892,21 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dim3 block(32, WARPS_PER_BLOCK);
         int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
         int num_batch_blocks = (n_batch + LIGHTNING_INDEXER_TILE_TOKENS - 1) / LIGHTNING_INDEXER_TILE_TOKENS;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        // a5: tensor-core scores for prefill-sized batches on Ampere+ (cp.async + mma.sync.m16n8k16)
+        if (a5_idx_mma_enabled() && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE && turing_mma_available(cc) &&
+                k->type == GGML_TYPE_F16 && n_batch >= 64 && k->nb[0] == sizeof(half) && (k_nb2 % 16) == 0 && (nbk3 % 16) == 0 &&
+                ((uintptr_t) k_d % 16) == 0 && (nbq2 % 8) == 0 && (nbq1 % 8) == 0) {
+            const dim3 grid_a5((unsigned) ((n_kv + A5_IDX_KEYS*A5_IDX_KT - 1) / (A5_IDX_KEYS*A5_IDX_KT)),
+                               (unsigned) ((n_batch + A5_IDX_TOK - 1) / A5_IDX_TOK), (unsigned) n_stream);
+            a5_lightning_indexer_mma<<<grid_a5, 256, 0, ctx.stream()>>>(q_d, k_d, k_idx_d, w_d, m_d, dst_d,
+                n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, k_nb2, nbk3, nbw1, nbw3, nbm1, nbm3, nem1, nem3);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+#endif
+
         dim3 grid(num_kv_blocks, num_batch_blocks, n_stream);
 
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_F16)

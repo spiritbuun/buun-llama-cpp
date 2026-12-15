@@ -930,7 +930,68 @@ static __global__ void dsv4_hc_pre_vec4_f32(
         scale * sx, scale * sy, scale * sz, scale * sw);
 }
 
-template <bool has_comb>
+static __device__ __forceinline__ float4 dsv4_ldcs_f4(const float4 * p) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return *p;
+#else
+    float4 v;
+    asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+        : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    return v;
+#endif
+}
+
+static __device__ __forceinline__ void dsv4_stcs_f4(float4 * p, float4 v) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    *p = v;
+#else
+    asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+        :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
+#endif
+}
+
+// GGML_QWEN4_HC_R16: 4-stream residual in BF16 (idx4 counts 4-element groups in both layouts).
+template <bool R16>
+static __device__ __forceinline__ float4 dsv4_ld_res4(const void * p, int64_t idx4) {
+    if constexpr (R16) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        uint2 u;
+        asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(u.x), "=r"(u.y) : "l"(reinterpret_cast<const uint2 *>(p) + idx4));
+        const float2 a = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&u.x));
+        const float2 b = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&u.y));
+        return make_float4(a.x, a.y, b.x, b.y);
+#else
+        const nv_bfloat16 * q = reinterpret_cast<const nv_bfloat16 *>(p) + idx4 * 4;
+        return make_float4(__bfloat162float(q[0]), __bfloat162float(q[1]), __bfloat162float(q[2]), __bfloat162float(q[3]));
+#endif
+    }
+    return dsv4_ldcs_f4(reinterpret_cast<const float4 *>(p) + idx4);
+}
+
+template <bool R16>
+static __device__ __forceinline__ float4 dsv4_st_res4(void * p, int64_t idx4, float4 v) {
+    if constexpr (R16) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        const nv_bfloat162 a = __float22bfloat162_rn(make_float2(v.x, v.y));
+        const nv_bfloat162 b = __float22bfloat162_rn(make_float2(v.z, v.w));
+        const uint32_t ua = *reinterpret_cast<const uint32_t *>(&a);
+        const uint32_t ub = *reinterpret_cast<const uint32_t *>(&b);
+        asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(reinterpret_cast<uint2 *>(p) + idx4), "r"(ua), "r"(ub));
+        const float2 fa = __bfloat1622float2(a);
+        const float2 fb = __bfloat1622float2(b);
+        return make_float4(fa.x, fa.y, fb.x, fb.y);
+#else
+        nv_bfloat16 * q = reinterpret_cast<nv_bfloat16 *>(p) + idx4 * 4;
+        q[0] = __float2bfloat16(v.x); q[1] = __float2bfloat16(v.y);
+        q[2] = __float2bfloat16(v.z); q[3] = __float2bfloat16(v.w);
+        return make_float4(__bfloat162float(q[0]), __bfloat162float(q[1]), __bfloat162float(q[2]), __bfloat162float(q[3]));
+#endif
+    }
+    dsv4_stcs_f4(reinterpret_cast<float4 *>(p) + idx4, v);
+    return v;
+}
+
+template <bool has_comb, bool R16 = false>
 static __global__ void dsv4_hc_post_vec4_f32(
         const float * x,
         const float * residual,
@@ -1006,12 +1067,21 @@ static __global__ void dsv4_hc_post_vec4_f32(
         for (int idst = 0; idst < DSV4_HC; ++idst) {
             const float pv = s_pv[idst];
             const int64_t idx4 = (it * DSV4_HC + idst) * n4 + i4;
-            const float4 rv = res4[idx4];
-            dst4[idx4] = make_float4(
-                __fadd_rn(__fmul_rn(xv.x, pv), rv.x),
-                __fadd_rn(__fmul_rn(xv.y, pv), rv.y),
-                __fadd_rn(__fmul_rn(xv.z, pv), rv.z),
-                __fadd_rn(__fmul_rn(xv.w, pv), rv.w));
+            if constexpr (R16) {
+                const float4 rv = dsv4_ld_res4<true>(residual, idx4);
+                dsv4_st_res4<true>(dst, idx4, make_float4(
+                    __fadd_rn(__fmul_rn(xv.x, pv), rv.x),
+                    __fadd_rn(__fmul_rn(xv.y, pv), rv.y),
+                    __fadd_rn(__fmul_rn(xv.z, pv), rv.z),
+                    __fadd_rn(__fmul_rn(xv.w, pv), rv.w)));
+            } else {
+                const float4 rv = res4[idx4];
+                dst4[idx4] = make_float4(
+                    __fadd_rn(__fmul_rn(xv.x, pv), rv.x),
+                    __fadd_rn(__fmul_rn(xv.y, pv), rv.y),
+                    __fadd_rn(__fmul_rn(xv.z, pv), rv.z),
+                    __fadd_rn(__fmul_rn(xv.w, pv), rv.w));
+            }
         }
     }
 }
@@ -1256,32 +1326,12 @@ static __device__ __forceinline__ float4 dsv4_bf16x4_to_f4(uint2 raw) {
 // + optional MUL_MAT(w_inject [4*ne0, 4] BF16, xn).
 // One 256-thread CTA per token reads block_out once, writes res_hc (F32) and xn (BF16 or F32),
 // and computes the 4-row w_inject projection while xn is still in registers.
-static __device__ __forceinline__ float4 dsv4_ldcs_f4(const float4 * p) {
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-    return *p;
-#else
-    float4 v;
-    asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
-        : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
-    return v;
-#endif
-}
-
-static __device__ __forceinline__ void dsv4_stcs_f4(float4 * p, float4 v) {
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-    *p = v;
-#else
-    asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
-        :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
-#endif
-}
-
-template <bool xn_bf16, bool has_inject, bool fast_2048>
+template <bool xn_bf16, bool has_inject, bool fast_2048, bool R16 = false>
 static __global__ void dsv4_hc_post_rms_norm_inject_vec4(
         const float * __restrict__ x,
-        const float * residual,
+        const void * residual,
         const float * prev_inject,
-        float * res_hc_dst,
+        void * res_hc_dst,
         const float * __restrict__ w_norm,
         void * xn_dst,
         const void * __restrict__ w_inject_raw,
@@ -1332,21 +1382,21 @@ static __global__ void dsv4_hc_post_rms_norm_inject_vec4(
             const int64_t base0 = (it * DSV4_HC + ih) * 512 + tid;
             const int64_t base1 = base0 + 256;
 
-            const float4 rv0 = dsv4_ldcs_f4(res4 + base0);
-            const float4 rv1 = dsv4_ldcs_f4(res4 + base1);
-            const float4 v0 = make_float4(
+            const float4 rv0 = dsv4_ld_res4<R16>(residual, base0);
+            const float4 rv1 = dsv4_ld_res4<R16>(residual, base1);
+            float4 v0 = make_float4(
                 __fadd_rn(__fmul_rn(xv0.x, pv), rv0.x),
                 __fadd_rn(__fmul_rn(xv0.y, pv), rv0.y),
                 __fadd_rn(__fmul_rn(xv0.z, pv), rv0.z),
                 __fadd_rn(__fmul_rn(xv0.w, pv), rv0.w));
-            const float4 v1 = make_float4(
+            float4 v1 = make_float4(
                 __fadd_rn(__fmul_rn(xv1.x, pv), rv1.x),
                 __fadd_rn(__fmul_rn(xv1.y, pv), rv1.y),
                 __fadd_rn(__fmul_rn(xv1.z, pv), rv1.z),
                 __fadd_rn(__fmul_rn(xv1.w, pv), rv1.w));
 
-            dsv4_stcs_f4(dst4 + base0, v0);
-            dsv4_stcs_f4(dst4 + base1, v1);
+            v0 = dsv4_st_res4<R16>(res_hc_dst, base0, v0);
+            v1 = dsv4_st_res4<R16>(res_hc_dst, base1, v1);
 
             float ss = v0.x * v0.x + v0.y * v0.y + v0.z * v0.z + v0.w * v0.w
                      + v1.x * v1.x + v1.y * v1.y + v1.z * v1.z + v1.w * v1.w;
@@ -1502,7 +1552,8 @@ void ggml_cuda_op_dsv4_hc_post_rms_norm_inject(
         const ggml_tensor * w_inject,
         ggml_tensor * inject_dst,
         void * xn_dst_override,
-        float * inject_tmp) {
+        float * inject_tmp,
+        bool r16) {
     const ggml_tensor * x           = post->src[0];
     const ggml_tensor * residual    = post->src[1];
     const ggml_tensor * prev_inject = post->src[2];
@@ -1536,7 +1587,20 @@ void ggml_cuda_op_dsv4_hc_post_rms_norm_inject(
     float *       inj_dst_d  = inject_tmp ? inject_tmp : (inject_dst ? (float *) inject_dst->data : nullptr);
 
     if (n4 == 512) {
-        if (retain_bf16) {
+        if (r16) {
+            auto launch_r16 = [&](auto xb_tag, auto inj_tag) {
+                constexpr bool XB  = decltype(xb_tag)::value;
+                constexpr bool INJ = decltype(inj_tag)::value;
+                dsv4_hc_post_rms_norm_inject_vec4<XB, INJ, true, true><<<grid_dims, block_dims, 0, stream>>>(
+                    x_d, res_d, pinj_d, res_hc_d, w_norm_d, xn_d, w_inj_d, inj_dst_d,
+                    n4, sp0, sp1, from_inject, inject_scale, eps, w_norm_grouped);
+            };
+            if (retain_bf16) {
+                if (has_inject) { launch_r16(std::true_type{}, std::true_type{}); } else { launch_r16(std::true_type{}, std::false_type{}); }
+            } else {
+                if (has_inject) { launch_r16(std::false_type{}, std::true_type{}); } else { launch_r16(std::false_type{}, std::false_type{}); }
+            }
+        } else if (retain_bf16) {
             if (has_inject) {
                 dsv4_hc_post_rms_norm_inject_vec4<true, true, true><<<grid_dims, block_dims, 0, stream>>>(
                     x_d, res_d, pinj_d, res_hc_d, w_norm_d, xn_d, w_inj_d, inj_dst_d,
@@ -1927,10 +1991,11 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const ggml_tensor * comb     = dst->src[3];
 
     GGML_ASSERT(x->type == GGML_TYPE_F32);
-    GGML_ASSERT(residual->type == GGML_TYPE_F32);
+    GGML_ASSERT(residual->type == GGML_TYPE_F32 || residual->type == GGML_TYPE_BF16);
     GGML_ASSERT(post->type == GGML_TYPE_F32);
     GGML_ASSERT(comb == nullptr || comb->type == GGML_TYPE_F32);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == residual->type);
+    const bool r16 = residual->type == GGML_TYPE_BF16;
 
     GGML_TENSOR_LOCALS(size_t, nbx, x,        nb);
     GGML_TENSOR_LOCALS(size_t, nbr, residual, nb);
@@ -1959,7 +2024,8 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         const dim3 block_dims(block_size, 1, 1);
         const dim3 grid_dims((n4 + block_size - 1) / block_size, (unsigned int) n_tokens, 1);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
-        auto kernel = comb ? dsv4_hc_post_vec4_f32<true> : dsv4_hc_post_vec4_f32<false>;
+        GGML_ASSERT(!r16 || comb == nullptr);
+        auto kernel = r16 ? dsv4_hc_post_vec4_f32<false, true> : (comb ? dsv4_hc_post_vec4_f32<true> : dsv4_hc_post_vec4_f32<false>);
         ggml_cuda_kernel_launch(kernel, launch_params,
                 (const float *) x->data, (const float *) residual->data,
                 (const float *) post->data, comb ? (const float *) comb->data : nullptr, (float *) dst->data,
@@ -1969,6 +2035,7 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                 from_inject, inject_scale);
         return;
     }
+    GGML_ASSERT(!r16 && "BF16 residual requires vec4_ok in dsv4_hc_post");
 
     const int64_t tiles_per_token = (n_embd + DSV4_HC_POST_TILE_EMBD - 1) / DSV4_HC_POST_TILE_EMBD;
     const dim3 block_dims(DSV4_HC_POST_TILE_EMBD, DSV4_HC, 1);

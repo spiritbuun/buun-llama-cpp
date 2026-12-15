@@ -4680,8 +4680,20 @@ ggml_tensor * llm_graph_context::build_rs_in(
         llm_graph_input_rs * inp,
         ggml_tensor * s,
             int32_t   state_size,
-            int32_t   n_seqs) const {
+            int32_t   n_seqs,
+               bool   multi_token_view) const {
     const auto * kv_state = inp->mctx;
+
+    // LLAMA_RS_VIEW_MULTI (default on; =0 disables): the contiguous-identity view below also serves
+    // ubatches of several tokens per sequence for a consumer that reads a sequence's state before
+    // writing it in place (multi_token_view), on a single device.
+    static const bool rs_view_multi = [] {
+        const char * e = getenv("LLAMA_RS_VIEW_MULTI");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const bool multi_ok = multi_token_view && rs_view_multi &&
+        ggml_backend_sched_get_n_backends(sched) == 2 && cparams.offload_kqv &&
+        s->buffer != nullptr && !ggml_backend_buffer_is_host(s->buffer);
 
     // Decode-only (#72): the direct view makes the WHOLE state buffer a graph dependency, so on
     // multi-GPU any cross-device split copies the full state tensor per ubatch per layer instead
@@ -4690,7 +4702,7 @@ ggml_tensor * llm_graph_context::build_rs_in(
     // gather skip there — while decode keeps the fast-path where CUDA graphs benefit.
     // Batched decode (one token per sequence) is the same class: the gather is an identity over
     // the n_seqs active rows, and the get_rows copy costs ~3 MB per sequence per layer per step.
-    if (ubatch.n_tokens == ubatch.n_seqs && kv_state->states_are_contiguous_identity((uint32_t) n_seqs)) {
+    if ((ubatch.n_tokens == ubatch.n_seqs || multi_ok) && kv_state->states_are_contiguous_identity((uint32_t) n_seqs)) {
         // The get_rows would be a contiguous identity gather of rows [head, head + n_seqs):
         // return a view of those rows directly and skip the copy + kernel launch.
         inp->view_path = true;

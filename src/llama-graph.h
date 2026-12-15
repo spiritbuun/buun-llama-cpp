@@ -1634,11 +1634,15 @@ struct llm_graph_context {
     // Like build_rs, but returns a plain view of the state slot when the gather is a
     // contiguous identity (steady-state recurrent decode), skipping the get_rows copy.
     // Falls back to build_rs whenever a real copy/zero/reorder is required.
+    // multi_token_view: the consumer reads each sequence's state before writing that sequence's own row (the GDN
+    // recurrent state), so the view is also taken for ubatches of several tokens per sequence (LLAMA_RS_VIEW_MULTI=1,
+    // one device only).
     ggml_tensor * build_rs_in(
             llm_graph_input_rs * inp,
             ggml_tensor * s,
                 int32_t   state_size,
-                int32_t   n_seqs) const;
+                int32_t   n_seqs,
+                   bool   multi_token_view = false) const;
 
     void build_conv_state_store(
             llm_graph_input_rs * inp,
