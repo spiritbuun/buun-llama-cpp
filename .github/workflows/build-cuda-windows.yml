@@ -1,5 +1,5 @@
 name: CI (CUDA, windows)
-run-name: "PR 155: MSVC 19.44 and CUDA 13.1 on dfeb097cd"
+run-name: "PR 155: NVFP4 tag types on MSVC 19.44 and CUDA 13.1"
 
 on:
   workflow_dispatch:
@@ -10,24 +10,19 @@ permissions:
 jobs:
   compile:
     if: github.ref == 'refs/heads/test/pr155-windows-cuda'
-    name: "Windows / ${{ matrix.variant }}"
+    name: "Windows / tag types"
     runs-on: windows-2022
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [master, pr155, minimal]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
           fetch-depth: 2
-      - name: Verify base and prepare variant
+      - name: Verify sources against standalone fix
         shell: bash
         run: |
-          git diff --exit-code dfeb097cddf16b6f590eafcbf88ae5830c8429e0 HEAD -- . ':!.github/workflows/build-cuda-windows.yml' ':!.github/pr155-variant.py'
-          python .github/pr155-variant.py "${{ matrix.variant }}"
-          git diff --stat
+          git diff --exit-code 513cde3491236614513423ed102159e391c422c7 HEAD -- . ':!.github/workflows/build-cuda-windows.yml'
+          git ls-files -s ggml/src/ggml-cuda/mmvq.cu ggml/src/ggml-cuda/nvfp4-split.cu
       - name: Install CUDA 13.1
         uses: ./.github/actions/windows-setup-cuda
         with:
