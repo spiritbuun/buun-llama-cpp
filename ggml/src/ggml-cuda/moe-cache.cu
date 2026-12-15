@@ -5873,7 +5873,7 @@ static int moe_cache_dispatch_internal(
                 device, cudaPeekAtLastError(), "expert matvec launch", true);
         if (!ok || !full) return ok;
         quantize_row_q8_1_cuda(
-                device.d_out, nullptr, device.d_act_q8, (ggml_type)wtype,
+                device.d_out, nullptr, device.d_act_q8, (ggml_type)down_pool->wtype,
                 n_out, n_out, (int64_t)n_hits * n_out,
                 (int64_t)n_hits * n_out, padded_n_mid,
                 n_hits, 1, 1, device.compute_stream);
