@@ -2383,8 +2383,8 @@ __global__ void __launch_bounds__(THREADS) exl3_moe_down_reduce_short_conv_k4_ke
 // Narrow-CTA (128 threads, 4 warps x 2 tiles = 128 cols) M=1 dense GEMV for K=5/6 (mul1, non-residual):
 // doubles colblocks (halving ksplit & partial-reduction traffic on N=2048..8192), overlaps initial weight
 // cp.async prefetch with 1-barrier per-group Hadamard+INT8 quantization, and skips partials/atomics when ksplit==1.
-template <int bits, int SD = 3, bool MULTI = false>
-__global__ void __launch_bounds__(128) gemv_int8_128_m1_kernel(
+template <int bits, int SD = 4, bool MULTI = false>
+__global__ void __launch_bounds__(128, 8) gemv_int8_128_m1_kernel(
         const uint8_t * __restrict__ B, const float * __restrict__ x,
         const half * __restrict__ suh, const half * __restrict__ svh,
         float * __restrict__ y, float * __restrict__ partials, int * __restrict__ counters,

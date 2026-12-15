@@ -496,7 +496,7 @@ void exl3_gemv_int8_launch(ggml_backend_cuda_context & ctx, const uint8_t * B, c
             int nrows  = std::max(8, ((kslices + ksplit - 1) / ksplit + 7) / 8 * 8);
             nrows = std::min(nrows, 256); // sh_gs[32] holds up to 32 groups = 256 slices
             ksplit = (kslices + nrows - 1) / nrows;
-            constexpr int SD = 3;
+            constexpr int SD = 4;
             const size_t smem = (size_t(4) * SD * 16 * bits + size_t(nrows) * 16) * sizeof(uint32_t);
             float * parts = nullptr;
             ggml_cuda_pool_alloc<float> partials(ctx.pool());
@@ -815,7 +815,7 @@ static bool exl3_int8_multi_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
         int nrows_shared  = std::max(8, ((kslices + ksplit_shared - 1) / ksplit_shared + 7) / 8 * 8);
         nrows_shared = std::min(nrows_shared, 256);
         ksplit_shared = (kslices + nrows_shared - 1) / nrows_shared;
-        constexpr int SD = 3;
+        constexpr int SD = 4;
         max_smem = (size_t(4) * SD * 16 * bits + size_t(nrows_shared) * 16) * sizeof(uint32_t);
         for (int p = 0; p < n_mats; ++p) {
             splits[p] = ksplit_shared;
@@ -940,7 +940,7 @@ static bool exl3_int8_multi_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
     if (use_narrow128) {
 #if !defined(GGML_USE_HIP)
         if constexpr (!RESID && (bits == 5 || bits == 6)) {
-            exl3_int8::gemv_int8_128_m1_kernel<bits, 3, true><<<unsigned(total_blocks), 128, max_smem, ctx.stream()>>>(
+            exl3_int8::gemv_int8_128_m1_kernel<bits, 4, true><<<unsigned(total_blocks), 128, max_smem, ctx.stream()>>>(
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, k, 0, 0, ma);
             CUDA_CHECK(cudaGetLastError());
             return true;
