@@ -625,35 +625,74 @@ void dequantize_row_exl3(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, 
     GGML_ABORT("tiled EXL3 requires a matrix executor; standalone row dequantization is unsupported");
 }
 
-// exllamav3 n-gram rows: word 0 = fp16 row scale, then 160 K-bit chunks (LSB-first words);
+// exllamav3 n-gram rows: word 0 = fp16 row scale, then row_dim K-bit chunks (LSB-first words);
 // element i is mul1(state_i) * scale where state_i concatenates the chunks of positions
 // i, i-1, i-2, ... (tail-biting) into 16 bits.
-static inline float ggml_exl3_mul1_value(uint32_t state) {
-    const uint32_t x = state * 0x83DCD12Du;
-    const uint32_t s = (x & 255) + ((x >> 8) & 255) + ((x >> 16) & 255) + ((x >> 24) & 255);
-    // fp16 arithmetic of the reference: h = 1024 + bytesum exactly; v = h * k_inv + k_bias rounded to fp16
-    const float h = (float) (1024 + s);
+static float ggml_exl3_mul1_lut[1021];
+static int   ggml_exl3_mul1_lut_ready = 0;
+
+static void ggml_exl3_mul1_lut_init(void) {
     const float k_inv  = GGML_FP16_TO_FP32(0x1eee);
     const float k_bias = GGML_FP16_TO_FP32(0xc931);
-    return GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(h * k_inv + k_bias));
+    for (int s = 0; s <= 1020; ++s) {
+        const float h = (float) (1024 + s);
+        ggml_exl3_mul1_lut[s] = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(h * k_inv + k_bias));
+    }
+    __atomic_store_n(&ggml_exl3_mul1_lut_ready, 1, __ATOMIC_RELEASE);
+}
+
+static inline float ggml_exl3_mul1_fast(uint32_t state) {
+    const uint32_t x = state * 0x83DCD12Du;
+    const uint32_t s = (((x & 0x00FF00FFu) + ((x >> 8) & 0x00FF00FFu)) * 0x00010001u) >> 16;
+    return ggml_exl3_mul1_lut[s];
+}
+
+static inline uint32_t ggml_exl3n_read_chunk(const uint16_t * bits, int pos, int K, uint32_t mask) {
+    const int b = pos * K;
+    const int w = b >> 4;
+    const int sh = b & 15;
+    uint32_t v = (uint32_t) bits[w] >> sh;
+    if (sh + K > 16) {
+        v |= (uint32_t) bits[w + 1] << (16 - sh);
+    }
+    return v & mask;
 }
 
 static void dequantize_row_exl3n_dim(const uint16_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k, int K, int row_dim) {
+    if (!__atomic_load_n(&ggml_exl3_mul1_lut_ready, __ATOMIC_ACQUIRE)) {
+        ggml_exl3_mul1_lut_init();
+    }
     const int words = 1 + (row_dim / 16) * K;
+    if (K == 8) {
+        for (int64_t r = 0; r < k / row_dim; ++r) {
+            const uint16_t * row = x + r * words;
+            const float scale = GGML_FP16_TO_FP32(row[0]);
+            const uint8_t * bytes = (const uint8_t *) (row + 1);
+            float * out = y + r * row_dim;
+            uint32_t prev = bytes[row_dim - 1];
+            for (int i = 0; i < row_dim; ++i) {
+                const uint32_t cur = bytes[i];
+                const uint32_t state = cur | (prev << 8);
+                prev = cur;
+                out[i] = ggml_exl3_mul1_fast(state) * scale;
+            }
+        }
+        return;
+    }
+    const uint32_t mask = (1u << K) - 1u;
+    const int pre_chunks = (15 + K - 1) / K;
     for (int64_t r = 0; r < k / row_dim; ++r) {
         const uint16_t * row = x + r * words;
         const float scale = GGML_FP16_TO_FP32(row[0]);
         const uint16_t * bits = row + 1;
+        float * out = y + r * row_dim;
+        uint32_t state = 0;
+        for (int p = pre_chunks; p >= 1; --p) {
+            state = ((state << K) | ggml_exl3n_read_chunk(bits, row_dim - p, K, mask)) & 0xFFFFu;
+        }
         for (int i = 0; i < row_dim; ++i) {
-            // state bit m comes from position (i - m/K) (mod row_dim), bit m%K of its K-bit chunk
-            uint32_t state = 0;
-            for (int m = 0; m < 16; ++m) {
-                int pos = i - m / K;
-                if (pos < 0) pos += row_dim;
-                const int b = pos * K + m % K;
-                state |= (uint32_t) ((bits[b >> 4] >> (b & 15)) & 1) << m;
-            }
-            y[r * row_dim + i] = ggml_exl3_mul1_value(state) * scale;
+            state = ((state << K) | ggml_exl3n_read_chunk(bits, i, K, mask)) & 0xFFFFu;
+            out[i] = ggml_exl3_mul1_fast(state) * scale;
         }
     }
 }
