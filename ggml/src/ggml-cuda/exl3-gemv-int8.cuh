@@ -385,11 +385,11 @@ __device__ __forceinline__ void gemv_int8_accum(
 #pragma unroll
         for (int r = 0; r < M; ++r) { facc0[r] = 0.0f; facc1[r] = 0.0f; }
 
-        uint2 r0 = (active && nrows > 0) ? __ldcs(reinterpret_cast<const uint2 *>(bp)) : make_uint2(0, 0);
-        uint2 r1 = (active && nrows > 1) ? __ldcs(reinterpret_cast<const uint2 *>(bp + TWORDS)) : make_uint2(0, 0);
+        uint2 r0 = (active && nrows > 0) ? exl3::load_streaming(reinterpret_cast<const uint2 *>(bp)) : make_uint2(0, 0);
+        uint2 r1 = (active && nrows > 1) ? exl3::load_streaming(reinterpret_cast<const uint2 *>(bp + TWORDS)) : make_uint2(0, 0);
         for (int kb = 0; kb < (active ? nrows : 0); ++kb) {
             uint2 r2 = make_uint2(0, 0);
-            if (kb + 2 < nrows) r2 = __ldcs(reinterpret_cast<const uint2 *>(bp + size_t(kb + 2) * TWORDS));
+            if (kb + 2 < nrows) r2 = exl3::load_streaming(reinterpret_cast<const uint2 *>(bp + size_t(kb + 2) * TWORDS));
             const uint32_t prev = __shfl_sync(0xffffffffu, r0.y, shfl_src);
             uint32_t w0, w1, w2, w3, w4, w5, w6, w7, v0, v1, v2, v3, v4, v5, v6, v7;
             extract8_4bits(prev, r0.x, w0, w1, w2, w3, w4, w5, w6, w7);
@@ -505,11 +505,11 @@ __device__ __forceinline__ void gemv_int8_accum(
         }
         auto load_row = [&](int kb, uint32_t & wa, uint32_t & wb) {
             if constexpr (K2 == 4) {
-                wa = __ldcs((lane < 16 ? bpA : bpB) + size_t(kb) * TWORDS + (lane & 15));
+                wa = exl3::load_streaming((lane < 16 ? bpA : bpB) + size_t(kb) * TWORDS + (lane & 15));
                 wb = 0;
             } else if constexpr (K2 == 6 || HALF_REG) {
-                wa = lane < TWORDS ? __ldcs(bpA + size_t(kb) * TWORDS + lane) : 0u;
-                wb = lane < TWORDS ? __ldcs(bpB + size_t(kb) * TWORDS + lane) : 0u;
+                wa = lane < TWORDS ? exl3::load_streaming(bpA + size_t(kb) * TWORDS + lane) : 0u;
+                wb = lane < TWORDS ? exl3::load_streaming(bpB + size_t(kb) * TWORDS + lane) : 0u;
             } else {
                 wa = 0; wb = 0;
             }
@@ -522,8 +522,8 @@ __device__ __forceinline__ void gemv_int8_accum(
         }
         auto load_row2 = [&](int kb, uint2 & wa, uint2 & wb) {
             if (lane < TWORDS / 2) {
-                wa = __ldcs(reinterpret_cast<const uint2 *>(bpA + size_t(kb) * TWORDS + 2 * lane));
-                wb = __ldcs(reinterpret_cast<const uint2 *>(bpB + size_t(kb) * TWORDS + 2 * lane));
+                wa = exl3::load_streaming(reinterpret_cast<const uint2 *>(bpA + size_t(kb) * TWORDS + 2 * lane));
+                wb = exl3::load_streaming(reinterpret_cast<const uint2 *>(bpB + size_t(kb) * TWORDS + 2 * lane));
             } else {
                 wa = make_uint2(0, 0); wb = make_uint2(0, 0);
             }
