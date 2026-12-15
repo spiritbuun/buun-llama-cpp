@@ -5447,21 +5447,19 @@ bool ggml_cuda_mmvq_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
     const bool has_r  = args.sc.res != nullptr;
 
     auto dispatch_type = [&](auto type_tag) -> bool {
-        constexpr ggml_type T = decltype(type_tag)::value;
-        constexpr int kqs_per_block = ggml_cuda_type_traits<T>::qi / get_vdr_mmvq(T);
-        if ((base_nwarps * 32) % kqs_per_block != 0) {
-            return false;
-        }
+        // Keep template arguments as types across nested lambdas for MSVC.
+        using T = decltype(type_tag);
         auto launch_nw = [&](auto nw_tag) -> bool {
-            constexpr int NW = decltype(nw_tag)::value;
-            if constexpr ((NW * 32) % kqs_per_block != 0) {
+            using NW = decltype(nw_tag);
+            constexpr int kqs_per_block = ggml_cuda_type_traits<T::value>::qi / get_vdr_mmvq(T::value);
+            if constexpr ((NW::value * 32) % kqs_per_block != 0) {
                 return false;
             } else {
                 auto launch = [&](auto st_tag, auto sf_tag, auto r_tag) {
                     constexpr bool ST = decltype(st_tag)::value;
                     constexpr bool SF = decltype(sf_tag)::value;
                     constexpr bool R  = decltype(r_tag)::value;
-                    ggml_cuda_kernel_launch(mmvq_moe_down_reduce_short_conv_f32<T, NW, ST, SF, R>, lp,
+                    ggml_cuda_kernel_launch(mmvq_moe_down_reduce_short_conv_f32<T::value, NW::value, ST, SF, R>, lp,
                         down_w->data, (const block_q8_1 *) src1_q8_1.get(), (const int32_t *) down_ids->data,
                         (int) ncols_x, (int) nrows_x, (int) ne11,
                         stride_row_x_bytes, stride_channel_x_bytes, stride_col_y, args);
