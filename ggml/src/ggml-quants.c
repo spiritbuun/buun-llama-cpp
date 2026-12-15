@@ -629,7 +629,15 @@ void dequantize_row_exl3(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, 
 // element i is mul1(state_i) * scale where state_i concatenates the chunks of positions
 // i, i-1, i-2, ... (tail-biting) into 16 bits.
 static float ggml_exl3_mul1_lut[1021];
-static int   ggml_exl3_mul1_lut_ready = 0;
+static volatile long ggml_exl3_mul1_lut_ready = 0;
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#define GGML_EXL3_LUT_SET_READY()  _InterlockedExchange(&ggml_exl3_mul1_lut_ready, 1)
+#define GGML_EXL3_LUT_IS_READY()   _InterlockedOr(&ggml_exl3_mul1_lut_ready, 0)
+#else
+#define GGML_EXL3_LUT_SET_READY()  __atomic_store_n(&ggml_exl3_mul1_lut_ready, 1, __ATOMIC_RELEASE)
+#define GGML_EXL3_LUT_IS_READY()   __atomic_load_n(&ggml_exl3_mul1_lut_ready, __ATOMIC_ACQUIRE)
+#endif
 
 static void ggml_exl3_mul1_lut_init(void) {
     const float k_inv  = GGML_FP16_TO_FP32(0x1eee);
@@ -638,7 +646,7 @@ static void ggml_exl3_mul1_lut_init(void) {
         const float h = (float) (1024 + s);
         ggml_exl3_mul1_lut[s] = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(h * k_inv + k_bias));
     }
-    __atomic_store_n(&ggml_exl3_mul1_lut_ready, 1, __ATOMIC_RELEASE);
+    GGML_EXL3_LUT_SET_READY();
 }
 
 static inline float ggml_exl3_mul1_fast(uint32_t state) {
@@ -659,7 +667,7 @@ static inline uint32_t ggml_exl3n_read_chunk(const uint16_t * bits, int pos, int
 }
 
 static void dequantize_row_exl3n_dim(const uint16_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k, int K, int row_dim) {
-    if (!__atomic_load_n(&ggml_exl3_mul1_lut_ready, __ATOMIC_ACQUIRE)) {
+    if (!GGML_EXL3_LUT_IS_READY()) {
         ggml_exl3_mul1_lut_init();
     }
     const int words = 1 + (row_dim / 16) * K;
