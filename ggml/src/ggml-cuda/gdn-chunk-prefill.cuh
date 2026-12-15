@@ -452,12 +452,10 @@ static __global__ void __launch_bounds__(64, 1) gdn_pf_state(const args a) {
 }
 
 static inline void launch(const args & a, cudaStream_t stream) {
-    static bool attr[GGML_CUDA_MAX_DEVICES] = {};
-    const int dev = ggml_cuda_get_device();
-    if (!attr[dev]) { // the smem limit is per device
-        cudaFuncSetAttribute(gdn_pf_state, cudaFuncAttributeMaxDynamicSharedMemorySize, S_SMEM);
-        attr[dev] = true;
-    }
+    static std::once_flag attr_once[GGML_CUDA_MAX_DEVICES];
+    std::call_once(attr_once[ggml_cuda_get_device()], [] {
+        ggml_cuda_set_max_dynamic_smem(gdn_pf_state, S_SMEM);
+    });
     gdn_pf_prep<<<dim3(a.Tpad / BT, a.H), 128, 0, stream>>>(a);
     gdn_pf_state<<<dim3(a.H, D / BV), 64, S_SMEM, stream>>>(a);
 }
@@ -900,12 +898,10 @@ static __global__ void __launch_bounds__(128, 1) gdn_pf_state2(const args2 a) {
 }
 
 static inline void launch2(const args2 & a, cudaStream_t stream) {
-    static bool attr[GGML_CUDA_MAX_DEVICES] = {};
-    const int dev = ggml_cuda_get_device();
-    if (!attr[dev]) { // the smem limit is per device
-        cudaFuncSetAttribute(gdn_pf_state2, cudaFuncAttributeMaxDynamicSharedMemorySize, S2_SMEM);
-        attr[dev] = true;
-    }
+    static std::once_flag attr_once[GGML_CUDA_MAX_DEVICES];
+    std::call_once(attr_once[ggml_cuda_get_device()], [] {
+        ggml_cuda_set_max_dynamic_smem(gdn_pf_state2, S2_SMEM);
+    });
     gdn_pf_prep2<<<dim3(a.Tpad / BT, a.HK), 128, 0, stream>>>(a);
     gdn_pf_state2<<<dim3(a.H, D / BV), 128, S2_SMEM, stream>>>(a);
 }

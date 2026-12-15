@@ -17,8 +17,11 @@
 // == destination (in place) is safe; a source row that is another sequence's destination must be copied out
 // first (gdn_chunk_alias_fix).
 
+#include "common.cuh"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <mutex>
 #include <stdint.h>
 
 namespace gdn_chunk {
@@ -734,12 +737,10 @@ static __global__ void gdn_chunk_alias_fix(const float * base, const int32_t * r
 
 template <bool NORM, bool RMS, bool F16, bool CONV>
 static inline void launch_t(const args & a, cudaStream_t stream) {
-    static bool attr_done[GGML_CUDA_MAX_DEVICES] = {};
-    const int dev = ggml_cuda_get_device();
-    if (!attr_done[dev]) { // the smem limit is per device
-        cudaFuncSetAttribute(gdn_chunk_kernel<NORM, RMS, F16, CONV>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES);
-        attr_done[dev] = true;
-    }
+    static std::once_flag attr_once[GGML_CUDA_MAX_DEVICES];
+    std::call_once(attr_once[ggml_cuda_get_device()], [] {
+        ggml_cuda_set_max_dynamic_smem(gdn_chunk_kernel<NORM, RMS, F16, CONV>, SMEM_BYTES);
+    });
     gdn_chunk_kernel<NORM, RMS, F16, CONV><<<dim3(a.H, a.n_seqs, 1), NTHREADS, SMEM_BYTES, stream>>>(a);
 }
 
