@@ -111,10 +111,16 @@ __device__ __forceinline__ float4 ld_half4(const half * p) {
     return make_float4(__low2float(a), __high2float(a), __low2float(b), __high2float(b));
 }
 
+// the 16-column strip starting at k-tile kt0 of column tile nt (K2 = 2*K half-bits)
+template <int K2>
+__device__ __forceinline__ const uint32_t * strip_hb(const uint8_t * B, int nt, int kslices, int kt0) {
+    return reinterpret_cast<const uint32_t *>(B) + (size_t(nt) * kslices + kt0) * (4 * K2);
+}
+
 // the 16-column strip starting at k-tile kt0 of column tile nt
 template <int bits>
 __device__ __forceinline__ const uint32_t * strip(const uint8_t * B, int nt, int kslices, int kt0) {
-    return reinterpret_cast<const uint32_t *>(B) + (size_t(nt) * kslices + kt0) * 8 * bits;
+    return strip_hb<2 * bits>(B, nt, kslices, kt0);
 }
 
 __device__ __forceinline__ void cp_async_wait_n(int n) {
@@ -125,28 +131,39 @@ __device__ __forceinline__ void cp_async_wait_n(int n) {
     else             exl3_int8::cp_async_wait<4>();
 }
 
+// one 128-group of a strip (8 k-tiles = 32*K2 words, always 16B-aligned) into a warp buffer slot
+template <int K2>
+__device__ __forceinline__ void load_group_hb(uint32_t * dst, const uint32_t * src, int lane) {
+#pragma unroll
+    for (int i = lane * 4; i < 32 * K2; i += 128) exl3_int8::cp_async16(dst + i, src + i);
+    exl3_int8::cp_async_commit();
+}
+
 // one 128-group of a strip (8 k-tiles) into a warp buffer slot, as its own cp.async group
 template <int bits>
 __device__ __forceinline__ void load_group(uint32_t * dst, const uint32_t * src, int lane) {
+    load_group_hb<2 * bits>(dst, src, lane);
+}
+
+template <int K2, int NG, int SLOTS>
+__device__ __forceinline__ void load_weights_hb(uint32_t * sw, const uint32_t * src, int lane, int ng = NG) {
 #pragma unroll
-    for (int i = lane * 4; i < 64 * bits; i += 128) exl3_int8::cp_async16(dst + i, src + i);
-    exl3_int8::cp_async_commit();
+    for (int g = 0; g < (NG < SLOTS ? NG : SLOTS); ++g) {
+        if (g < ng) load_group_hb<K2>(sw + g * (32 * K2), src + g * (32 * K2), lane);
+    }
 }
 
 // prime the warp's SLOTS group buffers with the strip's first groups; dot_tile streams the rest
 template <int bits, int NG, int SLOTS>
 __device__ __forceinline__ void load_weights(uint32_t * sw, const uint32_t * src, int lane, int ng = NG) {
-#pragma unroll
-    for (int g = 0; g < (NG < SLOTS ? NG : SLOTS); ++g) {
-        if (g < ng) load_group<bits>(sw + g * 64 * bits, src + g * 64 * bits, lane);
-    }
+    load_weights_hb<2 * bits, NG, SLOTS>(sw, src, lane, ng);
 }
 
-// one warp: 16 columns x ng <= NG groups; sa pre-splatted; lane g < ng holds gs = group g scales
-template <int bits, int NG, int SLOTS>
-__device__ __forceinline__ float2 dot_tile(uint32_t * sw, const uint32_t * src, const uint32_t * sa, float2 gs, int lane, int ng = NG) {
+// one warp: 16 columns x ng <= NG groups for half-bit width K2; sa pre-splatted; lane g < ng holds gs
+template <int K2, int NG, int SLOTS>
+__device__ __forceinline__ float2 dot_tile_hb(uint32_t * sw, const uint32_t * src, const uint32_t * sa, float2 gs, int lane, int ng = NG) {
     static_assert(NG <= 5 && SLOTS >= 1, "cp.async wait depth");
-    constexpr int TW = 8 * bits;
+    constexpr int TW = 4 * K2;
     const int t0 = lane << 3;
     float f0 = 0.0f, f1 = 0.0f;
 #pragma unroll
@@ -160,8 +177,8 @@ __device__ __forceinline__ float2 dot_tile(uint32_t * sw, const uint32_t * src, 
         for (int j = 0; j < 8; ++j) {
             const int kb = g * 8 + j;
             uint32_t w[8];
-            if constexpr (bits == 2) ext8w_2(sg + j * TW, t0, w);
-            else exl3_int8::ext8w<bits>(sg + j * TW, t0, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+            if constexpr (K2 == 4) ext8w_2(sg + j * TW, t0, w);
+            else exl3_int8::ext8w_hb<K2>(sg + j * TW, t0, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
 #pragma unroll
             for (int i = 0; i < 8; ++i) w[i] *= 0x83DCD12Du;
             const uint4 av = *reinterpret_cast<const uint4 *>(sa + kb * 16 + (lane & 3) * 4);
@@ -176,7 +193,7 @@ __device__ __forceinline__ float2 dot_tile(uint32_t * sw, const uint32_t * src, 
         if (g + SLOTS < ng) {
             // every lane is done reading the slot before the next group lands in it
             __syncwarp();
-            load_group<bits>(sw + (g % SLOTS) * 8 * TW, src + (g + SLOTS) * 8 * TW, lane);
+            load_group_hb<K2>(sw + (g % SLOTS) * 8 * TW, src + (g + SLOTS) * 8 * TW, lane);
         }
     }
     f0 += __shfl_xor_sync(0xffffffffu, f0, 1); f0 += __shfl_xor_sync(0xffffffffu, f0, 2);
@@ -185,6 +202,12 @@ __device__ __forceinline__ float2 dot_tile(uint32_t * sw, const uint32_t * src, 
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) bsum += __shfl_xor_sync(0xffffffffu, bsum, o);
     return make_float2(f0 + bsum, f1 + bsum);
+}
+
+// one warp: 16 columns x ng <= NG groups; sa pre-splatted; lane g < ng holds gs = group g scales
+template <int bits, int NG, int SLOTS>
+__device__ __forceinline__ float2 dot_tile(uint32_t * sw, const uint32_t * src, const uint32_t * sa, float2 gs, int lane, int ng = NG) {
+    return dot_tile_hb<2 * bits, NG, SLOTS>(sw, src, sa, gs, lane, ng);
 }
 
 __device__ __forceinline__ void store_tile(float * dst, float2 f, int lane) {
@@ -441,6 +464,325 @@ __global__ void __launch_bounds__(THREADS, MIN_BLOCKS) moe(const args a) {
     GGML_UNUSED(a);
     NO_DEVICE_CODE;
 #endif // !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+}
+
+#if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+// Compact compile-time-specialized EXL3_MIX dot_tile: pure shared-memory addressing, zero runtime
+// modulo/division, no inner-loop switch, and #pragma unroll 1 on g/j so SASS stays L1 I-cache hot!
+template <int K2, int NG, int SLOTS>
+__device__ __forceinline__ float2 dot_tile_hb_compact(uint32_t * sw, const uint32_t * src, const uint32_t * sa, float2 gs, int lane, int ng) {
+    constexpr int TW = 4 * K2;
+    constexpr int GW = 32 * K2;
+    const int t0 = lane << 3;
+    float f0 = 0.0f, f1 = 0.0f;
+    int slot = 0;
+#pragma unroll 1
+    for (int g = 0; g < ng; ++g) {
+        cp_async_wait_n(min(SLOTS, ng - g) - 1);
+        __syncwarp();
+        const uint32_t * sg = sw + slot * GW;
+        int a0 = 0, a1 = 0;
+#pragma unroll 2
+        for (int j = 0; j < 8; ++j) {
+            const int kb = g * 8 + j;
+            uint32_t w[8];
+            if constexpr (K2 == 4) ext8w_2(sg + j * TW, t0, w);
+            else exl3_int8::ext8w_hb<K2>(sg + j * TW, t0, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) w[i] *= 0x83DCD12Du;
+            const uint4 av = *reinterpret_cast<const uint4 *>(sa + kb * 16 + (lane & 3) * 4);
+            a0 = exl3_int8::dp4a_us(w[0], av.x, a0); a0 = exl3_int8::dp4a_us(w[1], av.y, a0);
+            a0 = exl3_int8::dp4a_us(w[2], av.z, a0); a0 = exl3_int8::dp4a_us(w[3], av.w, a0);
+            a1 = exl3_int8::dp4a_us(w[4], av.x, a1); a1 = exl3_int8::dp4a_us(w[5], av.y, a1);
+            a1 = exl3_int8::dp4a_us(w[6], av.z, a1); a1 = exl3_int8::dp4a_us(w[7], av.w, a1);
+        }
+        const float qk = __shfl_sync(0xffffffffu, gs.x, g);
+        f0 += qk * float(a0);
+        f1 += qk * float(a1);
+        if constexpr (SLOTS < NG) {
+            if (g + SLOTS < ng) {
+                __syncwarp();
+                load_group_hb<K2>(sw + slot * GW, src + (g + SLOTS) * GW, lane);
+            }
+            if (++slot == SLOTS) slot = 0;
+        } else {
+            ++slot;
+        }
+    }
+    f0 += __shfl_xor_sync(0xffffffffu, f0, 1); f0 += __shfl_xor_sync(0xffffffffu, f0, 2);
+    f1 += __shfl_xor_sync(0xffffffffu, f1, 1); f1 += __shfl_xor_sync(0xffffffffu, f1, 2);
+    float bsum = lane < ng ? gs.y : 0.0f;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) bsum += __shfl_xor_sync(0xffffffffu, bsum, o);
+    return make_float2(f0 + bsum, f1 + bsum);
+}
+
+template <int NG, int WW>
+__device__ __noinline__ void load_weights_mix_rare(int k2, uint32_t * sw, const uint8_t * B, int nt, int kslices, int kt0, int lane, int ng) {
+    switch (k2) {
+        case 2:  load_weights_hb<2,  NG, (WW / 64  < NG ? WW / 64  : NG)>(sw, strip_hb<2> (B, nt, kslices, kt0), lane, ng); break;
+        case 12: load_weights_hb<12, NG, (WW / 384 < NG ? WW / 384 : NG)>(sw, strip_hb<12>(B, nt, kslices, kt0), lane, ng); break;
+        case 14: load_weights_hb<14, NG, (WW / 448 < NG ? WW / 448 : NG)>(sw, strip_hb<14>(B, nt, kslices, kt0), lane, ng); break;
+        case 16: load_weights_hb<16, NG, (WW / 512 < NG ? WW / 512 : NG)>(sw, strip_hb<16>(B, nt, kslices, kt0), lane, ng); break;
+        default: break;
+    }
+}
+
+template <int NG, int WW>
+__device__ __noinline__ float2 dot_tile_mix_rare(int k2, uint32_t * sw, const uint8_t * B, int nt, int kslices, int kt0, const uint32_t * sa, float2 gs, int lane, int ng) {
+    switch (k2) {
+        case 2:  return dot_tile_hb_compact<2,  NG, (WW / 64  < NG ? WW / 64  : NG)>(sw, strip_hb<2> (B, nt, kslices, kt0), sa, gs, lane, ng);
+        case 12: return dot_tile_hb_compact<12, NG, (WW / 384 < NG ? WW / 384 : NG)>(sw, strip_hb<12>(B, nt, kslices, kt0), sa, gs, lane, ng);
+        case 14: return dot_tile_hb_compact<14, NG, (WW / 448 < NG ? WW / 448 : NG)>(sw, strip_hb<14>(B, nt, kslices, kt0), sa, gs, lane, ng);
+        case 16: return dot_tile_hb_compact<16, NG, (WW / 512 < NG ? WW / 512 : NG)>(sw, strip_hb<16>(B, nt, kslices, kt0), sa, gs, lane, ng);
+        default: return make_float2(0.0f, 0.0f);
+    }
+}
+
+template <int NG, int WW>
+__device__ __forceinline__ void load_weights_mix(int k2, uint32_t * sw, const uint8_t * B, int nt, int kslices, int kt0, int lane, int ng = NG) {
+    switch (k2) {
+        case 4:  load_weights_hb<4,  NG, (WW / 128 < NG ? WW / 128 : NG)>(sw, strip_hb<4> (B, nt, kslices, kt0), lane, ng); break;
+        case 5:  load_weights_hb<5,  NG, (WW / 160 < NG ? WW / 160 : NG)>(sw, strip_hb<5> (B, nt, kslices, kt0), lane, ng); break;
+        case 6:  load_weights_hb<6,  NG, (WW / 192 < NG ? WW / 192 : NG)>(sw, strip_hb<6> (B, nt, kslices, kt0), lane, ng); break;
+        case 7:  load_weights_hb<7,  NG, (WW / 224 < NG ? WW / 224 : NG)>(sw, strip_hb<7> (B, nt, kslices, kt0), lane, ng); break;
+        case 8:  load_weights_hb<8,  NG, (WW / 256 < NG ? WW / 256 : NG)>(sw, strip_hb<8> (B, nt, kslices, kt0), lane, ng); break;
+        case 10: load_weights_hb<10, NG, (WW / 320 < NG ? WW / 320 : NG)>(sw, strip_hb<10>(B, nt, kslices, kt0), lane, ng); break;
+        default: load_weights_mix_rare<NG, WW>(k2, sw, B, nt, kslices, kt0, lane, ng); break;
+    }
+}
+
+template <int NG, int WW>
+__device__ __forceinline__ float2 dot_tile_mix(int k2, uint32_t * sw, const uint8_t * B, int nt, int kslices, int kt0, const uint32_t * sa, float2 gs, int lane, int ng) {
+    switch (k2) {
+        case 4:  return dot_tile_hb_compact<4,  NG, (WW / 128 < NG ? WW / 128 : NG)>(sw, strip_hb<4> (B, nt, kslices, kt0), sa, gs, lane, ng);
+        case 5:  return dot_tile_hb_compact<5,  NG, (WW / 160 < NG ? WW / 160 : NG)>(sw, strip_hb<5> (B, nt, kslices, kt0), sa, gs, lane, ng);
+        case 6:  return dot_tile_hb_compact<6,  NG, (WW / 192 < NG ? WW / 192 : NG)>(sw, strip_hb<6> (B, nt, kslices, kt0), sa, gs, lane, ng);
+        case 7:  return dot_tile_hb_compact<7,  NG, (WW / 224 < NG ? WW / 224 : NG)>(sw, strip_hb<7> (B, nt, kslices, kt0), sa, gs, lane, ng);
+        case 8:  return dot_tile_hb_compact<8,  NG, (WW / 256 < NG ? WW / 256 : NG)>(sw, strip_hb<8> (B, nt, kslices, kt0), sa, gs, lane, ng);
+        case 10: return dot_tile_hb_compact<10, NG, (WW / 320 < NG ? WW / 320 : NG)>(sw, strip_hb<10>(B, nt, kslices, kt0), sa, gs, lane, ng);
+        default: return dot_tile_mix_rare<NG, WW>(k2, sw, B, nt, kslices, kt0, sa, gs, lane, ng);
+    }
+}
+#endif
+
+// Persistent single-launch fused MoE for EXL3_MIX (compact loops + shared GU/D dot_tile_mix call site).
+template <int WW = 640, int LAG_MIX = 8>
+__global__ void __launch_bounds__(THREADS, WW <= 640 ? 4 : 2) moe_mix(const args a) {
+#if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    constexpr int SA = (NG1 > NG2 ? NG1 : NG2) * 128;
+    __shared__ __align__(16) uint32_t sw_all[8 * WW];
+    __shared__ __align__(16) uint32_t sa[SA];
+    __shared__ __align__(16) float sfin[128];
+    __shared__ float2 sgs[8];
+    __shared__ int s_ticket;
+
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int k1 = a.k1, n1 = a.n1, P = a.pairs;
+    uint32_t * sw = sw_all + warp * WW;
+    const int NB1 = n1 / 128, KW1 = k1 / 128 / NG1;
+    const int NB2 = k1 / 128, KW2 = (NB1 + NG2 - 1) / NG2;
+    const int G = 2 * NB1 * KW1, Cp = (NB1 + 7) / 8, Dp = NB2 * KW2, CD = Cp + Dp;
+    const int lag = min(LAG_MIX, P);
+    const int head = lag * G, mid = (P - lag) * (G + CD), tail = lag * CD;
+    const int total = head + mid + tail + (NB2 + 7) / 8;
+    int * ctr_gu = a.sync + 2;
+    int * ctr_c  = ctr_gu + P;
+    int * ctr_d  = ctr_c + P;
+
+    for (;;) {
+        if (threadIdx.x == 0) s_ticket = atomicAdd(a.sync, 1);
+        __syncthreads();
+        const int it = s_ticket;
+        __syncthreads();
+        if (it >= total) break;
+        int kind, pair = 0, r;
+        if (it < head) {
+            kind = 0; pair = it / G; r = it - pair * G;
+        } else if (it < head + mid) {
+            const int s = (it - head) / (G + CD);
+            r = it - head - s * (G + CD);
+            if (r < G) { kind = 0; pair = s + lag; }
+            else       { kind = 1; pair = s; r -= G; }
+        } else if (it < head + mid + tail) {
+            const int s = (it - head - mid) / CD;
+            kind = 1; pair = P - lag + s; r = it - head - mid - s * CD;
+        } else {
+            kind = 3; r = it - head - mid - tail;
+        }
+        if (kind == 1 && r >= Cp) { kind = 2; r -= Cp; }
+        const int t = pair / a.n_used, e = pair - t * a.n_used;
+        const int expert = kind == 3 ? 0 : a.ids[size_t(t) * a.ids_nb1 + e];
+
+        if (kind == 0 || kind == 2) {
+            static_assert(NG1 == NG2, "merged GU/D mix path assumes NG1 == NG2");
+            const bool is_down = (kind == 2);
+            const int mat = is_down ? 2 : (r / (NB1 * KW1));
+            if (!is_down) r -= mat * NB1 * KW1;
+            const int kw = is_down ? KW2 : KW1;
+            const int nb = r / kw, wk = r - nb * kw;
+            if (expert >= 0) {
+                const proj & p = a.m[0][mat];
+                const uint64_t entry = reinterpret_cast<const uint64_t *>(p.B + sizeof(ggml_exl3_mix_header))[expert];
+                const uint8_t * B = p.B + (entry >> 8);
+                const int k2 = int(entry & 0xFFu);
+                const int kslices = (is_down ? n1 : k1) / 16;
+                const int nt = nb * 8 + warp, kt0 = wk * NG1 * 8;
+                const int ng = is_down ? min(NG2, NB1 - wk * NG2) : NG1;
+                load_weights_mix<NG1, WW>(k2, sw, B, nt, kslices, kt0, lane, ng);
+                float2 gs;
+                if (!is_down) {
+                    if (warp < NG1) {
+                        const int col = (wk * NG1 + warp) * 128 + lane * 4;
+                        const float4 xv = *reinterpret_cast<const float4 *>(a.x + size_t(t) * a.x_nb1 + col);
+                        const float4 s = ld_half4(p.suh + size_t(expert) * k1 + col);
+                        float v[4] = { xv.x * s.x, xv.y * s.y, xv.z * s.z, xv.w * s.w };
+                        exl3_had::had128(v[0], v[1], v[2], v[3], lane);
+                        const float2 gsq = quant_group(v, lane, sa + warp * 128);
+                        if (lane == 0) sgs[warp] = gsq;
+                    }
+                    __syncthreads();
+                    gs = lane < NG1 ? sgs[lane] : make_float2(0.0f, 0.0f);
+                } else {
+                    if (threadIdx.x == 0) wait_ge(ctr_c + pair, NB1);
+                    __syncthreads();
+                    const uint32_t * xsrc = a.xq2 + (size_t(pair) * NB1 + wk * NG2) * 128;
+                    for (int i = threadIdx.x * 4; i < ng * 128; i += 4 * THREADS) exl3_int8::cp_async16(sa + i, xsrc + i);
+                    exl3_int8::cp_async_commit();
+                    gs = lane < ng ? __ldcg(a.xs2 + size_t(pair) * NB1 + wk * NG2 + lane) : make_float2(0.0f, 0.0f);
+                    exl3_int8::cp_async_wait<0>();
+                    __syncthreads();
+                }
+                const float2 f = dot_tile_mix<NG1, WW>(k2, sw, B, nt, kslices, kt0, sa, gs, lane, ng);
+                if (!is_down) {
+                    store_tile(a.part1 + ((size_t(pair) * 2 + mat) * KW1 + wk) * n1 + nt * 16, f, lane);
+                } else if (KW2 == 1) {
+                    store_tile(sfin + warp * 16, f, lane);
+                    __syncthreads();
+                    if (warp == 0) {
+                        float4 v = *reinterpret_cast<const float4 *>(sfin + lane * 4);
+                        exl3_had::had128(v.x, v.y, v.z, v.w, lane);
+                        const int c = nb * 128 + lane * 4;
+                        const float4 sv = ld_half4(p.svh + size_t(expert) * k1 + c);
+                        const float wt = a.w[size_t(t) * a.w_nb1 + e] * exl3_had::SCALE;
+                        *reinterpret_cast<float4 *>(a.part2 + size_t(pair) * k1 + c) =
+                            make_float4(v.x * sv.x * wt, v.y * sv.y * wt, v.z * sv.z * wt, v.w * sv.w * wt);
+                    }
+                } else {
+                    store_tile(a.part2 + (size_t(pair) * KW2 + wk) * k1 + nt * 16, f, lane);
+                }
+            }
+            signal_block(is_down ? (ctr_d + nb) : (ctr_gu + pair));
+        } else if (kind == 1) {
+            const int cg = r * 8 + warp;
+            if (cg < NB1) {
+                if (lane == 0) wait_ge(ctr_gu + pair, G);
+                __syncwarp();
+                if (expert >= 0) {
+                    const int c = cg * 128 + lane * 4;
+                    float h[2][4];
+                    float4 accs[2] = { make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f) };
+                    for (int wk = 0; wk < KW1; wk += 4) {
+                        float4 q[2][4];
+#pragma unroll
+                        for (int mat = 0; mat < 2; ++mat) {
+                            const float * p = a.part1 + (size_t(pair) * 2 + mat) * KW1 * n1 + c;
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                q[mat][i] = wk + i < KW1 ? __ldcg(reinterpret_cast<const float4 *>(p + size_t(wk + i) * n1))
+                                                         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            }
+                        }
+#pragma unroll
+                        for (int mat = 0; mat < 2; ++mat) {
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                accs[mat].x += q[mat][i].x; accs[mat].y += q[mat][i].y;
+                                accs[mat].z += q[mat][i].z; accs[mat].w += q[mat][i].w;
+                            }
+                        }
+                    }
+#pragma unroll
+                    for (int mat = 0; mat < 2; ++mat) {
+                        float4 acc = accs[mat];
+                        exl3_had::had128(acc.x, acc.y, acc.z, acc.w, lane);
+                        const float4 sv = ld_half4(a.m[0][mat].svh + size_t(expert) * n1 + c);
+                        h[mat][0] = acc.x * exl3_had::SCALE * sv.x; h[mat][1] = acc.y * exl3_had::SCALE * sv.y;
+                        h[mat][2] = acc.z * exl3_had::SCALE * sv.z; h[mat][3] = acc.w * exl3_had::SCALE * sv.w;
+                    }
+                    const float4 sd = ld_half4(a.m[0][2].suh + size_t(expert) * n1 + c);
+                    const float sdv[4] = { sd.x, sd.y, sd.z, sd.w };
+                    float v[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float g = h[0][i], up = h[1][i];
+                        v[i] = (a.limit > 0.0f ? ggml_cuda_op_swiglu_clamp_single(g, up, a.limit) :
+                                                 ggml_cuda_op_silu_single(g) * up) * sdv[i];
+                    }
+                    exl3_had::had128(v[0], v[1], v[2], v[3], lane);
+                    const float2 gs = quant_group(v, lane, a.xq2 + (size_t(pair) * NB1 + cg) * 128);
+                    if (lane == 0) a.xs2[size_t(pair) * NB1 + cg] = gs;
+                }
+                __syncwarp();
+                if (lane == 0) { __threadfence(); atomicAdd(ctr_c + pair, 1); }
+            }
+        } else {
+            const int cg = r * 8 + warp;
+            if (cg < NB2) {
+                if (lane == 0) wait_ge(ctr_d + cg, P * KW2);
+                __syncwarp();
+                const int c = cg * 128 + lane * 4;
+                for (int t = 0; t < a.n_tok; ++t) {
+                    float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    if (KW2 == 1 && a.n_used <= 8) {
+                        float4 q[8];
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const bool ok = e < a.n_used && a.ids[size_t(t) * a.ids_nb1 + e] >= 0;
+                            q[e] = ok ? __ldcg(reinterpret_cast<const float4 *>(a.part2 + size_t(t * a.n_used + e) * k1 + c))
+                                      : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        }
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) { o.x += q[e].x; o.y += q[e].y; o.z += q[e].z; o.w += q[e].w; }
+                        *reinterpret_cast<float4 *>(a.out + size_t(t) * k1 + c) = o;
+                        continue;
+                    }
+                    for (int e = 0; e < a.n_used; ++e) {
+                        const int pr = t * a.n_used + e;
+                        const int ex = a.ids[size_t(t) * a.ids_nb1 + e];
+                        if (ex < 0) continue;
+                        const float * p = a.part2 + size_t(pr) * KW2 * k1 + c;
+                        float4 acc = __ldcg(reinterpret_cast<const float4 *>(p));
+                        if (KW2 > 1) {
+                            for (int wk = 1; wk < KW2; ++wk) {
+                                const float4 q = __ldcg(reinterpret_cast<const float4 *>(p + size_t(wk) * k1));
+                                acc.x += q.x; acc.y += q.y; acc.z += q.z; acc.w += q.w;
+                            }
+                            exl3_had::had128(acc.x, acc.y, acc.z, acc.w, lane);
+                            const float4 sv = ld_half4(a.m[0][2].svh + size_t(ex) * k1 + c);
+                            const float wt = a.w[size_t(t) * a.w_nb1 + e] * exl3_had::SCALE;
+                            acc.x *= sv.x * wt; acc.y *= sv.y * wt; acc.z *= sv.z * wt; acc.w *= sv.w * wt;
+                        }
+                        o.x += acc.x; o.y += acc.y; o.z += acc.z; o.w += acc.w;
+                    }
+                    *reinterpret_cast<float4 *>(a.out + size_t(t) * k1 + c) = o;
+                }
+            }
+        }
+    }
+
+    if (threadIdx.x == 0) {
+        __threadfence();
+        if (atomicAdd(a.sync + 1, 1) == int(gridDim.x) - 1) {
+            const int n = sync_count(P, k1);
+            for (int i = 0; i < n; ++i) a.sync[i] = 0;
+            __threadfence();
+        }
+    }
+#else
+    GGML_UNUSED(a);
+    NO_DEVICE_CODE;
+#endif
 }
 
 } // namespace exl3_moe_fused

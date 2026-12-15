@@ -1787,6 +1787,26 @@ bool ggml_cuda_exl3_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
     return true;
 }
 
+static void exl3_moe_fused_mix_launch(ggml_backend_cuda_context & ctx, const exl3_moe_fused::args & a) {
+    const auto kernel = exl3_moe_fused::moe_mix<512, 8>;
+    static int occ[GGML_CUDA_MAX_DEVICES] = {};
+    if (occ[ctx.device] == 0) {
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ[ctx.device], kernel, exl3_moe_fused::THREADS, 0));
+    }
+    const int P   = a.n_used * a.n_tok;
+    const int nb1 = a.n1 / 128;
+    const int nb2 = a.k1 / 128;
+    const int kw1 = (nb2 + exl3_moe_fused::NG1 - 1) / exl3_moe_fused::NG1;
+    const int kw2 = (nb1 + exl3_moe_fused::NG2 - 1) / exl3_moe_fused::NG2;
+    const int max_phase = std::max(P * 2 * kw1 * nb1, P * kw2 * nb2);
+    int grid = occ[ctx.device] * ggml_cuda_info().devices[ctx.device].nsm;
+    if (max_phase > 0 && grid > max_phase) {
+        grid = max_phase;
+    }
+    kernel<<<grid, exl3_moe_fused::THREADS, 0, ctx.stream()>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <int BG, int BD, int BS>
 static void exl3_moe_fused_launch(ggml_backend_cuda_context & ctx, const exl3_moe_fused::args & a) {
     const auto kernel = exl3_moe_fused::moe<BG, BD, BS>;
@@ -2012,8 +2032,15 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     const ggml_tensor * wu = up->src[0], * wg = gate->src[0], * wd = down->src[0];
     const ggml_tensor * x = up->src[1], * ids = up->src[2];
-    const int bg = ggml_cuda_exl3_bits(wg->type), bd = ggml_cuda_exl3_bits(wd->type);
-    const int k1 = int(wg->ne[0]), n1 = int(wg->ne[1]);
+    const bool mixed = ggml_cuda_is_exl3_mixed(wg->type);
+    if (mixed && (sh_gate != nullptr || gate->src[3] == nullptr || gate->src[4] == nullptr ||
+            up->src[3] == nullptr || up->src[4] == nullptr || down->src[3] == nullptr || down->src[4] == nullptr)) {
+        return false;
+    }
+    const int bg = mixed ? 0 : ggml_cuda_exl3_bits(wg->type);
+    const int bd = mixed ? 0 : ggml_cuda_exl3_bits(wd->type);
+    const int k1 = int(mixed ? gate->src[4]->ne[0] : wg->ne[0]);
+    const int n1 = int(mixed ? gate->src[3]->ne[0] : wg->ne[1]);
     const int n_used = int(ids->ne[0]), n_tok = int(ids->ne[1]);
     // shared expert: plain MUL_MATs on the same rows, n1 wide, one bit width
     const int bs = sh_gate ? ggml_cuda_exl3_bits(sh_gate->src[0]->type) : 0;
@@ -2038,7 +2065,14 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int n_shared = sh_gate ? n_tok : 0, pairs = n_shared + n_used * n_tok;
     for (const ggml_tensor * mm : { up, gate, down }) {
         ggml_moe_cache_route_table route;
-        if (!ggml_cuda_is_exl3(mm->src[0]->type) || ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 ||
+        if (mixed) {
+            if (!ggml_cuda_is_exl3_mixed(mm->src[0]->type) ||
+                    !exl3_mul_mat_id_fast_shape(mm) || ggml_mmid_window_n_local(mm) != 0 ||
+                    ggml_moe_cache_route_find(mm->src[0]->data, route) ||
+                    exl3_int8_mode() == 1) {
+                return false;
+            }
+        } else if (!ggml_cuda_is_exl3(mm->src[0]->type) || ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 ||
                 !exl3_mul_mat_id_fast_shape(mm) || ggml_mmid_window_n_local(mm) != 0 ||
                 ggml_moe_cache_route_find(mm->src[0]->data, route) ||
                 exl3_int8_resid(ggml_cuda_exl3_bits(mm->src[0]->type), false)) {
@@ -2046,8 +2080,13 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
         }
     }
     // a few tokens, gate/up with identical layout, down mapping n1 back to k1
-    if (wu->type != wg->type || bg != bd || bg < 2 || bg > 4 || gate->src[1] != x || gate->src[2] != ids || down->src[2] != ids ||
-            !ggml_are_same_shape(wu, wg) || wu->nb[2] != wg->nb[2] || wd->ne[0] != n1 || wd->ne[1] != k1 ||
+    const bool shape_ok = mixed
+        ? (wu->type == GGML_TYPE_EXL3_MIX && wd->type == GGML_TYPE_EXL3_MIX &&
+           up->src[4]->ne[0] == k1 && up->src[3]->ne[0] == n1 && up->src[3]->ne[1] == gate->src[3]->ne[1] &&
+           down->src[4]->ne[0] == n1 && down->src[3]->ne[0] == k1 && down->src[3]->ne[1] == gate->src[3]->ne[1])
+        : (wu->type == wg->type && bg == bd && bg >= 2 && bg <= 4 &&
+           ggml_are_same_shape(wu, wg) && wu->nb[2] == wg->nb[2] && wd->ne[0] == n1 && wd->ne[1] == k1);
+    if (!shape_ok || gate->src[1] != x || gate->src[2] != ids || down->src[2] != ids ||
             k1 % (128 * exl3_moe_fused::NG1) != 0 || n1 % (128 * exl3_moe_fused::NG2) != 0 ||
             n_tok > exl3_moe_fused::MAX_TOKENS || x->ne[1] != 1 || x->ne[2] != n_tok || x->ne[3] != 1 ||
             weights->nb[1] != sizeof(float) || dst->ne[0] != k1 || ggml_nrows(dst) != n_tok || !ggml_is_contiguous(dst) ||
@@ -2072,8 +2111,8 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
         for (int m = 0; m < 3; ++m) {
             // MUL_MAT_ID carries svh/suh in src[3]/src[4], MUL_MAT in src[2]/src[3]
             const ggml_tensor * mm = mats[s][m];
-            a.m[s][m] = { static_cast<const uint8_t *>(mm->src[0]->data), s ? 0 : mm->src[0]->nb[2],
-                static_cast<const half *>(mm->src[s ? 3 : 4]->data), static_cast<const half *>(mm->src[s ? 2 : 3]->data) };
+            a.m[s][m] = { static_cast<const uint8_t *>(mm->src[0]->data), (s || mixed) ? 0 : mm->src[0]->nb[2],
+                static_cast<const half *>(mm->src[s ? 3 : 4]->data), static_cast<const half *>(mm->src[s ? 2 : 3]->data), nullptr };
         }
     }
     a.x = static_cast<const float *>(x->data);           a.x_nb1 = int(x->nb[2] / sizeof(float));
@@ -2087,16 +2126,20 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     a.part1 = part1.get(); a.part2 = part2.get(); a.xq2 = xq2.get(); a.xs2 = xs2.get();
     a.sync = exl3_int8_counters(ctx);
     a.k1 = k1; a.n1 = n1;
-    switch (bg * 10 + bs) {
-        case 20: exl3_moe_fused_launch<2, 2, 0>(ctx, a); break;
-        case 22: exl3_moe_fused_launch<2, 2, 2>(ctx, a); break;
-        case 24: exl3_moe_fused_launch<2, 2, 4>(ctx, a); break;
-        case 30: exl3_moe_fused_launch<3, 3, 0>(ctx, a); break;
-        case 33: exl3_moe_fused_launch<3, 3, 3>(ctx, a); break;
-        case 34: exl3_moe_fused_launch<3, 3, 4>(ctx, a); break;
-        case 40: exl3_moe_fused_launch<4, 4, 0>(ctx, a); break;
-        case 44: exl3_moe_fused_launch<4, 4, 4>(ctx, a); break;
-        default: GGML_ABORT("unreachable");
+    if (mixed) {
+        exl3_moe_fused_mix_launch(ctx, a);
+    } else {
+        switch (bg * 10 + bs) {
+            case 20: exl3_moe_fused_launch<2, 2, 0>(ctx, a); break;
+            case 22: exl3_moe_fused_launch<2, 2, 2>(ctx, a); break;
+            case 24: exl3_moe_fused_launch<2, 2, 4>(ctx, a); break;
+            case 30: exl3_moe_fused_launch<3, 3, 0>(ctx, a); break;
+            case 33: exl3_moe_fused_launch<3, 3, 3>(ctx, a); break;
+            case 34: exl3_moe_fused_launch<3, 3, 4>(ctx, a); break;
+            case 40: exl3_moe_fused_launch<4, 4, 0>(ctx, a); break;
+            case 44: exl3_moe_fused_launch<4, 4, 4>(ctx, a); break;
+            default: GGML_ABORT("unreachable");
+        }
     }
     if (dst_aliases_src) {
         CUDA_CHECK(cudaMemcpyAsync(dst->data, a.out, size_t(n_tok) * k1 * sizeof(float), cudaMemcpyDeviceToDevice, ctx.stream()));
