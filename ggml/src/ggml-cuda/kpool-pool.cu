@@ -611,7 +611,17 @@ void ggml_cuda_op_qsa_sel_mask(
     const int n_sel      = (int) sel_idx->ne[0];
     const int n_pool     = (int) score->ne[0];
     const int n_top_pool = (int) top_k->ne[0];
-    const int kpool_shift = (kpool > 0 && (kpool & (kpool - 1)) == 0) ? __builtin_ctz(kpool) : -1;
+    // log2(kpool) for a power of two, else -1 (portable: no __builtin_ctz under MSVC)
+    const int kpool_shift = [kpool]() {
+        if (kpool <= 0 || (kpool & (kpool - 1)) != 0) {
+            return -1;
+        }
+        int s = 0;
+        while ((1 << s) < kpool) {
+            ++s;
+        }
+        return s;
+    }();
 
     const int64_t s_sel1   = sel_idx->nb[1] / sizeof(int32_t);
     const int64_t s_score1 = score->nb[1]   / sizeof(float);
