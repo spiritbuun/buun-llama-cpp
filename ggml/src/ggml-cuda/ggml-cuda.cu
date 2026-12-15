@@ -15819,6 +15819,54 @@ static int ggml_cuda_try_fuse_exl3_bundle(ggml_backend_cuda_context * cuda_ctx, 
     return 0;
 }
 
+static int ggml_cuda_try_fuse_exl3_hc_post(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, int fuse_end) {
+    ggml_tensor * node = cgraph->nodes[i];
+    if (node->op != GGML_OP_MUL_MAT || node->src[0] == nullptr || !ggml_cuda_is_exl3(node->src[0]->type) ||
+            node->ne[1] != 1 || node->ne[2] != 1 || node->ne[3] != 1) {
+        return 0;
+    }
+    const int hc_idx = ggml_cuda_next_non_view(cgraph, i + 1, fuse_end);
+    const int span   = hc_idx - i + 1;
+    if (hc_idx >= fuse_end || span < 2 || span > 3) {
+        return 0;
+    }
+    ggml_tensor * hc_node = cgraph->nodes[hc_idx];
+    ggml_tensor * prev_t  = cgraph->nodes[hc_idx - 1];
+    const bool view_ok = (hc_idx == i + 1) ||
+        (prev_t->op == GGML_OP_RESHAPE && prev_t->src[0] == node && ggml_is_contiguous(prev_t));
+    if (!view_ok || hc_node->op != GGML_OP_DSV4_HC_POST ||
+            hc_node->src[0] != prev_t || hc_node->src[1] == nullptr ||
+            hc_node->src[2] == nullptr || hc_node->src[3] != nullptr ||
+            ggml_get_op_params_i32(hc_node, 0) == 0) {
+        return 0;
+    }
+    ggml_op ops[3];
+    for (int k = 0; k < span; ++k) {
+        ops[k] = cgraph->nodes[i + k]->op;
+    }
+    const int out_i = hc_idx;
+    const ggml_tensor * src0   = node->src[0];
+    const ggml_tensor * src1   = node->src[1];
+    const ggml_tensor * hc_res = hc_node->src[1];
+    const ggml_tensor * hc_inj = hc_node->src[2];
+    if (!ggml_can_fuse_subgraph(cgraph, i, span, ops, &out_i, 1) ||
+            ggml_cuda_tensor_produced_in_range(cgraph, i, span, hc_res) ||
+            ggml_cuda_tensor_produced_in_range(cgraph, i, span, hc_inj) ||
+            ggml_cuda_tensors_overlap(hc_node, src0) ||
+            ggml_cuda_tensors_overlap(hc_node, src1) ||
+            ggml_cuda_tensors_overlap(hc_node, hc_inj) ||
+            (node->src[2] != nullptr && ggml_cuda_tensors_overlap(hc_node, node->src[2])) ||
+            (node->src[3] != nullptr && ggml_cuda_tensors_overlap(hc_node, node->src[3])) ||
+            (ggml_cuda_tensors_overlap(hc_node, hc_res) && hc_node->data != hc_res->data)) {
+        return 0;
+    }
+    if (ggml_cuda_exl3_mul_mat_hc_post(*cuda_ctx, node, hc_res, hc_inj,
+            ggml_get_op_params_f32(hc_node, 1), hc_node)) {
+        return span - 1;
+    }
+    return 0;
+}
+
 static int ggml_cuda_try_fuse_mul_mm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, int fuse_end) {
     ggml_tensor * node = cgraph->nodes[i];
     // Fused elementwise MUL(a, b) -> MUL_MAT(w, mul) [-> static short_conv(Ts=1, S=1, kw=1) [-> ADD(res)]]
@@ -18275,7 +18323,10 @@ static int ggml_cuda_try_fuse(
             if (node->op == GGML_OP_MUL_MAT_ID) {
                 return ggml_cuda_try_fuse_moe_reduce_short_conv(cuda_ctx, cgraph, i, fuse_end);
             }
-            return ggml_cuda_try_fuse_exl3_bundle(cuda_ctx, cgraph, i, fuse_end);
+            if (int n = ggml_cuda_try_fuse_exl3_bundle(cuda_ctx, cgraph, i, fuse_end)) {
+                return n;
+            }
+            return ggml_cuda_try_fuse_exl3_hc_post(cuda_ctx, cgraph, i, fuse_end);
         }
         if (node->op == GGML_OP_DSV4_HC_POST) {
             if (int n = ggml_cuda_try_fuse_dsv4_hc_post_rms_norm_inject(cuda_ctx, cgraph, i, fuse_end)) {
@@ -18519,7 +18570,10 @@ static int ggml_cuda_try_fuse(
         if (node->op == GGML_OP_MUL_MAT_ID) {
             return ggml_cuda_try_fuse_moe_reduce_short_conv(cuda_ctx, cgraph, i, fuse_end);
         }
-        return ggml_cuda_try_fuse_exl3_bundle(cuda_ctx, cgraph, i, fuse_end);
+        if (int n = ggml_cuda_try_fuse_exl3_bundle(cuda_ctx, cgraph, i, fuse_end)) {
+            return n;
+        }
+        return ggml_cuda_try_fuse_exl3_hc_post(cuda_ctx, cgraph, i, fuse_end);
     }
 #if !defined(GGML_USE_HIP)
     // No matcher below may read a private Marlin layout as canonical blocks;

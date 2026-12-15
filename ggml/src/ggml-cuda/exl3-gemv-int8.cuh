@@ -2380,15 +2380,23 @@ __global__ void __launch_bounds__(THREADS) exl3_moe_down_reduce_short_conv_k4_ke
     }
 }
 
+struct hc_post_args {
+    const float * res;
+    const float * inj;
+    float       * out;
+    int64_t       sp0;
+    float         scale;
+};
+
 // Narrow-CTA (128 threads, 4 warps x 2 tiles = 128 cols) M=1 dense GEMV for K=5/6 (mul1, non-residual):
 // doubles colblocks (halving ksplit & partial-reduction traffic on N=2048..8192), overlaps initial weight
 // cp.async prefetch with 1-barrier per-group Hadamard+INT8 quantization, and skips partials/atomics when ksplit==1.
-template <int bits, int SD = 4, bool MULTI = false>
+template <int bits, int SD = 4, bool MULTI = false, bool HC_POST = false>
 __global__ void __launch_bounds__(128, 8) gemv_int8_128_m1_kernel(
         const uint8_t * __restrict__ B, const float * __restrict__ x,
         const half * __restrict__ suh, const half * __restrict__ svh,
         float * __restrict__ y, float * __restrict__ partials, int * __restrict__ counters,
-        int k, int n, int nrows, multi_args ma = {}) {
+        int k, int n, int nrows, multi_args ma = {}, hc_post_args hp = {}) {
 #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= 800
     constexpr int TWORDS = 8 * bits;
     constexpr int PAIRW  = 2 * TWORDS;
@@ -2580,10 +2588,25 @@ __global__ void __launch_bounds__(128, 8) gemv_int8_128_m1_kernel(
                 o3 = 1.0f / (1.0f + expf(-o3));
             }
         }
-        *reinterpret_cast<float4 *>(y + gc) = make_float4(o0, o1, o2, o3);
+        if constexpr (HC_POST) {
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const float pv_raw = hp.inj[int64_t(h) * hp.sp0];
+                const float pvh = __fmaf_rn(2.0f, 1.0f / (1.0f + expf(-__fmaf_rn(hp.scale, pv_raw, 0.0f))), 0.0f);
+                const size_t idx = size_t(h) * n + gc;
+                const float4 rv = *reinterpret_cast<const float4 *>(hp.res + idx);
+                *reinterpret_cast<float4 *>(hp.out + idx) = make_float4(
+                    __fadd_rn(__fmul_rn(o0, pvh), rv.x),
+                    __fadd_rn(__fmul_rn(o1, pvh), rv.y),
+                    __fadd_rn(__fmul_rn(o2, pvh), rv.z),
+                    __fadd_rn(__fmul_rn(o3, pvh), rv.w));
+            }
+        } else {
+            *reinterpret_cast<float4 *>(y + gc) = make_float4(o0, o1, o2, o3);
+        }
     }
 #else
-    GGML_UNUSED_VARS(B, x, suh, svh, y, partials, counters, k, n, nrows, ma);
+    GGML_UNUSED_VARS(B, x, suh, svh, y, partials, counters, k, n, nrows, ma, hp);
     NO_DEVICE_CODE;
 #endif
 }

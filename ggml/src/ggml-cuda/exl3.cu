@@ -1013,6 +1013,87 @@ bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const *
     }
 }
 
+bool ggml_cuda_exl3_mul_mat_hc_post(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
+        const ggml_tensor * hc_res, const ggml_tensor * hc_inj, float hc_inj_scale, ggml_tensor * hc_dst) {
+#if defined(GGML_USE_HIP)
+    GGML_UNUSED_VARS(ctx, mm, hc_res, hc_inj, hc_inj_scale, hc_dst);
+    return false;
+#else
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (exl3_int8_mode() == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE ||
+            ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE ||
+            mm == nullptr || hc_res == nullptr || hc_inj == nullptr || hc_dst == nullptr ||
+            mm->ne[1] != 1 || mm->ne[2] != 1 || mm->ne[3] != 1 ||
+            !ggml_cuda_exl3_supports_mul_mat(mm) || mm->src[2] == nullptr || mm->src[3] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const int k2 = ggml_cuda_exl3_half_bits(src0->type);
+    const int bits = k2 / 2;
+    const int cb = ggml_cuda_exl3_codebook(src0->type);
+    if ((k2 & 1) != 0 || cb != 2 || (bits != 5 && bits != 6) ||
+            exl3_int8_resid(bits, strcmp(src0->name, "output.weight") == 0)) {
+        return false;
+    }
+    const int k = int(src0->ne[0]);
+    const int n = int(src0->ne[1]);
+    if ((k % 128) != 0 || (n % 128) != 0 || n / 128 > int(EXL3_INT8_COUNTERS) ||
+            src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) ||
+            mm->src[2]->type != GGML_TYPE_F16 || mm->src[3]->type != GGML_TYPE_F16 ||
+            mm->src[2]->nb[0] != sizeof(half) || mm->src[3]->nb[0] != sizeof(half) ||
+            mm->src[2]->ne[0] != n || mm->src[3]->ne[0] != k ||
+            hc_res->type != GGML_TYPE_F32 || hc_inj->type != GGML_TYPE_F32 || hc_dst->type != GGML_TYPE_F32 ||
+            hc_res->ne[0] != n || hc_res->ne[1] != 4 || hc_res->ne[2] != 1 || hc_res->ne[3] != 1 ||
+            hc_dst->ne[0] != n || hc_dst->ne[1] != 4 || hc_dst->ne[2] != 1 || hc_dst->ne[3] != 1 ||
+            hc_inj->ne[0] != 4 || (hc_inj->nb[0] % sizeof(float)) != 0 ||
+            !ggml_is_contiguous(hc_res) || !ggml_is_contiguous(hc_dst) ||
+            (((uintptr_t(src1->data) | uintptr_t(hc_res->data) | uintptr_t(hc_dst->data)) & 15) != 0) ||
+            (((uintptr_t(mm->src[2]->data) | uintptr_t(mm->src[3]->data)) & 3) != 0)) {
+        return false;
+    }
+    const int nsm       = ggml_cuda_info().devices[ctx.device].nsm;
+    const int colblocks = n / 128;
+    const int kslices   = k / 16;
+    const int target    = 6 * nsm;
+    int ksplit = std::max(1, (target + colblocks - 1) / colblocks);
+    int nrows  = std::max(8, ((kslices + ksplit - 1) / ksplit + 7) / 8 * 8);
+    nrows = std::min(nrows, 256);
+    ksplit = (kslices + nrows - 1) / nrows;
+    constexpr int SD = 4;
+    const size_t smem = (size_t(4) * SD * 16 * bits + size_t(nrows) * 16) * sizeof(uint32_t);
+    cudaStream_t stream = ctx.stream();
+    float * parts = nullptr;
+    ggml_cuda_pool_alloc<float> partials(ctx.pool());
+    if (ksplit > 1) {
+        partials.alloc(size_t(ksplit) * n);
+        parts = partials.get();
+    }
+    const float * x = static_cast<const float *>(src1->data);
+    int * counters = exl3_int8_counters(ctx);
+    const exl3_int8::hc_post_args hp {
+        static_cast<const float *>(hc_res->data),
+        static_cast<const float *>(hc_inj->data),
+        static_cast<float *>(hc_dst->data),
+        int64_t(hc_inj->nb[0] / sizeof(float)),
+        hc_inj_scale,
+    };
+    const uint8_t * B   = static_cast<const uint8_t *>(src0->data);
+    const half    * suh = static_cast<const half *>(mm->src[3]->data);
+    const half    * svh = static_cast<const half *>(mm->src[2]->data);
+    if (bits == 5) {
+        exl3_int8::gemv_int8_128_m1_kernel<5, SD, false, true><<<dim3(colblocks, ksplit, 1), 128, smem, stream>>>(
+            B, x, suh, svh, nullptr, parts, counters, k, n, nrows, {}, hp);
+    } else {
+        exl3_int8::gemv_int8_128_m1_kernel<6, SD, false, true><<<dim3(colblocks, ksplit, 1), 128, smem, stream>>>(
+            B, x, suh, svh, nullptr, parts, counters, k, n, nrows, {}, hp);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    ggml_cuda_q8_cache_invalidate_range(ctx, hc_dst->data, ggml_cuda_tensor_span_bytes(hc_dst));
+    return true;
+#endif
+}
+
 bool ggml_cuda_exl3_bundle(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const bool sm86 = exl3_sm86_available(cc);

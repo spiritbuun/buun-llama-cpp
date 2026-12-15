@@ -69,6 +69,11 @@ constexpr int GGML_CUDA_EXL3_MULTI_MAX = 6;
 bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
         ggml_tensor * sigmoid_dst = nullptr);
 
+// Fuse single-token EXL3 K=5/6 MUL_MAT with a trailing identity-comb DSV4_HC_POST (4-stream residual update).
+// Supports in-place hc_dst == hc_res. Returns false (nothing launched) when unsupported.
+bool ggml_cuda_exl3_mul_mat_hc_post(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
+        const ggml_tensor * hc_res, const ggml_tensor * hc_inj, float hc_inj_scale, ggml_tensor * hc_dst);
+
 // MUL_MAT_ID with EXL3 experts: grouped kernel (no host sync) for decode shapes; src[3] = svh
 // [n, n_expert], src[4] = suh [k, n_expert].
 bool ggml_cuda_exl3_mul_mat_id_fast(const ggml_tensor * dst);

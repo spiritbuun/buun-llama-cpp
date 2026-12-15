@@ -1954,8 +1954,8 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         ggml_is_contiguous(x) && ggml_is_contiguous(residual) && ggml_is_contiguous(dst) &&
         (((uintptr_t(x->data) | uintptr_t(residual->data) | uintptr_t(dst->data)) & 15) == 0);
     if (vec4_ok) {
-        const int block_size = 256;
         const int64_t n4 = n_embd / 4;
+        const int block_size = (n_tokens == 1 && n4 >= 256) ? 32 : 256;
         const dim3 block_dims(block_size, 1, 1);
         const dim3 grid_dims((n4 + block_size - 1) / block_size, (unsigned int) n_tokens, 1);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
