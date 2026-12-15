@@ -1866,6 +1866,18 @@ bool ggml_cuda_exl3_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
 }
 
 static void exl3_moe_fused_mix_launch(ggml_backend_cuda_context & ctx, const exl3_moe_fused::args & a) {
+    if (a.n_tok == 1 && (a.k1 % (128 * exl3_moe_fused::NG1)) == 0 && (a.n1 % 128) == 0 &&
+            size_t(a.pairs) * size_t(a.n1 / 128) <= EXL3_INT8_COUNTERS && size_t(a.k1 / 128) <= EXL3_INT8_COUNTERS) {
+        const int nb1 = a.n1 / 128;
+        const int nb2 = a.k1 / 128;
+        const int kw1 = a.k1 / 512; // NG_GU = 4
+        const int kw2 = (nb1 + 1) / 2; // NG_D = 2
+        cudaStream_t stream = ctx.stream();
+        exl3_moe_fused::moe_mix_gu_c_kernel<4, 4><<<dim3(nb1, kw1, a.pairs * 2), 128, 0, stream>>>(a);
+        exl3_moe_fused::moe_mix_down_r_kernel<4, 2><<<dim3(nb2, kw2, a.pairs), 128, 0, stream>>>(a);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const auto kernel = exl3_moe_fused::moe_mix<512, 8>;
     static int occ[GGML_CUDA_MAX_DEVICES] = {};
     if (occ[ctx.device] == 0) {
@@ -2257,10 +2269,13 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
 
     const int KW1 = k1 / 128 / exl3_moe_fused::NG1, KW2 = n1 / 128 / exl3_moe_fused::NG2;
+    const int KW2_alloc = (mixed && n_tok == 1)
+        ? std::max(KW2, (n1 / 128 + 1) / 2)
+        : KW2;
     ggml_cuda_pool_alloc<float> part1(ctx.pool(), size_t(pairs) * 2 * KW1 * n1);
-    ggml_cuda_pool_alloc<float> part2(ctx.pool(), size_t(pairs) * KW2 * k1);
+    ggml_cuda_pool_alloc<float> part2(ctx.pool(), size_t(pairs) * KW2_alloc * k1);
     ggml_cuda_pool_alloc<uint32_t> xq2(ctx.pool(), size_t(pairs) * n1);
-    ggml_cuda_pool_alloc<float2> xs2(ctx.pool(), size_t(pairs) * (n1 / 128));
+    ggml_cuda_pool_alloc<float2> xs2(ctx.pool(), size_t(pairs) * (n1 / 128) + 1);
     // items read ids/weights/x until late in the launch, so an aliased dst is written via scratch
     ggml_cuda_pool_alloc<float> out_tmp(ctx.pool());
     if (dst_aliases_src) {
