@@ -3047,11 +3047,12 @@ bool ggml_cuda_nvfp4_split_moe_down_reduce(
     }
 
     auto launch_all = [&](auto sh_tag) {
-        constexpr bool HS = decltype(sh_tag)::value;
+        // MSVC cannot use captured outer constexpr locals as template arguments in nested lambdas.
+        using HS = decltype(sh_tag);
         if (n_tokens == 1 && !x_is_fp16_compact) {
             const dim3 grid((unsigned) ((M + 15) / 16), 1, 1);
             const dim3 block(WARP_SIZE, (unsigned) n_used, 1);
-            nvfp4_split_moe_down_t1<HS, false><<<grid, block, 0, ctx.stream()>>>(
+            nvfp4_split_moe_down_t1<HS::value, false><<<grid, block, 0, ctx.stream()>>>(
                 (const uint8_t *) down_w->data, down_x_d, ids_d,
                 expert_scale_table ? (const float *) expert_scale_table->data : nullptr,
                 weights_d,
@@ -3076,7 +3077,7 @@ bool ggml_cuda_nvfp4_split_moe_down_reduce(
                 constexpr bool FAST  = decltype(fast_tag)::value;
                 constexpr bool L2B   = decltype(l2_tag)::value;
                 if (K == 256) {
-                    nvfp4_split_moe_down_t8_mma<HS, HC, XFP16, 2, FAST, L2B><<<grid, block, 0, ctx.stream()>>>(
+                    nvfp4_split_moe_down_t8_mma<HS::value, HC, XFP16, 2, FAST, L2B><<<grid, block, 0, ctx.stream()>>>(
                         (const uint8_t *) down_w->data, down_x_d, ids_d,
                         expert_scale_table ? (const float *) expert_scale_table->data : nullptr,
                         weights_d,
@@ -3089,7 +3090,7 @@ bool ggml_cuda_nvfp4_split_moe_down_reduce(
                         s11, s12, s1_ids, stride_shexp_out,
                         hc_inj_sp0, hc_inj_sp1, hc_inject_scale);
                 } else {
-                    nvfp4_split_moe_down_t8_mma<HS, HC, XFP16, 4, FAST, L2B><<<grid, block, 0, ctx.stream()>>>(
+                    nvfp4_split_moe_down_t8_mma<HS::value, HC, XFP16, 4, FAST, L2B><<<grid, block, 0, ctx.stream()>>>(
                         (const uint8_t *) down_w->data, down_x_d, ids_d,
                         expert_scale_table ? (const float *) expert_scale_table->data : nullptr,
                         weights_d,
