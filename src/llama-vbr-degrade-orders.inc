@@ -300,6 +300,27 @@ static const vbr_degrade_step vbr_order_g31[] = {
     {56, 1, VBR_TIER_T1_TCQ}, {45, 1, VBR_TIER_T1_TCQ}, {58, 0, VBR_TIER_T1_TCQ}, {49, 1, VBR_TIER_T1_TCQ}, {58, 1, VBR_TIER_T1_TCQ}, {59, 1, VBR_TIER_T1_TCQ},
 };
 
+// qwen4_35b: banded frac (split-half rho=0.92..1.00, validated vs water-fill & generic across 1.8-12.1 bpv), 100 steps, layers=10
+static const vbr_degrade_step vbr_order_qwen4_35b[] = {
+    {39, 0, VBR_TIER_T8}, {39, 1, VBR_TIER_T8}, {35, 0, VBR_TIER_T8}, {35, 1, VBR_TIER_T8}, {31, 1, VBR_TIER_T8}, {31, 0, VBR_TIER_T8},
+    {27, 0, VBR_TIER_T8}, {27, 1, VBR_TIER_T8}, {23, 0, VBR_TIER_T8}, {23, 1, VBR_TIER_T8}, {19, 0, VBR_TIER_T8}, {19, 1, VBR_TIER_T8},
+    {15, 0, VBR_TIER_T8}, {15, 1, VBR_TIER_T8}, {11, 0, VBR_TIER_T8}, {11, 1, VBR_TIER_T8}, { 7, 0, VBR_TIER_T8}, { 7, 1, VBR_TIER_T8},
+    { 3, 1, VBR_TIER_T8}, { 3, 0, VBR_TIER_T8}, {35, 1, VBR_TIER_T4}, {39, 0, VBR_TIER_T4}, {39, 1, VBR_TIER_T4}, {35, 0, VBR_TIER_T4},
+    {31, 1, VBR_TIER_T4}, {27, 1, VBR_TIER_T4}, {27, 0, VBR_TIER_T4}, {31, 0, VBR_TIER_T4}, {23, 0, VBR_TIER_T4}, {23, 1, VBR_TIER_T4},
+    {15, 0, VBR_TIER_T4}, {19, 0, VBR_TIER_T4}, {11, 0, VBR_TIER_T4}, {15, 1, VBR_TIER_T4}, { 7, 0, VBR_TIER_T4}, {19, 1, VBR_TIER_T4},
+    {11, 1, VBR_TIER_T4}, { 7, 1, VBR_TIER_T4}, { 3, 0, VBR_TIER_T4}, { 3, 1, VBR_TIER_T4}, {35, 1, VBR_TIER_T3_TCQ}, {39, 0, VBR_TIER_T3_TCQ},
+    {39, 1, VBR_TIER_T3_TCQ}, {35, 0, VBR_TIER_T3_TCQ}, {31, 1, VBR_TIER_T3_TCQ}, {27, 1, VBR_TIER_T3_TCQ}, {27, 0, VBR_TIER_T3_TCQ}, {31, 0, VBR_TIER_T3_TCQ},
+    {23, 0, VBR_TIER_T3_TCQ}, {23, 1, VBR_TIER_T3_TCQ}, {19, 1, VBR_TIER_T3_TCQ}, {19, 0, VBR_TIER_T3_TCQ}, {15, 0, VBR_TIER_T3_TCQ}, { 7, 0, VBR_TIER_T3_TCQ},
+    {11, 0, VBR_TIER_T3_TCQ}, {15, 1, VBR_TIER_T3_TCQ}, { 3, 1, VBR_TIER_T3_TCQ}, { 7, 1, VBR_TIER_T3_TCQ}, {11, 1, VBR_TIER_T3_TCQ}, { 3, 0, VBR_TIER_T3_TCQ},
+    {35, 1, VBR_TIER_T2_TCQ}, {39, 0, VBR_TIER_T2_TCQ}, {39, 1, VBR_TIER_T2_TCQ}, {27, 1, VBR_TIER_T2_TCQ}, {31, 1, VBR_TIER_T2_TCQ}, {35, 0, VBR_TIER_T2_TCQ},
+    {27, 0, VBR_TIER_T2_TCQ}, {31, 0, VBR_TIER_T2_TCQ}, {23, 0, VBR_TIER_T2_TCQ}, {23, 1, VBR_TIER_T2_TCQ}, { 7, 0, VBR_TIER_T2_TCQ}, { 3, 1, VBR_TIER_T2_TCQ},
+    { 7, 1, VBR_TIER_T2_TCQ}, { 3, 0, VBR_TIER_T2_TCQ}, {15, 0, VBR_TIER_T2_TCQ}, {11, 0, VBR_TIER_T2_TCQ}, {11, 1, VBR_TIER_T2_TCQ}, {19, 0, VBR_TIER_T2_TCQ},
+    {15, 1, VBR_TIER_T2_TCQ}, {19, 1, VBR_TIER_T2_TCQ}, {27, 1, VBR_TIER_T1_TCQ}, {35, 1, VBR_TIER_T1_TCQ}, {27, 0, VBR_TIER_T1_TCQ}, {39, 0, VBR_TIER_T1_TCQ},
+    {31, 1, VBR_TIER_T1_TCQ}, {31, 0, VBR_TIER_T1_TCQ}, {35, 0, VBR_TIER_T1_TCQ}, { 7, 0, VBR_TIER_T1_TCQ}, { 3, 1, VBR_TIER_T1_TCQ}, { 7, 1, VBR_TIER_T1_TCQ},
+    {11, 0, VBR_TIER_T1_TCQ}, {23, 0, VBR_TIER_T1_TCQ}, { 3, 0, VBR_TIER_T1_TCQ}, {15, 0, VBR_TIER_T1_TCQ}, {11, 1, VBR_TIER_T1_TCQ}, {39, 1, VBR_TIER_T1_TCQ},
+    {23, 1, VBR_TIER_T1_TCQ}, {19, 0, VBR_TIER_T1_TCQ}, {15, 1, VBR_TIER_T1_TCQ}, {19, 1, VBR_TIER_T1_TCQ},
+};
+
 struct vbr_baked_orders_entry { llm_arch arch; uint32_t n_layer; const vbr_degrade_step * steps; size_t n; };
 static const vbr_baked_orders_entry vbr_baked_orders[] = {
     { LLM_ARCH_QWEN35, 64, vbr_order_q27, sizeof(vbr_order_q27)/sizeof(vbr_order_q27[0]) },  // q27
@@ -307,4 +328,5 @@ static const vbr_baked_orders_entry vbr_baked_orders[] = {
     { LLM_ARCH_GEMMA4, 48, vbr_order_g12, sizeof(vbr_order_g12)/sizeof(vbr_order_g12[0]) },  // g12
     { LLM_ARCH_GEMMA4, 30, vbr_order_g26, sizeof(vbr_order_g26)/sizeof(vbr_order_g26[0]) },  // g26
     { LLM_ARCH_GEMMA4, 60, vbr_order_g31, sizeof(vbr_order_g31)/sizeof(vbr_order_g31[0]) },  // g31
+    { LLM_ARCH_QWEN4EXP, 40, vbr_order_qwen4_35b, sizeof(vbr_order_qwen4_35b)/sizeof(vbr_order_qwen4_35b[0]) },  // qwen4_35b
 };

@@ -1005,8 +1005,17 @@ llama_kv_cache::llama_kv_cache(
 
     const uint32_t n_layer = hparams.n_layer_all;
 
-    turbo_vbr_layer_policy vbr_layer_policy =
-        turbo_vbr_layer_policy_from_env(hparams.n_layer_all, type_k, type_v, kv_size);
+    // Auxiliary non-VBR caches (e.g. QSA indexer "idx_" cache) have no compute-backend VBR
+    // binding and remain fixed-type; do not apply VBR_LAYER_SCHEDULE to them.
+    const bool allow_vbr_layer_schedule =
+        (std::strcmp(name_tag, "idx_") != 0) && (bool) vbr_params_.compute_backend_for_buft;
+    turbo_vbr_layer_policy vbr_layer_policy;
+    if (allow_vbr_layer_schedule) {
+        vbr_layer_policy = turbo_vbr_layer_policy_from_env(hparams.n_layer_all, type_k, type_v, kv_size);
+    } else {
+        vbr_layer_policy.k.assign(hparams.n_layer_all, type_k);
+        vbr_layer_policy.v.assign(hparams.n_layer_all, type_v);
+    }
     if (vbr_params_.dynamic && vbr_params_.codec == LLAMA_VBR_CODEC_CLASSIC && vbr_layer_policy.enabled) {
         throw std::runtime_error("VBR_LAYER_SCHEDULE is Turbo-specific and cannot be used with classic VBR");
     }
