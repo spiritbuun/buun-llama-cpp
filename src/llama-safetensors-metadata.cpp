@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace {
 
@@ -116,6 +117,165 @@ llama_safetensors_tokenizer_json llama_safetensors_read_tokenizer_json(
     } catch (const llama_safetensors_tokenizer_json::exception & error) {
         throw std::runtime_error("invalid tokenizer JSON in '" + path.string() + "': " + error.what());
     }
+}
+
+namespace {
+
+std::string tiktoken_b64_decode(std::string_view s) {
+    static const auto dec = [] {
+        std::array<int8_t, 256> t;
+        t.fill(-1);
+        for (int i = 0; i < 26; ++i) t['A' + i] = int8_t(i);
+        for (int i = 0; i < 26; ++i) t['a' + i] = int8_t(26 + i);
+        for (int i = 0; i < 10; ++i) t['0' + i] = int8_t(52 + i);
+        t['+'] = 62; t['/'] = 63;
+        return t;
+    }();
+    std::string out;
+    out.reserve((s.size() * 3) / 4);
+    uint32_t val = 0;
+    int bits = -8;
+    for (unsigned char c : s) {
+        if (c == '=') break;
+        const int8_t d = dec[c];
+        if (d < 0) continue;
+        val = (val << 6) | uint32_t(d);
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back(char((val >> bits) & 0xFFu));
+            bits -= 8;
+        }
+    }
+    return out;
+}
+
+std::string tiktoken_utf8_from_cp(uint32_t cp) {
+    std::string s;
+    if (cp < 0x80) {
+        s.push_back(char(cp));
+    } else if (cp < 0x800) {
+        s.push_back(char(0xC0 | (cp >> 6)));
+        s.push_back(char(0x80 | (cp & 0x3F)));
+    } else {
+        s.push_back(char(0xE0 | (cp >> 12)));
+        s.push_back(char(0x80 | ((cp >> 6) & 0x3F)));
+        s.push_back(char(0x80 | (cp & 0x3F)));
+    }
+    return s;
+}
+
+const std::array<std::string, 256> & tiktoken_gpt2_lut() {
+    static const auto table = [] {
+        std::array<uint32_t, 256> cp {};
+        std::array<bool, 256> direct {};
+        for (int b = 33;  b <= 126; ++b) { cp[b] = uint32_t(b); direct[b] = true; }
+        for (int b = 161; b <= 172; ++b) { cp[b] = uint32_t(b); direct[b] = true; }
+        for (int b = 174; b <= 255; ++b) { cp[b] = uint32_t(b); direct[b] = true; }
+        uint32_t n = 0;
+        for (int b = 0; b < 256; ++b) {
+            if (!direct[b]) cp[b] = 256u + n++;
+        }
+        std::array<std::string, 256> out;
+        for (int b = 0; b < 256; ++b) out[b] = tiktoken_utf8_from_cp(cp[b]);
+        return out;
+    }();
+    return table;
+}
+
+std::string tiktoken_raw_to_gpt2(const std::string & raw) {
+    const auto & lut = tiktoken_gpt2_lut();
+    std::string out;
+    out.reserve(raw.size() * 2);
+    for (unsigned char b : raw) out += lut[b];
+    return out;
+}
+
+} // namespace
+
+llama_safetensors_tokenizer_json llama_safetensors_read_model_tokenizer_json(const std::filesystem::path & model_dir) {
+    if (std::filesystem::is_regular_file(model_dir / "tokenizer.json")) {
+        return llama_safetensors_read_tokenizer_json(model_dir / "tokenizer.json");
+    }
+    if (std::filesystem::is_regular_file(model_dir / "tokenizer-compat" / "tokenizer.json")) {
+        return llama_safetensors_read_tokenizer_json(model_dir / "tokenizer-compat" / "tokenizer.json");
+    }
+    const auto tik_path = model_dir / "tiktoken.model";
+    if (!std::filesystem::is_regular_file(tik_path)) {
+        throw std::runtime_error("failed to find tokenizer.json or tiktoken.model in '" + model_dir.string() + "'");
+    }
+
+    std::ifstream in(tik_path);
+    if (!in.is_open()) {
+        throw std::runtime_error("failed to open '" + tik_path.string() + "'");
+    }
+    std::vector<std::pair<std::string, uint32_t>> raw_entries;
+    std::unordered_map<std::string, uint32_t> rank_map;
+    raw_entries.reserve(256000);
+    rank_map.reserve(512000);
+    std::string line;
+    while (std::getline(in, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+        if (line.empty()) continue;
+        const size_t sp = line.find(' ');
+        if (sp == std::string::npos) continue;
+        std::string raw = tiktoken_b64_decode(std::string_view(line.data(), sp));
+        uint32_t rank = static_cast<uint32_t>(std::stoul(line.substr(sp + 1)));
+        rank_map.emplace(raw, rank);
+        raw_entries.emplace_back(std::move(raw), rank);
+    }
+    std::sort(raw_entries.begin(), raw_entries.end(),
+              [](const auto & a, const auto & b) { return a.second < b.second; });
+
+    llama_safetensors_tokenizer_json vocab = llama_safetensors_tokenizer_json::object();
+    llama_safetensors_tokenizer_json merges = llama_safetensors_tokenizer_json::array();
+
+    for (const auto & [raw, rank] : raw_entries) {
+        vocab[tiktoken_raw_to_gpt2(raw)] = rank;
+        if (raw.size() <= 1) continue;
+        std::vector<std::pair<size_t, size_t>> parts;
+        parts.reserve(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) parts.emplace_back(i, 1);
+        while (parts.size() > 2) {
+            uint32_t best_r = rank;
+            size_t best_i = parts.size();
+            for (size_t i = 0; i + 1 < parts.size(); ++i) {
+                std::string cand(raw.data() + parts[i].first, parts[i].second + parts[i + 1].second);
+                auto it = rank_map.find(cand);
+                if (it != rank_map.end() && it->second < best_r) {
+                    best_r = it->second;
+                    best_i = i;
+                }
+            }
+            if (best_i >= parts.size()) break;
+            parts[best_i].second += parts[best_i + 1].second;
+            parts.erase(parts.begin() + static_cast<ptrdiff_t>(best_i + 1));
+        }
+        if (parts.size() == 2) {
+            std::string a(raw.data() + parts[0].first, parts[0].second);
+            std::string b(raw.data() + parts[1].first, parts[1].second);
+            merges.push_back(tiktoken_raw_to_gpt2(a) + " " + tiktoken_raw_to_gpt2(b));
+        }
+    }
+
+    llama_safetensors_tokenizer_json added = llama_safetensors_tokenizer_json::array();
+    const auto cfg_path = model_dir / "tokenizer_config.json";
+    if (std::filesystem::is_regular_file(cfg_path)) {
+        const auto cfg = llama_safetensors_read_tokenizer_json(cfg_path);
+        if (cfg.contains("added_tokens_decoder") && cfg.at("added_tokens_decoder").is_object()) {
+            for (const auto & [id_str, info] : cfg.at("added_tokens_decoder").items()) {
+                added.push_back({
+                    { "id",      static_cast<uint32_t>(std::stoul(id_str)) },
+                    { "content", info.at("content").get<std::string>() },
+                    { "special", info.value("special", false) },
+                });
+            }
+        }
+    }
+
+    return llama_safetensors_tokenizer_json{
+        { "model", { { "vocab", std::move(vocab) }, { "merges", std::move(merges) } } },
+        { "added_tokens", std::move(added) },
+    };
 }
 
 std::string llama_safetensors_read_text(const std::filesystem::path & path) {

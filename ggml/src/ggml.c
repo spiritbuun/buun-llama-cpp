@@ -1017,6 +1017,20 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .is_quantized             = true,
         .to_float                 = (ggml_to_float_t) dequantize_row_exl3n128_8,
     },
+    [GGML_TYPE_FITQ] = {
+        .type_name                = "fitq",
+        .blck_size                = 1,
+        .type_size                = 1,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_fitq,
+    },
+    [GGML_TYPE_FITQ_INT8ROW] = {
+        .type_name                = "fitq_int8row",
+        .blck_size                = QK_FITQ_INT8ROW,
+        .type_size                = sizeof(block_fitq_int8row),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_fitq_int8row,
+    },
     [GGML_TYPE_BNB_NF4] = {
         .type_name                = "bnb_nf4",
         .blck_size                = 2,
@@ -3865,6 +3879,10 @@ bool ggml_prec_set_src(struct ggml_tensor * a, enum ggml_prec prec, int idx) {
 static inline bool ggml_can_mul_mat(const struct ggml_tensor * t0, const struct ggml_tensor * t1) {
     static_assert(GGML_MAX_DIMS == 4, "GGML_MAX_DIMS is not 4 - update this function");
 
+    if (t0->type == GGML_TYPE_FITQ) {
+        return ((int64_t) t0->op_params[0] == t1->ne[0]);
+    }
+
     return (t0->ne[0]           == t1->ne[0])  &&
            (t1->ne[2]%t0->ne[2] == 0)          && // verify t0 is broadcastable
            (t1->ne[3]%t0->ne[3] == 0);
@@ -3877,7 +3895,8 @@ struct ggml_tensor * ggml_mul_mat(
     GGML_ASSERT(ggml_can_mul_mat(a, b));
     GGML_ASSERT(!ggml_is_transposed(a));
 
-    const int64_t ne[4] = { a->ne[1], b->ne[1], b->ne[2], b->ne[3] };
+    const int64_t n_out = (a->type == GGML_TYPE_FITQ) ? (int64_t) a->op_params[1] : a->ne[1];
+    const int64_t ne[4] = { n_out, b->ne[1], b->ne[2], b->ne[3] };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
     result->op     = GGML_OP_MUL_MAT;
@@ -3929,14 +3948,17 @@ struct ggml_tensor * ggml_mul_mat_id(
     GGML_ASSERT(!ggml_is_transposed(as));
     GGML_ASSERT(ids->type == GGML_TYPE_I32);
 
+    const int64_t as_k = (as->type == GGML_TYPE_FITQ) ? (int64_t) as->op_params[0] : as->ne[0];
+    const int64_t as_n = (as->type == GGML_TYPE_FITQ) ? (int64_t) as->op_params[1] : as->ne[1];
+
     GGML_ASSERT(as->ne[3] == 1); // as is 3d (one matrix per expert)
     GGML_ASSERT(b->ne[3] == 1); // b is 3d
     GGML_ASSERT(ids->ne[2] == 1 && ids->ne[3] == 1); // ids is 2d
     GGML_ASSERT(ids->ne[1] == b->ne[2]); // must have an expert list per b row
-    GGML_ASSERT(as->ne[0] == b->ne[0]); // can_mul_mat
+    GGML_ASSERT(as_k == b->ne[0]); // can_mul_mat
     GGML_ASSERT(ids->ne[0] % b->ne[1] == 0); // can broadcast
 
-    const int64_t ne[4] = { as->ne[1], ids->ne[0], b->ne[2], 1 };
+    const int64_t ne[4] = { as_n, ids->ne[0], b->ne[2], 1 };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
     result->op     = GGML_OP_MUL_MAT_ID;
@@ -3950,7 +3972,8 @@ struct ggml_tensor * ggml_mul_mat_id(
 void ggml_mul_mat_id_set_expert_window(struct ggml_tensor * mmid, int32_t lo, int32_t n_local) {
     GGML_ASSERT(mmid->op == GGML_OP_MUL_MAT_ID);
     GGML_ASSERT(n_local >= 0 && lo >= 0);
-    GGML_ASSERT(n_local == 0 || mmid->src[0]->ne[2] == n_local);
+    const int64_t as_ne2 = (mmid->src[0]->type == GGML_TYPE_FITQ) ? (int64_t) mmid->src[0]->op_params[2] : mmid->src[0]->ne[2];
+    GGML_ASSERT(n_local == 0 || as_ne2 == n_local);
     ggml_set_op_params_i32(mmid, GGML_MMID_WINDOW_LO, lo);
     ggml_set_op_params_i32(mmid, GGML_MMID_WINDOW_N_LOCAL, n_local);
 }

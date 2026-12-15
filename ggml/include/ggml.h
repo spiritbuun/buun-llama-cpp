@@ -509,8 +509,78 @@ extern "C" {
         GGML_TYPE_EXL3N128_6 = 102,
         GGML_TYPE_EXL3N128_7 = 103,
         GGML_TYPE_EXL3N128_8 = 104,
-        GGML_TYPE_COUNT      = 105,
+        // FITQ 1.0 self-describing packed/plain8 2D or 3D MoE byte blob
+        GGML_TYPE_FITQ       = 105,
+        // FITQ 1.0 row-scaled unsigned INT8 lookup table (128-wide blocks: fp16 scale + 128 x u8)
+        GGML_TYPE_FITQ_INT8ROW = 106,
+        GGML_TYPE_COUNT      = 107,
     };
+
+    #define GGML_FITQ_BLOB_MAGIC 0x51544946u // "FITQ"
+
+    enum ggml_fitq_code {
+        GGML_FITQ_CODE_T2     = 0,
+        GGML_FITQ_CODE_T2P5   = 1,
+        GGML_FITQ_CODE_T3     = 2,
+        GGML_FITQ_CODE_T3P5   = 3,
+        GGML_FITQ_CODE_T4     = 4,
+        GGML_FITQ_CODE_T5     = 5,
+        GGML_FITQ_CODE_T6     = 6,
+        GGML_FITQ_CODE_PLAIN8 = 7,
+    };
+
+    struct ggml_fitq_blob_header {
+        uint32_t magic;          // GGML_FITQ_BLOB_MAGIC
+        uint32_t version;        // 1
+        uint32_t k;              // input dimension (ne[0])
+        uint32_t n;              // output dimension (ne[1])
+        uint32_t n_slices;       // 1 for 2D dense, n_expert for 3D MoE
+        uint16_t perm_in_n_kh;   // >0: V_COLUMNS inverse head permutation on x before rot_in
+        uint16_t perm_in_ratio;
+        uint32_t flags;
+        uint32_t reserved[9];
+    }; // 64 bytes
+
+    struct ggml_fitq_slice_desc {
+        uint8_t  code;           // enum ggml_fitq_code
+        uint8_t  has_sign_in;    // 0 or 1
+        uint8_t  has_out_signs;  // 0 or 1
+        uint8_t  pad0;
+        uint32_t rot_in;         // power of 2 (1 = none)
+        uint32_t rot_out;        // power of 2 (1 = none, 128 standard)
+        float    unit;           // 1.0f for plain8
+        float    centre;         // code centre (128.0f for plain8)
+        uint32_t pad1;
+        uint64_t off_streams;    // 64B-aligned byte offset from blob start
+        uint64_t off_s_row;      // 64B-aligned byte offset to uint16_t[n] (fp16)
+        uint64_t off_sign_in;    // 64B-aligned byte offset to uint32_t[ceil(k/32)]
+        uint64_t off_out_signs;  // 64B-aligned byte offset to uint32_t[ceil(n/32)]
+        uint64_t reserved;
+    }; // 64 bytes
+
+    static inline bool ggml_type_is_fitq(enum ggml_type type) {
+        return type == GGML_TYPE_FITQ;
+    }
+    static inline bool ggml_type_is_fitq_int8row(enum ggml_type type) {
+        return type == GGML_TYPE_FITQ_INT8ROW;
+    }
+    static inline uint32_t ggml_fitq_code_words(uint8_t code) {
+        static const uint32_t w[8] = { 16, 20, 24, 28, 32, 40, 48, 64 };
+        return code < 8 ? w[code] : 0;
+    }
+    static inline float ggml_fitq_code_centre(uint8_t code) {
+        static const float c[8] = {
+            32347.0f / 256.0f, // t2
+            32347.0f / 256.0f, // t2p5
+            32347.0f / 256.0f, // t3
+            5376.0f  / 256.0f, // t3p5
+            7296.0f  / 256.0f, // t4
+            29312.0f / 256.0f, // t5
+            28800.0f / 256.0f, // t6
+            128.0f,            // plain8
+        };
+        return code < 8 ? c[code] : 128.0f;
+    }
 
     #define GGML_EXL3_MIX_MAGIC 0x334C5845u // "EXL3"
     struct ggml_exl3_mix_header {

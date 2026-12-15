@@ -1086,9 +1086,7 @@ llama_safetensors_qwen4exp_importer::llama_safetensors_qwen4exp_importer(
     }
     generation_ = std::filesystem::is_regular_file(model_dir_ / "generation_config.json") ?
         llama_safetensors_read_json(model_dir_ / "generation_config.json") : llama_safetensors_json::object();
-    const auto tok_path = std::filesystem::is_regular_file(model_dir_ / "tokenizer.json") ?
-        (model_dir_ / "tokenizer.json") : (model_dir_ / "tokenizer-compat" / "tokenizer.json");
-    tokenizer_ = llama_safetensors_read_tokenizer_json(tok_path);
+    tokenizer_ = llama_safetensors_read_model_tokenizer_json(model_dir_);
     chat_template_ = llama_safetensors_read_optional_text(model_dir_ / "chat_template.jinja");
     if (!chat_template_) {
         chat_template_ = llama_safetensors_read_optional_text(model_dir_ / "tokenizer-compat" / "chat_template.jinja");

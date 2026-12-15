@@ -19,6 +19,7 @@ using llama_safetensors_tokenizer_json = nlohmann::json;
 
 llama_safetensors_json     llama_safetensors_read_json(const std::filesystem::path & path);
 llama_safetensors_tokenizer_json llama_safetensors_read_tokenizer_json(const std::filesystem::path & path);
+llama_safetensors_tokenizer_json llama_safetensors_read_model_tokenizer_json(const std::filesystem::path & model_dir);
 std::string                llama_safetensors_read_text(const std::filesystem::path & path);
 std::optional<std::string> llama_safetensors_read_optional_text(const std::filesystem::path & path);
 

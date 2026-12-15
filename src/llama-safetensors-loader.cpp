@@ -6,6 +6,7 @@
 #include "llama-safetensors-qwen3.h"
 #include "llama-safetensors-qwen35.h"
 #include "llama-safetensors-qwen4exp.h"
+#include "llama-fitq.h"
 #include "llama-safetensors-deepseek4.h"
 #include "llama-safetensors-glm5next.h"
 #include "llama-safetensors-inkling2.h"
@@ -91,6 +92,12 @@ std::unique_ptr<llama_safetensors_importer> select_importer(
             "unsupported single-file safetensors draft model '" + model_dir.string() + "'");
     }
     const llama_safetensors_json config = llama_safetensors_read_model_config(model_dir);
+    if (auto fitq_path = llama_fitq_find_in_dir(model_dir)) {
+        if (llama_safetensors_qwen4exp_importer::probe(config)) {
+            return std::make_unique<llama_fitq_qwen4exp_importer>(model_dir, *fitq_path, config);
+        }
+        throw std::runtime_error("FITQ checkpoint in '" + model_dir.string() + "' uses an unsupported architecture");
+    }
     static constexpr std::array<importer_registration, 6> importers = { {
         { "qwen3", llama_safetensors_qwen3_importer::probe, create_qwen3_importer },
         { "qwen3_5", llama_safetensors_qwen35_importer::probe, create_qwen35_importer },

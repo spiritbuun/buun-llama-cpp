@@ -700,6 +700,26 @@ void dequantize_row_exl3n128_8(const void * GGML_RESTRICT x, float * GGML_RESTRI
     dequantize_row_exl3n_dim((const uint16_t *) x, y, k, 8, QK_EXL3N128);
 }
 
+void dequantize_row_fitq(const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    GGML_UNUSED(x);
+    GGML_UNUSED(y);
+    GGML_UNUSED(k);
+    GGML_ABORT("FITQ tensors are GPU-only and cannot be dequantized row-wise on CPU");
+}
+
+void dequantize_row_fitq_int8row(const block_fitq_int8row * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    GGML_ASSERT(k % QK_FITQ_INT8ROW == 0);
+    const int64_t nb = k / QK_FITQ_INT8ROW;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float d = GGML_FP16_TO_FP32(x[ib].d);
+        const uint8_t * qs = x[ib].qs;
+        float * out = y + ib * QK_FITQ_INT8ROW;
+        for (int j = 0; j < QK_FITQ_INT8ROW; ++j) {
+            out[j] = d * ((float) qs[j] - 128.0f);
+        }
+    }
+}
+
 void dequantize_row_q4_a32(const block_q4_a32 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     GGML_ASSERT(k % QK4_A32 == 0);
 

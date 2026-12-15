@@ -256,6 +256,13 @@ static_assert(sizeof(block_q4_1) == 2 * sizeof(ggml_half) + QK4_1 / 2, "wrong q4
 #define GGML_EXL3N_ROW_BYTES(K) (2 * (1 + 10 * (K)))
 #define QK_EXL3N128 128
 #define GGML_EXL3N128_ROW_BYTES(K) (2 * (1 + 8 * (K)))
+
+#define QK_FITQ_INT8ROW 128
+typedef struct {
+    ggml_half d;
+    uint8_t   qs[QK_FITQ_INT8ROW];
+} block_fitq_int8row;
+static_assert(sizeof(block_fitq_int8row) == sizeof(ggml_half) + QK_FITQ_INT8ROW, "wrong fitq_int8row block size/padding");
 typedef struct {
     uint16_t d[QK4_A32 / QG4_A32]; // BF16 scales
     uint8_t  z[QK4_A32 / QG4_A32 / 2]; // two 4-bit zero points per byte

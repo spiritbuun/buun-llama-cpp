@@ -531,7 +531,20 @@ struct llama_model * llama_model_load_from_file(
         const char * path_model,
         struct llama_model_params params) {
     std::error_code ec;
-    if (llama_is_safetensors_path(path_model, ec)) {
+    if (path_model != nullptr) {
+        const std::filesystem::path p(path_model);
+        const bool is_fitq = p.extension() == ".fitq" && std::filesystem::is_regular_file(p, ec);
+        if (is_fitq) {
+            try {
+                return llama_model_load_from_safetensors_dir(p.parent_path(), params);
+            } catch (const std::exception & error) {
+                LLAMA_LOG_ERROR("%s: failed to load FITQ model '%s': %s\n",
+                                __func__, path_model, error.what());
+                return nullptr;
+            }
+        }
+    }
+    if (!ec && llama_is_safetensors_path(path_model, ec)) {
         try {
             return llama_model_load_from_safetensors_dir(path_model, params);
         } catch (const std::exception & error) {

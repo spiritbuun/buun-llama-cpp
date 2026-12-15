@@ -5486,6 +5486,7 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_EXL3N128_6:
         case GGML_TYPE_EXL3N128_7:
         case GGML_TYPE_EXL3N128_8:
+        case GGML_TYPE_FITQ_INT8ROW:
             {
                 ggml_compute_forward_get_rows_q(params, dst);
             } break;

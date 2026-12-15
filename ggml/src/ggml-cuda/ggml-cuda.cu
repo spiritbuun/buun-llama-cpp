@@ -44,6 +44,7 @@
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/nvfp4-split.cuh"
 #include "ggml-cuda/exl3.cuh"
+#include "ggml-cuda/fitq.cuh"
 #include "ggml-cuda/mmvq-post-silu-match.h"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/moe-cpu-share.cuh"
@@ -5877,6 +5878,7 @@ static ggml_type ggml_cuda_bf16_standalone_act_type(int cc, int warp_size, const
 
 enum class ggml_cuda_mmid_dispatch {
     EXL3_FAST,
+    FITQ_FAST,
     MMVQ,
     MMVF,
     MMQ,
@@ -6197,6 +6199,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     if (ggml_cuda_is_exl3(src0->type)) {
         ggml_cuda_mul_mat_exl3(ctx, src0, src1, dst);
+        return;
+    }
+    if (src0->type == GGML_TYPE_FITQ) {
+        ggml_cuda_mul_mat_fitq(ctx, src0, src1, dst);
         return;
     }
 
@@ -6618,6 +6624,9 @@ static ggml_cuda_mmid_dispatch ggml_cuda_select_mmid_dispatch(const ggml_tensor 
     if (ggml_cuda_is_exl3(src0->type)) {
         return ggml_cuda_exl3_mul_mat_id_fast(dst) ? ggml_cuda_mmid_dispatch::EXL3_FAST : ggml_cuda_mmid_dispatch::SORTED;
     }
+    if (src0->type == GGML_TYPE_FITQ) {
+        return ggml_cuda_fitq_mul_mat_id_fast(dst) ? ggml_cuda_mmid_dispatch::FITQ_FAST : ggml_cuda_mmid_dispatch::SORTED;
+    }
     if (!ggml_cuda_mul_mat_id_direct_layout(dst)) {
         return ggml_cuda_mmid_dispatch::SORTED;
     }
@@ -6831,11 +6840,18 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         return;
     }
 #endif
+    if (src0->type == GGML_TYPE_FITQ) {
+        ggml_cuda_mul_mat_id_fitq(ctx, dst);
+        return;
+    }
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     switch (ggml_cuda_select_mmid_dispatch(dst, cc)) {
         case ggml_cuda_mmid_dispatch::EXL3_FAST:
             ggml_cuda_mul_mat_id_exl3(ctx, dst);
+            return;
+        case ggml_cuda_mmid_dispatch::FITQ_FAST:
+            ggml_cuda_mul_mat_id_fitq(ctx, dst);
             return;
         case ggml_cuda_mmid_dispatch::MMVQ:
             ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
@@ -8130,6 +8146,9 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, int device, 
                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to unsupported node type\n", __func__);
 #endif
             }
+        }
+        if (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_FITQ && !ggml_cuda_fitq_mul_mat_fast(node)) {
+            use_cuda_graph = false;
         }
 
         // bounded f16 prefill runs a group loop with pool/reserved scratch and asserts it is not
@@ -18229,6 +18248,10 @@ static int ggml_cuda_try_fuse(
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+    if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
+            node->src[0] != nullptr && node->src[0]->type == GGML_TYPE_FITQ) {
+        return 0;
+    }
     if (strict_bounded) {
         // When an execution boundary (deferred upload wait, concurrent stream switch,
         // or nearby deferred-GDN access barrier) lies ahead, only run matchers that
@@ -24855,6 +24878,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 struct ggml_tensor * b = op->src[1];
                 if (op->op == GGML_OP_MUL_MAT_ID && ggml_get_op_params_i32(op, 3) == GGML_PREC_F32) {
                     return false;
+                }
+                if (a->type == GGML_TYPE_FITQ) {
+                    return op->op == GGML_OP_MUL_MAT_ID
+                        ? ggml_cuda_fitq_supports_mul_mat_id(op)
+                        : ggml_cuda_fitq_supports_mul_mat(op);
                 }
                 if (ggml_cuda_is_exl3(a->type)) {
 #if defined(GGML_USE_HIP)
