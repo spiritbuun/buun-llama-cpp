@@ -2095,19 +2095,49 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
             }
             cur_row += m_e;
         }
-        int64_t n_tasks = 0;
-        cur_row = 0;
-        for (int64_t e = 0; e < n_experts; ++e) {
-            const int32_t m_e = tokens_per_expert[e];
-            if (grouped(m_e)) {
-                for (int32_t off = 0; off < m_e; off += bm) {
-                    meta_host.push_back(int32_t(e));
-                    meta_host.push_back(cur_row + off);
-                    meta_host.push_back(std::min<int32_t>(bm, m_e - off));
-                    ++n_tasks;
+        int64_t n_tasks = 0, n_t32 = 0, n_t64 = 0, n_t128 = 0;
+        if (mixed) {
+            std::vector<int32_t> t32, t64, t128;
+            cur_row = 0;
+            for (int64_t e = 0; e < n_experts; ++e) {
+                const int32_t m_e = tokens_per_expert[e];
+                if (grouped(m_e)) {
+                    int32_t off = 0;
+                    while (off < m_e) {
+                        const int32_t rem = m_e - off;
+                        if (rem > 64) {
+                            const int32_t take = std::min<int32_t>(128, rem);
+                            t128.push_back(int32_t(e)); t128.push_back(cur_row + off); t128.push_back(take);
+                            ++n_t128; off += take;
+                        } else if (rem > 32) {
+                            t64.push_back(int32_t(e)); t64.push_back(cur_row + off); t64.push_back(rem);
+                            ++n_t64; off += rem;
+                        } else {
+                            t32.push_back(int32_t(e)); t32.push_back(cur_row + off); t32.push_back(rem);
+                            ++n_t32; off += rem;
+                        }
+                    }
                 }
+                cur_row += m_e;
             }
-            cur_row += m_e;
+            meta_host.insert(meta_host.end(), t32.begin(), t32.end());
+            meta_host.insert(meta_host.end(), t64.begin(), t64.end());
+            meta_host.insert(meta_host.end(), t128.begin(), t128.end());
+            n_tasks = n_t32 + n_t64 + n_t128;
+        } else {
+            cur_row = 0;
+            for (int64_t e = 0; e < n_experts; ++e) {
+                const int32_t m_e = tokens_per_expert[e];
+                if (grouped(m_e)) {
+                    for (int32_t off = 0; off < m_e; off += bm) {
+                        meta_host.push_back(int32_t(e));
+                        meta_host.push_back(cur_row + off);
+                        meta_host.push_back(std::min<int32_t>(bm, m_e - off));
+                        ++n_tasks;
+                    }
+                }
+                cur_row += m_e;
+            }
         }
         const size_t total_blocks = size_t(n_tasks) * size_t(n / 64);
         if (n_tasks <= 0 || total_blocks > size_t(INT32_MAX)) {
@@ -2165,15 +2195,18 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
 
         const uint8_t * w_base = static_cast<const uint8_t *>(src0->data);
         if (mixed) {
-            if (bm == 32) {
-                exl3_gemm_grouped_mix_kernel<32, 3><<<unsigned(total_blocks), 256, 0, stream>>>(
+            const size_t n_blk = size_t(n / 64);
+            if (n_t32 > 0) {
+                exl3_gemm_grouped_mix_kernel<32, 3, 128><<<unsigned(size_t(n_t32) * n_blk), 256, 0, stream>>>(
                     w_base, xh.get(), dst_sorted, tasks, int(k), int(n));
-            } else if (bm == 64) {
-                exl3_gemm_grouped_mix_kernel<64, 2><<<unsigned(total_blocks), 256, 0, stream>>>(
-                    w_base, xh.get(), dst_sorted, tasks, int(k), int(n));
-            } else {
-                exl3_gemm_grouped_mix_kernel<128, 2><<<unsigned(total_blocks), 256, 0, stream>>>(
-                    w_base, xh.get(), dst_sorted, tasks, int(k), int(n));
+            }
+            if (n_t64 > 0) {
+                exl3_gemm_grouped_mix_kernel<64, 2, 128><<<unsigned(size_t(n_t64) * n_blk), 256, 0, stream>>>(
+                    w_base, xh.get(), dst_sorted, tasks + n_t32, int(k), int(n));
+            }
+            if (n_t128 > 0) {
+                exl3_gemm_grouped_mix_kernel<128, 2, 64><<<unsigned(size_t(n_t128) * n_blk), 256, 0, stream>>>(
+                    w_base, xh.get(), dst_sorted, tasks + n_t32 + n_t64, int(k), int(n));
             }
         } else if (bm == 32) {
             exl3_gemm_grouped_kernel<4, 2, 32, 3><<<unsigned(total_blocks), 256, 0, stream>>>(
