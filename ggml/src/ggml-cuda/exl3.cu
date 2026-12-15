@@ -1793,7 +1793,7 @@ static void exl3_moe_fused_mix_launch(ggml_backend_cuda_context & ctx, const exl
     if (occ[ctx.device] == 0) {
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ[ctx.device], kernel, exl3_moe_fused::THREADS, 0));
     }
-    const int P   = a.n_used * a.n_tok;
+    const int P   = a.pairs;
     const int nb1 = a.n1 / 128;
     const int nb2 = a.k1 / 128;
     const int kw1 = (nb2 + exl3_moe_fused::NG1 - 1) / exl3_moe_fused::NG1;
@@ -1945,8 +1945,42 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
 
         ggml_cuda_pool_alloc<int32_t> meta_dev(ctx.pool(), meta_host.size());
         ggml_cuda_pool_alloc<half> xh(ctx.pool(), size_t(ne_active_rows) * size_t(k));
-        CUDA_CHECK(cudaMemcpyAsync(meta_dev.get(), meta_host.data(), meta_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        {
+            // Small pinned ring avoids draining the GPU stream 120x/prefill on cudaStreamSynchronize.
+            struct pinned_slot {
+                int32_t * ptr = nullptr;
+                size_t    cap = 0;
+                cudaEvent_t ev = nullptr;
+                bool      pending = false;
+            };
+            static constexpr int RING_N = 16;
+            static thread_local pinned_slot ring[RING_N];
+            static thread_local int ring_idx = 0;
+            pinned_slot & sl = ring[ring_idx];
+            ring_idx = (ring_idx + 1) & (RING_N - 1);
+            if (sl.pending) {
+                CUDA_CHECK(cudaEventSynchronize(sl.ev));
+                sl.pending = false;
+            }
+            const size_t need = meta_host.size();
+            if (need > sl.cap) {
+                if (sl.ptr) {
+                    CUDA_CHECK(cudaFreeHost(sl.ptr));
+                    sl.ptr = nullptr;
+                    sl.cap = 0;
+                }
+                const size_t alloc_n = std::max<size_t>(need, 16384);
+                CUDA_CHECK(cudaHostAlloc(&sl.ptr, alloc_n * sizeof(int32_t), cudaHostAllocDefault));
+                sl.cap = alloc_n;
+            }
+            if (!sl.ev) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&sl.ev, cudaEventDisableTiming));
+            }
+            memcpy(sl.ptr, meta_host.data(), need * sizeof(int32_t));
+            CUDA_CHECK(cudaMemcpyAsync(meta_dev.get(), sl.ptr, need * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaEventRecord(sl.ev, stream));
+            sl.pending = true;
+        }
 
         const int32_t * row_indices   = meta_dev.get();
         const int32_t * expert_of_row = meta_dev.get() + fp16_rows;
@@ -2038,7 +2072,9 @@ bool ggml_cuda_mul_mat_id_exl3_prefill(ggml_backend_cuda_context & ctx,
 
 bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate,
         const ggml_tensor * down, float limit, const ggml_tensor * weights, const ggml_tensor * sh_up,
-        const ggml_tensor * sh_gate, const ggml_tensor * sh_down, ggml_tensor * dst, bool dst_aliases_src) {
+        const ggml_tensor * sh_gate, const ggml_tensor * sh_down, ggml_tensor * dst, bool dst_aliases_src,
+        const ggml_tensor * sh_gate_w, bool sh_gate_round_x_bf16,
+        const ggml_tensor * hc_res, const ggml_tensor * hc_inj, float hc_inj_scale) {
     static const bool enabled = [] {
         const char * e = getenv("GGML_EXL3_MOE_FUSED");
         return e == nullptr || atoi(e) != 0;
@@ -2051,7 +2087,10 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     const ggml_tensor * wu = up->src[0], * wg = gate->src[0], * wd = down->src[0];
     const ggml_tensor * x = up->src[1], * ids = up->src[2];
     const bool mixed = ggml_cuda_is_exl3_mixed(wg->type);
-    if (mixed && (sh_gate != nullptr || gate->src[3] == nullptr || gate->src[4] == nullptr ||
+    if (!mixed && (sh_gate_w != nullptr || hc_res != nullptr || hc_inj != nullptr)) {
+        return false;
+    }
+    if (mixed && (gate->src[3] == nullptr || gate->src[4] == nullptr ||
             up->src[3] == nullptr || up->src[4] == nullptr || down->src[3] == nullptr || down->src[4] == nullptr)) {
         return false;
     }
@@ -2061,22 +2100,48 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int n1 = int(mixed ? gate->src[3]->ne[0] : wg->ne[1]);
     const int n_used = int(ids->ne[0]), n_tok = int(ids->ne[1]);
     // shared expert: plain MUL_MATs on the same rows, n1 wide, one bit width
-    const int bs = sh_gate ? ggml_cuda_exl3_bits(sh_gate->src[0]->type) : 0;
+    const int bs    = (sh_gate && !mixed) ? ggml_cuda_exl3_bits(sh_gate->src[0]->type) : 0;
+    const int sh_k2 = (sh_gate && mixed)  ? ggml_exl3_half_bits(sh_gate->src[0]->type) : 0;
     if (sh_gate) {
+        if (sh_up == nullptr || sh_down == nullptr) {
+            return false;
+        }
         const ggml_tensor * sx = sh_gate->src[1];
         for (const ggml_tensor * mm : { sh_up, sh_gate, sh_down }) {
             if (!ggml_cuda_exl3_supports_mul_mat(mm) || mm->src[2] == nullptr || mm->src[3] == nullptr ||
-                    ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 || ggml_cuda_exl3_bits(mm->src[0]->type) != bs ||
-                    exl3_int8_resid(bs, false)) {
+                    ggml_cuda_exl3_codebook(mm->src[0]->type) != 2) {
                 return false;
+            }
+            if (mixed) {
+                if (ggml_exl3_half_bits(mm->src[0]->type) != sh_k2 || sh_k2 < 2 || sh_k2 > 16) {
+                    return false;
+                }
+            } else {
+                if (ggml_cuda_exl3_bits(mm->src[0]->type) != bs || exl3_int8_resid(bs, false)) {
+                    return false;
+                }
             }
         }
         // same rows of the same tensor: equal addresses alone could be a reused buffer
         const ggml_tensor * sroot = sx->view_src ? sx->view_src : sx;
         const ggml_tensor * xroot = x->view_src ? x->view_src : x;
-        if ((bs != bg && bs != 4) || sh_up->src[1] != sx || sroot != xroot || sx->data != x->data ||sx->ne[1] != n_tok || sx->nb[1] != x->nb[2] ||
+        if ((!mixed && bs != bg && bs != 4) || sh_up->src[1] != sx || sroot != xroot || sx->data != x->data || sx->ne[1] != n_tok || sx->nb[1] != x->nb[2] ||
                 sh_gate->src[0]->ne[0] != k1 || sh_gate->src[0]->ne[1] != n1 || !ggml_are_same_shape(sh_up->src[0], sh_gate->src[0]) ||
                 sh_down->src[0]->ne[0] != n1 || sh_down->src[0]->ne[1] != k1) {
+            return false;
+        }
+    }
+    if (sh_gate_w != nullptr) {
+        if (!sh_gate || (sh_gate_w->type != GGML_TYPE_BF16 && sh_gate_w->type != GGML_TYPE_F32) ||
+                sh_gate_w->ne[0] != k1 || sh_gate_w->ne[1] != 1 || !ggml_is_contiguous(sh_gate_w)) {
+            return false;
+        }
+    }
+    const bool has_hc_post = (hc_res != nullptr || hc_inj != nullptr);
+    if (has_hc_post) {
+        if (hc_res == nullptr || hc_inj == nullptr ||
+                hc_res->type != GGML_TYPE_F32 || hc_inj->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(hc_res) || hc_res->ne[0] != k1 || ggml_nrows(hc_res) != 4 * n_tok) {
             return false;
         }
     }
@@ -2104,10 +2169,11 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
            down->src[4]->ne[0] == n1 && down->src[3]->ne[0] == k1 && down->src[3]->ne[1] == gate->src[3]->ne[1])
         : (wu->type == wg->type && bg == bd && bg >= 2 && bg <= 4 &&
            ggml_are_same_shape(wu, wg) && wu->nb[2] == wg->nb[2] && wd->ne[0] == n1 && wd->ne[1] == k1);
+    const int64_t expected_dst_rows = has_hc_post ? int64_t(4) * n_tok : int64_t(n_tok);
     if (!shape_ok || gate->src[1] != x || gate->src[2] != ids || down->src[2] != ids ||
             k1 % (128 * exl3_moe_fused::NG1) != 0 || n1 % (128 * exl3_moe_fused::NG2) != 0 ||
             n_tok > exl3_moe_fused::MAX_TOKENS || x->ne[1] != 1 || x->ne[2] != n_tok || x->ne[3] != 1 ||
-            weights->nb[1] != sizeof(float) || dst->ne[0] != k1 || ggml_nrows(dst) != n_tok || !ggml_is_contiguous(dst) ||
+            weights->nb[1] != sizeof(float) || dst->ne[0] != k1 || ggml_nrows(dst) != expected_dst_rows || !ggml_is_contiguous(dst) ||
             size_t(exl3_moe_fused::sync_count(pairs, k1)) > EXL3_INT8_COUNTERS) {
         return false;
     }
@@ -2120,7 +2186,7 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     // items read ids/weights/x until late in the launch, so an aliased dst is written via scratch
     ggml_cuda_pool_alloc<float> out_tmp(ctx.pool());
     if (dst_aliases_src) {
-        out_tmp.alloc(size_t(n_tok) * k1);
+        out_tmp.alloc(size_t(expected_dst_rows) * k1);
     }
 
     exl3_moe_fused::args a {};
@@ -2144,6 +2210,17 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     a.part1 = part1.get(); a.part2 = part2.get(); a.xq2 = xq2.get(); a.xs2 = xs2.get();
     a.sync = exl3_int8_counters(ctx);
     a.k1 = k1; a.n1 = n1;
+    a.sh_k2 = sh_k2;
+    a.sh_gate_w = sh_gate_w ? sh_gate_w->data : nullptr;
+    a.sh_gate_bf16 = sh_gate_w && sh_gate_w->type == GGML_TYPE_BF16;
+    a.sh_gate_round_x_bf16 = sh_gate_round_x_bf16;
+    if (has_hc_post) {
+        a.hc_res = static_cast<const float *>(hc_res->data);
+        a.hc_inj = static_cast<const float *>(hc_inj->data);
+        a.hc_inj_sp0 = int64_t(hc_inj->nb[0] / sizeof(float));
+        a.hc_inj_sp1 = int64_t(hc_inj->nb[1] / sizeof(float));
+        a.hc_inj_scale = hc_inj_scale;
+    }
     if (mixed) {
         exl3_moe_fused_mix_launch(ctx, a);
     } else {
@@ -2160,7 +2237,7 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
         }
     }
     if (dst_aliases_src) {
-        CUDA_CHECK(cudaMemcpyAsync(dst->data, a.out, size_t(n_tok) * k1 * sizeof(float), cudaMemcpyDeviceToDevice, ctx.stream()));
+        CUDA_CHECK(cudaMemcpyAsync(dst->data, a.out, size_t(expected_dst_rows) * k1 * sizeof(float), cudaMemcpyDeviceToDevice, ctx.stream()));
     }
     ggml_cuda_q8_cache_invalidate_range(ctx, dst->data, ggml_cuda_tensor_span_bytes(dst));
     return true;

@@ -1720,23 +1720,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
-    // Compute the independent shared-expert MLP before routed MoE so that
-    // routed down_exps -> weighted reduction -> shared_gate_add -> hc_post
-    // sit contiguously in the graph for backend fusion.
-    ggml_tensor * ffn_shexp = nullptr;
-    if (model.layers[il].ffn_up_shexp != nullptr) {
-        ffn_shexp =
-            build_ffn(cur,
-                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
-                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
-                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
-                NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il,
-                model.layers[il].ffn_up_shexp_in_s, model.layers[il].ffn_gate_shexp_in_s, model.layers[il].ffn_down_shexp_in_s);
-        cb(ffn_shexp, "ffn_shexp", il);
-        ggml_build_forward_expand(gf, ffn_shexp);
-    }
-
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1757,6 +1740,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             model.layers[il].ffn_gate_exps_in_s,
             model.layers[il].ffn_down_exps_in_s);
     cb(moe_out, "ffn_moe_out", il);
+
+    // Compute the shared-expert MLP immediately after routed MoE so that
+    // routed MoE -> shared MLP -> shared_gate_add -> hc_post sit contiguously
+    // in the graph for single-launch backend fusion on decode (and shared_gate_add
+    // -> hc_post remains contiguous on prefill).
+    ggml_tensor * ffn_shexp = nullptr;
+    if (model.layers[il].ffn_up_shexp != nullptr) {
+        ffn_shexp =
+            build_ffn(cur,
+                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
+                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
+                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
+                NULL,
+                LLM_FFN_SILU, LLM_FFN_PAR, il,
+                model.layers[il].ffn_up_shexp_in_s, model.layers[il].ffn_gate_shexp_in_s, model.layers[il].ffn_down_shexp_in_s);
+        cb(ffn_shexp, "ffn_shexp", il);
+        ggml_build_forward_expand(gf, ffn_shexp);
+    }
 
     // shared experts, as in the Qwen3Next reference
     if (ffn_shexp != nullptr) {

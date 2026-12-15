@@ -18378,54 +18378,108 @@ static int ggml_cuda_try_fuse(
             const float limit = ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP ? ggml_get_op_params_f32(glu, 3) : 0.0f;
             const bool limit_ok = ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU || limit > 0.0f;
             // a following shared expert with the same swiglu, added to the expert sum, joins the launch:
-            // gate and up MUL_MAT (either order), GLU, down MUL_MAT, ADD
+            // ungated (5 nodes): gate and up MUL_MAT (either order), GLU, down MUL_MAT, ADD
+            // gated   (8 nodes, or 9 with DSV4_HC_POST): gate/up, GLU, down, gate_inp MUL_MAT, SIGMOID, MUL, ADD [, DSV4_HC_POST]
             const ggml_tensor * sh_glu = nullptr, * sh_down = nullptr;
+            const ggml_tensor * sh_gate_w = nullptr;
+            bool sh_gate_round_x_bf16 = false;
             ggml_tensor * sh_add = nullptr;
+            ggml_tensor * sh_hc_post = nullptr;
+            int sh_nodes = 0;
             if (i + count + 4 < cgraph->n_nodes) {
                 const ggml_tensor * m0 = cgraph->nodes[i + count], * m1 = cgraph->nodes[i + count + 1];
                 sh_glu  = cgraph->nodes[i + count + 2];
                 sh_down = cgraph->nodes[i + count + 3];
-                sh_add  = cgraph->nodes[i + count + 4];
-                const bool ok = m0->op == GGML_OP_MUL_MAT && m1->op == GGML_OP_MUL_MAT &&
+                const bool sh_ffn_ok = m0->op == GGML_OP_MUL_MAT && m1->op == GGML_OP_MUL_MAT &&
                     sh_glu->op == GGML_OP_GLU && ggml_get_glu_op(sh_glu) == ggml_get_glu_op(glu) &&
                     ggml_get_op_params_i32(sh_glu, 1) == 0 && (limit == 0.0f || ggml_get_op_params_f32(sh_glu, 3) == limit) &&
                     ((sh_glu->src[0] == m0 && sh_glu->src[1] == m1) || (sh_glu->src[0] == m1 && sh_glu->src[1] == m0)) &&
-                    sh_down->op == GGML_OP_MUL_MAT && sh_down->src[1] == sh_glu &&
-                    sh_add->op == GGML_OP_ADD && ggml_are_same_shape(sh_add, match.dst) &&
-                    ((sh_add->src[0] == match.dst && sh_add->src[1] == sh_down) ||
-                     (sh_add->src[0] == sh_down && sh_add->src[1] == match.dst));
-                if (!ok) {
-                    sh_add = nullptr;
+                    sh_down->op == GGML_OP_MUL_MAT && sh_down->src[1] == sh_glu;
+                if (sh_ffn_ok) {
+                    ggml_tensor * cand_add = cgraph->nodes[i + count + 4];
+                    if (cand_add->op == GGML_OP_ADD && ggml_are_same_shape(cand_add, match.dst) &&
+                            ((cand_add->src[0] == match.dst && cand_add->src[1] == sh_down) ||
+                             (cand_add->src[0] == sh_down && cand_add->src[1] == match.dst))) {
+                        sh_add = cand_add;
+                        sh_nodes = 5;
+                    } else if (i + count + 7 < cgraph->n_nodes && cand_add->op == GGML_OP_MUL_MAT) {
+                        const ggml_tensor * sg_mm  = cand_add;
+                        const ggml_tensor * sg_sig = cgraph->nodes[i + count + 5];
+                        const ggml_tensor * sg_mul = cgraph->nodes[i + count + 6];
+                        ggml_tensor * sg_add       = cgraph->nodes[i + count + 7];
+                        const ggml_tensor * sx     = sh_glu->src[0]->src[1];
+                        const bool sg_ok = sg_mm->src[0] != nullptr &&
+                            (sg_mm->src[0]->type == GGML_TYPE_BF16 || sg_mm->src[0]->type == GGML_TYPE_F32) &&
+                            sg_mm->src[0]->ne[1] == 1 && sg_mm->src[2] == nullptr && sg_mm->src[3] == nullptr &&
+                            sg_mm->src[1] == sx &&
+                            sg_sig->op == GGML_OP_UNARY && ggml_get_unary_op(sg_sig) == GGML_UNARY_OP_SIGMOID &&
+                            sg_sig->src[0] == sg_mm &&
+                            sg_mul->op == GGML_OP_MUL &&
+                            ((sg_mul->src[0] == sh_down && sg_mul->src[1] == sg_sig) ||
+                             (sg_mul->src[0] == sg_sig  && sg_mul->src[1] == sh_down)) &&
+                            sg_add->op == GGML_OP_ADD && ggml_are_same_shape(sg_add, match.dst) &&
+                            ((sg_add->src[0] == match.dst && sg_add->src[1] == sg_mul) ||
+                             (sg_add->src[0] == sg_mul    && sg_add->src[1] == match.dst));
+                        if (sg_ok) {
+                            const auto & dev_info = ggml_cuda_info().devices[cuda_ctx->device];
+                            bool act_prec_ok = true;
+                            if (sg_mm->src[0]->type == GGML_TYPE_BF16) {
+                                const ggml_type act_t = ggml_cuda_bf16_standalone_act_type(dev_info.cc, dev_info.warp_size, sg_mm);
+                                if (act_t == GGML_TYPE_BF16) {
+                                    sh_gate_round_x_bf16 = true;
+                                } else if (act_t != GGML_TYPE_F32) {
+                                    act_prec_ok = false;
+                                }
+                            } else {
+                                act_prec_ok = ggml_cuda_f32_standalone_act_type(dev_info.cc, dev_info.warp_size, sg_mm) == GGML_TYPE_F32;
+                            }
+                            if (act_prec_ok) {
+                                sh_gate_w = sg_mm->src[0];
+                                sh_add    = sg_add;
+                                sh_nodes  = 8;
+                                if (i + count + 8 < cgraph->n_nodes) {
+                                    ggml_tensor * hc = cgraph->nodes[i + count + 8];
+                                    if (hc->op == GGML_OP_DSV4_HC_POST && hc->src[0] == sg_add &&
+                                            hc->src[1] != nullptr && hc->src[2] != nullptr && hc->src[3] == nullptr &&
+                                            ggml_get_op_params_i32(hc, 0) != 0) {
+                                        sh_hc_post = hc;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             // the routed experts plus the n_sh shared expert nodes in one launch
-            const auto try_fuse = [&](int n_sh) {
+            const auto try_fuse = [&](int n_sh, bool with_hc) {
                 const int n = count + n_sh;
                 const int out_idx = i + n - 1;
-                ggml_op ops[32];
-                if (n >= 32) {
+                ggml_op ops[40];
+                if (n >= 40) {
                     return false;
                 }
                 for (int j = 0; j < n; ++j) {
                     ops[j] = cgraph->nodes[i + j]->op;
                 }
-                {
-                    static int said = 0;
-                    if (node->src[2]->ne[1] == 1 && said < 6) {
-                        said++;
-                        GGML_LOG_WARN("EXP exl3 fuse try n_sh=%d n=%d can=%d\n", n_sh, n, int(ggml_can_fuse_subgraph(cgraph, i, n, ops, &out_idx, 1)));
-                    }
-                }
+                ggml_tensor * out_t = with_hc ? sh_hc_post : (n_sh ? sh_add : match.dst);
+                const bool aliases = !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out_idx, 1);
                 return ggml_can_fuse_subgraph(cgraph, i, n, ops, &out_idx, 1) &&
                     ggml_cuda_exl3_moe_fused(*cuda_ctx, glu->src[1], glu->src[0], down, limit, match.weights,
                         n_sh ? sh_glu->src[1] : nullptr, n_sh ? sh_glu->src[0] : nullptr, n_sh ? sh_down : nullptr,
-                        n_sh ? sh_add : match.dst, !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out_idx, 1));
+                        out_t, aliases,
+                        n_sh >= 8 ? sh_gate_w : nullptr, n_sh >= 8 ? sh_gate_round_x_bf16 : false,
+                        with_hc ? sh_hc_post->src[1] : nullptr,
+                        with_hc ? sh_hc_post->src[2] : nullptr,
+                        with_hc ? ggml_get_op_params_f32(sh_hc_post, 1) : 0.0f);
             };
             if (limit_ok) {
-                if (sh_add && try_fuse(5)) {
-                    return count + 5 - 1;
+                if (sh_hc_post && try_fuse(9, true)) {
+                    return count + 9 - 1;
                 }
-                if (try_fuse(0)) {
+                if (sh_add && try_fuse(sh_nodes, false)) {
+                    return count + sh_nodes - 1;
+                }
+                if (try_fuse(0, false)) {
                     return count - 1;
                 }
             }

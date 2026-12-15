@@ -46,6 +46,14 @@ struct args {
     float * part2;                       // [pairs][KW2][k1]
     int * sync;                          // ticket, done, gu[pairs], c[pairs], d[k1/128]; zero at rest
     int k1, n1;
+    int sh_k2;                           // shared expert half-bit width for moe_mix (0 = none)
+    const void * sh_gate_w;              // optional [k1] scalar gate weight for shared expert
+    bool sh_gate_bf16;
+    bool sh_gate_round_x_bf16;
+    const float * hc_res;                // optional DSV4_HC_POST residual [n_tok, 4, k1]
+    const float * hc_inj;                // optional DSV4_HC_POST inject
+    int64_t hc_inj_sp0, hc_inj_sp1;
+    float hc_inj_scale;
 };
 
 // sync ints a launch uses
@@ -575,10 +583,13 @@ __global__ void __launch_bounds__(THREADS, WW <= 640 ? 4 : 2) moe_mix(const args
     __shared__ __align__(16) uint32_t sa[SA];
     __shared__ __align__(16) float sfin[128];
     __shared__ float2 sgs[8];
+    __shared__ float s_sh_gate[MAX_TOKENS];
+    __shared__ float s_pv[MAX_TOKENS][4];
     __shared__ int s_ticket;
 
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int k1 = a.k1, n1 = a.n1, P = a.pairs;
+    const int n_sh = a.sh_k2 ? a.n_tok : 0;
     uint32_t * sw = sw_all + warp * WW;
     const int NB1 = n1 / 128, KW1 = k1 / 128 / NG1;
     const int NB2 = k1 / 128, KW2 = (NB1 + NG2 - 1) / NG2;
@@ -611,8 +622,10 @@ __global__ void __launch_bounds__(THREADS, WW <= 640 ? 4 : 2) moe_mix(const args
             kind = 3; r = it - head - mid - tail;
         }
         if (kind == 1 && r >= Cp) { kind = 2; r -= Cp; }
-        const int t = pair / a.n_used, e = pair - t * a.n_used;
-        const int expert = kind == 3 ? 0 : a.ids[size_t(t) * a.ids_nb1 + e];
+        const bool shared = (kind != 3) && (pair < n_sh);
+        const int t = shared ? pair : (pair - n_sh) / a.n_used;
+        const int e = shared ? 0    : (pair - n_sh) - t * a.n_used;
+        const int expert = (kind == 3 || shared) ? 0 : a.ids[size_t(t) * a.ids_nb1 + e];
 
         if (kind == 0 || kind == 2) {
             static_assert(NG1 == NG2, "merged GU/D mix path assumes NG1 == NG2");
@@ -622,10 +635,17 @@ __global__ void __launch_bounds__(THREADS, WW <= 640 ? 4 : 2) moe_mix(const args
             const int kw = is_down ? KW2 : KW1;
             const int nb = r / kw, wk = r - nb * kw;
             if (expert >= 0) {
-                const proj & p = a.m[0][mat];
-                const uint64_t entry = reinterpret_cast<const uint64_t *>(p.B + sizeof(ggml_exl3_mix_header))[expert];
-                const uint8_t * B = p.B + (entry >> 8);
-                const int k2 = int(entry & 0xFFu);
+                const proj & p = a.m[shared ? 1 : 0][mat];
+                const uint8_t * B;
+                int k2;
+                if (shared) {
+                    B  = p.B;
+                    k2 = a.sh_k2;
+                } else {
+                    const uint64_t entry = reinterpret_cast<const uint64_t *>(p.B + sizeof(ggml_exl3_mix_header))[expert];
+                    B  = p.B + (entry >> 8);
+                    k2 = int(entry & 0xFFu);
+                }
                 const int kslices = (is_down ? n1 : k1) / 16;
                 const int nt = nb * 8 + warp, kt0 = wk * NG1 * 8;
                 const int ng = is_down ? min(NG2, NB1 - wk * NG2) : NG1;
@@ -664,7 +684,7 @@ __global__ void __launch_bounds__(THREADS, WW <= 640 ? 4 : 2) moe_mix(const args
                         exl3_had::had128(v.x, v.y, v.z, v.w, lane);
                         const int c = nb * 128 + lane * 4;
                         const float4 sv = ld_half4(p.svh + size_t(expert) * k1 + c);
-                        const float wt = a.w[size_t(t) * a.w_nb1 + e] * exl3_had::SCALE;
+                        const float wt = (shared ? 1.0f : a.w[size_t(t) * a.w_nb1 + e]) * exl3_had::SCALE;
                         *reinterpret_cast<float4 *>(a.part2 + size_t(pair) * k1 + c) =
                             make_float4(v.x * sv.x * wt, v.y * sv.y * wt, v.z * sv.z * wt, v.w * sv.w * wt);
                     }
@@ -706,11 +726,11 @@ __global__ void __launch_bounds__(THREADS, WW <= 640 ? 4 : 2) moe_mix(const args
                     for (int mat = 0; mat < 2; ++mat) {
                         float4 acc = accs[mat];
                         exl3_had::had128(acc.x, acc.y, acc.z, acc.w, lane);
-                        const float4 sv = ld_half4(a.m[0][mat].svh + size_t(expert) * n1 + c);
+                        const float4 sv = ld_half4(a.m[shared ? 1 : 0][mat].svh + size_t(expert) * n1 + c);
                         h[mat][0] = acc.x * exl3_had::SCALE * sv.x; h[mat][1] = acc.y * exl3_had::SCALE * sv.y;
                         h[mat][2] = acc.z * exl3_had::SCALE * sv.z; h[mat][3] = acc.w * exl3_had::SCALE * sv.w;
                     }
-                    const float4 sd = ld_half4(a.m[0][2].suh + size_t(expert) * n1 + c);
+                    const float4 sd = ld_half4(a.m[shared ? 1 : 0][2].suh + size_t(expert) * n1 + c);
                     const float sdv[4] = { sd.x, sd.y, sd.z, sd.w };
                     float v[4];
 #pragma unroll
@@ -727,6 +747,49 @@ __global__ void __launch_bounds__(THREADS, WW <= 640 ? 4 : 2) moe_mix(const args
                 if (lane == 0) { __threadfence(); atomicAdd(ctr_c + pair, 1); }
             }
         } else {
+            if (n_sh && a.sh_gate_w != nullptr) {
+                const int ncols2 = k1 / 2;
+                for (int t = 0; t < a.n_tok; ++t) {
+                    const float2 * x2 = reinterpret_cast<const float2 *>(a.x + size_t(t) * a.x_nb1);
+                    float sumf = 0.0f;
+                    for (int col2 = threadIdx.x; col2 < ncols2; col2 += THREADS) {
+                        float2 tw;
+                        if (a.sh_gate_bf16) {
+                            tw = __bfloat1622float2(reinterpret_cast<const nv_bfloat162 *>(a.sh_gate_w)[col2]);
+                        } else {
+                            tw = reinterpret_cast<const float2 *>(a.sh_gate_w)[col2];
+                        }
+                        float2 tx = x2[col2];
+                        if (a.sh_gate_round_x_bf16) {
+                            tx = make_float2(__bfloat162float(__float2bfloat16(tx.x)),
+                                             __bfloat162float(__float2bfloat16(tx.y)));
+                        }
+                        sumf = fmaf(tw.x, tx.x, sumf);
+                        sumf = fmaf(tw.y, tx.y, sumf);
+                    }
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) sumf += __shfl_xor_sync(0xffffffffu, sumf, o);
+                    if (lane == 0) sfin[warp] = sumf;
+                    __syncthreads();
+                    if (warp == 0) {
+                        float v = lane < 8 ? sfin[lane] : 0.0f;
+#pragma unroll
+                        for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                        if (lane == 0) s_sh_gate[t] = 1.0f / (1.0f + expf(-v));
+                    }
+                    __syncthreads();
+                }
+            }
+            if (a.hc_res != nullptr) {
+                for (int t = 0; t < a.n_tok; ++t) {
+                    if (threadIdx.x < 4) {
+                        const float pv_raw = a.hc_inj[int64_t(threadIdx.x) * a.hc_inj_sp0 + int64_t(t) * a.hc_inj_sp1];
+                        const float scaled = __fmaf_rn(a.hc_inj_scale, pv_raw, 0.0f);
+                        s_pv[t][threadIdx.x] = __fmaf_rn(2.0f, 1.0f / (1.0f + expf(-scaled)), 0.0f);
+                    }
+                }
+                __syncthreads();
+            }
             const int cg = r * 8 + warp;
             if (cg < NB2) {
                 if (lane == 0) wait_ge(ctr_d + cg, P * KW2);
@@ -739,33 +802,73 @@ __global__ void __launch_bounds__(THREADS, WW <= 640 ? 4 : 2) moe_mix(const args
 #pragma unroll
                         for (int e = 0; e < 8; ++e) {
                             const bool ok = e < a.n_used && a.ids[size_t(t) * a.ids_nb1 + e] >= 0;
-                            q[e] = ok ? __ldcg(reinterpret_cast<const float4 *>(a.part2 + size_t(t * a.n_used + e) * k1 + c))
+                            q[e] = ok ? __ldcg(reinterpret_cast<const float4 *>(a.part2 + size_t(n_sh + t * a.n_used + e) * k1 + c))
                                       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                         }
 #pragma unroll
                         for (int e = 0; e < 8; ++e) { o.x += q[e].x; o.y += q[e].y; o.z += q[e].z; o.w += q[e].w; }
-                        *reinterpret_cast<float4 *>(a.out + size_t(t) * k1 + c) = o;
-                        continue;
-                    }
-                    for (int e = 0; e < a.n_used; ++e) {
-                        const int pr = t * a.n_used + e;
-                        const int ex = a.ids[size_t(t) * a.ids_nb1 + e];
-                        if (ex < 0) continue;
-                        const float * p = a.part2 + size_t(pr) * KW2 * k1 + c;
-                        float4 acc = __ldcg(reinterpret_cast<const float4 *>(p));
-                        if (KW2 > 1) {
-                            for (int wk = 1; wk < KW2; ++wk) {
-                                const float4 q = __ldcg(reinterpret_cast<const float4 *>(p + size_t(wk) * k1));
-                                acc.x += q.x; acc.y += q.y; acc.z += q.z; acc.w += q.w;
-                            }
-                            exl3_had::had128(acc.x, acc.y, acc.z, acc.w, lane);
-                            const float4 sv = ld_half4(a.m[0][2].svh + size_t(ex) * k1 + c);
-                            const float wt = a.w[size_t(t) * a.w_nb1 + e] * exl3_had::SCALE;
-                            acc.x *= sv.x * wt; acc.y *= sv.y * wt; acc.z *= sv.z * wt; acc.w *= sv.w * wt;
+                        if (n_sh) {
+                            const float4 sv = __ldcg(reinterpret_cast<const float4 *>(a.part2 + size_t(t) * k1 + c));
+                            const float g = a.sh_gate_w ? s_sh_gate[t] : 1.0f;
+                            o.x = __fadd_rn(o.x, __fmul_rn(sv.x, g));
+                            o.y = __fadd_rn(o.y, __fmul_rn(sv.y, g));
+                            o.z = __fadd_rn(o.z, __fmul_rn(sv.z, g));
+                            o.w = __fadd_rn(o.w, __fmul_rn(sv.w, g));
                         }
-                        o.x += acc.x; o.y += acc.y; o.z += acc.z; o.w += acc.w;
+                    } else {
+                        for (int e = 0; e < a.n_used; ++e) {
+                            const int pr = n_sh + t * a.n_used + e;
+                            const int ex = a.ids[size_t(t) * a.ids_nb1 + e];
+                            if (ex < 0) continue;
+                            const float * p = a.part2 + size_t(pr) * KW2 * k1 + c;
+                            float4 acc = __ldcg(reinterpret_cast<const float4 *>(p));
+                            if (KW2 > 1) {
+                                for (int wk = 1; wk < KW2; ++wk) {
+                                    const float4 q = __ldcg(reinterpret_cast<const float4 *>(p + size_t(wk) * k1));
+                                    acc.x += q.x; acc.y += q.y; acc.z += q.z; acc.w += q.w;
+                                }
+                                exl3_had::had128(acc.x, acc.y, acc.z, acc.w, lane);
+                                const float4 sv = ld_half4(a.m[0][2].svh + size_t(ex) * k1 + c);
+                                const float wt = a.w[size_t(t) * a.w_nb1 + e] * exl3_had::SCALE;
+                                acc.x *= sv.x * wt; acc.y *= sv.y * wt; acc.z *= sv.z * wt; acc.w *= sv.w * wt;
+                            }
+                            o.x += acc.x; o.y += acc.y; o.z += acc.z; o.w += acc.w;
+                        }
+                        if (n_sh) {
+                            const float * p = a.part2 + size_t(t) * KW2 * k1 + c;
+                            float4 acc = __ldcg(reinterpret_cast<const float4 *>(p));
+                            if (KW2 > 1) {
+                                for (int wk = 1; wk < KW2; ++wk) {
+                                    const float4 q = __ldcg(reinterpret_cast<const float4 *>(p + size_t(wk) * k1));
+                                    acc.x += q.x; acc.y += q.y; acc.z += q.z; acc.w += q.w;
+                                }
+                                exl3_had::had128(acc.x, acc.y, acc.z, acc.w, lane);
+                                const float4 sv = ld_half4(a.m[1][2].svh + c);
+                                const float wt = exl3_had::SCALE;
+                                acc.x *= sv.x * wt; acc.y *= sv.y * wt; acc.z *= sv.z * wt; acc.w *= sv.w * wt;
+                            }
+                            const float g = a.sh_gate_w ? s_sh_gate[t] : 1.0f;
+                            o.x = __fadd_rn(o.x, __fmul_rn(acc.x, g));
+                            o.y = __fadd_rn(o.y, __fmul_rn(acc.y, g));
+                            o.z = __fadd_rn(o.z, __fmul_rn(acc.z, g));
+                            o.w = __fadd_rn(o.w, __fmul_rn(acc.w, g));
+                        }
                     }
-                    *reinterpret_cast<float4 *>(a.out + size_t(t) * k1 + c) = o;
+                    if (a.hc_res != nullptr) {
+#pragma unroll
+                        for (int h = 0; h < 4; ++h) {
+                            const float pvh = s_pv[t][h];
+                            const size_t idx = (size_t(t) * 4 + h) * k1 + c;
+                            const float4 rv = *reinterpret_cast<const float4 *>(a.hc_res + idx);
+                            *reinterpret_cast<float4 *>(a.out + idx) = make_float4(
+                                __fadd_rn(__fmul_rn(o.x, pvh), rv.x),
+                                __fadd_rn(__fmul_rn(o.y, pvh), rv.y),
+                                __fadd_rn(__fmul_rn(o.z, pvh), rv.z),
+                                __fadd_rn(__fmul_rn(o.w, pvh), rv.w));
+                        }
+                    } else {
+                        *reinterpret_cast<float4 *>(a.out + size_t(t) * k1 + c) = o;
+                    }
                 }
             }
         }
