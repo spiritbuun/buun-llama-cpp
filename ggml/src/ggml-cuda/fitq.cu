@@ -409,7 +409,7 @@ __global__ void fitq_rot_out_moe_128_kernel(
 
 // 1 CTA = 1 tile-row (16 output rows) x 4 warps (128 threads) splitting K/16 tiles.
 // Each warp loads a 16x16 tile into smem[wid][48], then lane l (0..31) decodes steps 2*l & 2*l+1
-// (row tr = l>>1, 8 contiguous cols (l&1)*8 .. +7) and executes 2x __dp4a per token m.
+// (row tr = l>>1, 8 contiguous cols (l&1)*8 .. +7) and executes 2x dp4a per token m.
 template <int CODE, int M>
 __global__ void __launch_bounds__(128) fitq_gemv_dense_kernel(
         const uint8_t * __restrict__ streams,
@@ -445,8 +445,8 @@ __global__ void __launch_bounds__(128) fitq_gemv_dense_kernel(
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 const int2 x2 = *reinterpret_cast<const int2 *>(xq + size_t(m) * K + col);
-                acc[m] = __dp4a(int(q0), x2.x, acc[m]);
-                acc[m] = __dp4a(int(q1), x2.y, acc[m]);
+                acc[m] = ggml_cuda_dp4a(int(q0), x2.x, acc[m]);
+                acc[m] = ggml_cuda_dp4a(int(q1), x2.y, acc[m]);
             }
         }
     } else {
@@ -468,8 +468,8 @@ __global__ void __launch_bounds__(128) fitq_gemv_dense_kernel(
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 const int2 x2 = *reinterpret_cast<const int2 *>(xq + size_t(m) * K + col);
-                acc[m] = __dp4a(int(q0), x2.x, acc[m]);
-                acc[m] = __dp4a(int(q1), x2.y, acc[m]);
+                acc[m] = ggml_cuda_dp4a(int(q0), x2.x, acc[m]);
+                acc[m] = ggml_cuda_dp4a(int(q1), x2.y, acc[m]);
             }
         }
     }
@@ -519,8 +519,8 @@ __device__ __forceinline__ void fitq_gemv_packed_loop(
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             const int2 x2 = *reinterpret_cast<const int2 *>(xq + size_t(m) * K + col);
-            acc[m] = __dp4a(int(q0), x2.x, acc[m]);
-            acc[m] = __dp4a(int(q1), x2.y, acc[m]);
+            acc[m] = ggml_cuda_dp4a(int(q0), x2.x, acc[m]);
+            acc[m] = ggml_cuda_dp4a(int(q1), x2.y, acc[m]);
         }
     }
 }
@@ -545,10 +545,10 @@ __device__ __forceinline__ void fitq_gemv_plain8_loop(
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 const int4 x4 = *reinterpret_cast<const int4 *>(xq + size_t(m) * K + col);
-                acc[m] = __dp4a(int(q0), x4.x, acc[m]);
-                acc[m] = __dp4a(int(q1), x4.y, acc[m]);
-                acc[m] = __dp4a(int(q2), x4.z, acc[m]);
-                acc[m] = __dp4a(int(q3), x4.w, acc[m]);
+                acc[m] = ggml_cuda_dp4a(int(q0), x4.x, acc[m]);
+                acc[m] = ggml_cuda_dp4a(int(q1), x4.y, acc[m]);
+                acc[m] = ggml_cuda_dp4a(int(q2), x4.z, acc[m]);
+                acc[m] = ggml_cuda_dp4a(int(q3), x4.w, acc[m]);
             }
         }
     } else {
@@ -560,8 +560,8 @@ __device__ __forceinline__ void fitq_gemv_plain8_loop(
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 const int2 x2 = *reinterpret_cast<const int2 *>(xq + size_t(m) * K + col);
-                acc[m] = __dp4a(int(q0), x2.x, acc[m]);
-                acc[m] = __dp4a(int(q1), x2.y, acc[m]);
+                acc[m] = ggml_cuda_dp4a(int(q0), x2.x, acc[m]);
+                acc[m] = ggml_cuda_dp4a(int(q1), x2.y, acc[m]);
             }
         }
     }
