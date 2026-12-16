@@ -28,7 +28,6 @@ void __launch_bounds__(nt) encode(const float * __restrict__ src0,
 #endif
     const int64_t group       = first + block;
     const int     innerq_is_k = rows.innerq_is_k;
-    const float * kvmean_mu   = rows.kvmean_mu;
     const int64_t i_base      = group * 128;
     uint32_t      tmp         = (uint32_t) i_base;
     uint2         div_mod;
@@ -72,11 +71,10 @@ void __launch_bounds__(nt) encode(const float * __restrict__ src0,
         }
     }
 
-    if (kvmean_mu != nullptr && sid < 128) {
-        x[sid] -= kvmean_mu[i00 + sid];
-    }
-
     if (sid < 128) {
+        // Keep this inline for the HIP wave64 target (default helpers use wave32).
+        if (rows.tap.mean)  x[sid] -= rows.tap.mean[i00 + sid];
+        if (rows.tap.scale) x[sid] *= rows.tap.scale[i00 + sid];
         x[sid] *= d_innerq_channel_scale[sid];
     }
     rank_sync();

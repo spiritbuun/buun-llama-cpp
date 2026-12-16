@@ -47,6 +47,7 @@ static void run_case(ggml_backend_t backend, const ggml_vbr_backend_iface & ifac
     }
     check(energy > 0.01, "test requires a nonzero affine mean");
     const float * mean = table + layer*table_columns + offset;
+    const float * scales = value_side ? nullptr : ggml_turbo_kscale_table(model_id);
 
     std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
         ggml_init({ 12*ggml_tensor_overhead(), nullptr, true }), ggml_free);
@@ -97,7 +98,8 @@ static void run_case(ggml_backend_t backend, const ggml_vbr_backend_iface & ifac
     transcode(source, residual);
     ggml_backend_tensor_get(residual, host.data(), 0, ggml_nbytes(residual));
     for (size_t i = 0; i < host.size(); ++i) {
-        host[i] = ggml_fp32_to_fp16(ggml_fp16_to_fp32(host[i]) + mean[i%columns]);
+        const float s = scales ? scales[layer*table_columns + offset + i%columns] : 1.0f;
+        host[i] = ggml_fp32_to_fp16(ggml_fp16_to_fp32(host[i])/s + mean[i%columns]);
     }
     upload(reference_input, host.data(), ggml_nbytes(reference_input));
     if (target_type != GGML_TYPE_F16) {

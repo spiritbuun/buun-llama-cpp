@@ -3923,6 +3923,10 @@ ggml_tensor * llm_graph_context::build_attn(
                bool   kv_only) const {
     GGML_ASSERT(v_mla == nullptr);
 
+    if (!kv_only && !cparams.training) {
+        q_cur = inp->mctx->scale_query(ctx0, q_cur, il);
+    }
+
     if (inp->self_k_rot) {
         if (!kv_only) {
             q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot);

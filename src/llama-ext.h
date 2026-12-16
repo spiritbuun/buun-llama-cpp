@@ -174,6 +174,12 @@ LLAMA_API bool llama_model_has_host_moe_weights(const struct llama_model * model
 // Split mode the model was loaded with (after split mode auto resolved it).
 LLAMA_API enum llama_split_mode llama_model_split_mode(const struct llama_model * model);
 
+// Stable identity for a fixed KV representation. Returns false on an unreadable
+// calibration; all zeroes means neither codec supports the tap. A tap-capable
+// codec with no active calibration has a distinct identity from legacy data.
+LLAMA_API bool llama_model_kv_affine_digest(
+        const llama_model * model, ggml_type k, ggml_type v, uint8_t digest[32]);
+
 // Bytes of host-resident weights a GPU copies in to run a large batch (op offload, MoE cache
 // misses), with the resolved placement. Token embeddings are excluded: their row lookups stay on the host.
 // So are MTP blocks, which only the draft context runs.

@@ -10,7 +10,7 @@ void ggml_cuda_op_rope_back_concat(ggml_backend_cuda_context & ctx, ggml_tensor 
 
 void ggml_cuda_op_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * set_rows);
 
-void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * set_rows);
+void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * set_rows, ggml_tensor * divide = nullptr);
 
 // Fused QSA kpool update (idx_dim=128, kpool=4, T<=8, n_new<=8, F16 cache):
 // scatters raw key | zero into k_cache[k_idxs], then gathers 4 raw rows per new pool,

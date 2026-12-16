@@ -390,6 +390,15 @@ server_slot_runtime_identity server_resume_key_build(
     writer.u32(SERVER_RESUME_OBJECT_VERSION);
     writer.u32(LLAMA_STATE_SEQ_RANGE_VERSION);
     writer.u32(SERVER_SLOT_ENVELOPE_VERSION_RESUME);
+    // Fixed KV survives a rebuild, but not a change of centering coordinates.
+    // The disk prompt cache shares this key. VBR binds exact per-tier tables separately.
+    if (valid && !params.vbr_dynamic()) {
+        std::array<uint8_t, 32> affine = {};
+        valid = llama_model_kv_affine_digest(model, params.cache_type_k, params.cache_type_v, affine.data());
+        if (affine != std::array<uint8_t, 32>{}) {
+            writer.bytes(affine.data(), affine.size());
+        }
+    }
     // the state blobs are written in host byte order
     const uint32_t byte_order = 0x01020304u;
     writer.bytes(&byte_order, sizeof(byte_order));

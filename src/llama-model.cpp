@@ -2033,6 +2033,22 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // per-arch hparams
     load_arch_hparams(ml);
 
+    // The calibration is per post-RoPE channel. Reject custom trunk layouts
+    // that share the model size but not its layer map or GQA geometry.
+    if (hparams.turbo_meansub_id && (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN4EXP)) {
+        const uint32_t nq = arch == LLM_ARCH_QWEN35 ? 24 : 16;
+        const uint32_t nk = arch == LLM_ARCH_QWEN35 ? 4 : 2;
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            const bool full = (il + 1) % 4 == 0;
+            if (hparams.is_recr(il) == full ||
+                (full && (hparams.n_head(il) != nq || hparams.n_head_kv(il) != nk ||
+                          hparams.n_embd_head_k(il) != 256 || hparams.n_embd_head_v(il) != 256))) {
+                hparams.turbo_meansub_id = 0;
+                break;
+            }
+        }
+    }
+
     pimpl->n_bytes = ml.n_bytes;
 
     pimpl->desc_str = arch_name() + " " + type_name() + " " + ml.ftype_name();

@@ -1400,6 +1400,25 @@ static bool test_state_range(struct llama_model * model, const struct common_par
             return false;
         }
 
+        // A valid blob with different affine coordinates must also leave the
+        // occupied prefix intact. A CPU fallback may have no tapped rows.
+        std::array<uint8_t, 32> affine{};
+        if (!llama_model_kv_affine_digest(model, params.cache_type_k, params.cache_type_v, affine.data())) {
+            return false;
+        }
+        if (affine != std::array<uint8_t, 32>{}) {
+            auto wrong = src_mid;
+            auto pos = std::search(wrong.begin(), wrong.end(), affine.begin(), affine.end());
+            if (pos != wrong.end()) {
+                *pos ^= 1;
+                if (append(ctx.get(), wrong, c0, c1, n) || !holds(c0) ||
+                        !get_range(ctx.get(), 0, c0, head_after_refusal) || head_after_refusal != src_head) {
+                    LOG_ERR("%s: affine mismatch was accepted or changed the occupied prefix\n", __func__);
+                    return false;
+                }
+            }
+        }
+
         // names another range than the one it was written for
         if (append(ctx.get(), src_mid, c0, c1 + 1, n) || !holds(c0)) {
             LOG_ERR("%s: a blob was accepted for another range\n", __func__);

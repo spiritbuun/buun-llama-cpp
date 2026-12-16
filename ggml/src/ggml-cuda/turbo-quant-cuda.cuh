@@ -329,7 +329,20 @@ static float * turbo_meansub_load(
 // Set true (around a set_rows call) to suppress the encode mean-sub tap. Used by the VBR transcode
 // re-encode: its f32 input is already in stored domain (V - mu_V), so re-subtracting mu would double
 // it. Defined in set-rows.cu; shared so the choke-point lookups below see it across TUs.
-extern bool g_turbo_meansub_suppress;
+extern thread_local bool g_turbo_meansub_suppress;
+
+// Transform only once: ordinary cache writes and full-domain -> tapped VBR hops.
+// A V row (or a v1 K row) only gets its center; tapped -> tapped gets neither.
+struct turbo_affine {
+    const float * mean;
+    const float * scale;
+
+    __device__ __forceinline__ float apply(float x, int64_t channel) const {
+        if (mean)  x -= mean[channel];
+        if (scale) x *= scale[channel];
+        return x;
+    }
+};
 
 static float * turbo_kmean_table(int device, cudaStream_t stream, int model_id) {
     if (g_turbo_meansub_suppress) return nullptr;
@@ -830,7 +843,7 @@ static __global__ void k_set_rows_turbo3(
         const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t ne13,
         const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t s10, const int64_t s11, const int64_t s12,
-        const int innerq_is_k, const float * __restrict__ kmean_mu, const int pf_layer,
+        const int innerq_is_k, turbo_affine tap, const int pf_layer,
         const int64_t s1,  const int64_t s2,  const int64_t s3,
         const uint3 ne00_fd, const uint3 ne01_fd, const uint3 ne02_fd,
         const uint3 ne11_fd, const uint3 ne12_fd) {
@@ -877,9 +890,7 @@ static __global__ void k_set_rows_turbo3(
         }
     }
     // K-mean subtract (raw domain; probe above intentionally sees PRE-subtract values)
-    if (kmean_mu != nullptr) {
-        for (int j = 0; j < 128; j++) x[j] -= kmean_mu[i00 + j];
-    }
+    for (int j = 0; j < 128; j++) x[j] = tap.apply(x[j], i00 + j);
     for (int j = 0; j < 128; j++) x[j] *= d_innerq_channel_scale[j];
     norm_sq = 0.0f;
     for (int j = 0; j < 128; j++) norm_sq += x[j] * x[j];
@@ -1370,7 +1381,7 @@ static __global__ void __launch_bounds__(256, 3) k_set_rows_turbo1_tcq(
         block_turbo1_tcq * __restrict__ dst, const int64_t ne_total_groups,
         uint8_t * __restrict__ bt_buf,
         const int use_shared_bt,
-        const int iq_is_k, const float * __restrict__ kvmean_mu,
+        const int iq_is_k, turbo_affine tap,
         const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t s10, const int64_t s11, const int64_t s12,
         const int64_t s1, const int64_t s2, const int64_t s3,
@@ -1406,9 +1417,7 @@ static __global__ void __launch_bounds__(256, 3) k_set_rows_turbo1_tcq(
         x[sid] = grp_src[sid];
         // Affine tap: raw-domain mean subtract (mu pre-offset to this layer on host);
         // same-thread element, so it folds into the load under one barrier
-        if (kvmean_mu != nullptr) {
-            x[sid] -= kvmean_mu[i00 + sid];
-        }
+        x[sid] = tap.apply(x[sid], i00 + sid);
     }
     __syncthreads();
 

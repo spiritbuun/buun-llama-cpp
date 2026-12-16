@@ -1,7 +1,7 @@
 #pragma once
 
-// Baked per-architecture KV affine-tap means (computed mu = sum/cnt, frozen from offline PFH1
-// calibration). Lives in the runtime/codec, NOT in the GGUF: one table per base architecture
+// Baked KV affine tap: prefer a complete attention-weighted v2 pair, otherwise the original
+// channel means (v1). Lives in the runtime/codec, NOT in the GGUF: one pair per base architecture
 // transfers across finetunes and weight-quant tiers. Each loaded model retains its registry ID;
 // the CUDA encode path and graph decode path use that ID to select the matching immutable slab when
 // no TURBO_KMEAN_SUB / TURBO_VMEAN_SUB env override is set.
@@ -26,6 +26,13 @@ GGML_API int ggml_turbo_meansub_model_id(const char * arch, int n_layer, int n_e
 // out_* may be NULL.
 GGML_API const float * ggml_turbo_meansub_table(
         int model_id, int kvsel, int * out_max_l, int * out_max_c, int * out_live);
+
+// Baked post-RoPE K multiplier, same dense layout as the K mean. Dead rows
+// and padding are identity. NULL for v1 models and unknown IDs.
+GGML_API const float * ggml_turbo_kscale_table(int model_id);
+
+// Overrides supply centers only. Do not divide Q unless the encoder uses the matching scale.
+GGML_API bool ggml_turbo_kscale_enabled(int model_id);
 
 #ifdef __cplusplus
 }

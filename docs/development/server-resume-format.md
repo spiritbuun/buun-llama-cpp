@@ -181,6 +181,13 @@ Version 2 includes the key/value rotation dimensions in the native KV data
 header. Version 1 blobs and their resume compatibility keys are incompatible;
 they are refused rather than interpreted using the new layout.
 
+Tap-capable Turbo rows set bit 31 of the native layer-count word and carry the
+32-byte affine digest after the two rotation dimensions. An old reader rejects
+the tagged layer count; a new reader requires a matching tag and digest before
+copying rows. No-tap is explicit for these codecs because old rows might be
+centered. F16, Turbo8 and other unaffected codecs retain their encoding. This tag applies
+to full snapshots, single sequences and ranges alike.
+
 Indexed/QSA memory refuses these range APIs before changing child state: the
 attention-only payload omits index keys, and `PARTIAL_ONLY` supplies recurrent
 state, not those keys. Full sequence snapshots and their companion contracts
@@ -461,6 +468,7 @@ SHA-256, domain `buun.server.resume-compat/v1`, over:
 | Semantic family digest (v4) | structure and tokenizer; MTP head and pad token already unbound |
 | Manifest, object and `LLAMA_STATE_SEQ_RANGE_VERSION` numbers, byte order | portability versions instead of the build label |
 | `cache_type_k`, `cache_type_v` | the bytes are in that codec |
+| Fixed-KV affine digest for tap-capable codecs | stored rows depend on the K/V centers and K scales, independently of bit width; changing the table invalidates the old key |
 | RoPE / YaRN parameters, `n_ctx_orig_yarn`, group-attention `n`/`w` | K is stored rotated |
 | Control vectors | state-affecting, like adapters |
 | `swa_full` | changes which SWA cells exist |

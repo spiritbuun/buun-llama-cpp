@@ -2162,6 +2162,50 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    // Keep static query divisors outside the mutable KV pools. Expand GQA
+    // once at load, so the graph needs just a broadcast over tokens.
+    if (!hparams.no_alloc && needs_turbo_layout && !*name_tag && ggml_turbo_kscale_enabled(hparams.turbo_meansub_id)) {
+        const float * scales = ggml_turbo_kscale_table(hparams.turbo_meansub_id);
+        std::map<ggml_backend_buffer_type_t, std::vector<kv_layer *>> groups;
+        for (auto & layer : layers) {
+            if (!layer.k || layer.il >= hparams.n_layer() || !layer.k->buffer) {
+                continue;
+            }
+            auto buft = ggml_backend_buffer_get_type(layer.k->buffer);
+            if (!ggml_backend_buft_is_host(buft) && (dynamic_turbo_layout ||
+                    (ggml_type_is_turbo(layer.k->type) && layer.k->type != GGML_TYPE_TURBO8_0))) {
+                groups[buft].push_back(&layer);
+            }
+        }
+        for (auto & [buft, group] : groups) {
+            ggml_context_ptr sc { ggml_init({group.size()*ggml_tensor_overhead(), nullptr, true}) };
+            if (!sc) {
+                throw std::runtime_error("failed to allocate query scale context");
+            }
+            for (auto * layer : group) {
+                const uint32_t il = layer->il;
+                layer->q_scale = ggml_new_tensor_2d(sc.get(), GGML_TYPE_F32, hparams.n_embd_head_k(il), hparams.n_head(il));
+                ggml_format_name(layer->q_scale, "cache_q_scale_l%u", il);
+            }
+            ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(sc.get(), buft) };
+            if (!buf) {
+                throw std::runtime_error("failed to allocate query scales");
+            }
+            ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            for (auto * layer : group) {
+                const uint32_t il = layer->il;
+                const uint32_t d = hparams.n_embd_head_k(il);
+                const float * row = scales + il*GGML_TURBO_MEANSUB_MAX_C;
+                std::vector<float> expanded(ggml_nelements(layer->q_scale));
+                for (uint32_t h = 0; h < hparams.n_head(il); ++h) {
+                    std::copy_n(row + (h / hparams.n_gqa(il))*d, d, expanded.data() + h*d);
+                }
+                ggml_backend_tensor_set(layer->q_scale, expanded.data(), 0, ggml_nbytes(layer->q_scale));
+            }
+            scale_bufs.emplace_back(std::move(sc), std::move(buf));
+        }
+    }
+
     const char * LLAMA_KV_CACHE_DEBUG = getenv("LLAMA_KV_CACHE_DEBUG");
     debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
     construction_rollback.release();
@@ -3113,6 +3157,10 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
+    for (const auto & entry : scale_bufs) {
+        auto * buf = entry.second.get();
+        ret[ggml_backend_buffer_get_type(buf)] += ggml_backend_buffer_get_size(buf);
+    }
     for (const auto & [ctx, buf] : ctxs_bufs) {
         ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf.get());
 
@@ -3141,10 +3189,12 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown_vbr_managed() const {
-    // A plain KV cache has no auxiliary context-linear state: its entire allocation follows the
-    // selected K/V representation, even when the selection is a fixed Turbo tier rather than a
-    // live dynamic controller.
-    return memory_breakdown();
+    auto ret = memory_breakdown();
+    for (const auto & entry : scale_bufs) {
+        auto * buf = entry.second.get();
+        ret[ggml_backend_buffer_get_type(buf)] -= ggml_backend_buffer_get_size(buf);
+    }
+    return ret;
 }
 
 llama_memory_context_ptr llama_kv_cache::init_batch(
@@ -12197,6 +12247,18 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     return layers[ikv].k;
 }
 
+ggml_tensor * llama_kv_cache::scale_query(ggml_context * ctx, ggml_tensor * q, int32_t il) const {
+    if (scale_bufs.empty()) {
+        return q;
+    }
+    const auto & layer = layers.at(map_layer_ids.at(il));
+    // VBR retypes K independently of V. F16 and Turbo8 store native keys.
+    if (layer.q_scale && ggml_type_is_turbo(layer.k->type) && layer.k->type != GGML_TYPE_TURBO8_0) {
+        return ggml_div(ctx, q, layer.q_scale);
+    }
+    return q;
+}
+
 llama_turbo_meansub_ref llama_kv_cache::get_turbo_meansub_ref(int32_t il) const {
     const auto it = map_layer_ids.find(il);
     if (it == map_layer_ids.end()) {
@@ -13402,16 +13464,43 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
+// Older readers reject the tagged layer count before copying KV. Mark all
+// tap-capable codecs, including explicit no-tap, since legacy bytes are ambiguous.
+static constexpr uint32_t KV_STATE_AFFINE = 1u << 31;
+
+std::array<uint8_t, 32> llama_kv_cache::state_affine_digest() const {
+    // Partial offload and per-layer schedules can leave the first layer untapped.
+    ggml_type k = GGML_TYPE_COUNT, v = GGML_TYPE_COUNT;
+    for (const auto & layer : layers) {
+        if (layer.k && ggml_type_is_turbo(layer.k->type) && layer.k->type != GGML_TYPE_TURBO8_0) {
+            k = layer.k->type;
+        }
+        if (layer.v && ggml_type_is_turbo(layer.v->type) && layer.v->type != GGML_TYPE_TURBO8_0) {
+            v = layer.v->type;
+        }
+    }
+    std::array<uint8_t, 32> digest = {};
+    if (!llama_model_kv_affine_digest(&model, k, v, digest.data())) {
+        throw std::runtime_error("cannot fingerprint KV affine table");
+    }
+    return digest;
+}
+
 void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
     const auto & cells = v_cells[cr.strm];
 
     const uint32_t v_trans = this->v_trans ? 1 : 0;
-    const uint32_t n_layer = layers.size();
+    const auto affine = state_affine_digest();
+    const bool tagged = affine != std::array<uint8_t, 32>{};
+    const uint32_t n_layer = uint32_t(layers.size()) | (tagged ? KV_STATE_AFFINE : 0);
 
     io.write(&v_trans, sizeof(v_trans));
     io.write(&n_layer, sizeof(n_layer));
     io.write(&n_rot_k, sizeof(n_rot_k));
     io.write(&n_rot_v, sizeof(n_rot_v));
+    if (tagged) {
+        io.write(affine.data(), affine.size());
+    }
 
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
@@ -13756,6 +13845,18 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     io.read(&n_layer, sizeof(n_layer));
     io.read(&n_rot_k_ref, sizeof(n_rot_k_ref));
     io.read(&n_rot_v_ref, sizeof(n_rot_v_ref));
+
+    const auto affine = state_affine_digest();
+    const bool tagged = (n_layer & KV_STATE_AFFINE) != 0;
+    n_layer &= ~KV_STATE_AFFINE;
+    std::array<uint8_t, 32> saved = {};
+    if (tagged) {
+        io.read(saved.data(), saved.size());
+    }
+    if (tagged != (affine != std::array<uint8_t, 32>{}) || saved != affine) {
+        LLAMA_LOG_ERROR("%s: incompatible KV affine table\n", __func__);
+        return false;
+    }
 
     if (n_layer != layers.size()) {
         LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, (uint32_t) layers.size());
@@ -14178,6 +14279,10 @@ ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) cons
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::scale_query(ggml_context * ctx, ggml_tensor * q, int32_t il) const {
+    return kv->scale_query(ctx, q, il);
 }
 
 llama_turbo_meansub_ref llama_kv_cache_context::get_turbo_meansub_ref(int32_t il) const {

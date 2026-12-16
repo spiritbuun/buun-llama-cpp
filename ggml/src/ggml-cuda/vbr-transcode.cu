@@ -15,7 +15,7 @@
 
 // Defined in set-rows.cu. Suppress the encode mean-sub tap during the transcode re-encode: the
 // Stage-1 dequant already emits stored-domain (V - mu_V), so re-subtracting mu would double it.
-extern bool g_turbo_meansub_suppress;
+extern thread_local bool g_turbo_meansub_suppress;
 
 static __global__ void k_vbr_iota_i32(int32_t * __restrict__ dst, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -25,7 +25,7 @@ static __global__ void k_vbr_iota_i32(int32_t * __restrict__ dst, int64_t n) {
 }
 
 static __global__ void k_vbr_add_mean_f32(
-        float * __restrict__ rows, const float * __restrict__ mean,
+        float * __restrict__ rows, const float * __restrict__ mean, const float * scale,
         int64_t n_rows, int64_t ne0) {
     const int64_t row = (int64_t) blockIdx.x;
     if (row >= n_rows) {
@@ -33,7 +33,8 @@ static __global__ void k_vbr_add_mean_f32(
     }
     float * current = rows + row*ne0;
     for (int64_t column = threadIdx.x; column < ne0; column += blockDim.x) {
-        current[column] += mean[column];
+        const float x = current[column];
+        current[column] = (scale ? x / scale[column] : x) + mean[column];
     }
 }
 
@@ -91,7 +92,7 @@ static bool vbr_workspace_layout_for(int64_t rows, int64_t ne0, bool with_indice
         return false;
     }
     if (with_mean &&
-        !vbr_workspace_add_plane((size_t) ne0, sizeof(float), off, layout.mean_off)) {
+        !vbr_workspace_add_plane((size_t) ne0, 2*sizeof(float), off, layout.mean_off)) {
         return false;
     }
     layout.bytes = off;
@@ -456,7 +457,7 @@ static void vbr_fidelity_report(const char * name, ggml_type tA, ggml_type tB,
 static void ggml_cuda_vbr_kv_transcode_impl(
         ggml_backend_cuda_context & ctx,
         const ggml_vbr_transcode_params * p,
-        const float * host_mean) {
+        const float * host_mean, const float * host_scale = nullptr) {
     ggml_cuda_set_device(ctx.device); // multi-GPU waves interleave devices; never rely on the caller
     cudaStream_t stream = ctx.stream();
     const ggml_tensor * src_A      = p->src;
@@ -494,6 +495,9 @@ static void ggml_cuda_vbr_kv_transcode_impl(
         CUDA_CHECK(cudaMemcpyAsync(
             mean_buf, host_mean, (size_t) ne0*sizeof(float),
             cudaMemcpyHostToDevice, stream));
+        if (host_scale) {
+            CUDA_CHECK(cudaMemcpyAsync(mean_buf + ne0, host_scale, (size_t) ne0*sizeof(float), cudaMemcpyHostToDevice, stream));
+        }
     }
     {
         const int64_t threads = 256;
@@ -561,7 +565,7 @@ static void ggml_cuda_vbr_kv_transcode_impl(
             ggml_vbr_mean_addback_launch_shape shape;
             GGML_ASSERT(ggml_vbr_mean_addback_launch_shape_for(Te, ne0, &shape));
             k_vbr_add_mean_f32<<<shape.blocks, shape.threads, 0, stream>>>(
-                scratch_f32, mean_buf, Te, ne0);
+                scratch_f32, mean_buf, host_scale ? mean_buf + ne0 : nullptr, Te, ne0);
         }
 
         // Stage 2: re-encode F32 into destination rung B through set_rows.
@@ -573,8 +577,8 @@ static void ggml_cuda_vbr_kv_transcode_impl(
 
         // Encode-tap suppression is SOURCE-dependent, keyed on the source's STORED domain:
         //   tapped tiers (t4 and every TCQ tier) store mean-subtracted rows -> their dequant
-        //     emits V - mu_V / K - mu_K, so the encode tap must NOT re-subtract (suppress);
-        //   t8 (turbo_tap_mu gates it out of the tap; the graph V-restore has the matching
+        //     emits V - mu_V or (K - mu_K)*s, so the encode tap must NOT run twice;
+        //   t8 (turbo_tap gates it out of the tap; the graph V-restore has the matching
         //     exclusion) and F16 (the dynamic entry) store FULL-domain rows -> the tap must
         //     RUN when the destination tier expects mean-subtracted storage.
         // Read on the host during dispatch, so set/reset here is safe.
@@ -678,10 +682,10 @@ extern "C" bool ggml_backend_cuda_kv_cross_domain_reconstruct(
         ne0 > uint64_t(max_c) - params->logical_offset) {
         return false;
     }
-    const float * host_mean = table +
-        size_t(params->meansub_layer)*size_t(max_c) + size_t(params->logical_offset);
+    const size_t offset = size_t(params->meansub_layer)*size_t(max_c) + size_t(params->logical_offset);
+    const float * scale = params->transcode.is_v ? nullptr : ggml_turbo_kscale_table(params->meansub_model_id);
     auto & ctx = *(ggml_backend_cuda_context *) backend->context;
-    ggml_cuda_vbr_kv_transcode_impl(ctx, &params->transcode, host_mean);
+    ggml_cuda_vbr_kv_transcode_impl(ctx, &params->transcode, table + offset, scale ? scale + offset : nullptr);
     return true;
 }
 

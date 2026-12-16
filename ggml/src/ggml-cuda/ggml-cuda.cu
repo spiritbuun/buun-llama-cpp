@@ -22751,6 +22751,18 @@ static int ggml_cuda_try_fuse(
         ggml_tensor * mul_n  = cgraph->nodes[i + 1];
         ggml_tensor * rope_n = cgraph->nodes[i + 2];
         if ((rope_n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_node_get_use_count(cgraph, i + 2) == 1) {
+            if (i + 3 < fuse_end && cgraph->nodes[i + 3]->op == GGML_OP_DIV) {
+                ggml_tensor * div = cgraph->nodes[i + 3];
+                const ggml_tensor * scale = div->src[1];
+                int outputs[] = { i + 3 };
+                if (div->src[0] == rope_n && rope_n->type == GGML_TYPE_F32 && scale->type == GGML_TYPE_F32 &&
+                        scale->ne[0] == rope_n->ne[0] && scale->ne[1] == rope_n->ne[1] && ggml_is_matrix(scale) &&
+                        ggml_is_contiguous(scale) && ggml_are_same_stride(div, rope_n) &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, outputs, 1)) {
+                    ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, mul_n, rope_n, nullptr, div);
+                    return 3;
+                }
+            }
             const int fwht_i = ggml_cuda_next_non_view(cgraph, i + 3, fuse_end);
             if (fwht_i < fuse_end) {
                 ggml_tensor * fwht_n = cgraph->nodes[fwht_i];

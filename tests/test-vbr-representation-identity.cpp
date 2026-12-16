@@ -1,4 +1,8 @@
 #include "llama-vbr-explicit-capture.h"
+#include "ggml-turbo-meansub.h"
+#include "llama-ext.h"
+#include "llama-model.h"
+#include "llama-cpp.h"
 #include "llama-sha256.h"
 #include "llama-vbr-upward.h"
 #include "turbo-rotation-data.h"
@@ -6,6 +10,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -44,6 +49,63 @@ static std::array<uint8_t, 32> rotation(int type, bool value_side) {
     return writer.finish();
 }
 
+static void check_affine_registry() {
+    const int dense = ggml_turbo_meansub_model_id("qwen35", 64, 5120);
+    check(dense > 0, "missing Qwen35 calibration");
+    check(!ggml_turbo_meansub_model_id("qwen35", 64, 2048) &&
+          !ggml_turbo_meansub_model_id("qwen35", 65, 5120) &&
+          !ggml_turbo_meansub_model_id("other", 64, 5120), "wrong affine model match");
+    check(!ggml_turbo_meansub_table(0, 0, nullptr, nullptr, nullptr), "unknown model got a table");
+
+    // Dense row fingerprints include all live offsets, dead layers and padding.
+    struct calibration {
+        const char * arch;
+        int layers, width;
+        uint32_t hash[3]; // K center, V center, K scale (zero for v1)
+    };
+    const calibration models[] = {
+        {"qwen35",    64, 5120, {0x248252be, 0xd2c77c22, 0xaecdc100}},
+        {"qwen35moe", 40, 2048, {0x2d3bc459, 0x5dbf84f6, 0}},
+        {"qwen4exp",  40, 2048, {0xd9da355f, 0xc0fb6038, 0xf71bb215}},
+    };
+    for (const auto & m : models) {
+        const int id = ggml_turbo_meansub_model_id(m.arch, m.layers, m.width);
+        for (int side : {0, 1, 2}) {
+            int l, c, live;
+            const float * data = ggml_turbo_meansub_table(id, side == 1, &l, &c, &live);
+            check(data && l == 128 && c == 2048 && live == m.layers/4, "wrong calibration geometry");
+            if (side == 2) {
+                data = ggml_turbo_kscale_table(id);
+                check((data != nullptr) == (m.hash[side] != 0), "wrong scale fallback");
+                if (!data) {
+                    continue;
+                }
+            }
+            llama_sha256 hash;
+            hash.update(data, size_t(l)*c*sizeof(float));
+            uint8_t prefix[4];
+            std::memcpy(prefix, hash.finish().data(), sizeof(prefix));
+            check(llama_load_le_u32(prefix) == m.hash[side], "changed affine slab");
+        }
+    }
+    llama_model_ptr model(llama_model_create(LLM_ARCH_QWEN35, llama_model_default_params()));
+    model->hparams.turbo_meansub_id = dense;
+    auto digest = [&](ggml_type k, ggml_type v) {
+        std::array<uint8_t, 32> result{};
+        check(llama_model_kv_affine_digest(model.get(), k, v, result.data()), "affine identity failed");
+        return result;
+    };
+    const auto off = digest(GGML_TYPE_F16, GGML_TYPE_TURBO8_0);
+    const auto both = digest(GGML_TYPE_TURBO3_TCQ, GGML_TYPE_TURBO2_TCQ);
+    check(off == std::array<uint8_t, 32>{} && both != off, "wrong tap tier gate");
+    check(both == digest(GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0), "tap identity depends on bit width");
+    check(digest(GGML_TYPE_TURBO4_0, GGML_TYPE_F16) != digest(GGML_TYPE_F16, GGML_TYPE_TURBO4_0),
+          "K and V state identities collided");
+    model->hparams.turbo_meansub_id = 0;
+    const auto unmatched = digest(GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0);
+    check(unmatched != both && unmatched != off, "unmatched turbo identity collided");
+}
+
 int main() {
     try {
         // No environment writes while worker threads run.
@@ -57,6 +119,19 @@ int main() {
             check(vbr_explicit_capture_representation_identity(&policy, type, side, 0, result), "identity failed");
             return result;
         };
+
+        check_affine_registry();
+        const int calibrated = ggml_turbo_meansub_model_id("qwen4exp", 40, 2048);
+        check(ggml_turbo_kscale_enabled(calibrated) && !ggml_turbo_kscale_enabled(0), "scale selection failed");
+        mean_v.set("custom");
+        check(ggml_turbo_kscale_enabled(calibrated), "V override changed K");
+        mean_v.set(nullptr);
+        mean_k.set("custom");
+        check(!ggml_turbo_kscale_enabled(calibrated), "K override retained scale");
+        mean_k.set(nullptr);
+        mean_off.set("1");
+        check(!ggml_turbo_kscale_enabled(calibrated), "disabled tap retained scale");
+        mean_off.set(nullptr);
 
         // Concurrent FIRST use of each side, not just concurrent warm lookups.
         const std::array<std::array<uint8_t, 32>, 2> expected {

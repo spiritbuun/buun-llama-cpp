@@ -13,7 +13,7 @@
 #endif
 // Definition for the extern in turbo-quant-cuda.cuh. When true, the encode mean-sub tap is skipped
 // (VBR transcode re-encode: its input is already stored-domain V - mu_V).
-bool g_turbo_meansub_suppress = false;
+thread_local bool g_turbo_meansub_suppress = false;
 // set by the InnerQ calibration when non-identity scales arm: the fused turbo1_tcq decode is
 // not scale-aware, so the fattn dispatch routes t1 to the materialize path while calibrated
 bool g_turbo_innerq_calibrated = false;
@@ -176,7 +176,7 @@ static __global__ void k_set_rows_quant(const float * __restrict__ src0,
                                         const uint3   ne02,
                                         const uint3   ne11_fd,
                                         const uint3   ne12_fd,
-                                        const float * __restrict__ kmean_mu) {
+                                        turbo_affine tap) {
     const int64_t i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
 
     if (i >= ne_total) {
@@ -216,11 +216,10 @@ static __global__ void k_set_rows_quant(const float * __restrict__ src0,
     block_type * dst_block = dst_row_ptr + i00 / qk;
 
     // Affine tap: raw-domain per-head mean subtract before the block quantizer's normalize+FWHT.
-    // kmean_mu != nullptr only for turbo4/turbo8 dispatches (null for standard quants → no-op).
-    if (kmean_mu != nullptr) {
+    if (tap.mean != nullptr) {
         float tapped[qk];
         #pragma unroll
-        for (int j = 0; j < qk; j++) tapped[j] = src_block[j] - kmean_mu[i00 + j];
+        for (int j = 0; j < qk; j++) tapped[j] = tap.apply(src_block[j], i00 + j);
         quantize_func(tapped, dst_block);
     } else {
         quantize_func(src_block, dst_block);
@@ -316,7 +315,7 @@ static void set_rows_cuda_quant(
         const size_t nb01, const size_t nb02, const size_t nb03,
         const size_t nb10, const size_t nb11, const size_t nb12,
         const size_t nb1, const size_t nb2, const size_t nb3,
-        cudaStream_t stream, const float * kmean_mu = nullptr) {
+        cudaStream_t stream, turbo_affine tap = {}) {
 
     GGML_ASSERT(ne00 % qk == 0);
     const int64_t ne_total = (ne00 * ne01 * ne02 * ne03) / qk;
@@ -343,7 +342,7 @@ static void set_rows_cuda_quant(
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         if constexpr (std::is_same<block_type, block_q8_0>::value && qk == QK8_0) {
-            if (kmean_mu == nullptr && ne_total <= 4096) {
+            if (tap.mean == nullptr && ne_total <= 4096) {
                 constexpr int WARPS_PER_CTA = 2;
                 const dim3 grid_w((unsigned) ((ne_total + WARPS_PER_CTA - 1) / WARPS_PER_CTA), 1, 1);
                 const dim3 block_w(32, WARPS_PER_CTA, 1);
@@ -357,33 +356,44 @@ static void set_rows_cuda_quant(
 
         k_set_rows_quant<idx_t, block_type, qk, quantize_func><<<grid_size, block_size, 0, stream>>>(
             src0_d, src1_d, dst_d, ne_total, ne10, ne11, ne12, ne13, s01, s02, s03, s10, s11, s12, s1, s2, s3, ne00_fd,
-            ne01_fd, ne02_fd, ne11_fd, ne12_fd, kmean_mu);
+            ne01_fd, ne02_fd, ne11_fd, ne12_fd, tap);
     }
 }
 
 
 
-// Affine-tap mean vector for a turbo4/turbo8 set_rows dst (per-layer slice of the K or V mean
-// table, selected by cache_k_/cache_v_ name). Returns nullptr (no tap) unless the dst is a
-// cache_{k,v}_l<N> tensor within table bounds AND a mean table is loaded (TURBO_KMEAN/VMEAN_SUB).
+// Both ordinary writes and VBR transcodes carry the registry ID in the cache name.
 static inline int turbo_meansub_id_from_name(const char * name) {
     const char * marker = strstr(name, "_ms");
     return marker ? atoi(marker + 3) : 0;
 }
 
-static inline const float * turbo_tap_mu(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, int64_t ne00) {
+static turbo_affine turbo_tap(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, int64_t ne00) {
     // Tap tier gate: no mean-sub at 8-bit — measured zero median gain and +9.5% mean KLD cost
     // (native flat A/B, q27 16k×8ch, 2026-07-05). Tap stays on for t4 and coarser (t4 median
     // −33%, t3 −39%). The graph-side V restore carries the matching TURBO8_0 exclusion.
-    if (dst->type == GGML_TYPE_TURBO8_0) return nullptr;
-    if (strncmp(dst->name, "cache_k_l", 9) != 0 && strncmp(dst->name, "cache_v_l", 9) != 0) return nullptr;
+    if (dst->type == GGML_TYPE_TURBO8_0 || g_turbo_meansub_suppress) return {};
+    if (strncmp(dst->name, "cache_k_l", 9) != 0 && strncmp(dst->name, "cache_v_l", 9) != 0) return {};
     const int pf_layer = atoi(dst->name + 9);
-    if (pf_layer < 0 || pf_layer >= PFHEAD_MAX_L || ne00 > PFHEAD_MAX_C) return nullptr;
+    if (pf_layer < 0 || pf_layer >= PFHEAD_MAX_L || ne00 > PFHEAD_MAX_C) return {};
     const int iq_is_k = (strncmp(dst->name, "cache_k_", 8) == 0) ? 1 : 0;
     const int model_id = turbo_meansub_id_from_name(dst->name);
     const float * tbl = iq_is_k ? turbo_kmean_table(ctx.device, ctx.stream(), model_id)
                                 : turbo_vmean_table_enc(ctx.device, ctx.stream(), model_id);
-    return tbl ? tbl + (size_t) pf_layer * PFHEAD_MAX_C : nullptr;
+    const size_t offset = size_t(pf_layer) * PFHEAD_MAX_C;
+    const float * scale = nullptr;
+    if (iq_is_k && ggml_turbo_kscale_enabled(model_id)) {
+        GGML_ASSERT(tbl);
+        static std::once_flag once[GGML_CUDA_MAX_DEVICES][GGML_TURBO_MEANSUB_MAX_MODELS];
+        static float * device_scale[GGML_CUDA_MAX_DEVICES][GGML_TURBO_MEANSUB_MAX_MODELS] = {};
+        auto & data = device_scale[ctx.device][model_id];
+        std::call_once(once[ctx.device][model_id], [&] {
+            data = turbo_meansub_upload(ctx.device, ctx.stream(), ggml_turbo_kscale_table(model_id),
+                                        size_t(PFHEAD_MAX_L)*PFHEAD_MAX_C*sizeof(float));
+        });
+        scale = data + offset;
+    }
+    return {tbl ? tbl + offset : nullptr, scale};
 }
 
 template <typename src_t, typename idx_t, typename dst_t>
@@ -1201,7 +1211,7 @@ static __global__ void k_set_rows_turbo4_coop(
         const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t s10, const int64_t s11, const int64_t s12,
         const int64_t s1,  const int64_t s2,  const int64_t s3,
-        const float * __restrict__ kmean_mu) {
+        turbo_affine tap) {
     const int     tid   = threadIdx.x;                 // 0..127, element within block
     const int64_t nbpr  = ne00 / QK_TURBO4;            // turbo4 blocks per row
     const int64_t g     = blockIdx.x;                  // flat block index
@@ -1221,9 +1231,7 @@ static __global__ void k_set_rows_turbo4_coop(
     block_turbo4_0 * blk     = (block_turbo4_0 *)((char *)dst + (dst_row*s1 + i02*s2 + i03*s3)) + i_blk;
     const int64_t    ch      = i_blk * QK_TURBO4 + tid;   // absolute channel within the row
 
-    // load + affine tap (raw-domain per-head mean subtract; kmean_mu null => no-op)
-    float v = src_row[ch];
-    if (kmean_mu) v -= kmean_mu[ch];
+    float v = tap.apply(src_row[ch], ch);
 
     // ||tapped|| via a 128-thread tree reduction
     __shared__ float rsm[QK_TURBO4];
@@ -1351,7 +1359,7 @@ static __global__ void __launch_bounds__(128) k_set_rows_turbo23_coop(
         const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t s10, const int64_t s11, const int64_t s12,
         const int64_t s1,  const int64_t s2,  const int64_t s3,
-        const float * __restrict__ kmean_mu, const int innerq_is_k, const int pf_layer) {
+        turbo_affine tap, const int innerq_is_k, const int pf_layer) {
     static_assert(bits == 2 || bits == 3, "turbo2/turbo3 only");
     using block_t = std::conditional_t<bits == 3, block_turbo3_0, block_turbo2_0>;
     constexpr int QK = sizeof(block_t::qs) * 4;   // elements per block (32)
@@ -1397,7 +1405,7 @@ static __global__ void __launch_bounds__(128) k_set_rows_turbo23_coop(
             }
         }
     }
-    if (kmean_mu) x -= kmean_mu[ch];
+    x = tap.apply(x, ch);
     if constexpr (bits == 3) x *= d_innerq_channel_scale[tid];
 
     __shared__ float   sv[128];
@@ -1540,7 +1548,7 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
                         // The rotv=0 overlay path still has no V add-back — tap requires rotv=1.
                         k_set_rows_turbo1_tcq<idx_t><<<(int)n_blk_total, 256, use_shared ? 128 * 128 : 0, stream>>>(
                             (const float *) src0_d, src1_d, (block_turbo1_tcq *) ragged_tcq_tmp1[ctx.device],
-                            n_blk_total, tcq_bt_buf[ctx.device], use_shared, rg_is_k, kvmean_mu,
+                            n_blk_total, tcq_bt_buf[ctx.device], use_shared, rg_is_k, turbo_affine{kvmean_mu, nullptr},
                             s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, qs1, qs2, qs3,
                             ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
                         k_ragged_turbo1_tcq_overlay<idx_t><<<(int)n_blk_total, 128, 0, stream>>>(
@@ -1558,7 +1566,7 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
                                 tmp_groups * (int64_t) sizeof(block_turbo3_tcq));
                         launch_tcq_rank<3>(ctx, (const float *) src0_d, src1_d, (block_turbo3_tcq *) ragged_tcq_tmp3[ctx.device],
                                 n_blk_total, ne01, {s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, qs1, qs2, qs3,
-                                ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd, rg_is_k, kvmean_mu});
+                                ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd, rg_is_k, {kvmean_mu, nullptr}});
                         k_ragged_turbo3_tcq_overlay<idx_t><<<num_blocks, CUDA_SET_ROWS_BLOCK_SIZE, 0, stream>>>(
                             src1_d, (const block_turbo3_tcq *) ragged_tcq_tmp3[ctx.device], (half *) dst->data, n_blk_total,
                             s10_i, s11_i, s12_i, qs1, qs2, qs3, s1, s2, s3,
@@ -1574,7 +1582,7 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
                                 tmp_groups * (int64_t) sizeof(block_turbo2_tcq));
                         launch_tcq_rank<2>(ctx, (const float *) src0_d, src1_d, (block_turbo2_tcq *) ragged_tcq_tmp2[ctx.device],
                                 n_blk_total, ne01, {s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, qs1, qs2, qs3,
-                                ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd, rg_is_k, kvmean_mu});
+                                ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd, rg_is_k, {kvmean_mu, nullptr}});
                         k_ragged_turbo2_tcq_overlay<idx_t><<<num_blocks, CUDA_SET_ROWS_BLOCK_SIZE, 0, stream>>>(
                             src1_d, (const block_turbo2_tcq *) ragged_tcq_tmp2[ctx.device], (half *) dst->data, n_blk_total,
                             s10_i, s11_i, s12_i, qs1, qs2, qs3, s1, s2, s3,
@@ -1670,21 +1678,9 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         const int64_t s01_f = nb01/sizeof(float); const int64_t s02_f = nb02/sizeof(float); const int64_t s03_f = nb03/sizeof(float);
         const int64_t s10_i = nb10/sizeof(idx_t); const int64_t s11_i = nb11/sizeof(idx_t); const int64_t s12_i = nb12/sizeof(idx_t);
         if (ne_total_groups > 0 && ne00 > 0 && ne01 > 0 && ne02 > 0 && ne11 > 0 && ne12 > 0) {
-            const float * kmean_mu = nullptr;
-            if (ne00 <= PFHEAD_MAX_C) {
-                const bool is_k = strncmp(dst->name, "cache_k_l", 9) == 0;
-                const bool is_v = strncmp(dst->name, "cache_v_l", 9) == 0;
-                if (is_k || is_v) {
-                    const int model_id = turbo_meansub_id_from_name(dst->name);
-                    const float * tbl = is_k ? turbo_kmean_table(ctx.device, stream, model_id)
-                                            : turbo_vmean_table_enc(ctx.device, stream, model_id);
-                    const int kl = atoi(dst->name + 9);
-                    if (tbl && kl >= 0 && kl < PFHEAD_MAX_L) kmean_mu = tbl + (size_t) kl * PFHEAD_MAX_C;
-                }
-            }
             k_set_rows_turbo23_coop<idx_t, 2><<<(unsigned)ne_total_groups, 128, 0, stream>>>(
                 src0_d, src1_d, dst->data, ne00, ne01, ne02, ne11, ne12,
-                s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, nb1, nb2, nb3, kmean_mu, 0, -1);
+                s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, nb1, nb2, nb3, turbo_tap(ctx, dst, ne00), 0, -1);
         }
     } else if (dst->type == GGML_TYPE_TURBO3_0) {
         GGML_ASSERT(ne00 % QK_TURBO3_GROUP == 0);
@@ -1703,30 +1699,24 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             if (strncmp(dst->name, "cache_k_l", 9) == 0 || strncmp(dst->name, "cache_v_l", 9) == 0) {
                 pf_layer = atoi(dst->name + 9);
             }
-            const float * kmean_mu = nullptr;
-            if (pf_layer >= 0 && pf_layer < PFHEAD_MAX_L && ne00 <= PFHEAD_MAX_C) {
-                const int model_id = turbo_meansub_id_from_name(dst->name);
-                const float * tbl = iq_is_k ? turbo_kmean_table(ctx.device, stream, model_id)
-                                           : turbo_vmean_table_enc(ctx.device, stream, model_id);
-                if (tbl) kmean_mu = tbl + (size_t) pf_layer * PFHEAD_MAX_C;
-            }
+            const auto tap = turbo_tap(ctx, dst, ne00);
             // TURBO_EXTRACT post-rotation dumping lives in the 1-thread-per-group kernel.
             static const bool t3_extract = []() { const char * e = getenv("TURBO_EXTRACT"); return e && atoi(e) > 0; }();
             if (!t3_extract) {
                 k_set_rows_turbo23_coop<idx_t, 3><<<(unsigned)ne_total_groups, 128, 0, stream>>>(
                     src0_d, src1_d, dst->data, ne00, ne01, ne02, ne11, ne12,
-                    s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, nb1, nb2, nb3, kmean_mu, iq_is_k, pf_layer);
+                    s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, nb1, nb2, nb3, tap, iq_is_k, pf_layer);
             } else {
                 k_set_rows_turbo3<idx_t><<<num_blocks_grid, CUDA_SET_ROWS_BLOCK_SIZE, 0, stream>>>(
                     src0_d, src1_d, (block_turbo3_0 *)dst->data,
                     ne_total_groups, ne00, ne01, ne02, ne10, ne11, ne12, ne13,
-                    s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, iq_is_k, kmean_mu, pf_layer, nb1, nb2, nb3,
+                    s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, iq_is_k, tap, pf_layer, nb1, nb2, nb3,
                     ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
             }
         }
     } else if (dst->type == GGML_TYPE_TURBO4_0) {
         load_turbo4_alpha(ctx.device);
-        const float * mu = turbo_tap_mu(ctx, dst, ne00);
+        const auto tap = turbo_tap(ctx, dst, ne00);
         // Fast path: cooperative 128-thread encode (see k_set_rows_turbo4_coop). Fall back to the
         // generic 1-thread-per-block path only when TURBO_EXTRACT post-rotation dumping is armed
         // (that path lives inside quantize_f32_turbo4_0_block).
@@ -1738,12 +1728,12 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
                 ne00, ne01, ne02, ne11, ne12,
                 (int64_t)(nb01/sizeof(float)), (int64_t)(nb02/sizeof(float)), (int64_t)(nb03/sizeof(float)),
                 (int64_t)(nb10/sizeof(idx_t)), (int64_t)(nb11/sizeof(idx_t)), (int64_t)(nb12/sizeof(idx_t)),
-                (int64_t)nb1, (int64_t)nb2, (int64_t)nb3, mu);
+                (int64_t)nb1, (int64_t)nb2, (int64_t)nb3, tap);
         } else {
             set_rows_cuda_quant<idx_t, block_turbo4_0, QK_TURBO4, quantize_f32_turbo4_0_block>(
                 src0_d, src1_d, (block_turbo4_0*)dst->data,
                 ne00, ne01, ne02, ne03, ne10, ne11, ne12, ne13,
-                nb01, nb02, nb03, nb10, nb11, nb12, nb1, nb2, nb3, stream, mu);
+                nb01, nb02, nb03, nb10, nb11, nb12, nb1, nb2, nb3, stream, tap);
         }
     } else if (dst->type == GGML_TYPE_TURBO8_0) {
         // Fast path: cooperative 128-thread encode (see k_set_rows_turbo8_coop). Falls back to the
@@ -1761,7 +1751,7 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             set_rows_cuda_quant<idx_t, block_turbo8_0, QK_TURBO8, quantize_f32_turbo8_0_block>(
                 src0_d, src1_d, (block_turbo8_0*)dst->data,
                 ne00, ne01, ne02, ne03, ne10, ne11, ne12, ne13,
-                nb01, nb02, nb03, nb10, nb11, nb12, nb1, nb2, nb3, stream, turbo_tap_mu(ctx, dst, ne00));
+                nb01, nb02, nb03, nb10, nb11, nb12, nb1, nb2, nb3, stream, turbo_tap(ctx, dst, ne00));
         }
     } else if (dst->type == GGML_TYPE_TURBO3_TCQ || dst->type == GGML_TYPE_TURBO2_TCQ) {
         GGML_ASSERT(ne00 % 128 == 0);
@@ -1772,7 +1762,7 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
                 int64_t(nb10 / sizeof(idx_t)), int64_t(nb11 / sizeof(idx_t)), int64_t(nb12 / sizeof(idx_t)),
                 int64_t(nb1), int64_t(nb2), int64_t(nb3), init_fastdiv_values(ne00), init_fastdiv_values(ne01),
                 init_fastdiv_values(ne02), init_fastdiv_values(ne11), init_fastdiv_values(ne12),
-                strncmp(dst->name, "cache_k_", 8) == 0, turbo_tap_mu(ctx, dst, ne00)
+                strncmp(dst->name, "cache_k_", 8) == 0, turbo_tap(ctx, dst, ne00)
             };
             if (dst->type == GGML_TYPE_TURBO3_TCQ) {
                 launch_tcq_rank<3>(ctx, (const float *) src0_d, src1_d, (block_turbo3_tcq *) dst->data, groups, ne01, rows);
@@ -1821,19 +1811,9 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             const uint3 ne11_fd = init_fastdiv_values((uint32_t) ne11);
             const uint3 ne12_fd = init_fastdiv_values((uint32_t) ne12);
             const int shared_bytes = tcq1_use_shared_bt[ctx.device] ? tcq1_bt_shared_bytes : 0;
-            const float * kvmean_mu = nullptr;
-            if (strncmp(dst->name, "cache_k_l", 9) == 0 || strncmp(dst->name, "cache_v_l", 9) == 0) {
-                const int pf_layer = atoi(dst->name + 9);
-                if (pf_layer >= 0 && pf_layer < PFHEAD_MAX_L && ne00 <= PFHEAD_MAX_C) {
-                    const int model_id = turbo_meansub_id_from_name(dst->name);
-                    const float * tbl = iq_is_k ? turbo_kmean_table(ctx.device, stream, model_id)
-                                               : turbo_vmean_table_enc(ctx.device, stream, model_id);
-                    if (tbl) kvmean_mu = tbl + (size_t) pf_layer * PFHEAD_MAX_C;
-                }
-            }
             k_set_rows_turbo1_tcq<idx_t><<<(int)ne_total_groups, 256, shared_bytes, stream>>>(
                 src0_d, src1_d, (block_turbo1_tcq *)dst->data,
-                ne_total_groups, tcq_bt_buf[ctx.device], tcq1_use_shared_bt[ctx.device], iq_is_k, kvmean_mu,
+                ne_total_groups, tcq_bt_buf[ctx.device], tcq1_use_shared_bt[ctx.device], iq_is_k, turbo_tap(ctx, dst, ne00),
                 s01_f, s02_f, s03_f, s10_i, s11_i, s12_i, nb1, nb2, nb3,
                 ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
         }
