@@ -2937,6 +2937,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void configure_candidates(llama_seq_id seq_id, int width) {
+        if ((size_t) seq_id < candidate_widths.size()) {
+            candidate_widths[seq_id] = width;
+        }
         common_params_sampling sampling;
         sampling.no_perf = false;
         sampling.top_k = width;
@@ -3010,6 +3013,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     // backend sampler chain per seq, attached to ctx_dft
     std::vector<llama_sampler *> backend_chains;
+    std::vector<int>             candidate_widths;
 
     int32_t n_embd = 0;
 
@@ -3084,9 +3088,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
             if (backend_chains[0]) {
                 llama_set_sampler(ctx_dft, 0, nullptr);
+                llama_sampler_free(backend_chains[0]);
+                backend_chains[0] = nullptr;
             }
         } else {
             llama_set_mtp_draft_chain(ctx_dft, false);
+            if (params.backend_sampling && !backend_chains[0]) {
+                const int width = !candidate_widths.empty() ? candidate_widths[0] : 10;
+                backend_chains[0] = llama_sampler_chain_init(llama_sampler_chain_default_params());
+                llama_sampler_chain_add(backend_chains[0], llama_sampler_init_top_k(width));
+            }
             if (backend_chains[0] && !llama_set_sampler(ctx_dft, 0, backend_chains[0])) {
                 llama_sampler_free(backend_chains[0]);
                 backend_chains[0] = nullptr;
@@ -3134,6 +3145,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         q_smpls.resize(n_seq);
         q_params.resize(n_seq);
         backend_chains.assign(n_seq, nullptr);
+        candidate_widths.assign(n_seq, 10);
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             configure_candidates(seq_id, 10);
         }
