@@ -108,10 +108,12 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
     if (is_v4 && has_response_format) {
         additional_context = json{ { "response_format", inputs.json_schema } };
     }
-    // V4.1 raises on anything but low/high/max or 1-100: map minimal -> low, xhigh -> max, medium -> default
+    // V4.1 templates raise on effort levels missing from their effort_map: map minimal -> low, xhigh -> max,
+    // medium -> default. Levels the template lists itself (1214 lists all three) are passed through unchanged.
     if (is_v41 && inputs.extra_context.is_object() && inputs.extra_context.contains("reasoning_effort") &&
         inputs.extra_context.at("reasoning_effort").is_string()) {
         const std::string effort = inputs.extra_context.at("reasoning_effort").get<std::string>();
+        const bool listed = tmpl.source().find("\"" + effort + "\":") != std::string::npos;
         json mapped;
         if (effort == "minimal") {
             mapped = "low";
@@ -120,7 +122,7 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
         } else if (effort == "medium") {
             mapped = nullptr;
         }
-        if (effort == "minimal" || effort == "xhigh" || effort == "medium") {
+        if (!listed && (effort == "minimal" || effort == "xhigh" || effort == "medium")) {
             LOG_DBG("%s: DeepSeek V4.1 reasoning_effort '%s' -> %s\n", __func__, effort.c_str(),
                     mapped.is_null() ? "unset (template default)" : mapped.get<std::string>().c_str());
             if (!additional_context.has_value()) {

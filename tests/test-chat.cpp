@@ -7915,6 +7915,29 @@ static void test_reasoning_effort_caps() {
     assert_supports_effort("models/templates/Qwen-Qwen3-0.6B.jinja", false);
 }
 
+static void test_deepseek_v41_reasoning_effort_map() {
+    LOG_DBG("%s\n", __func__);
+
+    auto render = [](const std::string & src, const std::string & effort) {
+        auto tmpls = common_chat_templates_ptr(common_chat_templates_init(nullptr, src));
+        common_chat_templates_inputs inputs;
+        inputs.messages = { message_user };
+        inputs.chat_template_kwargs["reasoning_effort"] = "\"" + effort + "\"";
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt;
+    };
+    // 1017-style template: levels it does not list are remapped
+    assert_contains(render(DEEPSEEK_V4_1_MIN_TEMPLATE, "minimal"), "<｜effort=low｜>");
+    assert_contains(render(DEEPSEEK_V4_1_MIN_TEMPLATE, "xhigh"), "<｜effort=max｜>");
+    assert_not_contains(render(DEEPSEEK_V4_1_MIN_TEMPLATE, "medium"), "<｜effort=");
+    assert_contains(render(DEEPSEEK_V4_1_MIN_TEMPLATE, "high"), "<｜effort=high｜>");
+    // 1214-style template: its effort_map lists minimal/medium/xhigh, so they reach it unchanged
+    const std::string v41_1214 =
+        std::string("{%- set effort_map = {\"minimal\": 50, \"medium\": 75, \"xhigh\": 75} -%}") + DEEPSEEK_V4_1_MIN_TEMPLATE;
+    assert_contains(render(v41_1214, "minimal"), "<｜effort=minimal｜>");
+    assert_contains(render(v41_1214, "medium"), "<｜effort=medium｜>");
+    assert_contains(render(v41_1214, "xhigh"), "<｜effort=xhigh｜>");
+}
+
 static void test_msg_diffs_compute() {
     LOG_DBG("%s\n", __func__);
     {
@@ -8204,6 +8227,7 @@ int main(int argc, char ** argv) {
         test_deepseek_v4_tool_result_ordering();
         test_template_generation_prompt();
         test_reasoning_effort_caps();
+        test_deepseek_v41_reasoning_effort_map();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();
         test_inkling_media_finalization();
