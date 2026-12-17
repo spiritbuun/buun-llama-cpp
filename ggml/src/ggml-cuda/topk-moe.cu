@@ -1,6 +1,7 @@
 #include "ggml-cuda/common.cuh"
 #include "ggml.h"
 #include "mmvf.cuh"
+#include "mmvq.cuh"
 #include "topk-moe.cuh"
 #include "inkling2.cuh"
 
@@ -784,7 +785,8 @@ static __global__ void router_gemv_t1_topk_bf16_rn(const nv_bfloat16 * __restric
         float * __restrict__ logits, float * __restrict__ weights, int32_t * __restrict__ ids,
         const float * __restrict__ bias, unsigned int * ticket_counter,
         const int k, const int64_t s_w, const int n_expert_used, const float clamp_val,
-        const float scale_val, const topk_moe_config config) {
+        const float scale_val, const topk_moe_config config,
+        block_q8_1 * __restrict__ out_q8_swiz) {
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
     const int tid  = warp * WARP_SIZE + lane; // 0..255
@@ -839,6 +841,17 @@ static __global__ void router_gemv_t1_topk_bf16_rn(const nv_bfloat16 * __restric
         }
         if (lane == 0) {
             logits[row0 + warp] = total;
+        }
+    } else if (out_q8_swiz != nullptr && warp == 4) {
+        const int ib = (int) blockIdx.x;
+        const float xi = x[ib * 32 + lane];
+        float amax = warp_reduce_max<32>(fabsf(xi));
+        float sum  = warp_reduce_sum<32>(xi);
+        const float d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+        out_q8_swiz[ib].qs[2 * (lane & 15) + (lane >> 4)] = q;
+        if (lane == 0) {
+            out_q8_swiz[ib].ds = make_half2(d, sum);
         }
     }
 
@@ -1838,17 +1851,27 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
                 const int router_cfg = router_cfg_env >= 0 ? router_cfg_env
                     : (cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_BLACKWELL ? 1 : 0);
                 if (router_cfg == 1 && (n_experts % 4) == 0) {
+                    block_q8_1 * out_q8_swiz = nullptr;
+                    if constexpr (n_experts == 256) {
+                        const int64_t ne10_pad = GGML_PAD(x->ne[0], MATRIX_ROW_PADDING);
+                        const size_t  q8_bytes = (size_t) ne10_pad * sizeof(block_q8_1) / QK8_1;
+                        if (x->ne[0] == 2048 && ne10_pad == 2048 && x->ne[1] == 1 && x->ne[2] == 1 && x->ne[3] == 1 &&
+                                ggml_is_contiguous(x) && x->buffer != nullptr && ggml_cuda_q8_cacheable(ctx, q8_bytes)) {
+                            out_q8_swiz = reinterpret_cast<block_q8_1 *>(
+                                ggml_cuda_q8_cache_claim(ctx, x, GGML_TYPE_IQ4_XS, q8_bytes, ne10_pad));
+                        }
+                    }
                     const dim3 grid(n_experts / 4, 1, 1);
                     const dim3 block(WARP_SIZE, 8, 1);
                     const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
                     if (bias) {
                         ggml_cuda_kernel_launch((router_gemv_t1_topk_bf16_rn<n_experts, true, 4>), params,
                             w_data, (const float *) x->data, (float *) mm->data, weights, ids, bias, ticket_counter,
-                            (int) w->ne[0], s_w, n_expert_used, clamp_val, scale_val, config);
+                            (int) w->ne[0], s_w, n_expert_used, clamp_val, scale_val, config, out_q8_swiz);
                     } else {
                         ggml_cuda_kernel_launch((router_gemv_t1_topk_bf16_rn<n_experts, false, 4>), params,
                             w_data, (const float *) x->data, (float *) mm->data, weights, ids, bias, ticket_counter,
-                            (int) w->ne[0], s_w, n_expert_used, clamp_val, scale_val, config);
+                            (int) w->ne[0], s_w, n_expert_used, clamp_val, scale_val, config, out_q8_swiz);
                     }
                     return;
                 }

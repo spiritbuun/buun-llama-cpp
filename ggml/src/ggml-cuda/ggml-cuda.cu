@@ -22997,10 +22997,15 @@ static int ggml_cuda_try_fuse(
                             CUDA_CHECK(cudaStreamWaitEvent(s1, cuda_ctx->aux_fork_ev));
                             cuda_ctx->curr_stream_no = 1;
                             ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
-                            ggml_cuda_mul_mat_vec_q(*cuda_ctx, shexp_down->src[0], glu, nullptr, shexp_down, nullptr);
                             if (prescale_w != nullptr &&
-                                    ggml_cuda_op_shexp_gate_scale_t1(*cuda_ctx, prescale_w, src1, shexp_down)) {
+                                    ggml_cuda_op_shexp_down_q8_0_gated_t1(*cuda_ctx, shexp_down->src[0], glu, prescale_w, src1, shexp_down)) {
                                 tl_aux_shexp_prescaled = shexp_down;
+                            } else {
+                                ggml_cuda_mul_mat_vec_q(*cuda_ctx, shexp_down->src[0], glu, nullptr, shexp_down, nullptr);
+                                if (prescale_w != nullptr &&
+                                        ggml_cuda_op_shexp_gate_scale_t1(*cuda_ctx, prescale_w, src1, shexp_down)) {
+                                    tl_aux_shexp_prescaled = shexp_down;
+                                }
                             }
                             CUDA_CHECK(cudaEventRecord(cuda_ctx->aux_join_ev, s1));
                             cuda_ctx->curr_stream_no = 0;

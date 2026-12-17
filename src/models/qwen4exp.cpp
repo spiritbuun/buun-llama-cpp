@@ -1800,6 +1800,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
+    // For EXL3 MoE, place the shared-expert MLP immediately after routed MoE so
+    // exl3_moe_mix can fuse routed MoE -> shared MLP -> shared_gate_add -> hc_post.
+    // For all other quant formats (GGUF/NVFP4/etc.), place the independent shared-expert
+    // MLP before routed MoE so it forks onto aux stream 1 concurrently with router + MoE
+    // gate/up and fuses shared_gate_add + hc_post directly into moe_down_reduce.
+    const bool shexp_after_moe = model.layers[il].ffn_down_exps != nullptr &&
+                                 ggml_type_is_exl3(model.layers[il].ffn_down_exps->type);
+    auto build_shexp = [&]() -> ggml_tensor * {
+        if (model.layers[il].ffn_up_shexp == nullptr) {
+            return nullptr;
+        }
+        ggml_tensor * se =
+            build_ffn(cur,
+                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
+                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
+                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
+                NULL,
+                LLM_FFN_SILU, LLM_FFN_PAR, il,
+                model.layers[il].ffn_up_shexp_in_s, model.layers[il].ffn_gate_shexp_in_s, model.layers[il].ffn_down_shexp_in_s);
+        cb(se, "ffn_shexp", il);
+        ggml_build_forward_expand(gf, se);
+        return se;
+    };
+
+    ggml_tensor * ffn_shexp = shexp_after_moe ? nullptr : build_shexp();
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1821,22 +1847,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             model.layers[il].ffn_down_exps_in_s);
     cb(moe_out, "ffn_moe_out", il);
 
-    // Compute the shared-expert MLP immediately after routed MoE so that
-    // routed MoE -> shared MLP -> shared_gate_add -> hc_post sit contiguously
-    // in the graph for single-launch backend fusion on decode (and shared_gate_add
-    // -> hc_post remains contiguous on prefill).
-    ggml_tensor * ffn_shexp = nullptr;
-    if (model.layers[il].ffn_up_shexp != nullptr) {
-        ffn_shexp =
-            build_ffn(cur,
-                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
-                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
-                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
-                NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il,
-                model.layers[il].ffn_up_shexp_in_s, model.layers[il].ffn_gate_shexp_in_s, model.layers[il].ffn_down_shexp_in_s);
-        cb(ffn_shexp, "ffn_shexp", il);
-        ggml_build_forward_expand(gf, ffn_shexp);
+    if (shexp_after_moe) {
+        ffn_shexp = build_shexp();
     }
 
     // shared experts, as in the Qwen3Next reference
@@ -2140,7 +2152,7 @@ void llm_graph_input_qwen4exp_ple::read_rows(const std::vector<int32_t> & idx) {
         }();
         const size_t n_threads = (ple_threads_env > 0)
             ? (size_t) ple_threads_env
-            : ((n_idx >= 32) ? std::min<size_t>(8, n_idx / 16) : 1);
+            : ((n_idx >= 8) ? std::min<size_t>(8, n_idx / 2) : 1);
         if (n_threads <= 1) {
             read(0, n_idx);
         } else {
