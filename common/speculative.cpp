@@ -2091,6 +2091,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             llama_synchronize(ctx_tgt);
         }
 
+        struct staged_inj_entry {
+            llama_seq_id seq_id;
+            llama_pos    pos;
+            int32_t      stage_row;
+        };
+        std::vector<staged_inj_entry> batched_staged_inj;
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
                 continue;
@@ -2196,6 +2203,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
             }
 
+            if (use_stage && fused_inject && !is_dspark && !is_mrope) {
+                for (int32_t i = 0; i < n_rows; ++i) {
+                    batched_staged_inj.push_back({ seq_id, dft_pos0 + i, i_batch_beg[seq_id] + i });
+                }
+                continue;
+            }
+
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
@@ -2265,6 +2279,30 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 if (rc != 0) {
                     LOG_ERR("%s: llama_decode(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                             __func__, rc, (int) n_chunk, (int) offset);
+                    return false;
+                }
+            }
+        }
+
+        if (!batched_staged_inj.empty()) {
+            const int32_t total = (int32_t) batched_staged_inj.size();
+            for (int32_t off = 0; off < total; off += n_ubatch) {
+                const int32_t n_chunk = std::min(n_ubatch, total - off);
+                stage_rows.resize(n_chunk);
+                batch_inject.n_tokens = n_chunk;
+                for (int32_t i = 0; i < n_chunk; ++i) {
+                    const auto & e = batched_staged_inj[off + i];
+                    stage_rows[i]             = e.stage_row;
+                    batch_inject.pos[i]       = e.pos;
+                    batch_inject.n_seq_id[i]  = 1;
+                    batch_inject.seq_id[i][0] = e.seq_id;
+                    batch_inject.logits[i]    = false;
+                }
+                llama_set_dflash_inject_rows(ctx_dft, stage_rows.data(), n_chunk);
+                const int32_t rc = llama_decode(ctx_dft, batch_inject);
+                if (rc != 0) {
+                    LOG_ERR("%s: batched staged prompt inject failed rc=%d (n_chunk=%d, total=%d)\n",
+                            __func__, rc, (int) n_chunk, (int) total);
                     return false;
                 }
             }

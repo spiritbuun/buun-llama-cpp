@@ -341,10 +341,10 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
     }
 }
 
-// Specialized register/SMEM-backed depthwise conv_state_concat for Qwen3.5/Qwen4 GDN (n_prefix==3, n_t<=8):
-// 64 threads/CTA (4x more CTAs on 82-SM Ampere), bank-conflict-free s_win[11][64] (zero local-memory spill
-// from runtime-indexed window[32]), and vectorized float4 conv weight load.
-static __global__ __launch_bounds__(64, 8) void conv_state_concat_k4_t8(
+// Specialized register/SMEM-backed depthwise conv_state_concat for Qwen3.5/Qwen4 GDN (n_prefix==3, n_t<=16):
+// 64 threads/CTA, bank-conflict-free s_win[19][64] (zero local-memory spill from runtime-indexed window[32]),
+// pure-register n_t==1 fast path, and vectorized float4 conv weight preload ahead of pdl_sync().
+static __global__ __launch_bounds__(64, 8) void conv_state_concat_k4_t16(
         const float * prefix,
         const int32_t * prefix_rows,
         const float * body_ptr,
@@ -362,10 +362,23 @@ static __global__ __launch_bounds__(64, 8) void conv_state_concat_k4_t8(
     const int64_t channel = int64_t(blockIdx.x) * 64 + tid;
     const int64_t seq     = blockIdx.y;
 
-    __shared__ float s_win[11][64];
+    __shared__ float s_win[19][64];
 
-    ggml_cuda_pdl_sync();
     ggml_cuda_pdl_lc();
+    float4 wv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (channel < channels) {
+        const float * wp = weight + channel * weight_stride;
+        if (weight_stride == 4 && (((uintptr_t) weight & 15) == 0)) {
+            wv = *reinterpret_cast<const float4 *>(wp);
+        } else {
+            wv = make_float4(wp[0], wp[1], wp[2], wp[3]);
+        }
+    }
+    ggml_cuda_pdl_sync();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+    asm("" : "+l"(body_ptr));
+    asm("" : "+l"(prefix));
+#endif
     if (channel >= channels) {
         return;
     }
@@ -377,14 +390,6 @@ static __global__ __launch_bounds__(64, 8) void conv_state_concat_k4_t8(
     const float w0 = prefix_row[0];
     const float w1 = prefix_row[1];
     const float w2 = prefix_row[2];
-
-    float4 wv;
-    const float * wp = weight + channel * weight_stride;
-    if (weight_stride == 4 && (((uintptr_t) weight & 15) == 0)) {
-        wv = *reinterpret_cast<const float4 *>(wp);
-    } else {
-        wv = make_float4(wp[0], wp[1], wp[2], wp[3]);
-    }
 
     float * out = silu + seq * silu_seq_stride + channel;
     if (n_t == 1 && slots.n_slots == 1 && slots.slots[0].tail_offset == 1) {
@@ -795,10 +800,10 @@ void ggml_cuda_op_conv_state_concat(
         return;
     }
     if (n_t <= 16) {
-        if (elide_dst && silu != nullptr && n_prefix == 3 && n_t <= 8) {
+        if (elide_dst && silu != nullptr && n_prefix == 3 && n_t <= 16) {
             const dim3 blocks((channels + 63) / 64, n_s);
             const ggml_cuda_kernel_launch_params params(blocks, dim3(64), 0, ctx.stream());
-            ggml_cuda_kernel_launch(conv_state_concat_k4_t8, params,
+            ggml_cuda_kernel_launch(conv_state_concat_k4_t16, params,
                 p_ptr, prefix_rows, static_cast<const float *>(body->data), slots,
                 channels, int(n_t), p_stride,
                 body->nb[2] / sizeof(float), body->nb[0] / sizeof(float),

@@ -818,7 +818,7 @@ static __device__ __forceinline__ float fp8_u4_dot_x16(uint4 w, float4 x0, float
 // ROW_WARPS x KSPLIT warps/CTA, ROWS_PER_WARP rows/row-warp, software-pipelined 128-bit streaming weight loads,
 // optional FP16 activation loads (8 regs instead of 16 via split-half), optional 4 independent FMA chains,
 // 4-row butterfly warp_sum4 (6 shuffles vs 20), parallel 4-lane epilogue.
-template <int ROW_WARPS, int ROWS_PER_WARP, bool SCALE_BF16, int MIN_BLKS = 4, int KSPLIT = 1, bool X_FP16 = false, int ACC_CHAINS = 1, bool SBUF = false>
+template <int ROW_WARPS, int ROWS_PER_WARP, bool SCALE_BF16, int MIN_BLKS = 4, int KSPLIT = 1, bool X_FP16 = false, int ACC_CHAINS = 1, bool SBUF = false, bool HAS_ATTN_GATE = false>
 static __global__ __launch_bounds__(ROW_WARPS * KSPLIT * 32, MIN_BLKS) void mul_mat_fp8_row_t1_gemv_kernel(
         const fp8_t8_multi_desc desc,
         const void    * __restrict__ X_raw,
@@ -827,7 +827,10 @@ static __global__ __launch_bounds__(ROW_WARPS * KSPLIT * 32, MIN_BLKS) void mul_
         const float * __restrict__ hc_res,
         const float * __restrict__ hc_inj,
         const int64_t hc_inj_sp0,
-        const float   hc_inj_scale) {
+        const float   hc_inj_scale,
+        const float * __restrict__ attn_gate,
+        const int     attn_gate_ne0,
+        const int     attn_gate_s1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     static_assert(ACC_CHAINS == 1 || ACC_CHAINS == 4, "ACC_CHAINS must be 1 or 4");
     constexpr int ROWS_CTA = ROW_WARPS * ROWS_PER_WARP;
@@ -911,7 +914,21 @@ static __global__ __launch_bounds__(ROW_WARPS * KSPLIT * 32, MIN_BLKS) void mul_
             }
         } else {
             const float4 * xp = reinterpret_cast<const float4 *>(static_cast<const float *>(X_raw) + k);
-            const float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+            float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+            if constexpr (HAS_ATTN_GATE) {
+                const float4 * gp = reinterpret_cast<const float4 *>(
+                    attn_gate + (k / attn_gate_ne0) * (int64_t) attn_gate_s1 + (k % attn_gate_ne0));
+                auto apply_sig = [](float4 & xv, const float4 gv) {
+                    xv.x = __fmul_rn(xv.x, 1.0f / (1.0f + expf(-gv.x)));
+                    xv.y = __fmul_rn(xv.y, 1.0f / (1.0f + expf(-gv.y)));
+                    xv.z = __fmul_rn(xv.z, 1.0f / (1.0f + expf(-gv.z)));
+                    xv.w = __fmul_rn(xv.w, 1.0f / (1.0f + expf(-gv.w)));
+                };
+                apply_sig(x0, gp[0]);
+                apply_sig(x1, gp[1]);
+                apply_sig(x2, gp[2]);
+                apply_sig(x3, gp[3]);
+            }
 #pragma unroll
             for (int r = 0; r < ROWS_PER_WARP; ++r) {
                 if constexpr (ACC_CHAINS == 4) {
@@ -1389,7 +1406,10 @@ bool ggml_cuda_op_mul_mat_fp8_row_t8_mma(
         ggml_tensor * dst,
         const ggml_tensor * hc_res,
         const ggml_tensor * hc_inj,
-        float hc_inj_scale) {
+        float hc_inj_scale,
+        const float * attn_gate,
+        int attn_gate_ne0,
+        int attn_gate_s1) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!ampere_mma_available(cc) || !src0 || !src1 || !scale || !dst) {
         return false;
@@ -1445,6 +1465,31 @@ bool ggml_cuda_op_mul_mat_fp8_row_t8_mma(
     const bool scale_bf16 = (scale->type == GGML_TYPE_BF16);
     const bool use_nt2    = (T > 8);
 
+    if (T == 1 && attn_gate != nullptr) {
+        if (M >= 1024 && K >= 1024 && (K % 1024) == 0 &&
+                attn_gate_ne0 > 0 && (attn_gate_ne0 % 16) == 0 &&
+                attn_gate_s1 >= attn_gate_ne0 && (attn_gate_s1 % 4) == 0 &&
+                ((uintptr_t) attn_gate & 15) == 0) {
+            const dim3 grid((unsigned) ((M + 7) / 8), 1, 1);
+            const dim3 block(32, 4, 1);
+            const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
+            if (scale_bf16) {
+                ggml_cuda_kernel_launch((mul_mat_fp8_row_t1_gemv_kernel<2, 4, true, 6, 2, false, 1, true, true>), lp,
+                    desc, (const float *) src1->data, K, l2_mode, hc_res_p, hc_inj_p, hc_sp0, hc_inj_scale,
+                    attn_gate, attn_gate_ne0, attn_gate_s1);
+            } else {
+                ggml_cuda_kernel_launch((mul_mat_fp8_row_t1_gemv_kernel<2, 4, false, 6, 2, false, 1, true, true>), lp,
+                    desc, (const float *) src1->data, K, l2_mode, hc_res_p, hc_inj_p, hc_sp0, hc_inj_scale,
+                    attn_gate, attn_gate_ne0, attn_gate_s1);
+            }
+            return true;
+        }
+        return false;
+    }
+    if (attn_gate != nullptr) {
+        return false;
+    }
+
     if (T == 1 && is_ampere_only) {
         // Use zero-launch cached FP16 X only on narrow-K / non-1024-aligned projections (shexp_down,
         // where it saves -14 us/tok without increasing registers). Keep FP32 X on K=2048 projections
@@ -1463,25 +1508,29 @@ bool ggml_cuda_op_mul_mat_fp8_row_t8_mma(
                 const dim3 block(32, 4, 1);
                 const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
                 ggml_cuda_kernel_launch((mul_mat_fp8_row_t1_gemv_kernel<4, 4, SB, 6, 1, false, 1, true>), lp,
-                    desc, (const float *) src1->data, K, l2_mode, hc_res_p, hc_inj_p, hc_sp0, hc_inj_scale);
+                    desc, (const float *) src1->data, K, l2_mode, hc_res_p, hc_inj_p, hc_sp0, hc_inj_scale,
+                    (const float *) nullptr, 0, 0);
             } else if (M >= 1024 && (K % 1024) == 0) {
                 const dim3 grid((unsigned) ((M + 7) / 8), 1, 1);
                 const dim3 block(32, 4, 1);
                 const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
                 ggml_cuda_kernel_launch((mul_mat_fp8_row_t1_gemv_kernel<2, 4, SB, 6, 2, false, 1, true>), lp,
-                    desc, (const float *) src1->data, K, l2_mode, hc_res_p, hc_inj_p, hc_sp0, hc_inj_scale);
+                    desc, (const float *) src1->data, K, l2_mode, hc_res_p, hc_inj_p, hc_sp0, hc_inj_scale,
+                    (const float *) nullptr, 0, 0);
             } else if (M >= 4096) {
                 const dim3 grid((unsigned) ((M + 15) / 16), 1, 1);
                 const dim3 block(32, 4, 1);
                 const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
                 ggml_cuda_kernel_launch((mul_mat_fp8_row_t1_gemv_kernel<4, 4, SB, 6, 1, XF, 1, true>), lp,
-                    desc, t1_x_ptr, K, l2_mode, hc_res_p, hc_inj_p, hc_sp0, hc_inj_scale);
+                    desc, t1_x_ptr, K, l2_mode, hc_res_p, hc_inj_p, hc_sp0, hc_inj_scale,
+                    (const float *) nullptr, 0, 0);
             } else if (M >= 1024) {
                 const dim3 grid((unsigned) ((M + 3) / 4), 1, 1);
                 const dim3 block(32, 4, 1);
                 const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
                 ggml_cuda_kernel_launch((mul_mat_fp8_row_t1_gemv_kernel<4, 1, SB, 8, 1, XF, 1, false>), lp,
-                    desc, t1_x_ptr, K, l2_mode, hc_res_p, hc_inj_p, hc_sp0, hc_inj_scale);
+                    desc, t1_x_ptr, K, l2_mode, hc_res_p, hc_inj_p, hc_sp0, hc_inj_scale,
+                    (const float *) nullptr, 0, 0);
             } else if (hc_res == nullptr && K >= 1024) {
                 const dim3 grid((unsigned) M, 1, 1);
                 const dim3 block(32, 4, 1);
@@ -1493,7 +1542,8 @@ bool ggml_cuda_op_mul_mat_fp8_row_t8_mma(
                 const dim3 block(32, 4, 1);
                 const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
                 ggml_cuda_kernel_launch((mul_mat_fp8_row_t1_gemv_kernel<4, 1, SB, 8, 1, XF, 1, false>), lp,
-                    desc, t1_x_ptr, K, l2_mode, hc_res_p, hc_inj_p, hc_sp0, hc_inj_scale);
+                    desc, t1_x_ptr, K, l2_mode, hc_res_p, hc_inj_p, hc_sp0, hc_inj_scale,
+                    (const float *) nullptr, 0, 0);
             }
         };
         if (scale_bf16) {
@@ -1667,19 +1717,22 @@ bool ggml_cuda_op_mul_mat_fp8_row_t8_mma_multi(
                 const dim3 block(32, 4, 1);
                 const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
                 ggml_cuda_kernel_launch((mul_mat_fp8_row_t1_gemv_kernel<2, 4, SB, 6, 2, false, 1, true>), lp,
-                    desc, (const float *) ref_x->data, K, l2_mode, nullptr, nullptr, 0, 0.0f);
+                    desc, (const float *) ref_x->data, K, l2_mode, (const float *) nullptr, (const float *) nullptr, (int64_t) 0, 0.0f,
+                    (const float *) nullptr, 0, 0);
             } else if (M_total >= 1024) {
                 const dim3 grid((unsigned) ((M_total + 15) / 16), 1, 1);
                 const dim3 block(32, 4, 1);
                 const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
                 ggml_cuda_kernel_launch((mul_mat_fp8_row_t1_gemv_kernel<4, 4, SB, 6, 1, false, 1, true>), lp,
-                    desc, (const float *) ref_x->data, K, l2_mode, nullptr, nullptr, 0, 0.0f);
+                    desc, (const float *) ref_x->data, K, l2_mode, (const float *) nullptr, (const float *) nullptr, (int64_t) 0, 0.0f,
+                    (const float *) nullptr, 0, 0);
             } else {
                 const dim3 grid((unsigned) ((M_total + 3) / 4), 1, 1);
                 const dim3 block(32, 4, 1);
                 const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
                 ggml_cuda_kernel_launch((mul_mat_fp8_row_t1_gemv_kernel<4, 1, SB, 8, 1, false, 1, false>), lp,
-                    desc, (const float *) ref_x->data, K, l2_mode, nullptr, nullptr, 0, 0.0f);
+                    desc, (const float *) ref_x->data, K, l2_mode, (const float *) nullptr, (const float *) nullptr, (int64_t) 0, 0.0f,
+                    (const float *) nullptr, 0, 0);
             }
         };
         if (scale_bf16) { launch_t1(std::true_type{}); }
@@ -2278,7 +2331,7 @@ bool ggml_cuda_mul_mat_fp8_channel_bf16(ggml_backend_cuda_context &, ggml_tensor
 }
 bool ggml_cuda_op_mul_mat_fp8_row_t8_mma(
         ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *,
-        ggml_tensor *, const ggml_tensor *, const ggml_tensor *, float) {
+        ggml_tensor *, const ggml_tensor *, const ggml_tensor *, float, const float *, int, int) {
     return false;
 }
 bool ggml_cuda_op_mul_mat_fp8_row_t8_mma_multi(

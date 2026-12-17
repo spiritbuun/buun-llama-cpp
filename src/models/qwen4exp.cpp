@@ -1886,6 +1886,7 @@ public:
     std::vector<llama_token> prev;
     llama_mmap::ranges spans;
     std::vector<uint8_t> raw;
+    std::vector<int32_t> idx_buf;
     std::vector<float>   host_emb;
     ggml_backend_buffer_t pinned_buf   = nullptr;
     size_t                pinned_bytes = 0;
@@ -2301,7 +2302,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
-    std::vector<int32_t> idx(n_heads * n_tokens);
+    idx_buf.resize(static_cast<size_t>(n_heads * n_tokens));
+    auto & idx = idx_buf;
 
     GGML_ASSERT(mctx != nullptr);
 
@@ -2311,6 +2313,9 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     // the common window; genuinely divergent histories remain ambiguous.
     mctx->get_prev_tokens(*ubatch, n_prev, prev);
 
+    // Wave 20C: Fast consecutive identical n-gram window copy.
+    int64_t prev_ctx[LLAMA_MAX_PLE_NGRAM] = {};
+    bool have_prev_ctx = false;
     for (int64_t i = 0; i < n_tokens; ++i) {
         // an EOS in the window resets everything at or before it
         // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
@@ -2324,6 +2329,26 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             cut = cut || t < 0 || t == eos;
             ctx[s] = cut ? eos : t;
         }
+
+        bool same_ctx = have_prev_ctx;
+        if (same_ctx) {
+            for (int64_t s = 0; s < n_gram; ++s) {
+                if (ctx[s] != prev_ctx[s]) {
+                    same_ctx = false;
+                    break;
+                }
+            }
+        }
+        if (same_ctx) {
+            std::memcpy(&idx[static_cast<size_t>(i * n_heads)],
+                        &idx[static_cast<size_t>((i - 1) * n_heads)],
+                        static_cast<size_t>(n_heads) * sizeof(int32_t));
+            continue;
+        }
+        for (int64_t s = 0; s < n_gram; ++s) {
+            prev_ctx[s] = ctx[s];
+        }
+        have_prev_ctx = true;
 
         for (int64_t n = 2; n <= n_gram; ++n) {
             uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
@@ -2474,21 +2499,35 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t hc      = hparams.dsv4_hc_mult;
     const int64_t hc_dim  = hc * n_embd;
 
-    ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb, model.layers[il].ple_key_s);
-    ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb, model.layers[il].ple_value_s);
-
     // both norms group over one hc stream, with a [n_embd, hc] weight
     auto grouped_norm = [&](ggml_tensor * x, ggml_tensor * w) {
         ggml_tensor * t = ggml_reshape_3d(ctx0, x, n_embd, hc, n_tokens);
         return ggml_mul(ctx0, ggml_rms_norm(ctx0, t, hparams.f_norm_rms_eps), w);
     };
 
-    key = grouped_norm(key, model.layers[il].ple_norm_key);
+    // Finish previous layer's FFN+HC_POST contiguously before PLE so Layer 0 fuses shexp+hc_post
+    // into moe_down (and forks shexp onto aux stream 1).
+    if (n_tokens >= 1 && n_tokens <= 16) {
+        ggml_build_forward_expand(gf, hidden);
+    }
+
+    // Build query = grouped_norm(hidden, ple_norm_query) BEFORE key/value and place it as src[0]
+    // of ggml_mul(query, key) so DFS places RMS_NORM+MUL right after DSV4_HC_POST(hidden) for fusion.
     ggml_tensor * query = grouped_norm(hidden->type == GGML_TYPE_F32 ? hidden : ggml_cast(ctx0, hidden, GGML_TYPE_F32),
             model.layers[il].ple_norm_query);
 
+    ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb, model.layers[il].ple_key_s);
+    ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb, model.layers[il].ple_value_s);
+    if (n_tokens == 1) {
+        // Schedule ple_key and ple_value contiguously for T=1 multi-GEMV fusion.
+        ggml_build_forward_expand(gf, key);
+        ggml_build_forward_expand(gf, value);
+    }
+
+    key = grouped_norm(key, model.layers[il].ple_norm_key);
+
     // per-stream dot product, then a signed square root before the sigmoid
-    ggml_tensor * s = ggml_sum_rows(ctx0, ggml_mul(ctx0, key, query));
+    ggml_tensor * s = ggml_sum_rows(ctx0, ggml_mul(ctx0, query, key));
     s = ggml_scale(ctx0, s, 1.0f / sqrtf((float) n_embd));
 
     ggml_tensor * mag  = ggml_sqrt(ctx0, ggml_clamp(ctx0, ggml_abs(ctx0, s), 1e-6f, INFINITY));

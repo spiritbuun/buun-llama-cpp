@@ -21,6 +21,7 @@ enum tq_chain_code {
     TQ_CHAIN_RELU,
     TQ_CHAIN_NEG,
     TQ_CHAIN_SQR,
+    TQ_CHAIN_SIGNED_SQRT, // sgn(v) * sqrt(clamp(abs(v), p0, p1))
 };
 
 struct tq_chain_desc {

@@ -16,9 +16,13 @@ static __device__ __forceinline__ float elem_chain_apply(
         case TQ_CHAIN_SOFTPLUS: return (v > 20.0f) ? v : log1pf(expf(v));
         case TQ_CHAIN_GELU:     return ggml_cuda_op_gelu_single(v);
         case TQ_CHAIN_RELU:     return fmaxf(v, 0.0f);
-        case TQ_CHAIN_NEG:      return -v;
-        case TQ_CHAIN_SQR:      return v * v;
-        default:                return v;
+        case TQ_CHAIN_NEG:         return -v;
+        case TQ_CHAIN_SQR:         return v * v;
+        case TQ_CHAIN_SIGNED_SQRT: {
+            const float s = (v > 0.0f ? 1.0f : (v < 0.0f ? -1.0f : 0.0f));
+            return s * sqrtf(fminf(fmaxf(fabsf(v), p0), p1));
+        }
+        default:                   return v;
     }
 }
 
@@ -55,6 +59,9 @@ static __global__ void k_elem_chain_vec4(const float * src,
     const int64_t i4 = (int64_t) blockIdx.x * TQ_CHAIN_BLOCK + threadIdx.x;
     ggml_cuda_pdl_sync();
     ggml_cuda_pdl_lc();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+    asm("" : "+l"(src));
+#endif
     if (i4 >= n4) {
         return;
     }

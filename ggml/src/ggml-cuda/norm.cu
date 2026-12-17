@@ -13,8 +13,12 @@ static __global__ void rms_norm_silu_f32(
         int ncols, int64_t gate_stride, int64_t gate_channel, int64_t gate_sample, float eps, bool sigmoid_gate) {
     const int col = threadIdx.x;
     const int row = (blockIdx.z*gridDim.y + blockIdx.y)*gridDim.x + blockIdx.x;
+    const float g_w = gamma[col];
     ggml_cuda_pdl_sync();
-    ggml_cuda_pdl_lc();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+    asm("" : "+l"(x));
+    asm("" : "+l"(gate));
+#endif
     x += row*ncols;
     gate += blockIdx.x*gate_stride + blockIdx.y*gate_channel + blockIdx.z*gate_sample;
     const float value = x[col];
@@ -24,7 +28,7 @@ static __global__ void rms_norm_silu_f32(
     __shared__ float shared[32];
     sum = block_reduce<block_reduce_method::SUM, block_size>(sum, shared);
     const float scale = rsqrtf(sum/ncols + eps);
-    const float normalized = __fmul_rn(__fmul_rn(scale, value), gamma[col]);
+    const float normalized = __fmul_rn(__fmul_rn(scale, value), g_w);
     const float g = sigmoid_gate ? ggml_cuda_op_sigmoid_single(z) : ggml_cuda_op_silu_single(z);
     const float out_f = __fmul_rn(g, normalized);
     const int64_t out_idx = (int64_t) row * ncols + col;
@@ -34,7 +38,85 @@ static __global__ void rms_norm_silu_f32(
             dst_f16[out_idx] = __float2half_rn(out_f);
         }
     }
+    ggml_cuda_pdl_lc();
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// 1-warp/row, 4-rows/CTA vectorized gated RMS norm for ncols == 128.
+// Matches rms_norm_mul_bcast_vec4_w4's exact float4 warp reduction order while
+// eliminating shared memory, __syncthreads(), and the intermediate global round-trip.
+template <typename dst_t>
+static __global__ void __launch_bounds__(128) rms_norm_silu_vec4_w4(
+        const float * x, const float * __restrict__ gamma,
+        const float * gate, dst_t * dst, half * dst_f16,
+        const int ncols, const int nrows,
+        const int64_t gate_stride, const int64_t gate_channel, const int64_t gate_sample,
+        const float eps, const bool sigmoid_gate) {
+    const int row       = blockIdx.x * 4 + threadIdx.y;
+    const int nchannels = gridDim.y;
+    const int channel   = blockIdx.y;
+    const int sample    = blockIdx.z;
+    const int lane      = threadIdx.x;
+    const int n4        = ncols >> 2;
+
+    ggml_cuda_pdl_sync();
+
+    if (row >= nrows) {
+        ggml_cuda_pdl_lc();
+        return;
+    }
+
+    const int64_t flat_row = (int64_t(sample)*nchannels + channel)*nrows + row;
+    const float4 * x4     = reinterpret_cast<const float4 *>(x + flat_row * ncols);
+    const float4 * gamma4 = reinterpret_cast<const float4 *>(gamma);
+    const float4 * gate4  = reinterpret_cast<const float4 *>(
+        gate + int64_t(row)*gate_stride + int64_t(channel)*gate_channel + int64_t(sample)*gate_sample);
+    dst_t * dst_row       = dst + flat_row * ncols;
+
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 g = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float ss = 0.0f;
+    if (lane < n4) {
+        v  = x4[lane];
+        g  = gamma4[lane];
+        z  = gate4[lane];
+        ss = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    ss = warp_reduce_sum<WARP_SIZE>(ss);
+    const float scale = rsqrtf(ss / float(ncols) + eps);
+
+    if (lane < n4) {
+        const float gx = sigmoid_gate ? ggml_cuda_op_sigmoid_single(z.x) : ggml_cuda_op_silu_single(z.x);
+        const float gy = sigmoid_gate ? ggml_cuda_op_sigmoid_single(z.y) : ggml_cuda_op_silu_single(z.y);
+        const float gz = sigmoid_gate ? ggml_cuda_op_sigmoid_single(z.z) : ggml_cuda_op_silu_single(z.z);
+        const float gw = sigmoid_gate ? ggml_cuda_op_sigmoid_single(z.w) : ggml_cuda_op_silu_single(z.w);
+        const float ox = __fmul_rn(gx, __fmul_rn(__fmul_rn(scale, v.x), g.x));
+        const float oy = __fmul_rn(gy, __fmul_rn(__fmul_rn(scale, v.y), g.y));
+        const float oz = __fmul_rn(gz, __fmul_rn(__fmul_rn(scale, v.z), g.z));
+        const float ow = __fmul_rn(gw, __fmul_rn(__fmul_rn(scale, v.w), g.w));
+        if constexpr (std::is_same_v<dst_t, nv_bfloat16>) {
+            const nv_bfloat162 b0 = __floats2bfloat162_rn(ox, oy);
+            const nv_bfloat162 b1 = __floats2bfloat162_rn(oz, ow);
+            uint2 packed;
+            packed.x = *reinterpret_cast<const uint32_t *>(&b0);
+            packed.y = *reinterpret_cast<const uint32_t *>(&b1);
+            reinterpret_cast<uint2 *>(dst_row)[lane] = packed;
+        } else {
+            reinterpret_cast<float4 *>(dst_row)[lane] = make_float4(ox, oy, oz, ow);
+            if (dst_f16 != nullptr) {
+                const __half2 h0 = __float22half2_rn(make_float2(ox, oy));
+                const __half2 h1 = __float22half2_rn(make_float2(oz, ow));
+                uint2 packed;
+                packed.x = *reinterpret_cast<const uint32_t *>(&h0);
+                packed.y = *reinterpret_cast<const uint32_t *>(&h1);
+                reinterpret_cast<uint2 *>(dst_f16 + flat_row * ncols)[lane] = packed;
+            }
+        }
+    }
+    ggml_cuda_pdl_lc();
+}
+#endif
 
 template <typename dst_t>
 static void rms_norm_silu_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * x,
@@ -52,18 +134,40 @@ static void rms_norm_silu_cuda(ggml_backend_cuda_context & ctx, const ggml_tenso
         }
     }
 #endif
+    const int64_t gs = gate->nb[1]/sizeof(float);
+    const int64_t gc = gate->nb[2]/sizeof(float);
+    const int64_t gp = gate->nb[3]/sizeof(float);
     if (x->ne[0] == 128) {
-        const ggml_cuda_kernel_launch_params params(dim3(x->ne[1], x->ne[2], x->ne[3]), dim3(128), 0, ctx.stream());
-        ggml_cuda_kernel_launch(rms_norm_silu_f32<128, dst_t>, params,
-            static_cast<const float *>(x->data), static_cast<const float *>(gamma->data),
-            static_cast<const float *>(gate->data), static_cast<dst_t *>(dst->data), dst_f16,
-            (int) x->ne[0], gate->nb[1]/sizeof(float), gate->nb[2]/sizeof(float), gate->nb[3]/sizeof(float), eps, sigmoid_gate);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        const int64_t total_rows = x->ne[1] * x->ne[2] * x->ne[3];
+        const uintptr_t dst_mask = std::is_same_v<dst_t, nv_bfloat16> ? 7 : 15;
+        const bool vec4_ok = x->ne[1] >= 4 && total_rows >= 16 &&
+            (gs % 4) == 0 && (gc % 4) == 0 && (gp % 4) == 0 &&
+            (((uintptr_t(x->data) | uintptr_t(gamma->data) | uintptr_t(gate->data)) & 15) == 0) &&
+            ((uintptr_t(dst->data) & dst_mask) == 0) &&
+            (dst_f16 == nullptr || ((uintptr_t(dst_f16) & 7) == 0));
+        if (vec4_ok) {
+            const dim3 g4((x->ne[1] + 3) / 4, x->ne[2], x->ne[3]);
+            const ggml_cuda_kernel_launch_params params(g4, dim3(32, 4, 1), 0, ctx.stream());
+            ggml_cuda_kernel_launch(rms_norm_silu_vec4_w4<dst_t>, params,
+                static_cast<const float *>(x->data), static_cast<const float *>(gamma->data),
+                static_cast<const float *>(gate->data), static_cast<dst_t *>(dst->data), dst_f16,
+                (int) x->ne[0], (int) x->ne[1], gs, gc, gp, eps, sigmoid_gate);
+        } else
+#endif
+        {
+            const ggml_cuda_kernel_launch_params params(dim3(x->ne[1], x->ne[2], x->ne[3]), dim3(128), 0, ctx.stream());
+            ggml_cuda_kernel_launch(rms_norm_silu_f32<128, dst_t>, params,
+                static_cast<const float *>(x->data), static_cast<const float *>(gamma->data),
+                static_cast<const float *>(gate->data), static_cast<dst_t *>(dst->data), dst_f16,
+                (int) x->ne[0], gs, gc, gp, eps, sigmoid_gate);
+        }
     } else {
         const ggml_cuda_kernel_launch_params params(dim3(x->ne[1], x->ne[2], x->ne[3]), dim3(256), 0, ctx.stream());
         ggml_cuda_kernel_launch(rms_norm_silu_f32<256, dst_t>, params,
             static_cast<const float *>(x->data), static_cast<const float *>(gamma->data),
             static_cast<const float *>(gate->data), static_cast<dst_t *>(dst->data), dst_f16,
-            (int) x->ne[0], gate->nb[1]/sizeof(float), gate->nb[2]/sizeof(float), gate->nb[3]/sizeof(float), eps, sigmoid_gate);
+            (int) x->ne[0], gs, gc, gp, eps, sigmoid_gate);
     }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (dst_f16 != nullptr) {
@@ -479,6 +583,57 @@ static __global__ void rms_norm_mul_bcast_vec4(
                 reinterpret_cast<float4 *>(dst_row)[i4] = make_float4(
                     scale * v.x * g.x, scale * v.y * g.y, scale * v.z * g.z, scale * v.w * g.w);
             }
+        }
+    }
+}
+
+// Wave 20A: 4-warp-per-CTA float4 rms_norm+mul for ncols <= 128 (0-ULP bit-identical to block_size=32,
+// doubles occupancy, 4x fewer CTAs, 4x L1 reuse of mul).
+template <typename dst_t>
+static __global__ void __launch_bounds__(128) rms_norm_mul_bcast_vec4_w4(
+        const float * __restrict__ x, const float * __restrict__ mul, dst_t * __restrict__ dst,
+        const int ncols, const int nrows, const int64_t stride_row, const int64_t stride_channel,
+        const int64_t stride_sample, const float eps, const int64_t mul_stride_row = 0) {
+    ggml_cuda_pdl_lc();
+    const int row       = blockIdx.x * 4 + threadIdx.y;
+    const int nchannels = gridDim.y;
+    const int channel   = blockIdx.y;
+    const int sample    = blockIdx.z;
+    const int lane      = threadIdx.x;
+    const int n4        = ncols >> 2;
+
+    ggml_cuda_pdl_sync();
+
+    if (row >= nrows) {
+        return;
+    }
+
+    const float4 * x4   = reinterpret_cast<const float4 *>(x + int64_t(sample)*stride_sample + int64_t(channel)*stride_channel + int64_t(row)*stride_row);
+    const float4 * mul4 = reinterpret_cast<const float4 *>(mul + int64_t(row)*mul_stride_row);
+    dst_t * dst_row     = dst + ((int64_t(sample)*nchannels + channel)*nrows + row)*ncols;
+
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 g = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float ss = 0.0f;
+    if (lane < n4) {
+        v  = x4[lane];
+        g  = mul4[lane];
+        ss = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    ss = warp_reduce_sum<WARP_SIZE>(ss);
+    const float scale = rsqrtf(ss / float(ncols) + eps);
+
+    if (lane < n4) {
+        if constexpr (std::is_same_v<dst_t, nv_bfloat16>) {
+            const nv_bfloat162 b0 = __floats2bfloat162_rn(scale * v.x * g.x, scale * v.y * g.y);
+            const nv_bfloat162 b1 = __floats2bfloat162_rn(scale * v.z * g.z, scale * v.w * g.w);
+            uint2 packed;
+            packed.x = *reinterpret_cast<const uint32_t *>(&b0);
+            packed.y = *reinterpret_cast<const uint32_t *>(&b1);
+            reinterpret_cast<uint2 *>(dst_row)[lane] = packed;
+        } else {
+            reinterpret_cast<float4 *>(dst_row)[lane] = make_float4(
+                scale * v.x * g.x, scale * v.y * g.y, scale * v.z * g.z, scale * v.w * g.w);
         }
     }
 }
@@ -976,9 +1131,16 @@ static void rms_norm_mul_f32_cuda(const float *  x,
             (((uintptr_t(x) | uintptr_t(mul) | uintptr_t(dst)) & 15) == 0);
         if (vec4_ok) {
             if (ncols <= 128) {
-                const ggml_cuda_kernel_launch_params lp{blocks_num, dim3(32, 1, 1), 0, stream};
-                ggml_cuda_kernel_launch(rms_norm_mul_bcast_vec4<32, float, 1>, lp,
-                    x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps, eff_mul_stride_row);
+                if (nrows >= 4) {
+                    const dim3 g4((nrows + 3) / 4, nchannels, nsamples);
+                    const ggml_cuda_kernel_launch_params lp{g4, dim3(32, 4, 1), 0, stream};
+                    ggml_cuda_kernel_launch(rms_norm_mul_bcast_vec4_w4<float>, lp,
+                        x, mul, dst, ncols, nrows, stride_row, stride_channel, stride_sample, eps, eff_mul_stride_row);
+                } else {
+                    const ggml_cuda_kernel_launch_params lp{blocks_num, dim3(32, 1, 1), 0, stream};
+                    ggml_cuda_kernel_launch(rms_norm_mul_bcast_vec4<32, float, 1>, lp,
+                        x, mul, dst, ncols, stride_row, stride_channel, stride_sample, eps, eff_mul_stride_row);
+                }
             } else {
                 const ggml_cuda_kernel_launch_params lp{blocks_num, dim3(192, 1, 1), 0, stream};
                 ggml_cuda_kernel_launch(rms_norm_mul_bcast_vec4<192, float, 3>, lp,

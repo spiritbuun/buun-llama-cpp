@@ -18,7 +18,10 @@ bool ggml_cuda_op_mul_mat_fp8_row_t8_mma(
         ggml_tensor * dst,
         const ggml_tensor * hc_res = nullptr,
         const ggml_tensor * hc_inj = nullptr,
-        float hc_inj_scale = 0.0f);
+        float hc_inj_scale = 0.0f,
+        const float * attn_gate = nullptr,
+        int attn_gate_ne0 = 0,
+        int attn_gate_s1 = 0);
 
 // Zero-copy multi-GEMV fusion for 2..4 consecutive row-scaled FP8 E4M3 projections sharing src1
 // (e.g. wqkv + wqkv_gate, wq + wk + wv, ple_key + ple_value).

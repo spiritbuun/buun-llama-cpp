@@ -411,7 +411,6 @@ static __global__ void lightning_indexer_kernel_tile(
     constexpr int TOKENS_PER_BLOCK  = LIGHTNING_INDEXER_TILE_TOKENS;
     constexpr int KEY_LANES         = THREADS_PER_BLOCK / TOKENS_PER_BLOCK;
     constexpr int KEYS_PER_THREAD   = K_VECS_PER_BLOCK / KEY_LANES;
-    constexpr int N_EMBD_H2         = N_EMBD / 2;
 
     static_assert(THREADS_PER_BLOCK % TOKENS_PER_BLOCK == 0, "threads must cover the token tile");
     static_assert(K_VECS_PER_BLOCK % KEY_LANES == 0, "key lanes must cover the key tile");
@@ -421,58 +420,22 @@ static __global__ void lightning_indexer_kernel_tile(
     const int start_batch = blockIdx.y * TOKENS_PER_BLOCK;
     const int i_stream    = blockIdx.z;
 
+    const int kl = tid % KEY_LANES;
+    const int tl = tid / KEY_LANES;
+    const int i_batch = start_batch + tl;
+    const bool has_live = (i_batch < n_batch);
+
+    // Wave 17C: Stream N_EMBD in 2 halves (CHUNK_EMBD = N_EMBD / 2) to halve static SMEM
+    // (34 KB -> 16.8 KB -> ~3x CTA occupancy).
+    constexpr int CHUNK_EMBD = N_EMBD / 2;
+    constexpr int CHUNK_H2   = CHUNK_EMBD / 2;
+    constexpr int CHUNK_4    = CHUNK_EMBD / 4;
+    static_assert(N_EMBD % 8 == 0, "N_EMBD must be divisible by 8");
+
     // the row padding keeps the keys of consecutive threads in distinct banks
-    __shared__ half2 k_shared[K_VECS_PER_BLOCK][N_EMBD_H2 + 1];
-    __shared__ float2 q_shared[N_HEAD][TOKENS_PER_BLOCK][N_EMBD_H2];
+    __shared__ half2 k_shared[K_VECS_PER_BLOCK][CHUNK_H2 + 1];
+    __shared__ float2 q_shared[N_HEAD][TOKENS_PER_BLOCK][CHUNK_H2];
     __shared__ float w_shared[N_HEAD][TOKENS_PER_BLOCK];
-
-    // phase 1 - stage the key tile four elements at a time, rows past n_kv are zero
-
-#pragma unroll
-    for (int i = tid; i < K_VECS_PER_BLOCK * (N_EMBD / 4); i += THREADS_PER_BLOCK) {
-        const int r  = i / (N_EMBD / 4);
-        const int c4 = i % (N_EMBD / 4);
-
-        half2 lo = make_half2(0.0f, 0.0f);
-        half2 hi = lo;
-        if (start_kv + r < n_kv) {
-            const char * k_row = K + k_row_idx(K_idx, start_kv + r)*nbk2 + i_stream*nbk3;
-            if constexpr (TYPE_K == GGML_TYPE_F16) {
-                lo = ((const half2 *) k_row)[2*c4 + 0];
-                hi = ((const half2 *) k_row)[2*c4 + 1];
-            } else {
-                float4 v;
-                if constexpr (TYPE_K == GGML_TYPE_F32) {
-                    v = ((const float4 *) k_row)[c4];
-                } else {
-                    constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
-                    dequantize_k(k_row, &v, c4 * 4);
-                }
-                lo = make_half2(v.x, v.y);
-                hi = make_half2(v.z, v.w);
-            }
-        }
-
-        k_shared[r][2*c4 + 0] = lo;
-        k_shared[r][2*c4 + 1] = hi;
-    }
-
-    // phase 2 - stage the queries and weights of every head, tokens past n_batch are zero
-
-#pragma unroll
-    for (int i = tid; i < N_HEAD * TOKENS_PER_BLOCK * (N_EMBD / 4); i += THREADS_PER_BLOCK) {
-        const int h  = i / (TOKENS_PER_BLOCK * (N_EMBD / 4));
-        const int r  = i / (N_EMBD / 4) % TOKENS_PER_BLOCK;
-        const int c4 = i % (N_EMBD / 4);
-
-        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (start_batch + r < n_batch) {
-            v = *(const float4 *) ((const char *) Q + h*nbq1 + (start_batch + r)*nbq2 + i_stream*nbq3 + c4*sizeof(float4));
-        }
-
-        q_shared[h][r][2*c4 + 0] = make_float2(v.x, v.y);
-        q_shared[h][r][2*c4 + 1] = make_float2(v.z, v.w);
-    }
 
     if (tid < N_HEAD * TOKENS_PER_BLOCK) {
         const int h = tid / TOKENS_PER_BLOCK;
@@ -481,47 +444,103 @@ static __global__ void lightning_indexer_kernel_tile(
             ((const float *) ((const char *) W + (start_batch + r)*nbw1 + i_stream*nbw3))[h] : 0.0f;
     }
 
-    __syncthreads();
-
-    // phase 3 - float products of the widened keys for every head, ReLU, weight
-
-    const int kl = tid % KEY_LANES;
-    const int tl = tid / KEY_LANES;
-
     float qk[N_HEAD][KEYS_PER_THREAD] = { { 0.0f } };
 
-#pragma unroll 8
-    for (int c = 0; c < N_EMBD_H2; ++c) {
-        float2 k_val[KEYS_PER_THREAD];
 #pragma unroll
-        for (int j = 0; j < KEYS_PER_THREAD; ++j) {
-            k_val[j] = __half22float2(k_shared[kl + j*KEY_LANES][c]);
-        }
+    for (int chunk = 0; chunk < 2; ++chunk) {
+        const int c4_base = chunk * CHUNK_4;
+
+        // phase 1 - stage this half of the key tile four elements at a time, rows past n_kv are zero
 #pragma unroll
-        for (int h = 0; h < N_HEAD; ++h) {
-            const float2 q_val = q_shared[h][tl][c];
-#pragma unroll
-            for (int j = 0; j < KEYS_PER_THREAD; ++j) {
-                qk[h][j] = fmaf(k_val[j].x, q_val.x, qk[h][j]);
-                qk[h][j] = fmaf(k_val[j].y, q_val.y, qk[h][j]);
+        for (int i = tid; i < K_VECS_PER_BLOCK * CHUNK_4; i += THREADS_PER_BLOCK) {
+            const int r  = i / CHUNK_4;
+            const int c4 = i % CHUNK_4;
+            const int g4 = c4_base + c4;
+
+            half2 lo = make_half2(0.0f, 0.0f);
+            half2 hi = lo;
+            if (start_kv + r < n_kv) {
+                const char * k_row = K + k_row_idx(K_idx, start_kv + r)*nbk2 + i_stream*nbk3;
+                if constexpr (TYPE_K == GGML_TYPE_F16) {
+                    lo = ((const half2 *) k_row)[2*g4 + 0];
+                    hi = ((const half2 *) k_row)[2*g4 + 1];
+                } else {
+                    float4 v;
+                    if constexpr (TYPE_K == GGML_TYPE_F32) {
+                        v = ((const float4 *) k_row)[g4];
+                    } else {
+                        constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
+                        dequantize_k(k_row, &v, g4 * 4);
+                    }
+                    lo = make_half2(v.x, v.y);
+                    hi = make_half2(v.z, v.w);
+                }
             }
+
+            k_shared[r][2*c4 + 0] = lo;
+            k_shared[r][2*c4 + 1] = hi;
+        }
+
+        // phase 2 - stage this half of the queries of every head, tokens past n_batch are zero
+#pragma unroll
+        for (int i = tid; i < N_HEAD * TOKENS_PER_BLOCK * CHUNK_4; i += THREADS_PER_BLOCK) {
+            const int h  = i / (TOKENS_PER_BLOCK * CHUNK_4);
+            const int r  = (i / CHUNK_4) % TOKENS_PER_BLOCK;
+            const int c4 = i % CHUNK_4;
+            const int g4 = c4_base + c4;
+
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (start_batch + r < n_batch) {
+                v = *(const float4 *) ((const char *) Q + h*nbq1 + (start_batch + r)*nbq2 + i_stream*nbq3 + g4*sizeof(float4));
+            }
+
+            q_shared[h][r][2*c4 + 0] = make_float2(v.x, v.y);
+            q_shared[h][r][2*c4 + 1] = make_float2(v.z, v.w);
+        }
+
+        __syncthreads();
+
+        // phase 3 - float products of the widened keys for every head (skip dead threads in boundary tiles)
+        if (has_live) {
+#pragma unroll 8
+            for (int c = 0; c < CHUNK_H2; ++c) {
+                float2 k_val[KEYS_PER_THREAD];
+#pragma unroll
+                for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                    k_val[j] = __half22float2(k_shared[kl + j*KEY_LANES][c]);
+                }
+#pragma unroll
+                for (int h = 0; h < N_HEAD; ++h) {
+                    const float2 q_val = q_shared[h][tl][c];
+#pragma unroll
+                    for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                        qk[h][j] = fmaf(k_val[j].x, q_val.x, qk[h][j]);
+                        qk[h][j] = fmaf(k_val[j].y, q_val.y, qk[h][j]);
+                    }
+                }
+            }
+        }
+
+        if (chunk == 0) {
+            __syncthreads();
         }
     }
 
     float score[KEYS_PER_THREAD] = { 0.0f };
 
+    if (has_live) {
 #pragma unroll
-    for (int h = 0; h < N_HEAD; ++h) {
+        for (int h = 0; h < N_HEAD; ++h) {
 #pragma unroll
-        for (int j = 0; j < KEYS_PER_THREAD; ++j) {
-            score[j] += fmaxf(qk[h][j], 0.0f) * w_shared[h][tl];
+            for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                score[j] += fmaxf(qk[h][j], 0.0f) * w_shared[h][tl];
+            }
         }
     }
 
     // phase 4 - add the mask and write, consecutive threads write consecutive keys
 
-    const int i_batch = start_batch + tl;
-    if (i_batch >= n_batch) {
+    if (!has_live) {
         return;
     }
 
