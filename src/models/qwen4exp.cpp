@@ -1639,19 +1639,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
     GGML_ASSERT(head_v_dim * num_v_heads == d_inner);
 
-    auto qkvz = build_qkvz(cur, il);
-    ggml_tensor * qkv_mixed = qkvz.first;
-    ggml_tensor * z         = qkvz.second;
-    if (!model.layers[il].wqkv_z && z != nullptr) {
-        // Schedule z before GDN so CUDA FLA unpack can fuse sigmoid(z) and BF16 output;
-        // for decode/verify, also schedule wqkv immediately after z for multi-GEMV fusion.
-        ggml_build_forward_expand(gf, z);
-        if (n_seq_tokens * n_seqs <= 16 && qkv_mixed != nullptr &&
-                qkv_mixed->op == GGML_OP_RESHAPE && qkv_mixed->src[0] != nullptr) {
-            ggml_build_forward_expand(gf, qkv_mixed->src[0]);
-        }
-    }
-
     ggml_tensor * beta  = nullptr;
     ggml_tensor * alpha = nullptr;
     if (model.layers[il].ssm_beta_alpha_cat) {
@@ -1684,6 +1671,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(gate, "gate", il);
 
     gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
+
+    // For decode/verify (T=1..16), emit recurrent gates (gate then beta, matching qwen35_recurrent_gates
+    // fusion order) before qkvz so the CUDA backend can fork gates onto aux stream 1 concurrently with qkvz + conv.
+    if (n_seq_tokens * n_seqs >= 1 && n_seq_tokens * n_seqs <= 16) {
+        ggml_build_forward_expand(gf, gate);
+        ggml_build_forward_expand(gf, beta);
+    }
+
+    auto qkvz = build_qkvz(cur, il);
+    ggml_tensor * qkv_mixed = qkvz.first;
+    ggml_tensor * z         = qkvz.second;
+    if (!model.layers[il].wqkv_z && z != nullptr) {
+        // Schedule z before GDN so CUDA FLA unpack can fuse sigmoid(z) and BF16 output;
+        // for decode/verify, also schedule wqkv immediately after z for multi-GEMV fusion.
+        ggml_build_forward_expand(gf, z);
+        if (n_seq_tokens * n_seqs <= 16 && qkv_mixed != nullptr &&
+                qkv_mixed->op == GGML_OP_RESHAPE && qkv_mixed->src[0] != nullptr) {
+            ggml_build_forward_expand(gf, qkv_mixed->src[0]);
+        }
+    }
 
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);

@@ -200,6 +200,12 @@ void ggml_cuda_moe_cache_mmv_fused(
     float up_min, float up_max, float gate_min, float gate_max,
     cudaStream_t stream);
 
+bool ggml_cuda_op_shexp_gate_scale_t1(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor * shgate_w,
+    const ggml_tensor * shgate_x,
+    ggml_tensor * shexp_out);
+
 #ifdef GGML_CUDA_MOE_CACHE_FLAT_HITS_TEST_INSTRUMENTATION
 void ggml_cuda_moe_cache_flat_hits_test_stats_reset();
 void ggml_cuda_moe_cache_flat_hits_test_stats_get(uint64_t * factor_1, uint64_t * factor_2);

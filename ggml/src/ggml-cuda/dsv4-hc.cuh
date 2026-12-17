@@ -9,7 +9,9 @@ void ggml_cuda_op_dsv4_hc_up_pre_bf16_mma(
         const ggml_tensor * w_up,
         const ggml_tensor * lo,
         ggml_tensor * pre,
-        const float * lo_override = nullptr);
+        const float * lo_override = nullptr,
+        void * mm_scratch = nullptr,
+        bool pre_overlaps_lo = false);
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_op_dsv4_hc_post_rms_norm_inject(
         ggml_backend_cuda_context & ctx,

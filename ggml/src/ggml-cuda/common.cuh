@@ -2067,8 +2067,9 @@ struct ggml_backend_cuda_context {
     const ggml_tensor * last_nvfp4_moe_bf16_dst = nullptr;
     int                 last_nvfp4_moe_gemv_stream = -1;
 
-    // Auxiliary stream (stream 1) fork/join state for overlapping independent
-    // subgraphs (e.g. qwen35_recurrent_gates vs qkvz + conv) inside CUDA graphs.
+    // Auxiliary stream (stream 1) fork/join state for overlapping independent subgraphs
+    // (shared-expert MLP vs router + MoE up, GDN recurrent gates vs qkvz+conv, QSA kpool update vs qkv)
+    // inside eager execution and CUDA graphs.
     cudaEvent_t         aux_fork_ev    = nullptr;
     cudaEvent_t         aux_join_ev    = nullptr;
     const ggml_tensor * aux_pending_t0 = nullptr;
@@ -2095,6 +2096,17 @@ struct ggml_backend_cuda_context {
         }
     }
 
+    void join_aux_stream_nothrow() noexcept {
+        if (aux_pending_t0 != nullptr) {
+            if (streams[device][0] != nullptr && aux_join_ev != nullptr) {
+                if (cudaStreamWaitEvent(streams[device][0], aux_join_ev) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                }
+            }
+            aux_pending_t0 = nullptr;
+            aux_pending_t1 = nullptr;
+        }
+    }
     explicit ggml_backend_cuda_context(int device) :
         device(device),
         name(GGML_CUDA_NAME + std::to_string(device)) {

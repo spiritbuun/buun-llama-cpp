@@ -1629,7 +1629,8 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
     const size_t ids_bytes     = (size_t) n_rows * (size_t) n_expert * sizeof(int32_t);
     const bool   alias_free    = ranges_disjoint(logits, logits_bytes, weights, weights_bytes) &&
                                  ranges_disjoint(logits, logits_bytes, ids, ids_bytes);
-    const int    rows_per_block = (alias_free && n_rows <= 82)
+    const int    nsm_1row      = std::max(82, ggml_cuda_info().devices[ctx.device].nsm);
+    const int    rows_per_block = (alias_free && n_rows <= nsm_1row)
         ? 1
         : std::min(n_rows, TOPK_MOE_ROWS_PER_BLOCK);
     dim3         grid_dims((n_rows + rows_per_block - 1) / rows_per_block, 1, 1);
