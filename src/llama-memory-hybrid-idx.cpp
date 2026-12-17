@@ -642,7 +642,7 @@ void llama_memory_hybrid_idx::mem_idx_stale_copy(llama_seq_id seq_id_src, llama_
 }
 
 // Which pools of the layout the current ubatch must re-pool, in the layout's pool order.
-struct llama_memory_hybrid_idx_context::kpool_state {
+struct llama_memory_hybrid_idx::kpool_state {
     std::vector<uint32_t> is_new;
     // Sequences sharing cells (a seq_cp, or tokens decoded for several sequences) list the same pool once each.
     // canon maps every pool to the first one with its rep, the only entry ever re-pooled or made visible.
@@ -823,7 +823,11 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
     mem_idx_stale_batch = mem->mem_idx_stale_get();
 }
 
-llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() = default;
+llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() {
+    if (mem != nullptr && kpool_st) {
+        mem->kpool_st_pool = std::move(kpool_st);
+    }
+}
 
 bool llama_memory_hybrid_idx_context::next() {
     // Clear only after a successful ubatch.
@@ -855,7 +859,7 @@ bool llama_memory_hybrid_idx_context::apply() {
     if (res && kpool_track()) {
         mem->kpool_layout_update();
         if (!kpool_st) {
-            kpool_st = std::make_unique<kpool_state>();
+            kpool_st = mem->kpool_st_pool ? std::move(mem->kpool_st_pool) : std::make_unique<kpool_state>();
         }
         kpool_build_state(get_ubatch());
         i_kpool = i_cur;
@@ -987,8 +991,12 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
         GGML_ASSERT(ip == st.is_new.size());
 
         // two canonical pools overlap where they both claim a cell; the stamps now also mark claimed members,
-        // a rep cell already holds its own canonical pool
+        // a rep cell already holds its own canonical pool.
+        // O(1) short-circuit when no cell in the KV cache is shared across sequences.
         auto any_partial = [&]() {
+            if (!idx->has_shared_cells()) {
+                return false;
+            }
             for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
                 const auto & sq = lay.seqs[s];
                 for (size_t k = 0; k < sq.pools.size(); ++k) {

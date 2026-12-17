@@ -2049,11 +2049,25 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->debug_graph_size = graph_size;
 
     if (sched->graph.size < graph_size) {
+        const int old_size = sched->graph.size;
         sched->graph.size = graph_size;
         sched->graph.nodes = (ggml_tensor **) realloc(sched->graph.nodes, graph_size * sizeof(struct ggml_tensor *));
         sched->graph.leafs = (ggml_tensor **) realloc(sched->graph.leafs, graph_size * sizeof(struct ggml_tensor *));
+        sched->node_backend_ids      = (int *) realloc(sched->node_backend_ids,      graph_size * sizeof(sched->node_backend_ids[0]));
+        sched->leaf_backend_ids      = (int *) realloc(sched->leaf_backend_ids,      graph_size * sizeof(sched->leaf_backend_ids[0]));
+        sched->prev_node_backend_ids = (int *) realloc(sched->prev_node_backend_ids, graph_size * sizeof(sched->prev_node_backend_ids[0]));
+        sched->prev_leaf_backend_ids = (int *) realloc(sched->prev_leaf_backend_ids, graph_size * sizeof(sched->prev_leaf_backend_ids[0]));
         GGML_ASSERT(sched->graph.nodes != NULL);
         GGML_ASSERT(sched->graph.leafs != NULL);
+        GGML_ASSERT(sched->node_backend_ids != NULL);
+        GGML_ASSERT(sched->leaf_backend_ids != NULL);
+        GGML_ASSERT(sched->prev_node_backend_ids != NULL);
+        GGML_ASSERT(sched->prev_leaf_backend_ids != NULL);
+        const size_t grow_bytes = (size_t) (graph_size - old_size) * sizeof(int);
+        memset(sched->node_backend_ids      + old_size, 0, grow_bytes);
+        memset(sched->leaf_backend_ids      + old_size, 0, grow_bytes);
+        memset(sched->prev_node_backend_ids + old_size, 0, grow_bytes);
+        memset(sched->prev_leaf_backend_ids + old_size, 0, grow_bytes);
     }
     sched->graph.n_nodes = 0;
     sched->graph.n_leafs = 0;
@@ -2834,12 +2848,12 @@ static void ggml_backend_sched_init_graph_state(ggml_backend_sched_t sched) {
     sched->hv_tensor_backend_ids = (int *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
     sched->hv_tensor_copies      = (ggml_tensor **) malloc(sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
 
-    const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
-    const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
-    sched->node_backend_ids = (int *) calloc(nodes_size, sizeof(sched->node_backend_ids[0]));
-    sched->leaf_backend_ids = (int *) calloc(nodes_size, sizeof(sched->leaf_backend_ids[0]));
-    sched->prev_node_backend_ids = (int *) calloc(nodes_size, sizeof(sched->prev_node_backend_ids[0]));
-    sched->prev_leaf_backend_ids = (int *) calloc(nodes_size, sizeof(sched->prev_leaf_backend_ids[0]));
+    // node_backend_ids / leaf_backend_ids / prev_* are grown on demand alongside sched->graph.nodes/leafs
+    // in ggml_backend_sched_split_graph (avoiding 4 x 193*graph_size calloc per graph slot).
+    sched->node_backend_ids      = NULL;
+    sched->leaf_backend_ids      = NULL;
+    sched->prev_node_backend_ids = NULL;
+    sched->prev_leaf_backend_ids = NULL;
 
     sched->context_buffer = (char *) malloc(sched->context_buffer_size);
 

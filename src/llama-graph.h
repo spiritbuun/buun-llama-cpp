@@ -1007,8 +1007,20 @@ struct llm_graph_params {
             );
 
         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
-        //   the reason is because the set of attention streams would be different for different sequences
-        if (can_reuse_ubatch && ubatch.equal_seqs()) {
+        //   the reason is because the set of attention streams would be different for different sequences.
+        // With kv_unified (single attention stream), graph topology does not depend on which subset
+        // of sequence IDs is active (KV masks, recurrent s_copy/view_path, and QSA kpool inputs all update
+        // dynamically per ubatch in set_input / can_reuse), eliminating multi-stream subset graph-rebuild thrashing.
+        const bool seq_ids_affect_topology =
+            !(cparams.kv_unified && other.cparams.kv_unified &&
+              arch != LLM_ARCH_DFLASH_DRAFT &&
+              arch != LLM_ARCH_GEMMA4_DFLASH_DRAFT &&
+              arch != LLM_ARCH_DFLASH &&
+              !cparams.dflash_fused_inject &&
+              !cparams.dflash_oneg_stage &&
+              !cparams.dflash_inject_stage &&
+              samplers.empty());
+        if (can_reuse_ubatch && ubatch.equal_seqs() && seq_ids_affect_topology) {
             if (!ubatch.data) {
                 // if the old ubatch does not own it's data, then we cannot guarantee that it is still alive, and
                 //   therefore we cannot perform the sequence id check. normally should never happen

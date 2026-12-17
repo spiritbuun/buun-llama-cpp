@@ -108,6 +108,7 @@ public:
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
     struct kpool_layout;
+    struct kpool_state;
     const kpool_layout & kpool_layout_update();
     const kpool_layout & kpool_layout_get() const;
     using stale_pos_t = std::array<llama_pos, LLAMA_MAX_SEQ>;
@@ -133,6 +134,7 @@ private:
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
     std::unique_ptr<kpool_layout> kpool_lay;
+    std::unique_ptr<kpool_state>  kpool_st_pool;
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
     void mem_idx_stale_copy(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, bool dst_empty);
@@ -224,7 +226,7 @@ private:
     size_t i_cur = 0;
 
     // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
-    struct kpool_state;
+    using kpool_state = llama_memory_hybrid_idx::kpool_state;
     kpool_state kpool_build_sizes() const;
     void kpool_build_state(const llama_ubatch & ubatch);
     const kpool_state & kpool_cur() const;

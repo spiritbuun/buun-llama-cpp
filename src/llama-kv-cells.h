@@ -143,6 +143,8 @@ public:
         std::swap(head, other.head);
         std::swap(n_changes, other.n_changes);
         std::swap(has_shift, other.has_shift);
+        std::swap(n_shared, other.n_shared);
+        std::swap(in_bulk_touch, other.in_bulk_touch);
         std::swap(used, other.used);
         pos.swap(other.pos);
         ext.swap(other.ext);
@@ -178,6 +180,7 @@ public:
         touch_all();
 
         has_shift = false;
+        n_shared  = 0;
 
         used.clear();
 
@@ -234,6 +237,31 @@ public:
     bool get_has_shift() const {
         return has_shift;
     }
+
+    bool has_shared_cells() const {
+        return n_shared > 0;
+    }
+
+    static constexpr uint32_t N_CHANGES = 256;
+
+    // Suppress per-cell atomic rev increments during bulk (>N_CHANGES) mutations
+    // and publish a single touch_all() on scope exit.
+    struct bulk_touch_guard {
+        llama_kv_cells & c;
+        bool active;
+        bulk_touch_guard(llama_kv_cells & cells, bool enable)
+                : c(cells), active(enable && !cells.in_bulk_touch) {
+            if (active) {
+                c.in_bulk_touch = true;
+            }
+        }
+        ~bulk_touch_guard() {
+            if (active) {
+                c.in_bulk_touch = false;
+                c.touch_all();
+            }
+        }
+    };
 
     // Every metadata mutation takes a process-unique revision, so two cell sets with the same
     // revision hold the same metadata, copies included. Consumers that derive per-cell layouts
@@ -338,9 +366,15 @@ public:
                 seq_pos_rm(i + j);
             }
 
+            if (seq[idx].count() > 1) {
+                --n_shared;
+            }
             pos[idx] = other.pos[j];
             ext[idx] = other.ext[j];
             seq[idx] = other.seq[j];
+            if (seq[idx].count() > 1) {
+                ++n_shared;
+            }
 
             if (pos[idx] != -1) {
                 seq_pos_add(i + j);
@@ -371,9 +405,15 @@ public:
                 seq_pos_rm(idx);
             }
 
+            if (seq[idx].count() > 1) {
+                --n_shared;
+            }
             pos[idx] = other.pos[j];
             ext[idx] = other.ext[j];
             seq[idx] = other.seq[j];
+            if (seq[idx].count() > 1) {
+                ++n_shared;
+            }
 
             if (pos[idx] != -1) {
                 seq_pos_add(idx);
@@ -391,6 +431,9 @@ public:
         assert(pos[i] != -1);
 
         seq_pos_rm(i);
+        if (seq[i].count() > 1) {
+            --n_shared;
+        }
         seq[i].reset();
 
         pos[i] = -1;
@@ -410,6 +453,9 @@ public:
         assert(pos[i] != -1);
         assert(seq_id >= 0);
 
+        if (seq[i].count() == 2) {
+            --n_shared;
+        }
         seq[i].reset(seq_id);
         seq_pos_dec(seq_id, i);
         touch(i);
@@ -427,12 +473,47 @@ public:
         return false;
     }
 
+    // O(log N + K) range removal of all cells with pos in [p0, p1) for seq_id using sorted seq_pos.
+    template <typename F>
+    uint32_t seq_rm_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, F && on_rm) {
+        assert(seq_id >= 0 && seq_id < LLAMA_MAX_SEQ);
+        auto & sp = seq_pos[seq_id];
+        auto it = sp.lower_bound({ p0, 0 });
+        uint32_t count = 0;
+        while (it != sp.end() && it->first < p1) {
+            const llama_pos cpos = it->first;
+            const uint32_t  i    = it->second;
+            it = sp.erase(it);
+            assert(seq[i].test(seq_id));
+            const size_t prev_cnt = seq[i].count();
+            if (prev_cnt == 2) {
+                --n_shared;
+            }
+            seq[i].reset(seq_id);
+            touch(i);
+            bool became_empty = false;
+            if (prev_cnt == 1) {
+                pos[i] = -1;
+                ext[i].reset();
+                shift[i] = 0;
+                used.erase(i);
+                became_empty = true;
+            }
+            on_rm(i, cpos, became_empty);
+            ++count;
+        }
+        return count;
+    }
+
     // return true if the cell becomes empty (i.e. it did not contain seq_id before the call)
     bool seq_keep(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());
 
         if (seq[i].test(seq_id)) {
             seq_pos_rm(i);
+            if (seq[i].count() > 1) {
+                --n_shared;
+            }
             seq[i].reset();
 
             seq[i].set(seq_id);
@@ -444,6 +525,9 @@ public:
 
         if (seq[i].any()) {
             seq_pos_rm(i);
+            if (seq[i].count() > 1) {
+                --n_shared;
+            }
             seq[i].reset();
 
             pos[i] = -1;
@@ -535,6 +619,9 @@ public:
         seq_pos_inc(seq_id, i);
         // Publish membership only after the allocating index insertion succeeds.
         seq[i].set(seq_id);
+        if (seq[i].count() == 2) {
+            ++n_shared;
+        }
         touch(i);
     }
 
@@ -740,6 +827,9 @@ private:
         has_shift = has_shift || rotate_key;
 
         if (pos[i] < 0) {
+            if (seq[i].count() > 1) {
+                --n_shared;
+            }
             seq[i].reset();
             pos[i] = -1;
             shift[i] = 0;
@@ -760,6 +850,9 @@ private:
     }
 
     void touch(uint32_t i) {
+        if (in_bulk_touch) {
+            return;
+        }
         const uint64_t r = next_rev();
         changes[head] = { rev, i };
         head = (head + 1) % N_CHANGES;
@@ -778,14 +871,14 @@ private:
         uint32_t cell;
     };
 
-    static constexpr uint32_t N_CHANGES = 256;
-
     uint64_t rev = next_rev();
     std::array<change, N_CHANGES> changes;
     uint32_t head      = 0;
     uint32_t n_changes = 0;
 
     bool has_shift = false;
+    uint32_t n_shared = 0;
+    bool in_bulk_touch = false;
 
     // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)
     llama_kv_idx_set used;
@@ -830,9 +923,11 @@ private:
     }
 
     void seq_pos_inc(llama_seq_id s, uint32_t i) {
-        const bool inserted = seq_pos[s].insert({ pos[i], i }).second;
-        assert(inserted);
-        GGML_UNUSED(inserted);
+        auto & sp = seq_pos[s];
+        const size_t before = sp.size();
+        sp.emplace_hint(sp.end(), pos[i], i);
+        assert(sp.size() == before + 1);
+        GGML_UNUSED(before);
     }
 
     // remove cell i

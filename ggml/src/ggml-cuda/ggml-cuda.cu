@@ -4356,7 +4356,20 @@ static bool ggml_cuda_graph_needs_humming_init(ggml_backend_cuda_context * cuda_
 
 // Prefill-width splits are compute bound, so replay saves little, while each executable pins VRAM
 // per split. Graphs are kept for decode, verify and draft widths, and for pipelined prefill.
-static constexpr int64_t ggml_cuda_graph_max_tokens = 128;
+// Override via GGML_CUDA_GRAPH_MAX_TOKENS if wider graph capture is explicitly desired.
+static int64_t ggml_cuda_graph_max_tokens_get() {
+    static const int64_t val = []() -> int64_t {
+        const char * e = std::getenv("GGML_CUDA_GRAPH_MAX_TOKENS");
+        if (e != nullptr && e[0] != '\0') {
+            const int64_t v = std::atoll(e);
+            if (v > 0) {
+                return v;
+            }
+        }
+        return 128;
+    }();
+    return val;
+}
 
 static bool ggml_backend_cuda_step_capturable(ggml_backend_t backend, ggml_cgraph * cgraph) {
 #ifdef USE_CUDA_GRAPH
@@ -4372,7 +4385,7 @@ static bool ggml_backend_cuda_step_capturable(ggml_backend_t backend, ggml_cgrap
         return false;
     }
     int64_t n_tokens = 0;
-    if (!ggml_cuda_graph_check_compability(cgraph, cuda_ctx->device, &n_tokens) || n_tokens > ggml_cuda_graph_max_tokens) {
+    if (!ggml_cuda_graph_check_compability(cgraph, cuda_ctx->device, &n_tokens) || n_tokens > ggml_cuda_graph_max_tokens_get()) {
         return false;
     }
 #if !defined(GGML_USE_HIP)
@@ -8220,7 +8233,7 @@ static uint64_t ggml_cuda_graph_get_key(ggml_cgraph * cgraph, int device, bool *
 
     int64_t n_tokens = 0;
     const bool compatible = ggml_cuda_graph_check_compability(cgraph, device, &n_tokens);
-    const bool wide = n_tokens > ggml_cuda_graph_max_tokens;
+    const bool wide = n_tokens > ggml_cuda_graph_max_tokens_get();
     const uint64_t key = compatible && (!wide || cgraph->pipelined) ? ggml_cuda_graph_shape_key(cgraph) : ggml_cuda_graph_uncapturable_key;
     if (cgraph->uid != 0) {
         if (device_cache.size() >= 4096) {
@@ -16669,11 +16682,11 @@ static int ggml_cuda_try_fuse_mm_multi(ggml_backend_cuda_context * cuda_ctx, ggm
                     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
                     const size_t bytes_needed = size_t(M_total) * size_t(K_in) * sizeof(nv_bfloat16);
                     size_t free_b = 0, total_b = 0;
-                    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                    if (cuda_ctx->bf16_packed_weights_bytes + bytes_needed <= (2ULL << 30) &&
+                            cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
                             cap_status == cudaStreamCaptureStatusNone &&
                             cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-                            free_b > (2ULL << 30) + bytes_needed &&
-                            cuda_ctx->bf16_packed_weights_bytes + bytes_needed <= (2ULL << 30)) {
+                            free_b > (2ULL << 30) + bytes_needed) {
                         nv_bfloat16 * dev_ptr = nullptr;
                         if (cudaMalloc(&dev_ptr, bytes_needed) == cudaSuccess) {
                             ggml_backend_cuda_context::bf16_packed_weight_entry entry;

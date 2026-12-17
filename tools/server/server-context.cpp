@@ -22152,6 +22152,22 @@ private:
                         // the lifecycle owner is guaranteed to refuse.
                         do_checkpoint = false;
                     }
+                    // Skip saving multi-tens-of-MB hybrid recurrent checkpoints (e.g. Qwen4 63 MiB
+                    // GDN state) for tiny prompts (< LLAMA_CHECKPOINT_MIN_RECURRENT_TOKENS, default 64):
+                    // saving + restoring tens of MB over PCIe is much slower than re-prefilling.
+                    if (do_checkpoint) {
+                        static const int64_t min_recurrent_ckpt_tokens = []() -> int64_t {
+                            const char * e = std::getenv("LLAMA_CHECKPOINT_MIN_RECURRENT_TOKENS");
+                            return e ? std::atoll(e) : 64;
+                        }();
+                        if (min_recurrent_ckpt_tokens > 0 && ckpt_n_tokens < min_recurrent_ckpt_tokens) {
+                            const size_t est_ckpt_bytes =
+                                llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                            if (est_ckpt_bytes >= (size_t(16) << 20)) {
+                                do_checkpoint = false;
+                            }
+                        }
+                    }
                     std::list<common_prompt_checkpoint> staged;
                     if (do_checkpoint) {
                         // Stage the complete checkpoint in a detached list node before evicting

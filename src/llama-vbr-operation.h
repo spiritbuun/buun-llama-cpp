@@ -162,7 +162,7 @@ struct vbr_operation_target {
 };
 
 struct vbr_operation_binding {
-    static constexpr uint8_t MAX_TARGETS = 16;
+    static constexpr uint8_t MAX_TARGETS = 80;
 
     vbr_operation_id    operation_id = {};
     vbr_operation_kind  kind         = vbr_operation_kind::retier_freeze;

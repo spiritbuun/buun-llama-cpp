@@ -81,8 +81,12 @@ static __global__ void rope_norm(const T *            x,
     // Fusion optimization: ROPE + VIEW + SET_ROWS.
     // The rope output is viewed as a 1D tensor and offset based on a row index in row_indices.
     if (set_rows_stride != 0) {
+        const int64_t ridx = row_indices[i2];
+        if (ridx < 0) {
+            return;
+        }
         idst = i1 * s1 + i0;
-        idst += row_indices[i2] * set_rows_stride;
+        idst += ridx * set_rows_stride;
     }
 
     const auto & store_coaelsced = [&](float x0, float x1) {
@@ -163,8 +167,12 @@ static __global__ void rope_neox(const T *            x,
     // Fusion optimization: ROPE + VIEW + SET_ROWS.
     // The rope output is viewed as a 1D tensor and offset based on a row index in row_indices.
     if (set_rows_stride != 0) {
+        const int64_t ridx = row_indices[i2];
+        if (ridx < 0) {
+            return;
+        }
         idst = i1 * s1 + i0 / 2;
-        idst += row_indices[i2] * set_rows_stride;
+        idst += ridx * set_rows_stride;
     }
 
     if (i0 < n_offs || i0 >= n_offs + n_dims) {
@@ -240,8 +248,12 @@ static __global__ void rope_multi(const T *            x,
     ggml_cuda_pdl_sync();
     // Fusion optimization: ROPE + VIEW + SET_ROWS (same contract as rope_neox).
     if (set_rows_stride != 0) {
+        const int64_t ridx = row_indices[i2];
+        if (ridx < 0) {
+            return;
+        }
         idst = i1 * s1 + i0 / 2;
-        idst += row_indices[i2] * set_rows_stride;
+        idst += ridx * set_rows_stride;
     }
     if (i0 < n_offs || i0 >= n_offs + n_dims) {
         if (inplace) {

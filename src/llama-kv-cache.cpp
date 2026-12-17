@@ -232,7 +232,13 @@ uint32_t llama_kv_cache::get_pad_floor() const {
     }();
     const uint32_t arch_default =
         (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_QWEN4EXP) ? 512u : 256u;
-    const uint32_t base_cells = env_raw > 0 ? (uint32_t) env_raw : arch_default;
+    uint32_t base_cells = env_raw > 0 ? (uint32_t) env_raw : arch_default;
+    // In unified multi-stream caches (n_seq_max >= 16), 256-512 cells is only a few tokens/stream,
+    // causing frequent n_kv shape changes and full graph rebuilds. Padding to 2048 stays <= QSA's
+    // indexer_top_k (2048) while cutting rebuilds dramatically.
+    if (env_raw < 0 && n_stream == 1 && n_seq_max >= 16 && get_size() >= 2048u) {
+        base_cells = std::max(base_cells, 2048u);
+    }
     return std::max(base_cells, model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ? 2048u : base_cells);
 }
 
@@ -2524,35 +2530,31 @@ bool llama_kv_cache::seq_rm_impl(
                     vbr_generation_stamp_kind::membership)
                 : vbr_generation_event{};
 
-        const uint32_t n_cells  = cells.used_max_p1();
-        uint32_t       new_head = cells.size();
+        uint32_t new_head = cells.size();
 
-        for (uint32_t i = 0; i < n_cells; ++i) {
-            if (!cells.pos_in(i, p0, p1)) {
-                continue;
-            }
+        const llama_pos rm_lo = std::max(smin, p0);
+        const llama_pos rm_hi = (p1 == std::numeric_limits<llama_pos>::max()) ? smax : std::min(smax, p1 - 1);
+        const bool use_bulk_touch = rm_hi >= rm_lo && (rm_hi - rm_lo + 1) > (llama_pos) llama_kv_cells::N_CHANGES;
+        llama_kv_cells::bulk_touch_guard bulk_guard(cells, use_bulk_touch);
 
-            if (cells.seq_has(i, seq_id)) {
-                changed = true;
-                const llama_pos rm_pos = cells.pos_get(i);
-                const bool became_empty = cells.seq_rm(i, seq_id);
-                if (commit && vbr_ownership_) {
-                    vbr_ownership_->remove_cell(stream, seq_id, i, rm_pos);
-                }
-                if (commit) {
-                    vbr_stamp(mutation_op, generation_event, i, seq_id, rm_pos);
-                }
-                if (!became_empty) {
-                    continue;
-                }
-                if (i < vbr_stash_rows_) {
-                    vbr_stash_dirty_ = true; // a sink cell can now be rewritten by another request
-                }
-                if (new_head == cells.size()) {
-                    new_head = i;
-                }
+        cells.seq_rm_range(seq_id, p0, p1, [&](uint32_t i, llama_pos rm_pos, bool became_empty) {
+            changed = true;
+            if (commit && vbr_ownership_) {
+                vbr_ownership_->remove_cell(stream, seq_id, i, rm_pos);
             }
-        }
+            if (commit) {
+                vbr_stamp(mutation_op, generation_event, i, seq_id, rm_pos);
+            }
+            if (!became_empty) {
+                return;
+            }
+            if (i < vbr_stash_rows_) {
+                vbr_stash_dirty_ = true; // a sink cell can now be rewritten by another request
+            }
+            if (i < new_head) {
+                new_head = i;
+            }
+        });
 
         // If we freed up a slot, set head to it so searching can start there.
         if (new_head != cells.size() && new_head < head) {
@@ -3314,7 +3316,29 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare_with_slots(
                 !vbr_freeze_preserve_empty_tiers_) {
                 vbr_full_reset();
             }
-            vbr_shrink_watermark(); // occupancy drops release phantom tail pages first
+            // Avoid VMM unmap/remap ping-pong during transient occupancy dips while auto-budget
+            // has >50% headroom and no VBR degrades are active. Idle reclaim still runs in breathe(),
+            // and explicit budgets, freeze tests, active degrades, or >50% utilization shrink immediately.
+            const bool vbr_shrink_allow = [&]() {
+                static const bool eager_env = [] {
+                    const char * e = getenv("LLAMA_VBR_EAGER_SHRINK");
+                    return e != nullptr && atoi(e) != 0;
+                }();
+                if (eager_env || vbr_freeze_ || vbr_budget_explicit_ ||
+                    vbr_degrade_cursor_ > 0 || vbr_runtime_was_over_ || vbr_tree_forced()) {
+                    return true;
+                }
+                size_t mapped_total = 0;
+                for (const auto & p : vbr_pools_) {
+                    if (p.vmm != nullptr) {
+                        mapped_total += p.be->vmm_pool_mapped(p.vmm);
+                    }
+                }
+                return mapped_total * 2 >= vbr_budget_bytes_;
+            }();
+            if (vbr_shrink_allow) {
+                vbr_shrink_watermark(wm_next); // occupancy drops release phantom tail pages first (never below incoming batch watermark)
+            }
 
             // promote pacing: ONE step per boundary, and only after a quiet window (no degrade in
             // the last 4 boundaries). Promotes re-encode aged rows from degraded recon — error
@@ -4012,10 +4036,10 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                     vbr_generation_stamp_kind::dependency)
                 : vbr_generation_event{};
         std::optional<vbr_generation_event> reuse_event;  // Lazily minted at first reuse.
+        auto & cells = v_cells[stream];
+        llama_kv_cells::bulk_touch_guard bulk_guard(cells, sinfo.size() > llama_kv_cells::N_CHANGES);
         for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
             const uint32_t i = s*sinfo.size() + ii;
-
-            auto & cells = v_cells[sinfo.strm[s]];
 
             const auto idx = sinfo.idxs[s][ii];
 
@@ -8729,8 +8753,8 @@ void llama_kv_cache::vbr_full_reset() {
 // size. The rows shrunk away keep
 // valid current-tier bytes, so no scrub is needed; regrowth remaps zero-filled pages on demand.
 // 25% hysteresis so growth/trim jitter cannot thrash map/unmap.
-void llama_kv_cache::vbr_shrink_watermark() {
-    uint32_t wm_now = vbr_watermark_cells(0);
+void llama_kv_cache::vbr_shrink_watermark(uint32_t wm_floor) {
+    uint32_t wm_now = std::max(vbr_watermark_cells(0), wm_floor);
     const bool shrink_needed = std::any_of(
         vbr_pools_.begin(), vbr_pools_.end(), [&](const auto & pool) {
             return pool.vmm != nullptr &&
@@ -8745,7 +8769,7 @@ void llama_kv_cache::vbr_shrink_watermark() {
             cache->vbr_capture_controller_write_end();
         }
     } capture_guard { this };
-    wm_now = vbr_watermark_cells(0);
+    wm_now = std::max(vbr_watermark_cells(0), wm_floor);
     for (auto & pool : vbr_pools_) {
         if (pool.vmm == nullptr || wm_now + wm_now / 4 >= pool.wm_cells) {
             continue;
@@ -12150,6 +12174,15 @@ uint32_t llama_kv_cache::get_n_seq_max() const {
 
 uint32_t llama_kv_cache::get_n_stream() const {
     return n_stream;
+}
+
+bool llama_kv_cache::has_shared_cells() const {
+    for (const auto & cells : v_cells) {
+        if (cells.has_shared_cells()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 uint32_t llama_kv_cache::get_stream_for_seq(llama_seq_id seq_id) const {

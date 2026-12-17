@@ -33,6 +33,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <cinttypes>
 #include <cmath>
@@ -43,6 +44,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <typeinfo>
 #include <unordered_map>
 
@@ -6540,7 +6542,7 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
         for (int64_t i = 0; i < n_outputs; ++i) {
             int64_t out_id = out_ids[i];
             output_ids[out_id] = i;
-            if (out_id != i) {
+            if (i > 0 && out_id < out_ids[i - 1]) {
                 sorted_output = false;
             }
         }
@@ -6551,24 +6553,33 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
             GGML_ASSERT((size_t) n_outputs == out_ids.size());
 
             raw_logits_dev_row.resize(n_outputs);
+            std::vector<uint32_t> order(n_outputs);
+            std::vector<uint32_t> cur_at(n_outputs);
+            std::vector<uint32_t> loc(n_outputs);
             for (uint32_t i = 0; i < (uint32_t) n_outputs; ++i) {
                 raw_logits_dev_row[i] = (int32_t) i;
+                order[i]  = i;
+                cur_at[i] = i;
+                loc[i]    = i;
             }
 
-            // TODO: is there something more efficient which also minimizes swaps?
-            // selection sort, to minimize swaps (from https://en.wikipedia.org/wiki/Selection_sort)
-            for (uint32_t i = 0; i < n_outputs - 1; ++i) {
-                uint32_t j_min = i;
-                for (uint32_t j = i + 1; j < n_outputs; ++j) {
-                    if (out_ids[j] < out_ids[j_min]) {
-                        j_min = j;
-                    }
-                }
+            // O(N log N) exact minimum-swap sequence equivalent to selection sort
+            std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+                return out_ids[a] < out_ids[b];
+            });
+            for (uint32_t i = 0; i < (uint32_t) n_outputs - 1; ++i) {
+                const uint32_t target = order[i];
+                const uint32_t j_min  = loc[target];
                 if (j_min == i) {
                     continue;
                 }
+                const uint32_t prev_at_i = cur_at[i];
                 std::swap(out_ids[i], out_ids[j_min]);
                 std::swap(raw_logits_dev_row[i], raw_logits_dev_row[j_min]);
+                cur_at[i]       = target;
+                cur_at[j_min]   = prev_at_i;
+                loc[target]     = i;
+                loc[prev_at_i]  = j_min;
 
                 // remember the swaps and apply them lazily upon logits/embeddings access
                 output_swaps.push_back({ i, j_min });
@@ -6576,7 +6587,7 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
 
             std::fill(output_ids.begin(), output_ids.end(), -1);
 
-            for (uint32_t i = 0; i < n_outputs; ++i) {
+            for (uint32_t i = 0; i < (uint32_t) n_outputs; ++i) {
                 output_ids[out_ids[i]] = i;
             }
         }
@@ -6939,6 +6950,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     } else if (model.arch == LLM_ARCH_HRM_TEXT) {
         // the 128-slot looped graph needs roughly one stack per token budget
         res = std::max<uint32_t>(n_tokens * 80, 64u * model.n_tensors());
+    } else if (model.arch == LLM_ARCH_QWEN4EXP && cparams.fused_gdn_ar && cparams.fused_gdn_ch) {
+        // Fused GDN keeps node count O(n_layer), independent of n_tokens
+        // (~5.8K nodes for 40L Qwen4 at ubatch=4096 vs 172K with the legacy n_tokens*40 bound).
+        res = std::max<uint32_t>(16384u, 12u * model.n_tensors());
     } else if (model.arch == LLM_ARCH_QWEN3NEXT ||
         model.arch == LLM_ARCH_KIMI_LINEAR ||
         model.arch == LLM_ARCH_BAILINGMOE3 ||
@@ -7383,13 +7398,232 @@ private:
     size_t size_written = 0;
 };
 
+struct llama_io_stage_ctx {
+    const std::vector<ggml_backend_ptr> * backends   = nullptr;
+    ggml_backend_buffer_ptr             * stage_buf  = nullptr;
+    ggml_backend_buffer_type_t          * stage_buft = nullptr;
+
+    ggml_backend_t find_backend(ggml_backend_dev_t dev) const {
+        if (!backends || !dev) {
+            return nullptr;
+        }
+        for (const auto & be : *backends) {
+            if (be && ggml_backend_get_device(be.get()) == dev) {
+                return be.get();
+            }
+        }
+        return nullptr;
+    }
+
+    uint8_t * ensure_stage(ggml_backend_buffer_type_t host_buft, size_t need_bytes, size_t & out_cap) const {
+        if (!stage_buf || !stage_buft || !host_buft || need_bytes == 0) {
+            out_cap = 0;
+            return nullptr;
+        }
+        static constexpr size_t MAX_STAGE_BYTES = 128ull * 1024 * 1024;
+        const size_t target = std::min(need_bytes, MAX_STAGE_BYTES);
+        if (!(*stage_buf) || *stage_buft != host_buft || ggml_backend_buffer_get_size(stage_buf->get()) < target) {
+            stage_buf->reset(ggml_backend_buft_alloc_buffer(host_buft, target));
+            *stage_buft = (*stage_buf) ? host_buft : nullptr;
+        }
+        if (!(*stage_buf)) {
+            out_cap = 0;
+            return nullptr;
+        }
+        out_cap = ggml_backend_buffer_get_size(stage_buf->get());
+        return static_cast<uint8_t *>(ggml_backend_buffer_get_base(stage_buf->get()));
+    }
+};
+
+// Lightweight 4-thread parallel memcpy pool for large (>= 8 MiB) pinned checkpoint staging.
+struct llama_io_copy_item {
+    uint8_t       * dst;
+    const uint8_t * src;
+    size_t          size;
+};
+
+class llama_io_copy_pool {
+public:
+    static constexpr int N_WORKERS = 3; // + caller thread = 4 parallel host memcpy streams
+
+    static llama_io_copy_pool & instance() {
+        static llama_io_copy_pool pool;
+        return pool;
+    }
+
+    void run(const llama_io_copy_item * items, size_t n_items) {
+        if (n_items == 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> call_lk(call_mtx_);
+        std::unique_lock<std::mutex> lk(mtx_);
+        cur_items_ = items;
+        cur_count_ = n_items;
+        next_idx_.store(0, std::memory_order_relaxed);
+        done_workers_ = 0;
+        ++gen_;
+        lk.unlock();
+        cv_work_.notify_all();
+
+        worker_loop_once();
+
+        lk.lock();
+        cv_done_.wait(lk, [&]() { return done_workers_ == N_WORKERS; });
+    }
+
+private:
+    llama_io_copy_pool() {
+        for (int i = 0; i < N_WORKERS; ++i) {
+            workers_[i] = std::thread([this]() {
+                uint64_t seen = 0;
+                for (;;) {
+                    std::unique_lock<std::mutex> lk(mtx_);
+                    cv_work_.wait(lk, [&]() { return stop_ || gen_ != seen; });
+                    if (stop_) {
+                        return;
+                    }
+                    seen = gen_;
+                    lk.unlock();
+                    worker_loop_once();
+                    lk.lock();
+                    if (++done_workers_ == N_WORKERS) {
+                        cv_done_.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    ~llama_io_copy_pool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            stop_ = true;
+        }
+        cv_work_.notify_all();
+        for (int i = 0; i < N_WORKERS; ++i) {
+            if (workers_[i].joinable()) {
+                workers_[i].join();
+            }
+        }
+    }
+
+    void worker_loop_once() {
+        const llama_io_copy_item * items = cur_items_;
+        const size_t n = cur_count_;
+        for (;;) {
+            const size_t idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= n) {
+                break;
+            }
+            memcpy(items[idx].dst, items[idx].src, items[idx].size);
+        }
+    }
+
+    std::mutex              call_mtx_;
+    std::mutex              mtx_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::thread             workers_[N_WORKERS];
+    const llama_io_copy_item * cur_items_ = nullptr;
+    size_t                  cur_count_    = 0;
+    std::atomic<size_t>     next_idx_{0};
+    uint64_t                gen_          = 0;
+    int                     done_workers_ = 0;
+    bool                    stop_         = false;
+};
+
+static void llama_io_memcpy_batch(const std::vector<llama_io_copy_item> & items, size_t total_bytes) {
+    if (items.size() >= 4 && total_bytes >= 8ull * 1024 * 1024) {
+        llama_io_copy_pool::instance().run(items.data(), items.size());
+    } else {
+        for (const auto & it : items) {
+            memcpy(it.dst, it.src, it.size);
+        }
+    }
+}
+
 class llama_io_write_host : public llama_io_write_i {
 public:
     llama_io_write_host(
-            uint8_t * p, size_t len) : ptr(p), buf_size(len) {}
+            uint8_t * p, size_t len, llama_io_stage_ctx stage = {}) : ptr(p), buf_size(len), stage(stage) {}
 
     ~llama_io_write_host() {
-        // TODO: add backend support to batch tensor_get? or some other way to speed this up
+        if (winfos.empty()) {
+            return;
+        }
+        if (stage.backends != nullptr && stage.stage_buf != nullptr && winfos.size() >= 4) {
+            // Find primary non-host device and total bytes to stage through pinned host memory
+            ggml_backend_dev_t primary_dev = nullptr;
+            size_t total_dev_bytes = 0;
+            for (const auto & w : winfos) {
+                if (w.size == 0 || !w.tensor || !w.tensor->buffer || ggml_backend_buffer_is_host(w.tensor->buffer)) {
+                    continue;
+                }
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w.tensor->buffer));
+                if (dev != nullptr) {
+                    if (primary_dev == nullptr) {
+                        primary_dev = dev;
+                    }
+                    if (dev == primary_dev) {
+                        total_dev_bytes += (w.size + 63u) & ~size_t(63u);
+                    }
+                }
+            }
+            ggml_backend_t be = stage.find_backend(primary_dev);
+            ggml_backend_buffer_type_t host_buft = primary_dev ? ggml_backend_dev_host_buffer_type(primary_dev) : nullptr;
+            size_t stage_cap = 0;
+            uint8_t * stage_base = (be && host_buft && total_dev_bytes > 0)
+                ? stage.ensure_stage(host_buft, total_dev_bytes, stage_cap)
+                : nullptr;
+            if (stage_base != nullptr && stage_cap > 0) {
+                struct pending_copy {
+                    uint8_t * dst;
+                    size_t    stage_off;
+                    size_t    size;
+                };
+                std::vector<pending_copy> pending;
+                pending.reserve(winfos.size());
+                size_t stage_pos = 0;
+                auto flush = [&]() {
+                    if (pending.empty()) {
+                        return;
+                    }
+                    ggml_backend_synchronize(be);
+                    std::vector<llama_io_copy_item> copies;
+                    copies.reserve(pending.size());
+                    size_t bytes = 0;
+                    for (const auto & p : pending) {
+                        copies.push_back({ p.dst, stage_base + p.stage_off, p.size });
+                        bytes += p.size;
+                    }
+                    llama_io_memcpy_batch(copies, bytes);
+                    pending.clear();
+                    stage_pos = 0;
+                };
+                for (const auto & winfo : winfos) {
+                    if (winfo.size == 0) {
+                        continue;
+                    }
+                    const bool is_primary_dev = winfo.tensor && winfo.tensor->buffer &&
+                        !ggml_backend_buffer_is_host(winfo.tensor->buffer) &&
+                        ggml_backend_buft_get_device(ggml_backend_buffer_get_type(winfo.tensor->buffer)) == primary_dev;
+                    if (!is_primary_dev || winfo.size > stage_cap) {
+                        flush();
+                        ggml_backend_tensor_get(winfo.tensor, winfo.ptr, winfo.offset, winfo.size);
+                        continue;
+                    }
+                    const size_t aligned = (winfo.size + 63u) & ~size_t(63u);
+                    if (stage_pos + aligned > stage_cap) {
+                        flush();
+                    }
+                    ggml_backend_tensor_get_async(be, winfo.tensor, stage_base + stage_pos, winfo.offset, winfo.size);
+                    pending.push_back({ winfo.ptr, stage_pos, winfo.size });
+                    stage_pos += aligned;
+                }
+                flush();
+                return;
+            }
+        }
         for (const auto & winfo : winfos) {
             ggml_backend_tensor_get(winfo.tensor, winfo.ptr, winfo.offset, winfo.size);
         }
@@ -7426,6 +7660,7 @@ private:
     uint8_t * ptr;
     size_t buf_size = 0;
     size_t size_written = 0;
+    llama_io_stage_ctx stage;
 
     struct write_info {
         ggml_tensor * tensor;
@@ -7438,9 +7673,105 @@ private:
 
 class llama_io_read_host : public llama_io_read_i {
 public:
-    llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), buf_size(len), bounded(len != SIZE_MAX) {}
+    llama_io_read_host(const uint8_t * p, size_t len, llama_io_stage_ctx stage = {})
+        : ptr(p), buf_size(len), bounded(len != SIZE_MAX), stage(stage) {}
 
     ~llama_io_read_host() {
+        if (rinfos.empty()) {
+            return;
+        }
+        if (stage.backends != nullptr && stage.stage_buf != nullptr && rinfos.size() >= 4) {
+            ggml_backend_dev_t primary_dev = nullptr;
+            size_t total_dev_bytes = 0;
+            for (const auto & r : rinfos) {
+                if (r.size == 0 || !r.tensor || !r.tensor->buffer || ggml_backend_buffer_is_host(r.tensor->buffer)) {
+                    continue;
+                }
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(r.tensor->buffer));
+                if (dev != nullptr) {
+                    if (primary_dev == nullptr) {
+                        primary_dev = dev;
+                    }
+                    if (dev == primary_dev) {
+                        total_dev_bytes += (r.size + 63u) & ~size_t(63u);
+                    }
+                }
+            }
+            ggml_backend_t be = stage.find_backend(primary_dev);
+            ggml_backend_buffer_type_t host_buft = primary_dev ? ggml_backend_dev_host_buffer_type(primary_dev) : nullptr;
+            size_t stage_cap = 0;
+            uint8_t * stage_base = (be && host_buft && total_dev_bytes > 0)
+                ? stage.ensure_stage(host_buft, total_dev_bytes, stage_cap)
+                : nullptr;
+            if (stage_base != nullptr && stage_cap > 0) {
+                // Pipeline 4-thread parallel memcpy into pinned staging with async PCIe H2D
+                // in ~16 MiB waves so PCIe DMA overlaps host memcpy instead of serializing on 1 CPU core.
+                static constexpr size_t WAVE_BYTES = 16ull * 1024 * 1024;
+                size_t stage_pos = 0;
+                bool has_pending = false;
+                struct staged_h2d {
+                    ggml_tensor * tensor;
+                    size_t        stage_off;
+                    size_t        offset;
+                    size_t        size;
+                    const uint8_t * src;
+                };
+                std::vector<staged_h2d> wave;
+                wave.reserve(rinfos.size());
+                size_t wave_bytes = 0;
+                auto submit_wave = [&]() {
+                    if (wave.empty()) {
+                        return;
+                    }
+                    std::vector<llama_io_copy_item> copies;
+                    copies.reserve(wave.size());
+                    for (const auto & w : wave) {
+                        copies.push_back({ stage_base + w.stage_off, w.src, w.size });
+                    }
+                    llama_io_memcpy_batch(copies, wave_bytes);
+                    for (const auto & w : wave) {
+                        ggml_backend_tensor_set_async(be, w.tensor, stage_base + w.stage_off, w.offset, w.size);
+                    }
+                    has_pending = true;
+                    wave.clear();
+                    wave_bytes = 0;
+                };
+                auto flush = [&]() {
+                    submit_wave();
+                    if (!has_pending) {
+                        return;
+                    }
+                    ggml_backend_synchronize(be);
+                    has_pending = false;
+                    stage_pos = 0;
+                };
+                for (const auto & rinfo : rinfos) {
+                    if (rinfo.size == 0) {
+                        continue;
+                    }
+                    const bool is_primary_dev = rinfo.tensor && rinfo.tensor->buffer &&
+                        !ggml_backend_buffer_is_host(rinfo.tensor->buffer) &&
+                        ggml_backend_buft_get_device(ggml_backend_buffer_get_type(rinfo.tensor->buffer)) == primary_dev;
+                    if (!is_primary_dev || rinfo.size > stage_cap) {
+                        flush();
+                        ggml_backend_tensor_set(rinfo.tensor, rinfo.ptr, rinfo.offset, rinfo.size);
+                        continue;
+                    }
+                    const size_t aligned = (rinfo.size + 63u) & ~size_t(63u);
+                    if (stage_pos + aligned > stage_cap) {
+                        flush();
+                    }
+                    wave.push_back({ rinfo.tensor, stage_pos, rinfo.offset, rinfo.size, rinfo.ptr });
+                    wave_bytes += rinfo.size;
+                    stage_pos  += aligned;
+                    if (wave_bytes >= WAVE_BYTES) {
+                        submit_wave();
+                    }
+                }
+                flush();
+                return;
+            }
+        }
         // flush the reads
         for (const auto & rinfo : rinfos) {
             ggml_backend_tensor_set(rinfo.tensor, rinfo.ptr, rinfo.offset, rinfo.size);
@@ -7504,6 +7835,7 @@ private:
     size_t buf_size = 0;
     bool   bounded  = true;
     size_t size_read = 0;
+    llama_io_stage_ctx stage;
 
     struct read_info {
         ggml_tensor * tensor;
@@ -7707,6 +8039,7 @@ private:
     uint8_t * ptr;
     size_t buf_size = 0;
     size_t size_written = 0;
+    llama_io_stage_ctx stage;
 
     struct write_info {
         ggml_tensor * tensor;
@@ -7920,7 +8253,7 @@ size_t llama_context::state_get_size() {
 }
 
 size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
-    llama_io_write_host io(dst, size);
+    llama_io_write_host io(dst, size, { &backends, &state_io_stage_buf, &state_io_stage_buft });
     try {
         return state_write_data(io);
     } catch (const std::exception & err) {
@@ -7934,7 +8267,7 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
         LLAMA_LOG_ERROR("%s: unsized state restore is not supported for DSpark contexts; use llama_state_set_data with an explicit byte size\n", __func__);
         return 0;
     }
-    llama_io_read_host io(src, size);
+    llama_io_read_host io(src, size, { &backends, &state_io_stage_buf, &state_io_stage_buft });
     try {
         return state_read_data(io);
     } catch (const std::exception & err) {
@@ -7964,7 +8297,7 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
     } else {
-        io = std::make_unique<llama_io_write_host>(dst, size);
+        io = std::make_unique<llama_io_write_host>(dst, size, llama_io_stage_ctx{ &backends, &state_io_stage_buf, &state_io_stage_buft });
     }
 
     try {
@@ -8029,7 +8362,7 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 
         io = std::make_unique<llama_io_read_device>(src, size, mem_storage[seq_id_read]);
     } else {
-        io = std::make_unique<llama_io_read_host>(src, size);
+        io = std::make_unique<llama_io_read_host>(src, size, llama_io_stage_ctx{ &backends, &state_io_stage_buf, &state_io_stage_buft });
     }
 
     try {
@@ -8058,7 +8391,7 @@ size_t llama_context::state_seq_get_data_range(llama_seq_id seq_id, uint8_t * ds
     if (dst == nullptr) {
         io = std::make_unique<llama_io_write_dummy>(false);
     } else {
-        io = std::make_unique<llama_io_write_host>(dst, size);
+        io = std::make_unique<llama_io_write_host>(dst, size, llama_io_stage_ctx{ &backends, &state_io_stage_buf, &state_io_stage_buft });
     }
 
     try {
@@ -8087,7 +8420,7 @@ size_t llama_context::state_seq_get_data_range(llama_seq_id seq_id, uint8_t * ds
 }
 
 size_t llama_context::state_seq_append_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_pos p0, llama_pos p1, llama_pos p_limit) {
-    llama_io_read_host io(src, size);
+    llama_io_read_host io(src, size, { &backends, &state_io_stage_buf, &state_io_stage_buft });
 
     try {
         if (!memory) {
@@ -8397,7 +8730,7 @@ size_t llama_context::state_seq_apply_file_snapshot(
     // checksum-valid semantic/structural failure is made coherent by clearing
     // the destination sequence after the read attempt.
     try {
-        llama_io_read_host io(snapshot.payload_.data() + state_offset, state_size);
+        llama_io_read_host io(snapshot.payload_.data() + state_offset, state_size, { &backends, &state_io_stage_buf, &state_io_stage_buft });
         const size_t nread = state_seq_read_data(io, seq_id, 0);
         // Architectures without sequence memory legitimately serialize an
         // empty state after the token envelope. A zero-byte read is valid
@@ -8487,7 +8820,7 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     }
 
     {
-        llama_io_write_host io(payload.data() + sizeof(uint32_t) + tokens_size, state_size);
+        llama_io_write_host io(payload.data() + sizeof(uint32_t) + tokens_size, state_size, { &backends, &state_io_stage_buf, &state_io_stage_buft });
         const size_t nwritten = state_seq_write_data(io, seq_id, 0);
         if (nwritten != state_size) {
             throw std::runtime_error(format("sequence state payload size changed while saving: expected %zu, wrote %zu",

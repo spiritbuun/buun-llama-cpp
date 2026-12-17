@@ -9149,6 +9149,20 @@ server_prompt_cache::selection server_prompt_cache::select_impl(
                 row->note_reject(COMMON_CACHE_PLAN_REASON_COVERAGE_INSUFFICIENT);
             }
         }
+        // Avoid blasting multi-tens-of-MB hybrid recurrent states (e.g. 63 MiB GDN)
+        // over PCIe just to save < LLAMA_CHECKPOINT_MIN_RECURRENT_TOKENS (default 64) tokens of prefill.
+        {
+            static const int64_t min_recurrent_restore_tokens = []() -> int64_t {
+                const char * e = std::getenv("LLAMA_CHECKPOINT_MIN_RECURRENT_TOKENS");
+                return e ? std::atoll(e) : 64;
+            }();
+            const size_t saved_tokens = reuse ? reusable_cur : (size_t) std::max(lcp_cur, 0);
+            if (min_recurrent_restore_tokens > 0 &&
+                    it->payload.size() >= (size_t(16) << 20) &&
+                    saved_tokens < (size_t) min_recurrent_restore_tokens) {
+                continue;
+            }
+        }
         // A longer token match can have no usable recurrent frontier. Rank
         // actual replay savings, retaining live state on ties (no host copy).
         if (reuse ? reusable_cur > reusable_best

@@ -98,12 +98,19 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
 
                     std::copy(data + idst_prev, data + idst_prev + n_kv, data + idst);
 
+                    if (!causal && !swa) {
+                        // non-causal, non-SWA, non-Alibi: every token of seq_id has the exact same mask row
+                        continue;
+                    }
+
                     prev = true;
                 } else {
                     idxs.clear();
-                    const size_t want_cap = (size_t) ubatch->n_tokens + n_swa + 32;
-                    if (idxs.capacity() < want_cap) {
-                        idxs.reserve(want_cap);
+                    if (causal || swa) {
+                        const size_t want_cap = (size_t) ubatch->n_tokens + n_swa + 32;
+                        if (idxs.capacity() < want_cap) {
+                            idxs.reserve(want_cap);
+                        }
                     }
 
                     seq_srct[seq_id] = (int32_t) i;
@@ -128,7 +135,7 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
 
                 p0 = cells.pos_get(j);
 
-                if (!alibi) {
+                if (!alibi && (causal || swa)) {
                     if (!prev) {
                         // Record only cells whose mask value can differ between tokens of seq_id:
                         // - causal boundary: p0 >= seq_pos_min[seq_id]

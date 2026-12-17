@@ -256,6 +256,8 @@ public:
     uint32_t get_size()     const;
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
+    bool     has_shared_cells() const;
+    uint32_t get_kv_pad_floor() const { return get_pad_floor(); }
     uint32_t get_stream_for_seq(llama_seq_id seq_id) const;
     bool state_empty() const;
 
@@ -1547,7 +1549,7 @@ private:
     void vbr_ownership_rebuild();  // import/install-boundary ownership-index rebuild (sanctioned scan)
     void vbr_ownership_update_all_seqs(uint32_t stream, uint32_t cell, llama_pos pos,
                                        bool add, llama_seq_id exclude_seq = -1);
-    void     vbr_shrink_watermark();                  // occupancy dropped: release phantom tail pages
+    void     vbr_shrink_watermark(uint32_t wm_floor = 0); // occupancy dropped: release phantom tail pages
     void     vbr_invalidate_dirty_stash();            // one dirty-stash settlement implementation
     bool     vbr_promote_next(uint32_t wm_next);      // occupancy dropped: re-promote one container
     void     vbr_floor_clamp_order();
