@@ -47,11 +47,31 @@ void ggml_cuda_op_hc_combine_fused(
         const ggml_tensor * repeated, const ggml_tensor * inject,
         ggml_tensor * dst, bool use_repeated_block);
 
-// Fused dilated depthwise 1D causal conv + transpose + SiLU for Qwen4 PLE:
+// Fused dilated depthwise 1D causal conv + transpose + SiLU (+ optional trailing +add0+add1) for Qwen4 PLE:
 // padded [L_in, C, B] (F32, L_in = T + (K-1)*dil) x w [K, 1, C] (F32 or BF16) -> dst [C, T, B] (F32).
 // compute_type matches standalone ggml_cuda_mul_mat_cublas operand precision (F32 or BF16).
 bool ggml_cuda_op_ple_conv1d_dw_silu(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * padded, const ggml_tensor * w, ggml_tensor * dst,
         int64_t C, int64_t T, int64_t B, int64_t K, int64_t dil,
-        ggml_type compute_type);
+        ggml_type compute_type,
+        const ggml_tensor * add0 = nullptr,
+        const ggml_tensor * add1 = nullptr);
+
+// Fused Qwen4 PLE key-norm + dot + signed-sqrt sigmoid gate + value broadcast-mul + conv-norm:
+// Collapses 15 PLE post-GEMV ops into a single 1-pass CTA-per-(stream, token) kernel producing
+// both `dst_gated` ([n_embd, hc, T]) and `dst_norm` ([n_embd, hc, T]).
+bool ggml_cuda_op_ple_gate_norm(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * query,
+        const ggml_tensor * key,
+        const ggml_tensor * value,
+        const ggml_tensor * w_key,
+        const ggml_tensor * w_conv,
+        ggml_tensor * dst_gated,
+        ggml_tensor * dst_norm,
+        float eps_key,
+        float eps_conv,
+        float scale,
+        float clamp_min,
+        float clamp_max);

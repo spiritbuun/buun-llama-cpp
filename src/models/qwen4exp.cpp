@@ -2542,8 +2542,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 
     ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb, model.layers[il].ple_key_s);
     ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb, model.layers[il].ple_value_s);
-    if (n_tokens == 1) {
-        // Schedule ple_key and ple_value contiguously for T=1 multi-GEMV fusion.
+    if (n_tokens >= 1 && n_tokens <= 16) {
+        // Schedule query, ple_key, and ple_value contiguously so T=1 multi-GEMV fusion and
+        // PLE gate+norm fusion always see a closed subgraph.
+        ggml_build_forward_expand(gf, query);
         ggml_build_forward_expand(gf, key);
         ggml_build_forward_expand(gf, value);
     }

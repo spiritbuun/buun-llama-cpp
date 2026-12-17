@@ -2,6 +2,7 @@
 #include "convert.cuh"
 #include "fwht.cuh"
 #include "dequantize.cuh"
+#include "mmvq.cuh"
 
 template <int N>
 static __device__ __forceinline__ void fwht_registers(float * reg, const int lane) {
@@ -229,14 +230,16 @@ static __global__ void fwht_set_rows_q8_0_cuda(
     }
 }
 
-template <int N>
+template <int N, bool EMIT_Q8>
 __launch_bounds__(4 * WARP_SIZE, 2)
 static __global__ void fwht_mul_sigmoid_cuda(
         const float * __restrict__ src,
         const float * __restrict__ gate,
         float * __restrict__ dst,
+        block_q8_1 * __restrict__ dst_q8,
         const int64_t n_rows,
         const int64_t gate_n_heads,
+        const int64_t gate_sub_blocks,
         const int64_t gate_s1,
         const int64_t gate_s2,
         const float scale) {
@@ -251,9 +254,11 @@ static __global__ void fwht_mul_sigmoid_cuda(
     if (gate_n_heads <= 0) {
         gate_row = gate + r * N;
     } else {
-        const int64_t t = r / gate_n_heads;
-        const int64_t h = r - t * gate_n_heads;
-        gate_row = gate + t * gate_s2 + h * gate_s1;
+        const int64_t h_tot = (gate_sub_blocks > 1) ? (r / gate_sub_blocks) : r;
+        const int64_t sub   = (gate_sub_blocks > 1) ? (r - h_tot * gate_sub_blocks) : 0;
+        const int64_t t     = h_tot / gate_n_heads;
+        const int64_t h     = h_tot - t * gate_n_heads;
+        gate_row = gate + t * gate_s2 + h * gate_s1 + sub * N;
     }
     float *       dst_row  = dst + r * N;
     float reg[el_w];
@@ -266,7 +271,24 @@ static __global__ void fwht_mul_sigmoid_cuda(
 #pragma unroll
     for (int i = 0; i < el_w; ++i) {
         const float g = gate_row[i * WARP_SIZE + lane];
-        dst_row[i * WARP_SIZE + lane] = reg[i] * (1.0f / (1.0f + expf(-g)));
+        const float out_v = reg[i] * (1.0f / (1.0f + expf(-g)));
+        dst_row[i * WARP_SIZE + lane] = out_v;
+        if constexpr (EMIT_Q8) {
+            float amax = fabsf(out_v);
+            float sum  = out_v;
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+                sum  += __shfl_xor_sync(0xffffffffu, sum,  off);
+            }
+            const float d  = amax / 127.0f;
+            const int8_t q = (amax == 0.0f) ? 0 : (int8_t) roundf(out_v / d);
+            block_q8_1 * blk = dst_q8 + r * el_w + i;
+            blk->qs[lane] = q;
+            if (lane == 0) {
+                blk->ds = make_half2(__float2half(d), __float2half(sum));
+            }
+        }
     }
 }
 #endif
@@ -323,7 +345,7 @@ bool ggml_cuda_op_fwht_mul_sigmoid(ggml_backend_cuda_context & ctx,
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const bool gate_contig = ggml_is_contiguous(gate);
     const bool gate_3d_strided = !gate_contig && gate->nb[0] == sizeof(float) &&
-        gate->ne[0] == head_dim && gate->ne[3] == 1 &&
+        gate->ne[0] >= head_dim && (gate->ne[0] % head_dim) == 0 && gate->ne[3] == 1 &&
         (gate->nb[1] % sizeof(float)) == 0 && (gate->nb[2] % sizeof(float)) == 0;
     if (src->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(src) || (!gate_contig && !gate_3d_strided) || !ggml_is_contiguous(dst) ||
@@ -331,34 +353,51 @@ bool ggml_cuda_op_fwht_mul_sigmoid(ggml_backend_cuda_context & ctx,
             (ggml_nelements(src) % head_dim) != 0) {
         return false;
     }
-    const int64_t n_rows = ggml_nelements(dst) / head_dim;
-    const int64_t gate_n_heads = gate_contig ? 0 : gate->ne[1];
-    const int64_t gate_s1      = gate_contig ? head_dim : (int64_t) (gate->nb[1] / sizeof(float));
-    const int64_t gate_s2      = gate_contig ? head_dim : (int64_t) (gate->nb[2] / sizeof(float));
+    const int64_t n_rows          = ggml_nelements(dst) / head_dim;
+    const int64_t gate_n_heads    = gate_contig ? 0 : gate->ne[1];
+    const int64_t gate_sub_blocks = gate_contig ? 1 : (gate->ne[0] / head_dim);
+    const int64_t gate_s1         = gate_contig ? head_dim : (int64_t) (gate->nb[1] / sizeof(float));
+    const int64_t gate_s2         = gate_contig ? head_dim : (int64_t) (gate->nb[2] / sizeof(float));
     const int64_t num_blocks = (n_rows + 3) / 4;
     const dim3 grid((unsigned) num_blocks, 1, 1);
     const dim3 block(WARP_SIZE, 4, 1);
     const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
     const float scale = 1.0f / sqrtf((float) head_dim);
-    switch (head_dim) {
-        case 64:
-            ggml_cuda_kernel_launch(fwht_mul_sigmoid_cuda<64>, lp,
-                (const float *) src->data, (const float *) gate->data, (float *) dst->data,
-                n_rows, gate_n_heads, gate_s1, gate_s2, scale);
-            return true;
-        case 128:
-            ggml_cuda_kernel_launch(fwht_mul_sigmoid_cuda<128>, lp,
-                (const float *) src->data, (const float *) gate->data, (float *) dst->data,
-                n_rows, gate_n_heads, gate_s1, gate_s2, scale);
-            return true;
-        case 256:
-            ggml_cuda_kernel_launch(fwht_mul_sigmoid_cuda<256>, lp,
-                (const float *) src->data, (const float *) gate->data, (float *) dst->data,
-                n_rows, gate_n_heads, gate_s1, gate_s2, scale);
-            return true;
-        default:
-            return false;
+    block_q8_1 * dst_q8 = nullptr;
+    if ((head_dim == 64 || head_dim == 128 || head_dim == 256) && dst->ne[3] == 1) {
+        const int64_t row_w = (dst->ne[1] > 1 && (dst->ne[0] % head_dim) == 0) ? (dst->ne[0] * dst->ne[1]) : dst->ne[0];
+        const size_t total_el = (size_t) ggml_nelements(dst);
+        const size_t q8_bytes = (total_el / QK8_1) * sizeof(block_q8_1);
+        if (row_w > 0 && (row_w % MATRIX_ROW_PADDING) == 0 && (total_el % (size_t) row_w) == 0 &&
+                ggml_cuda_q8_cacheable(ctx, q8_bytes)) {
+            dst_q8 = reinterpret_cast<block_q8_1 *>(
+                ggml_cuda_q8_cache_claim_raw(ctx, dst->data, total_el * sizeof(float),
+                    GGML_TYPE_Q8_0, q8_bytes, row_w));
+        }
     }
+    auto launch_fms = [&](auto emit_tag) -> bool {
+        constexpr bool EMIT_Q8 = decltype(emit_tag)::value;
+        switch (head_dim) {
+            case 64:
+                ggml_cuda_kernel_launch((fwht_mul_sigmoid_cuda<64, EMIT_Q8>), lp,
+                    (const float *) src->data, (const float *) gate->data, (float *) dst->data, dst_q8,
+                    n_rows, gate_n_heads, gate_sub_blocks, gate_s1, gate_s2, scale);
+                return true;
+            case 128:
+                ggml_cuda_kernel_launch((fwht_mul_sigmoid_cuda<128, EMIT_Q8>), lp,
+                    (const float *) src->data, (const float *) gate->data, (float *) dst->data, dst_q8,
+                    n_rows, gate_n_heads, gate_sub_blocks, gate_s1, gate_s2, scale);
+                return true;
+            case 256:
+                ggml_cuda_kernel_launch((fwht_mul_sigmoid_cuda<256, EMIT_Q8>), lp,
+                    (const float *) src->data, (const float *) gate->data, (float *) dst->data, dst_q8,
+                    n_rows, gate_n_heads, gate_sub_blocks, gate_s1, gate_s2, scale);
+                return true;
+            default:
+                return false;
+        }
+    };
+    return dst_q8 != nullptr ? launch_fms(std::true_type{}) : launch_fms(std::false_type{});
 #else
     GGML_UNUSED_VARS(ctx, src, gate, dst, head_dim);
     return false;

@@ -467,7 +467,7 @@ static __global__ __launch_bounds__(256) void qsa_attn_q8_d256_merge_kernel(
 
 bool ggml_cuda_qsa_attn_q8_d256(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (cc < GGML_CUDA_CC_AMPERE || cc >= 890) {
+    if (cc < GGML_CUDA_CC_AMPERE || cc >= 900) {
         return false;
     }
     static const bool enabled = [] {
@@ -520,7 +520,11 @@ bool ggml_cuda_qsa_attn_q8_d256(ggml_backend_cuda_context & ctx, ggml_tensor * d
         return false;
     }
 
-    const int target_ctas = (n_q == 1) ? 32 : 128;
+    static const int env_t1_ctas = [] {
+        const char * e = getenv("GGML_CUDA_QSA_Q8_CTAS");
+        return (e && std::atoi(e) > 0) ? std::atoi(e) : 0;
+    }();
+    const int target_ctas = (n_q == 1) ? (env_t1_ctas > 0 ? env_t1_ctas : 32) : 128;
     const int max_useful_splits = std::max(1, (int) ((n_kv + QSA_Q8_CHUNK_K - 1) / QSA_Q8_CHUNK_K));
     const int n_splits = std::max(1, std::min(24, std::min(max_useful_splits, (target_ctas + n_tiles - 1) / n_tiles)));
 

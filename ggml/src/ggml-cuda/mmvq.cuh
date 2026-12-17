@@ -50,9 +50,15 @@ bool ggml_cuda_mul_mat_vec_q_mul_in_sc(ggml_backend_cuda_context & ctx,
 // cache on (src1 tensor, data pointer, src0 type layout, size, ne10_padded, graph epoch).
 size_t ggml_cuda_tensor_span_bytes(const ggml_tensor * t);
 bool   ggml_cuda_q8_cacheable(const ggml_backend_cuda_context & ctx, size_t q8_bytes);
+bool   ggml_cuda_q8_cacheable_read(const ggml_backend_cuda_context & ctx, size_t q8_bytes);
 char * ggml_cuda_q8_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type_src0,
                                 size_t q8_bytes, int64_t ne10_padded);
-void   ggml_cuda_q8_cache_invalidate_range(ggml_backend_cuda_context & ctx, const void * data, size_t nbytes);
+char * ggml_cuda_q8_cache_claim_raw(ggml_backend_cuda_context & ctx, const void * data, size_t src_bytes,
+                                    ggml_type type_src0, size_t q8_bytes, int64_t ne10_padded);
+void   ggml_cuda_q8_cache_reset_fresh_raw();
+const void * ggml_cuda_q8_cache_fresh_raw_data();
+void   ggml_cuda_q8_cache_invalidate_range(ggml_backend_cuda_context & ctx, const void * data, size_t nbytes,
+                                           const void * skip_raw_data = nullptr);
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 struct moe_group_table {

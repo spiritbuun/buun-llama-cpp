@@ -1764,8 +1764,9 @@ struct ggml_backend_cuda_context {
     };
 
     struct {
-        q8_cache_entry entries[2];
+        q8_cache_entry entries[4];
         uint64_t       tick = 0;
+        const char *   aux_pinned_ptr = nullptr; // live slot read by pending aux stream 1
         std::vector<char *> retired;             // outgrown buffers, freed at teardown
     } q8_cache;
 
@@ -2154,6 +2155,7 @@ struct ggml_backend_cuda_context {
     cudaEvent_t         aux_join_ev    = nullptr;
     const ggml_tensor * aux_pending_t0 = nullptr;
     const ggml_tensor * aux_pending_t1 = nullptr;
+    const ggml_tensor * aux_pending_t2 = nullptr;
 
     void ensure_aux_events() {
         if (aux_fork_ev == nullptr) {
@@ -2173,6 +2175,8 @@ struct ggml_backend_cuda_context {
             CUDA_CHECK(cudaStreamWaitEvent(stream(device, 0), aux_join_ev));
             aux_pending_t0 = nullptr;
             aux_pending_t1 = nullptr;
+            aux_pending_t2 = nullptr;
+            q8_cache.aux_pinned_ptr = nullptr;
         }
     }
 
@@ -2185,6 +2189,8 @@ struct ggml_backend_cuda_context {
             }
             aux_pending_t0 = nullptr;
             aux_pending_t1 = nullptr;
+            aux_pending_t2 = nullptr;
+            q8_cache.aux_pinned_ptr = nullptr;
         }
     }
     explicit ggml_backend_cuda_context(int device) :
