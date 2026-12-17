@@ -322,6 +322,54 @@ static __global__ void mm_ids_prefix_blocks(
     extern __shared__ int32_t s_tot[];
     const int tid = threadIdx.x;
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Register-buffered single-read / single-write prefix pass for nblocks <= 16, n_experts <= 256.
+    if (nblocks <= 16 && n_experts <= 256 && blockDim.x == 256) {
+        int32_t local_off[16];
+        int32_t sum = 0;
+        if (tid < n_experts) {
+            for (int b = 0; b < nblocks; ++b) {
+                local_off[b] = sum;
+                sum += block_counts[b * n_experts + tid];
+            }
+        }
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        int32_t v = sum;
+        const int32_t orig = sum;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int32_t up = __shfl_up_sync(0xffffffff, v, off);
+            if (lane >= off) {
+                v += up;
+            }
+        }
+        __shared__ int32_t s_warp[8];
+        if (lane == 31) {
+            s_warp[warp] = v;
+        }
+        __syncthreads();
+        int32_t warp_off = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp) {
+                warp_off += s_warp[w];
+            }
+        }
+        const int32_t base = v - orig + warp_off;
+        if (tid < n_experts) {
+            expert_bounds[tid] = base;
+            for (int b = 0; b < nblocks; ++b) {
+                block_counts[b * n_experts + tid] = base + local_off[b];
+            }
+        }
+        if (tid == n_experts - 1) {
+            expert_bounds[n_experts] = v + warp_off;
+        }
+        return;
+    }
+#endif
+
     for (int e = tid; e < n_experts; e += blockDim.x) {
         int32_t sum = 0;
         for (int b = 0; b < nblocks; ++b) {
@@ -441,7 +489,7 @@ void ggml_cuda_launch_mm_ids_helper(
         int n_experts, int n_tokens, int n_expert_used, int nchannels_y, int si1, int sis1, bool write_inverse, cudaStream_t stream) {
     const int pairs = n_tokens * n_expert_used;
     if (n_experts >= 32 && n_experts <= 1024 && pairs >= 1024) {
-        const int nblocks = std::min(64, (pairs + 255) / 256);
+        const int nblocks = std::min(16, (pairs + 1023) / 1024);
         const size_t smem = size_t(n_experts) * sizeof(int32_t);
         ggml_cuda_pool_alloc<int32_t> block_counts(pool, size_t(nblocks) * size_t(n_experts));
         mm_ids_hist_blocks<<<nblocks, 256, smem, stream>>>(

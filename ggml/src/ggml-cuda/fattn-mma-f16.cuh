@@ -526,7 +526,8 @@ template<int ncols1, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_chec
 static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
         const half * const __restrict__ mask_h, half * const __restrict__ tile_mask,
         const int stride_mask, const int i_sup, const int j0, const uint3 ne01,
-        const int k_VKQ_0 = 0, const int32_t * const __restrict__ indices = nullptr) {
+        const int k_VKQ_0 = 0, const int32_t * const __restrict__ indices = nullptr,
+        const uint32_t row_active_mask = 0xFFFFFFFFU) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     if constexpr (use_sparse && packed) {
         static_assert(ncols1 <= 8, "packed query bits hold 8 queries");
@@ -569,7 +570,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
 
             const int i = 8 * (threadIdx.x % (nbatch_fa/8));
 
-            cp_async_cg_16<preload>(tile_mask_32 + j_sram*(nbatch_fa*sizeof(half) + 16) + i*sizeof(half), mask_h + int64_t(j_vram)*stride_mask + i);
+            if (((row_active_mask >> j_sram) & 1u) == 0) {
+                *reinterpret_cast<uint4 *>(tile_mask + j_sram*(nbatch_fa + 8) + i) =
+                    make_uint4(0xFC00FC00u, 0xFC00FC00u, 0xFC00FC00u, 0xFC00FC00u);
+            } else {
+                cp_async_cg_16<preload>(tile_mask_32 + j_sram*(nbatch_fa*sizeof(half) + 16) + i*sizeof(half), mask_h + int64_t(j_vram)*stride_mask + i);
+            }
         }
     } else if constexpr (oob_check || use_sparse) {
 #pragma unroll
@@ -588,6 +594,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
                 if constexpr (use_sparse) {
                     const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
                     tile_mask[j_sram*(nbatch_fa + 8) + i] = index >= 0 ? mask_h[int64_t(j_vram)*stride_mask + index] : half(-INFINITY);
+                } else if (((row_active_mask >> j_sram) & 1u) == 0) {
+                    tile_mask[j_sram*(nbatch_fa + 8) + i] = __ushort_as_half(0xFC00u);
                 } else {
                     tile_mask[j_sram*(nbatch_fa + 8) + i] = i < i_sup ? mask_h[int64_t(j_vram)*stride_mask + i] : half(0.0f);
                 }
@@ -607,7 +615,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
 
             const int i = threadIdx.x % (warp_size/cols_per_warp);
 
-            ggml_cuda_memcpy_1<sizeof(half2)>(tile_mask + j_sram*(nbatch_fa + 8) + 2*i, mask_h + int64_t(j_vram)*stride_mask + 2*i);
+            if (((row_active_mask >> j_sram) & 1u) == 0) {
+                const uint32_t neg_inf2 = 0xFC00FC00u;
+                ggml_cuda_memcpy_1<sizeof(half2)>(tile_mask + j_sram*(nbatch_fa + 8) + 2*i, &neg_inf2);
+            } else {
+                ggml_cuda_memcpy_1<sizeof(half2)>(tile_mask + j_sram*(nbatch_fa + 8) + 2*i, mask_h + int64_t(j_vram)*stride_mask + 2*i);
+            }
         }
     } else {
 #pragma unroll
@@ -619,11 +632,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
                 break;
             }
 
+            const bool row_live = ((row_active_mask >> j_sram) & 1u) != 0;
 #pragma unroll
             for (int i0 = 0; i0 < nbatch_fa; i0 += 2*warp_size) {
                 const int i = i0 + 2*threadIdx.x;
 
-                ggml_cuda_memcpy_1<sizeof(half2)>(tile_mask + j_sram*(nbatch_fa + 8) + i, mask_h + int64_t(j_vram)*stride_mask + i);
+                if (!row_live) {
+                    const uint32_t neg_inf2 = 0xFC00FC00u;
+                    ggml_cuda_memcpy_1<sizeof(half2)>(tile_mask + j_sram*(nbatch_fa + 8) + i, &neg_inf2);
+                } else {
+                    ggml_cuda_memcpy_1<sizeof(half2)>(tile_mask + j_sram*(nbatch_fa + 8) + i, mask_h + int64_t(j_vram)*stride_mask + i);
+                }
             }
         }
     }
@@ -1125,7 +1144,7 @@ static __device__ __forceinline__ void flash_attn_ext_a5_idx_issue(int32_t * con
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps,
     bool use_logit_softcap, bool V_is_K_view, bool needs_fixup, bool is_fixup, bool last_iter, bool oob_check,
     typename T_A_KQ, typename T_B_KQ, typename T_C_KQ, typename T_A_VKQ, typename T_B_VKQ, typename T_C_VKQ,
-    ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, bool use_sparse = false, bool sparse_packed = false>
+    ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, bool use_sparse = false, bool sparse_packed = false, bool sparse_mask = false>
 static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         const float2 * const __restrict__ Q_f2,
         const half2  * const __restrict__ K_h2,
@@ -1158,7 +1177,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         const int ne11 = 0,
         char * const __restrict__ raw_K = nullptr,
         char * const __restrict__ raw_V = nullptr,
-        int32_t * const __restrict__ a5_ring = nullptr) {
+        int32_t * const __restrict__ a5_ring = nullptr,
+        const uint32_t row_active_mask = 0xFFFFFFFFU,
+        const int next_kb0 = -1,
+        const uint32_t next_row_active_mask = 0xFFFFFFFFU) {
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
     constexpr int  warp_size       = ggml_cuda_get_physical_warp_size();
     constexpr int  ncols           = ncols1 * ncols2;
@@ -1219,7 +1241,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         constexpr bool use_cp_async = nstages == 1 && !use_sparse;
         if (ncols2 > 1 || mask_h) {
             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
-                (mask_h + (use_sparse ? 0 : k_VKQ_0), tile_mask, stride_mask, k_VKQ_sup, jt*ncols1, ne01, k_VKQ_0, indices);
+                (mask_h + (use_sparse ? 0 : k_VKQ_0), tile_mask, stride_mask, k_VKQ_sup, jt*ncols1, ne01, k_VKQ_0, indices, row_active_mask);
         }
     }
 
@@ -1635,12 +1657,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     flash_attn_ext_a5_idx_issue<nbatch_fa>(a5_ring + (kb0 & 1)*nbatch_fa, indices + (kb0 + 2)*nbatch_fa);
                 }
             } else {
+                const int next_k_VKQ_0 = (next_kb0 >= 0) ? (next_kb0 * nbatch_fa) : (k_VKQ_0 + nbatch_fa);
                 if (ncols2 > 1 || mask_h) {
                     flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check>
-                        (mask_h + k_VKQ_0 + nbatch_fa, tile_mask, stride_mask, k_VKQ_sup, jt*ncols1, ne01);
+                        (mask_h + next_k_VKQ_0, tile_mask, stride_mask, k_VKQ_sup, jt*ncols1, ne01, 0, nullptr, next_row_active_mask);
                 }
                 flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check>
-                    (K_h2 + int64_t(k_VKQ_0 + nbatch_fa)*stride_K, tile_K, nbatch_K2, stride_K, k_VKQ_sup);
+                    (K_h2 + int64_t(next_k_VKQ_0)*stride_K, tile_K, nbatch_K2, stride_K, k_VKQ_sup);
             }
         }
     }
@@ -1940,7 +1963,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const int jt,
         const int zt_gqa,
         const int kb0_start,
-        const int kb0_stop) {
+        const int kb0_stop,
+        const uint32_t * const __restrict__ tile_bmp = nullptr,
+        const int tile_bmp_stride = 0) {
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
     //In this kernel Q, K, V are matrices while i, j, k are matrix indices.
 
@@ -2115,8 +2140,18 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
     int kb0 = kb0_start;
 
+#if defined(GGML_USE_HIP)
+    constexpr bool use_sparse_bitmap = false;
+#else
+    constexpr bool use_sparse_bitmap = !(ncols2 == 1 || use_sparse) && sparse_mask &&
+                                       ((V_is_K_view && DKQ == 512) || (!V_is_K_view && DKQ == 256 && DV == 256)) &&
+                                       ncols1 == 8 && ncols2 == 8 && nbatch_fa == 32 && warp_size == 32 &&
+                                       (ncols1 % nwarps == 0);
+#endif
+
     // Preload mask and K data for first iteration when using cp_async with multiple stages:
-    if constexpr (nstages > 1) {
+    // (For use_sparse_bitmap, the first ACTIVE tile is preloaded inside the sparse loop below.)
+    if constexpr (nstages > 1 && !use_sparse_bitmap) {
         static_assert(nbatch_K2 == DKQ/2, "batching not implemented for multi-stage pipeline");
         constexpr bool use_cp_async = true;
         constexpr bool oob_check    = false;
@@ -2177,80 +2212,243 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
              KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup, ne11, nullptr, nullptr, a5_ring);
     } else {
         constexpr bool oob_check = false;
-        // The sparse bitmap specialization is a CUDA-only optimization. HIP still parses
-        // discarded template branches aggressively enough to instantiate its CUDA-specific
-        // block-shape assertion for unrelated wave32 kernels (notably gfx1201).
-#if defined(GGML_USE_HIP)
-        constexpr bool use_sparse_bitmap = false;
-#else
-        constexpr bool use_sparse_bitmap = sparse_mask && V_is_K_view && DKQ == 512 &&
-                                           ncols1 == 8 && ncols2 == 8 && nbatch_fa == 32 && warp_size == 32 &&
-                                           nwarps * warp_size == ncols1 * nbatch_fa;
-#endif
         if constexpr (use_sparse_bitmap) {
-            // Scan 32 KV tiles at a time. Each warp covers one query row and each lane
-            // covers one KV row, producing a 32-bit occupied-tile bitmap. Keeping that
-            // bitmap in registers replaces one block-wide vote per empty tile with two
-            // barriers per 32 tiles.
-            constexpr int nthreads = nwarps * warp_size;
-            static_assert(nthreads == ncols1 * nbatch_fa);
-            const int tid = threadIdx.y * warp_size + threadIdx.x;
-            const int j   = tid / nbatch_fa;
-            const int i   = tid % nbatch_fa;
-            const int j_vram = fastmodulo(jt*ncols1 + j, ne01);
-
-            while (kb0 < kb0_stop) {
-                const int chunk_stop = min(kb0 + 32, kb0_stop);
-                uint32_t active_tiles = 0;
-                if (mask_h) {
-                    for (int tile = kb0; tile < chunk_stop; ++tile) {
-                        const half value = mask_h[int64_t(j_vram)*stride_mask + tile*nbatch_fa + i];
-                        active_tiles |= uint32_t(!isinf(__half2float(value))) << (tile - kb0);
-                    }
+            // Scan 32 KV tiles at a time. Each warp covers ncols1/nwarps query rows and each lane
+            // covers one KV row, producing a 32-bit occupied-tile bitmap.
+            // Wave 42: When nstages > 1 (e.g. DKQ=DV=256, ncols=64 on Ampere+/Blackwell),
+            // double-buffer V loads with QK MMA and next-active-tile K+mask loads with PV MMA!
+            constexpr int rows_per_warp = ncols1 / nwarps;
+            const int i = threadIdx.x;
+            int  j_vram[rows_per_warp];
+            bool j_valid[rows_per_warp];
 #pragma unroll
-                    for (int offset = warp_size/2; offset > 0; offset >>= 1) {
-                        active_tiles |= __shfl_xor_sync(0xFFFFFFFFULL, active_tiles, offset, warp_size);
-                    }
-                    if (threadIdx.x == 0) {
-                        ((uint32_t *) tile_mask)[threadIdx.y] = active_tiles;
-                    }
-                    __syncthreads();
-                    if (tid == 0) {
-                        for (int warp = 1; warp < nwarps; ++warp) {
-                            active_tiles |= ((const uint32_t *) tile_mask)[warp];
-                        }
-                        ((uint32_t *) tile_mask)[0] = active_tiles;
-                    }
-                    __syncthreads();
-                    active_tiles = ((const uint32_t *) tile_mask)[0];
-                } else {
-                    active_tiles = chunk_stop - kb0 == 32 ? 0xFFFFFFFFU : (1U << (chunk_stop - kb0)) - 1U;
-                }
+            for (int r = 0; r < rows_per_warp; ++r) {
+                const int j = threadIdx.y + r * nwarps;
+                j_valid[r] = (jt * ncols1 + j < int(ne01.z));
+                j_vram[r]  = fastmodulo(jt * ncols1 + j, ne01);
+            }
 
-                for (int tile = kb0; tile < chunk_stop; ++tile) {
-                    if ((active_tiles & (1U << (tile - kb0))) == 0) {
-                        continue;
+            if constexpr (nstages > 1) {
+                __shared__ uint32_t s_sparse_vote[2 * nwarps];
+                int chunk_parity = 0;
+                int chunk_base   = kb0;
+                uint32_t active_tiles = 0u;
+                uint32_t my_row_word  = 0xFFFFFFFFU;
+                bool use_bmp_chunk    = false;
+
+                auto fetch_next_active = [&](int & out_tile, uint32_t & out_row_mask) -> bool {
+                    while (active_tiles == 0u) {
+                        if (kb0 >= kb0_stop) {
+                            return false;
+                        }
+                        chunk_base    = kb0;
+                        use_bmp_chunk = (tile_bmp != nullptr);
+                        const int chunk_stop = use_bmp_chunk
+                            ? min((kb0 | 31) + 1, kb0_stop)
+                            : min(kb0 + 32, kb0_stop);
+                        if (use_bmp_chunk) {
+                            const int word_idx = kb0 >> 5;
+                            const int bit_off  = kb0 & 31;
+                            my_row_word = 0u;
+                            if (threadIdx.x < ncols1) {
+                                const int j = threadIdx.x;
+                                if (jt * ncols1 + j < int(ne01.z)) {
+                                    const int jv = fastmodulo(jt * ncols1 + j, ne01);
+                                    my_row_word = tile_bmp[int64_t(jv) * tile_bmp_stride + word_idx] >> bit_off;
+                                }
+                            }
+                            uint32_t rw = my_row_word;
+                            rw |= __shfl_xor_sync(0xFFFFFFFFU, rw, 4);
+                            rw |= __shfl_xor_sync(0xFFFFFFFFU, rw, 2);
+                            rw |= __shfl_xor_sync(0xFFFFFFFFU, rw, 1);
+                            active_tiles = __shfl_sync(0xFFFFFFFFU, rw, 0);
+                            const int valid_bits = chunk_stop - kb0;
+                            if (valid_bits < 32) {
+                                active_tiles &= (1U << valid_bits) - 1U;
+                            }
+                        } else if (mask_h) {
+                            active_tiles = 0u;
+                            my_row_word  = 0xFFFFFFFFU;
+#pragma unroll
+                            for (int r = 0; r < rows_per_warp; ++r) {
+                                if (j_valid[r]) {
+                                    const half * mask_row = mask_h + int64_t(j_vram[r]) * stride_mask;
+                                    for (int tile = kb0; tile < chunk_stop; ++tile) {
+                                        const uint16_t bits = __half_as_ushort(mask_row[tile * nbatch_fa + i]);
+                                        active_tiles |= uint32_t((bits & 0x7FFFU) != 0x7C00U) << (tile - kb0);
+                                    }
+                                }
+                            }
+#pragma unroll
+                            for (int offset = warp_size/2; offset > 0; offset >>= 1) {
+                                active_tiles |= __shfl_xor_sync(0xFFFFFFFFULL, active_tiles, offset, warp_size);
+                            }
+                            uint32_t * vote_u32 = s_sparse_vote + chunk_parity * nwarps;
+                            if (threadIdx.x == 0) {
+                                vote_u32[threadIdx.y] = active_tiles;
+                            }
+                            __syncthreads();
+                            if (threadIdx.y == 0 && threadIdx.x == 0) {
+                                uint32_t combined = vote_u32[0];
+#pragma unroll
+                                for (int warp = 1; warp < nwarps; ++warp) {
+                                    combined |= vote_u32[warp];
+                                }
+                                vote_u32[0] = combined;
+                            }
+                            __syncthreads();
+                            active_tiles = vote_u32[0];
+                            chunk_parity ^= 1;
+                        } else {
+                            my_row_word  = 0xFFFFFFFFU;
+                            active_tiles = chunk_stop - kb0 == 32 ? 0xFFFFFFFFU : (1U << (chunk_stop - kb0)) - 1U;
+                        }
+                        kb0 = chunk_stop;
                     }
-                    constexpr int k_VKQ_sup = nbatch_fa;
-                    if (tile + 1 == kb0_stop) {
-                        constexpr bool last_iter = true;
-                        flash_attn_ext_f16_iter
-                            <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, last_iter, oob_check,
-                             T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, type_K, type_V, use_sparse>
-                            (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
-                             ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, smem_cb, smem_cb_v, Q_B, VKQ_C,
-                             KQ_max, KQ_rowsum, jt, tile, k_VKQ_sup);
-                    } else {
-                        constexpr bool last_iter = false;
-                        flash_attn_ext_f16_iter
-                            <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, last_iter, oob_check,
-                             T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, type_K, type_V, use_sparse>
-                            (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
-                             ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, smem_cb, smem_cb_v, Q_B, VKQ_C,
-                             KQ_max, KQ_rowsum, jt, tile, k_VKQ_sup);
+                    const int bit = __ffs(active_tiles) - 1;
+                    active_tiles &= active_tiles - 1;
+                    out_tile      = chunk_base + bit;
+                    out_row_mask  = use_bmp_chunk
+                        ? __ballot_sync(0xFFFFFFFFU, threadIdx.x < ncols1 && (((my_row_word >> bit) & 1u) != 0))
+                        : 0xFFFFFFFFU;
+                    return true;
+                };
+
+                int cur_tile = -1;
+                uint32_t cur_row_mask = 0xFFFFFFFFU;
+                if (fetch_next_active(cur_tile, cur_row_mask)) {
+                    static_assert(nbatch_K2 == DKQ/2, "batching not implemented for multi-stage pipeline");
+                    constexpr bool use_cp_async = true;
+                    constexpr int  k_VKQ_sup    = nbatch_fa;
+                    if (ncols2 > 1 || mask_h) {
+                        flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check>
+                            (mask_h + cur_tile * nbatch_fa, tile_mask, stride_mask, k_VKQ_sup, jt*ncols1, ne01, 0, nullptr, cur_row_mask);
                     }
+                    flash_attn_ext_f16_load_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check>
+                        (K_h2 + int64_t(cur_tile) * nbatch_fa * stride_K, tile_K, nbatch_K2, stride_K, k_VKQ_sup);
+
+                    for (;;) {
+                        int next_tile = -1;
+                        uint32_t next_row_mask = 0xFFFFFFFFU;
+                        const bool has_next = fetch_next_active(next_tile, next_row_mask);
+                        if (has_next) {
+                            constexpr bool last_iter = false;
+                            flash_attn_ext_f16_iter
+                                <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, last_iter, oob_check,
+                                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, type_K, type_V, use_sparse, false, sparse_mask>
+                                (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                                 ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, smem_cb, smem_cb_v, Q_B, VKQ_C,
+                                 KQ_max, KQ_rowsum, jt, cur_tile, k_VKQ_sup, ne11, raw_K, raw_V, nullptr, cur_row_mask, next_tile, next_row_mask);
+                            cur_tile     = next_tile;
+                            cur_row_mask = next_row_mask;
+                        } else {
+                            constexpr bool last_iter = true;
+                            flash_attn_ext_f16_iter
+                                <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, last_iter, oob_check,
+                                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, type_K, type_V, use_sparse, false, sparse_mask>
+                                (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                                 ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, smem_cb, smem_cb_v, Q_B, VKQ_C,
+                                 KQ_max, KQ_rowsum, jt, cur_tile, k_VKQ_sup, ne11, raw_K, raw_V, nullptr, cur_row_mask, -1, 0xFFFFFFFFU);
+                            break;
+                        }
+                    }
+                    __syncthreads();
                 }
-                kb0 = chunk_stop;
+            } else {
+                int chunk_parity = 0;
+                while (kb0 < kb0_stop) {
+                    const bool use_bmp_chunk = (tile_bmp != nullptr);
+                    // Align bitmap chunks to 32-tile word boundaries so arbitrary Stream-K kb0_start
+                    // reads only a single uint32_t word per row without ever falling back to mask_h.
+                    const int chunk_stop = use_bmp_chunk
+                        ? min((kb0 | 31) + 1, kb0_stop)
+                        : min(kb0 + 32, kb0_stop);
+                    uint32_t active_tiles = 0;
+                    uint32_t my_row_word  = 0xFFFFFFFFU;
+                    if (use_bmp_chunk) {
+                        const int word_idx = kb0 >> 5;
+                        const int bit_off  = kb0 & 31;
+                        my_row_word = 0u;
+                        if (threadIdx.x < ncols1) {
+                            const int j = threadIdx.x;
+                            if (jt * ncols1 + j < int(ne01.z)) {
+                                const int jv = fastmodulo(jt * ncols1 + j, ne01);
+                                my_row_word = tile_bmp[int64_t(jv) * tile_bmp_stride + word_idx] >> bit_off;
+                            }
+                        }
+                        uint32_t rw = my_row_word;
+                        rw |= __shfl_xor_sync(0xFFFFFFFFU, rw, 4);
+                        rw |= __shfl_xor_sync(0xFFFFFFFFU, rw, 2);
+                        rw |= __shfl_xor_sync(0xFFFFFFFFU, rw, 1);
+                        active_tiles = __shfl_sync(0xFFFFFFFFU, rw, 0);
+                        const int valid_bits = chunk_stop - kb0;
+                        if (valid_bits < 32) {
+                            active_tiles &= (1U << valid_bits) - 1U;
+                        }
+                    } else if (mask_h) {
+#pragma unroll
+                        for (int r = 0; r < rows_per_warp; ++r) {
+                            if (j_valid[r]) {
+                                const half * mask_row = mask_h + int64_t(j_vram[r]) * stride_mask;
+                                for (int tile = kb0; tile < chunk_stop; ++tile) {
+                                    const uint16_t bits = __half_as_ushort(mask_row[tile * nbatch_fa + i]);
+                                    active_tiles |= uint32_t((bits & 0x7FFFU) != 0x7C00U) << (tile - kb0);
+                                }
+                            }
+                        }
+#pragma unroll
+                        for (int offset = warp_size/2; offset > 0; offset >>= 1) {
+                            active_tiles |= __shfl_xor_sync(0xFFFFFFFFULL, active_tiles, offset, warp_size);
+                        }
+                        uint32_t * tile_mask_u32 = ((uint32_t *) tile_mask) + chunk_parity * nwarps;
+                        if (threadIdx.x == 0) {
+                            tile_mask_u32[threadIdx.y] = active_tiles;
+                        }
+                        __syncthreads();
+                        if (threadIdx.y == 0 && threadIdx.x == 0) {
+                            uint32_t combined = tile_mask_u32[0];
+#pragma unroll
+                            for (int warp = 1; warp < nwarps; ++warp) {
+                                combined |= tile_mask_u32[warp];
+                            }
+                            tile_mask_u32[0] = combined;
+                        }
+                        __syncthreads();
+                        active_tiles = tile_mask_u32[0];
+                        chunk_parity ^= 1;
+                    } else {
+                        active_tiles = chunk_stop - kb0 == 32 ? 0xFFFFFFFFU : (1U << (chunk_stop - kb0)) - 1U;
+                    }
+
+                    while (active_tiles) {
+                        const int bit  = __ffs(active_tiles) - 1;
+                        active_tiles  &= active_tiles - 1;
+                        const int tile = kb0 + bit;
+                        const uint32_t row_active_mask = use_bmp_chunk
+                            ? __ballot_sync(0xFFFFFFFFU, threadIdx.x < ncols1 && (((my_row_word >> bit) & 1u) != 0))
+                            : 0xFFFFFFFFU;
+                        constexpr int k_VKQ_sup = nbatch_fa;
+                        if (tile + 1 == kb0_stop) {
+                            constexpr bool last_iter = true;
+                            flash_attn_ext_f16_iter
+                                <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, last_iter, oob_check,
+                                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, type_K, type_V, use_sparse, false, sparse_mask>
+                                (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                                 ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, smem_cb, smem_cb_v, Q_B, VKQ_C,
+                                 KQ_max, KQ_rowsum, jt, tile, k_VKQ_sup, ne11, raw_K, raw_V, nullptr, row_active_mask);
+                        } else {
+                            constexpr bool last_iter = false;
+                            flash_attn_ext_f16_iter
+                                <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, last_iter, oob_check,
+                                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, type_K, type_V, use_sparse, false, sparse_mask>
+                                (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
+                                 ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, smem_cb, smem_cb_v, Q_B, VKQ_C,
+                                 KQ_max, KQ_rowsum, jt, tile, k_VKQ_sup, ne11, raw_K, raw_V, nullptr, row_active_mask);
+                        }
+                    }
+                    kb0 = chunk_stop;
+                }
+                __syncthreads();
             }
         } else {
             for (; kb0 < kb0_stop-1; ++kb0) {
@@ -2389,6 +2587,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     }
 
     // Combine VKQ accumulator values if np > 1.
+    // Release downstream fixup / wo after KV reads finish so wo preloads weights during
+    // SMEM combine + global store without contending on DRAM with FA's KV loop.
+    if constexpr (ncols1 == 1) {
+        ggml_cuda_pdl_lc();
+    }
     // It's also faster to do small writes to shared memory, then large write to VRAM than to do small writes to VRAM.
     // So also write VKQ accumulators to shared memory in column-major format if np == 1.
 
@@ -2838,12 +3041,14 @@ static __global__ void flash_attn_ext_f16(
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, sparse_mask, type_K, type_V, indexed, stage_rank>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
+                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop,
+                 bias.tile_bmp, bias.tile_bmp_stride);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, sparse_mask, type_K, type_V, indexed, stage_rank>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
+                 ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop,
+                 bias.tile_bmp, bias.tile_bmp_stride);
         }
 
         kbc += iter_k;
@@ -2887,7 +3092,8 @@ static __global__ void flash_attn_ext_f16(
     constexpr bool needs_fixup = false;
     flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, needs_fixup, is_fixup, sparse_mask, type_K, type_V, indexed, stage_rank>
         (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
-         ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop);
+         ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop,
+         bias.tile_bmp, bias.tile_bmp_stride);
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
@@ -2922,7 +3128,30 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     const int  nbatch_V2      = ggml_cuda_fattn_mma_get_nbatch_V2     (DKQ, DV, ncols, cc);
     const int  nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_combine(DKQ, DV, ncols, cc);
     const bool Q_in_reg       = ggml_cuda_fattn_mma_get_Q_in_reg      (DKQ, DV, ncols, cc);
-    const int  nstages        = ggml_cuda_fattn_mma_get_nstages       (DKQ, DV, ncols1, ncols2, cc);
+
+    constexpr bool sparse_eligible =
+        (V_is_K_view && DKQ == 512 && ncols1 == 8 && ncols2 == 8) ||
+        (!V_is_K_view && DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8);
+    bool sparse_mask = false;
+    if constexpr (sparse_eligible) {
+        if constexpr (V_is_K_view && DKQ == 512) {
+            sparse_mask = ggml_flash_attn_ext_get_sparse_mask(KQV);
+        } else {
+            static const bool disable_sparse_mask = []() {
+                const char * v = getenv("GGML_CUDA_NO_FATTN_SPARSE_MASK");
+                return v && atoi(v) != 0;
+            }();
+            const ggml_tensor * Q_t    = KQV->src[0];
+            const ggml_tensor * K_t    = KQV->src[1];
+            const ggml_tensor * mask_t = KQV->src[3];
+            sparse_mask = !disable_sparse_mask && !ordered_indices &&
+                          mask_t != nullptr && mask_t->ne[2] == 1 &&
+                          K_t->ne[1] >= 512 && Q_t->ne[1] >= 128;
+        }
+    }
+
+    const int  nstages_raw    = ggml_cuda_fattn_mma_get_nstages       (DKQ, DV, ncols1, ncols2, cc);
+    const int  nstages        = nstages_raw;
 
     const int cols_per_warp = std::min(ncols, get_cols_per_warp(cc));
     const int warp_size_host = ggml_cuda_info().devices[ctx.device].warp_size;
@@ -2945,8 +3174,6 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
 
     float logit_softcap;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
-    constexpr bool sparse_eligible = V_is_K_view && DKQ == 512 && ncols1 == 8 && ncols2 == 8;
-    const bool sparse_mask = sparse_eligible && ggml_flash_attn_ext_get_sparse_mask(KQV);
 
     fattn_kernel_t fattn_kernel;
     bool use_sparse = false;
@@ -3022,9 +3249,16 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
         }
 #endif
     }
+    static const bool force_sparse_streamk = []() {
+        const char * v = getenv("GGML_CUDA_FATTN_SPARSE_STREAMK");
+        return v && atoi(v) != 0;
+    }();
+    const bool prefer_whole_tiles_hint =
+        sparse_mask && !use_sparse && !V_is_K_view && DKQ == 256 && DV == 256 && !force_sparse_streamk;
     launch_fattn<DV, ncols1, ncols2>
         (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse,
-         warp_size_host, ordered_ids, schedule_kernel, nstages == 2 && !use_sparse && !ordered_indices);
+         warp_size_host, ordered_ids, schedule_kernel, nstages == 2 && !use_sparse && !ordered_indices,
+         prefer_whole_tiles_hint);
 }
 
 

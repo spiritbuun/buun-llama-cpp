@@ -221,7 +221,7 @@ bool llama_kv_cache::vbr_hard_seal_step_blocked(
 
 // Tensor-split step graphs benefit from fewer read-extent shape changes. Scope
 // that policy to this cache's model; creating another model must not change it.
-uint32_t llama_kv_cache::get_pad_floor() const {
+uint32_t llama_kv_cache::get_pad_floor(uint32_t n_used) const {
     static const int env_raw = [] {
         const char * env = getenv("LLAMA_KV_PAD");
         if (env == nullptr) {
@@ -230,14 +230,23 @@ uint32_t llama_kv_cache::get_pad_floor() const {
         int v = atoi(env);
         return (v >= 256 && (v & (v - 1)) == 0) ? v : 256;
     }();
+    static const bool no_adaptive_pad = [] {
+        const char * env = getenv("LLAMA_NO_ADAPTIVE_KV_PAD");
+        return env != nullptr && atoi(env) != 0;
+    }();
     const uint32_t arch_default =
         (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_QWEN4EXP) ? 512u : 256u;
     uint32_t base_cells = env_raw > 0 ? (uint32_t) env_raw : arch_default;
     // In unified multi-stream caches (n_seq_max >= 16), 256-512 cells is only a few tokens/stream,
     // causing frequent n_kv shape changes and full graph rebuilds. Padding to 2048 stays <= QSA's
-    // indexer_top_k (2048) while cutting rebuilds dramatically.
+    // indexer_top_k (2048) while cutting rebuilds dramatically. Once well into sparse QSA territory
+    // (n_used > 4096) in large unified caches (>= 32K), escalate to 8192-cell quantum.
     if (env_raw < 0 && n_stream == 1 && n_seq_max >= 16 && get_size() >= 2048u) {
-        base_cells = std::max(base_cells, 2048u);
+        if (!no_adaptive_pad && get_size() >= 32768u && n_used > 4096u) {
+            base_cells = std::max(base_cells, 8192u);
+        } else {
+            base_cells = std::max(base_cells, 2048u);
+        }
     }
     return std::max(base_cells, model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ? 2048u : base_cells);
 }
@@ -4248,11 +4257,11 @@ void llama_kv_cache::vbr_commit_submitted() {
 // floor), optionally projected forward by an incoming batch's tokens. prepare()'s predictive
 // budget check and ensure_mapped's backing MUST agree on this formula — keep it in one place.
 uint32_t llama_kv_cache::vbr_watermark_cells(uint32_t extra_tokens) const {
-    const uint32_t n_pad_cur = std::max(n_pad, get_pad_floor());
     uint32_t wm = 0;
     for (uint32_t s = 0; s < n_stream; ++s) {
         const auto & cells = v_cells[s];
         const uint64_t projected = uint64_t(cells.used_max_p1()) + extra_tokens;
+        const uint32_t n_pad_cur = std::max(n_pad, get_pad_floor(uint32_t(std::min<uint64_t>(cells.size(), projected))));
         wm = std::max(wm, uint32_t(std::min(uint64_t(cells.size()), GGML_PAD(projected, n_pad_cur))));
     }
     return wm;
@@ -12255,11 +12264,10 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo, uint32_t n_used_min) 
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad_cur = std::max(n_pad, get_pad_floor());
-
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
         const uint32_t n_used = std::max(cells.used_max_p1(), n_used_min);
+        const uint32_t n_pad_cur = std::max(n_pad, get_pad_floor(n_used));
 
         result = std::max(std::min(cells.size(), std::max(n_pad_cur, GGML_PAD(n_used, n_pad_cur))), result);
     }

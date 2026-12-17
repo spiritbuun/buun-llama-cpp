@@ -664,10 +664,22 @@ struct llama_memory_hybrid_idx::kpool_state {
 namespace {
 
 // The last padded pool is always unused.
-// Pad to 512 pools (2048 tokens at kpool=4, matching TP=2's 2048-token KV pad floor) so decode
-// graphs are not rebuilt every 256 tokens (even while n_kv <= indexer_top_k and the indexer is off).
-uint32_t kpool_pad(uint32_t n_pool) {
-    return std::max<uint32_t>(512u, GGML_PAD(n_pool + 1, 512u));
+// Pad to at least 512 pools (2048 tokens at kpool=4) so decode graphs are not rebuilt every 256 tokens,
+// and keep alignment in lockstep with adaptive 8192-cell multi-stream KV padding when active.
+uint32_t kpool_pad(uint32_t n_pool, uint32_t align = 512u) {
+    align = std::max<uint32_t>(512u, align);
+    return std::max<uint32_t>(align, GGML_PAD(n_pool + 1, align));
+}
+
+uint32_t kpool_pad_align(const llama_kv_cache * idx, uint32_t kpool, uint32_t n_pool_ref) {
+    if (idx != nullptr && idx->get_n_stream() == 1 && idx->get_n_seq_max() >= 16 && kpool > 0) {
+        const uint32_t n_cells_ref = (uint32_t) std::min<uint64_t>(UINT32_MAX, uint64_t(n_pool_ref) * kpool);
+        const uint32_t a = idx->get_kv_pad_floor(n_cells_ref) / kpool;
+        if (a >= 512u) {
+            return GGML_PAD(a, 512u);
+        }
+    }
+    return 512u;
 }
 
 // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.
@@ -782,8 +794,9 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         const auto * idx = mem->get_mem_idx();
         const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max();
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
+        const uint32_t kpool_align = kpool_pad_align(idx, mem->get_kpool(), uint32_t(n_pool_max));
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
-        st.n_pool_g    = kpool_pad(st.n_pool_real);
+        st.n_pool_g    = kpool_pad(st.n_pool_real, kpool_align);
         st.n_new   = st.n_pool_real;
         st.n_new_g = std::max(st.n_new, 1u);
         st.partial_share = true; // reserve the graph with dead-slot routing, the larger one
@@ -1051,18 +1064,48 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const auto *   sinfo = by_order ? &sinfos_kpool[i_cur] : nullptr;
     const uint32_t n_tps = by_order ? (uint32_t) sinfo->size() : 0;
 
+    // O(1) sequential cursor fast path for contiguous ascending per-seq ubatch tokens.
+    llama_seq_id last_s_ord = -1;
+    size_t       last_r_ord = 0;
+    llama_seq_id last_s_pos = -1;
+    size_t       last_k_pos = 0;
+
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         const llama_pos p = ubatch.pos[i];
         for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
             const llama_seq_id s = ubatch.seq_id[i][k];
             const auto & sq = lay.seqs[s];
             if (by_order) {
-                const int64_t r = kpool_rank(sq.cells, p, sinfo->idxs[i / n_tps][i % n_tps]);
+                const uint32_t cell = sinfo->idxs[i / n_tps][i % n_tps];
+                int64_t r = -1;
+                if (s == last_s_ord && last_r_ord + 1 < sq.cells.size() &&
+                        sq.cells[last_r_ord + 1].first == p && sq.cells[last_r_ord + 1].second == cell) {
+                    r = (int64_t) (last_r_ord + 1);
+                } else {
+                    r = kpool_rank(sq.cells, p, cell);
+                }
                 GGML_ASSERT(r >= 0);
+                last_s_ord = s;
+                last_r_ord = (size_t) r;
                 if ((size_t) r / kpool < sq.pools.size()) {
                     mark(s, (size_t) r / kpool);
                 }
                 continue;
+            }
+            if (s == last_s_pos && last_k_pos < sq.pools.size()) {
+                const uint32_t j0 = sq.pools[last_k_pos];
+                if (p >= sq.cells[j0].first && p <= sq.cells[j0 + kpool - 1].first) {
+                    mark(s, last_k_pos);
+                    continue;
+                }
+                if (last_k_pos + 1 < sq.pools.size()) {
+                    const uint32_t j1 = sq.pools[last_k_pos + 1];
+                    if (p >= sq.cells[j1].first && p <= sq.cells[j1 + kpool - 1].first) {
+                        ++last_k_pos;
+                        mark(s, last_k_pos);
+                        continue;
+                    }
+                }
             }
             auto it = std::upper_bound(sq.pools.begin(), sq.pools.end(), p,
                     [&](llama_pos pos, uint32_t j) { return pos < sq.cells[j].first; });
@@ -1071,7 +1114,9 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
             }
             --it;
             if (p <= sq.cells[*it + kpool - 1].first) {
-                mark(s, it - sq.pools.begin());
+                last_s_pos = s;
+                last_k_pos = (size_t) (it - sq.pools.begin());
+                mark(s, last_k_pos);
             }
         }
     }
@@ -1087,7 +1132,9 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
         n_pool_batch = n_tokens_rest == 0 ? 0 :
             uint32_t(std::min<uint64_t>(n_pool_max, uint64_t(st.n_pool_real) + n_tokens_rest/kpool + idx->get_n_seq_max()));
     }
-    st.n_pool_g = kpool_pad(std::max(st.n_pool_real, n_pool_batch));
+    const uint32_t n_pool_ref  = std::max(st.n_pool_real, n_pool_batch);
+    const uint32_t kpool_align = kpool_pad_align(idx, kpool, n_pool_ref);
+    st.n_pool_g = kpool_pad(n_pool_ref, kpool_align);
 
     // Singleton pools can occupy every cell: there is no non-representative
     // scratch row for scatter padding. Every nonempty ubatch marks a pool.

@@ -257,7 +257,7 @@ public:
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
     bool     has_shared_cells() const;
-    uint32_t get_kv_pad_floor() const { return get_pad_floor(); }
+    uint32_t get_kv_pad_floor(uint32_t n_used = 0) const { return get_pad_floor(n_used); }
     uint32_t get_stream_for_seq(llama_seq_id seq_id) const;
     bool state_empty() const;
 
@@ -1607,7 +1607,7 @@ private:
     // its side is not flag-pinned — every degrade/promote/sim walk must use this predicate
     bool vbr_unit_movable(ggml_type t, bool is_v) const;
     uint32_t vbr_watermark_cells(uint32_t extra_tokens) const;
-    uint32_t get_pad_floor() const; // model-scoped attention read padding, also used by scratch sizing
+    uint32_t get_pad_floor(uint32_t n_used = 0) const; // model-scoped attention read padding, also used by scratch sizing
     enum class vbr_degrade_result {
         applied,
         exhausted,

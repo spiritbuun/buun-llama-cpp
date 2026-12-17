@@ -2683,6 +2683,9 @@ struct llama_model_qwen4exp : public llama_model_base {
         ggml_tensor * qsa_selected_idxs = nullptr;
         ggml_tensor * qsa_selected_live = nullptr;
         ggml_tensor * qsa_mask_cells = nullptr;
+        ggml_tensor * qsa_live_tail = nullptr;
+        const ggml_tensor * qsa_live_tail_src = nullptr;
+        int64_t       qsa_live_tail_n_kv = -1;
 
         // Final QSA additive mask includes the causal mask and distinct dead slots.
         ggml_tensor * build_qsa_sel(

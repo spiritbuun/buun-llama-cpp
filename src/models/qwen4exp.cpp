@@ -1273,6 +1273,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
+    // Expand top_k and kq_mask before sel_idx/live so the entire post-top_k
+    // selection+live+scatter+add(kq_mask) subgraph is contiguous across all QSA layers
+    // (including the first QSA layer, so kq_mask is not inserted between v4 and ADD(v4, kq_mask)).
+    ggml_build_forward_expand(gf, top_k);
+    ggml_build_forward_expand(gf, kq_mask);
 
     // the top blocks, then the incomplete tail with n_kv for missing cells
     ggml_tensor * sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
@@ -1284,23 +1289,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const int64_t n_sel = sel_idx->ne[0];
     GGML_ASSERT(n_sel == inp_kpool->n_sel);
 
-    ggml_build_forward_expand(gf, sel_idx);
-
-    // TODO: figure out to reduce the large copmute buffer that this creates
-
     // scatter zeros for the selected cells into an all -inf row, each dead slot into its own dump row n_kv + slot
     // seeding from sel_idx ties the scatter storage lifetime to this layer
     const int64_t n_kv = inp_kpool->n_kv;
-
-    ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, kq_mask->type, n_kv + n_sel, 1, 1, 1);
-    mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
-    mask_all = ggml_repeat_4d(ctx0, mask_all, n_kv + n_sel, n_tokens, 1, 1);
-    mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens);
-
-    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, kq_mask->type, n_sel, 1, 1, 1);
-    zeros = ggml_fill(ctx0, zeros, 0.0f);
-    zeros = ggml_repeat_4d(ctx0, zeros, n_sel, n_tokens, 1, 1);
-    zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);
 
     // live slots address disjoint cells, but padded pools and missing tail cells share the n_kv sentinel, and
     // top_k fills a short selection with invisible pools that can overlap the tail, so the scatter would write
@@ -1309,12 +1300,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
     ggml_tensor * live_pool = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
     live_pool = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live_pool, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
-    // a tail cell is live unless it is the n_kv sentinel
+    // a tail cell is live unless it is the n_kv sentinel; hoist live_tail once across all QSA layers
+    // and expand immediately so the post-top_k subgraph stays closed for sel_mask_topk fusion.
     ggml_tensor * live = live_pool;
     if (inp_kpool->tail_idxs) {
-        ggml_tensor * live_tail = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);
-        live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_tail, -1.0f, (float) n_kv), 0.0f, 1.0f);
-        live = ggml_concat(ctx0, live_pool, live_tail, 0); // [n_sel, n_tokens]
+        if (!qsa_live_tail || qsa_live_tail_src != inp_kpool->tail_idxs || qsa_live_tail_n_kv != n_kv) {
+            ggml_tensor * live_tail = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);
+            live_tail = ggml_clamp(ctx0, ggml_scale_bias(ctx0, live_tail, -1.0f, (float) n_kv), 0.0f, 1.0f);
+            qsa_live_tail      = live_tail;
+            qsa_live_tail_src  = inp_kpool->tail_idxs;
+            qsa_live_tail_n_kv = n_kv;
+            ggml_build_forward_expand(gf, qsa_live_tail);
+        }
+        live = ggml_concat(ctx0, live_pool, qsa_live_tail, 0); // [n_sel, n_tokens]
     }
 
     // Gather uses legal cache indices even for dead slots; log(live) supplies
@@ -1322,6 +1320,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     qsa_selected_idxs = ggml_cast(ctx0, ggml_clamp(ctx0,
             ggml_cast(ctx0, sel_idx, GGML_TYPE_F32), 0.0f, (float) (n_kv - 1)), GGML_TYPE_I32);
     qsa_selected_live = live;
+
+    // Pad mask_all row width to a multiple of 8 (16B F16 alignment) while keeping only a 1-row
+    // leaf tensor (via repeat_4d + reshape_3d) so ggml_gallocr does not pin 48 MiB/layer of
+    // unread leaf memory across QSA layers. CUDA fuses the entire subgraph into sel_mask_topk_kernel.
+    const int64_t n_mask_row = GGML_PAD(n_kv + n_sel, 8);
+    ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, kq_mask->type, n_mask_row, 1, 1, 1);
+    mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
+    mask_all = ggml_repeat_4d(ctx0, mask_all, n_mask_row, n_tokens, 1, 1);
+    mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_mask_row, n_tokens);
+
+    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, kq_mask->type, n_sel, 1, 1, 1);
+    zeros = ggml_fill(ctx0, zeros, 0.0f);
+    zeros = ggml_repeat_4d(ctx0, zeros, n_sel, n_tokens, 1, 1);
+    zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);
 
     // dump rows n_kv + slot as a cumulative sum: the meta backend cannot split an arange, which has no source
     ggml_tensor * dump  = ggml_scale_bias(ctx0, ggml_cumsum(ctx0, ggml_fill(ctx0, live, 1.0f)), 1.0f, (float) (n_kv - 1));

@@ -184,9 +184,12 @@ struct fattn_bias_indexed {
     int64_t n_bins;
     int64_t n_keys;
     int64_t query_stride;
+    // Optional precomputed 1-bit-per-32-cell occupied-tile bitmap from sel_mask_topk_kernel.
+    const uint32_t * tile_bmp;
+    int32_t tile_bmp_stride;
 
     __device__ fattn_bias_indexed for_head(int64_t first_query, int head) const {
-        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride};
+        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride, tile_bmp, tile_bmp_stride};
     }
 
     __device__ float add(float mask, int query, int key) const {
@@ -1664,7 +1667,8 @@ void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
     const int warp_size = WARP_SIZE, const int32_t * ordered_ids = nullptr,
-    fattn_kernel_t schedule_kernel = nullptr, const bool async_kv_preload = false
+    fattn_kernel_t schedule_kernel = nullptr, const bool async_kv_preload = false,
+    const bool prefer_whole_tiles_hint = false
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1868,8 +1872,10 @@ void launch_fattn(
         const int tiles_nwaves = (ntiles_dst + max_blocks - 1) / max_blocks;
         const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
 
-        const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DGX_SPARK &&
-            async_kv_preload && scan_mask && tiles_efficiency_percent >= 75;
+        const bool prefer_whole_tiles =
+            (prefer_whole_tiles_hint && ntiles_dst >= nsm / 2) ||
+            (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DGX_SPARK &&
+             async_kv_preload && scan_mask && tiles_efficiency_percent >= 75);
         const bool use_stream_k = !prefer_whole_tiles && (
             (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE) ||
             (amd_wmma_available(cc) && Q->ne[0] == 64) || tiles_efficiency_percent < 75);
@@ -1964,12 +1970,27 @@ void launch_fattn(
 
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
+    const uint32_t * sel_tile_bmp = nullptr;
+    int64_t sel_tile_bmp_stride = 0;
+    static const bool disable_sel_tile_bmp = []() {
+        const char * e = std::getenv("GGML_CUDA_NO_SEL_TILE_BMP");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    if (!disable_sel_tile_bmp && mask != nullptr && mask->type == GGML_TYPE_F16 &&
+            mask->ne[1] == Q->ne[1] && mask->ne[2] == 1 && mask->ne[3] == 1 && Q->ne[3] == 1 &&
+            mask->nb[1] == (size_t) mask->ne[0] * sizeof(half) &&
+            nbatch_fa == 32) {
+        sel_tile_bmp = ctx.lookup_sel_tile_bmp(mask->data, mask->ne[0], mask->ne[1], sel_tile_bmp_stride);
+    }
+
     const fattn_bias_indexed bias_arg = {
         bias      ? (const float   *) bias->data      : nullptr,
         bias_idxs ? (const int32_t *) bias_idxs->data : nullptr,
         bias      ? bias->ne[0]                       : 0,
         bias_idxs ? bias_idxs->ne[0]                  : 0,
         bias      ? bias->ne[0]*bias->ne[1]           : 0,
+        sel_tile_bmp,
+        (int32_t) sel_tile_bmp_stride,
     };
 
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);

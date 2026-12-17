@@ -1842,6 +1842,18 @@ struct ggml_backend_cuda_context {
         bool                used_in_graph = false;
         std::vector<void *> retired;
     } hc_bf16_sidecar;
+    // Precomputed 1-bit-per-32-cell occupied-tile bitmap produced by sel_mask_topk_kernel
+    // and consumed by flash_attn_ext_f16 (replaces dense mask scan with bitmap lookup).
+    struct {
+        uint32_t *          ptr           = nullptr;
+        size_t              cap           = 0;
+        const void *        mask_ptr      = nullptr;
+        int64_t             n_kv          = 0;
+        int64_t             n_tokens      = 0;
+        int64_t             n_words       = 0;
+        bool                used_in_graph = false;
+        std::vector<void *> retired;
+    } sel_tile_bmp;
     // Graph-proven single-consumer recurrent outputs may be normalized,
     // gated, and row-quantized directly into their F32-sized allocation.
     std::unordered_set<const ggml_tensor *> int8_channel_activations;
@@ -1939,6 +1951,74 @@ struct ggml_backend_cuda_context {
         hc_bf16_sidecar.cap           = alloc_bytes;
         hc_bf16_sidecar.used_in_graph = false;
         return new_ptr;
+    }
+
+    void invalidate_sel_tile_bmp() {
+        sel_tile_bmp.mask_ptr = nullptr;
+        sel_tile_bmp.n_kv     = 0;
+        sel_tile_bmp.n_tokens = 0;
+        sel_tile_bmp.n_words  = 0;
+    }
+
+    uint32_t * acquire_sel_tile_bmp(
+            const void * mask_ptr, int64_t n_kv, int64_t n_tokens, int64_t & out_n_words, cudaStream_t stream) {
+        invalidate_sel_tile_bmp();
+        if (mask_ptr == nullptr || n_kv <= 0 || n_tokens <= 0) {
+            return nullptr;
+        }
+        const int64_t n_words = (n_kv + 1023) >> 10;
+        const size_t  nbytes  = (size_t) n_words * (size_t) n_tokens * sizeof(uint32_t);
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const bool capturing = external_capture ||
+            (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+             cap_status != cudaStreamCaptureStatusNone);
+        if (sel_tile_bmp.ptr == nullptr || sel_tile_bmp.cap < nbytes) {
+            if (capturing) {
+                return nullptr;
+            }
+            size_t alloc_bytes = std::max(nbytes, size_t(1024 * 1024));
+            if (sel_tile_bmp.cap > 0) {
+                alloc_bytes = std::max(alloc_bytes, sel_tile_bmp.cap * 2);
+            }
+            void * new_ptr = nullptr;
+            if (cudaMalloc(&new_ptr, alloc_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return nullptr;
+            }
+            if (sel_tile_bmp.ptr != nullptr) {
+                if (sel_tile_bmp.used_in_graph) {
+                    sel_tile_bmp.retired.push_back(sel_tile_bmp.ptr);
+                } else {
+                    (void) cudaStreamSynchronize(stream);
+                    (void) cudaFree(sel_tile_bmp.ptr);
+                }
+            }
+            sel_tile_bmp.ptr           = static_cast<uint32_t *>(new_ptr);
+            sel_tile_bmp.cap           = alloc_bytes;
+            sel_tile_bmp.used_in_graph = false;
+        }
+        if (capturing) {
+            sel_tile_bmp.used_in_graph = true;
+        }
+        sel_tile_bmp.mask_ptr = mask_ptr;
+        sel_tile_bmp.n_kv     = n_kv;
+        sel_tile_bmp.n_tokens = n_tokens;
+        sel_tile_bmp.n_words  = n_words;
+        out_n_words           = n_words;
+        return sel_tile_bmp.ptr;
+    }
+
+    const uint32_t * lookup_sel_tile_bmp(
+            const void * mask_ptr, int64_t n_kv, int64_t n_tokens, int64_t & out_n_words) const {
+        if (sel_tile_bmp.ptr != nullptr &&
+                sel_tile_bmp.mask_ptr == mask_ptr &&
+                sel_tile_bmp.n_kv == n_kv &&
+                sel_tile_bmp.n_tokens == n_tokens) {
+            out_n_words = sel_tile_bmp.n_words;
+            return sel_tile_bmp.ptr;
+        }
+        out_n_words = 0;
+        return nullptr;
     }
 
     bool consume_int8_channel_activation(const ggml_tensor * tensor) {

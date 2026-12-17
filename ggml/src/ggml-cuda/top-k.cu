@@ -1,4 +1,5 @@
 #include "argsort.cuh"
+#include "lightning-indexer.cuh"
 #include "top-k.cuh"
 
 #ifdef GGML_CUDA_USE_CUB
@@ -520,66 +521,518 @@ static __device__ __forceinline__ uint32_t register_top_k_ordered(uint32_t b) {
     return b ^ ((b >> 31) ? 0xffffffffU : 0x80000000U);
 }
 
+template <int NTHREADS>
+static __device__ __forceinline__ int register_top_k_block_excl_sum(int val, int * warp_sums, int & total_out) {
+    constexpr int NWARPS = NTHREADS / 32;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    int x = val;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, off);
+        if (lane >= off) { x += y; }
+    }
+    if (lane == 31) {
+        warp_sums[warp] = x;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        int wv = (lane < NWARPS) ? warp_sums[lane] : 0;
+#pragma unroll
+        for (int off = 1; off < NWARPS; off <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, wv, off);
+            if (lane >= off) { wv += y; }
+        }
+        if (lane < NWARPS) {
+            warp_sums[lane] = wv;
+        }
+    }
+    __syncthreads();
+    total_out = warp_sums[NWARPS - 1];
+    const int warp_off = (warp > 0) ? warp_sums[warp - 1] : 0;
+    return warp_off + x - val;
+}
+
+// Coalesced zero-stack register radix top-k select for n > 4096 with -INFINITY fast-path.
 template<int items>
 static __global__ __launch_bounds__(register_top_k_threads, 1)
-void register_top_k_select(const float * values, int * dst, int n, int k) {
-    using Scan=cub::BlockScan<int,register_top_k_threads>;
-    __shared__ union { unsigned hist[32][256]; Scan::TempStorage scan; } scratch;
+void register_top_k_select(const float * __restrict__ values, int * __restrict__ dst, int n, int k) {
+    constexpr uint32_t k_neg_inf = 0x007fffffU; // register_top_k_ordered(__float_as_uint(-INFINITY))
+    __shared__ unsigned hist[32][256];
+    __shared__ int warp_sums[32];
     __shared__ uint32_t prefix;
     __shared__ int rank;
-    const int t=threadIdx.x, row=blockIdx.x;
+
+    const int t = threadIdx.x;
+    const int row = blockIdx.x;
+    const float * row_vals = values + (size_t) row * n;
+
     uint32_t keys[items];
+    int n_gt_ninf = 0;
+    int n_eq_ninf = 0;
 #pragma unroll
-    for(int j=0;j<items;++j) {
-        int i=t*items+j;
-        keys[j]=i<n ? register_top_k_ordered(__float_as_uint(values[size_t(row)*n+i])) : 0;
+    for (int j = 0; j < items; ++j) {
+        const int i = j * register_top_k_threads + t;
+        if (i < n) {
+            const uint32_t key = register_top_k_ordered(__float_as_uint(row_vals[i]));
+            keys[j] = key;
+            n_gt_ninf += (key > k_neg_inf);
+            n_eq_ninf += (key == k_neg_inf);
+        } else {
+            keys[j] = 0u;
+        }
     }
-    if(!t) {prefix=0;rank=k;}
-    uint32_t mask=0;
+
+    int total_gt = 0;
+    int bg = register_top_k_block_excl_sum<register_top_k_threads>(n_gt_ninf, warp_sums, total_gt);
     __syncthreads();
-    for(int shift=24;shift>=0;shift-=8) {
-        for(int h=t;h<32*256;h+=register_top_k_threads) scratch.hist[h/256][h%256]=0;
+
+    if (total_gt <= k) {
+        int total_eq = 0;
+        int be = register_top_k_block_excl_sum<register_top_k_threads>(n_eq_ninf, warp_sums, total_eq);
         __syncthreads();
-        const uint32_t pre=prefix;
+        if (total_gt + total_eq >= k) {
 #pragma unroll
-        for(int j=0;j<items;++j) {
-            if(t*items+j<n && (keys[j]&mask)==pre)
-                atomicAdd(&scratch.hist[t/32][(keys[j]>>shift)&255],1U);
+            for (int j = 0; j < items; ++j) {
+                const int i = j * register_top_k_threads + t;
+                if (i >= n) { continue; }
+                int pos = -1;
+                if (keys[j] > k_neg_inf) { pos = bg++; }
+                else if (keys[j] == k_neg_inf) { pos = total_gt + be++; }
+                if (pos >= 0 && pos < k) { dst[(size_t) row * k + pos] = i; }
+            }
+            return;
+        }
+    }
+
+    const bool skip_ninf = (total_gt > k);
+    if (!t) {
+        prefix = 0u;
+        rank = k;
+    }
+    uint32_t mask = 0u;
+    __syncthreads();
+
+    const int warp = t >> 5;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            hist[h * 4 + (t >> 8)][t & 255] = 0u;
         }
         __syncthreads();
-        // thread t owns digit 255 - t; a suffix sum from the top digit finds the one holding the rank-th key
-        int count=0;
-        if(t<256) for(int w=0;w<32;++w) count+=scratch.hist[w][255-t];
-        const int need=rank;
-        __syncthreads();
-        int above;
-        Scan(scratch.scan).ExclusiveSum(count,above);
-        if(t<256 && above<need && above+count>=need) {
-            prefix=pre|uint32_t(255-t)<<shift;
-            rank=need-above;
+        const uint32_t pre = prefix;
+#pragma unroll
+        for (int j = 0; j < items; ++j) {
+            const int i = j * register_top_k_threads + t;
+            if (i < n && (!skip_ninf || keys[j] > k_neg_inf) && (keys[j] & mask) == pre) {
+                atomicAdd(&hist[warp][(keys[j] >> shift) & 255u], 1u);
+            }
         }
-        mask|=0xffU<<shift;
+        __syncthreads();
+        int count = 0;
+        if (t < 256) {
+#pragma unroll
+            for (int w = 0; w < 32; ++w) {
+                count += (int) hist[w][255 - t];
+            }
+        }
+        const int need = rank;
+        int dummy_total = 0;
+        const int above = register_top_k_block_excl_sum<register_top_k_threads>(count, warp_sums, dummy_total);
+        if (t < 256 && above < need && above + count >= need) {
+            prefix = pre | (uint32_t(255 - t) << shift);
+            rank = need - above;
+        }
+        mask |= 0xffU << shift;
         __syncthreads();
     }
-    int ng=0,ne=0;
+
+    int ng = 0, ne = 0;
+    const uint32_t final_pre = prefix;
 #pragma unroll
-    for(int j=0;j<items;++j) if(t*items+j<n) {ng+=keys[j]>prefix;ne+=keys[j]==prefix;}
-    int bg,be,total;
-    Scan(scratch.scan).ExclusiveSum(ng,bg,total);
+    for (int j = 0; j < items; ++j) {
+        const int i = j * register_top_k_threads + t;
+        if (i < n) {
+            ng += (keys[j] > final_pre);
+            ne += (keys[j] == final_pre);
+        }
+    }
+    int total = 0, dummy_ne = 0;
+    bg = register_top_k_block_excl_sum<register_top_k_threads>(ng, warp_sums, total);
     __syncthreads();
-    Scan(scratch.scan).ExclusiveSum(ne,be);
-    __syncthreads();
+    int be = register_top_k_block_excl_sum<register_top_k_threads>(ne, warp_sums, dummy_ne);
 #pragma unroll
-    for(int j=0;j<items;++j) {
-        const int i=t*items+j;
-        if(i>=n) continue;
-        int pos=-1;
-        if(keys[j]>prefix) pos=bg++;
-        else if(keys[j]==prefix) pos=total+be++;
-        if(pos>=0 && pos<k) dst[size_t(row)*k+pos]=i;
+    for (int j = 0; j < items; ++j) {
+        const int i = j * register_top_k_threads + t;
+        if (i >= n) { continue; }
+        int pos = -1;
+        if (keys[j] > final_pre) { pos = bg++; }
+        else if (keys[j] == final_pre) { pos = total + be++; }
+        if (pos >= 0 && pos < k) { dst[(size_t) row * k + pos] = i; }
     }
 }
+
+// 256-thread (8-warp, 8KB SMEM) coalesced register radix top-k select (n<=4096) with -INFINITY fast-path.
+template <int items>
+static __global__ __launch_bounds__(256)
+void register_top_k_select_256(const float * __restrict__ values, int * __restrict__ dst, int n, int k) {
+    constexpr uint32_t k_neg_inf = 0x007fffffU;
+    const int t   = threadIdx.x;
+    const int row = blockIdx.x;
+    if (k >= n) {
+#pragma unroll
+        for (int j = 0; j < items; ++j) {
+            const int idx = j * 256 + t;
+            if (idx < n) {
+                dst[(size_t) row * k + idx] = idx;
+            }
+        }
+        return;
+    }
+
+    __shared__ unsigned hist[8][256];
+    __shared__ int warp_sums[8];
+    __shared__ uint32_t prefix;
+    __shared__ int rank;
+
+    const float * row_vals = values + (size_t) row * n;
+    uint32_t keys[items];
+    int n_gt_ninf = 0;
+    int n_eq_ninf = 0;
+#pragma unroll
+    for (int j = 0; j < items; ++j) {
+        const int idx = j * 256 + t;
+        if (idx < n) {
+            const uint32_t key = register_top_k_ordered(__float_as_uint(row_vals[idx]));
+            keys[j] = key;
+            n_gt_ninf += (key > k_neg_inf);
+            n_eq_ninf += (key == k_neg_inf);
+        } else {
+            keys[j] = 0u;
+        }
+    }
+
+    int total_gt = 0;
+    int bg = register_top_k_block_excl_sum<256>(n_gt_ninf, warp_sums, total_gt);
+    __syncthreads();
+    if (total_gt <= k) {
+        int total_eq = 0;
+        int be = register_top_k_block_excl_sum<256>(n_eq_ninf, warp_sums, total_eq);
+        __syncthreads();
+        if (total_gt + total_eq >= k) {
+#pragma unroll
+            for (int j = 0; j < items; ++j) {
+                const int i = j * 256 + t;
+                if (i >= n) continue;
+                int pos = -1;
+                if (keys[j] > k_neg_inf) pos = bg++;
+                else if (keys[j] == k_neg_inf) pos = total_gt + be++;
+                if (pos >= 0 && pos < k) dst[(size_t) row * k + pos] = i;
+            }
+            return;
+        }
+    }
+
+    const bool skip_ninf = (total_gt > k);
+    if (t == 0) {
+        prefix = 0u;
+        rank   = k;
+    }
+    __syncthreads();
+
+    const int warp = t >> 5;
+    uint32_t mask = 0u;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            hist[w][t] = 0u;
+        }
+        __syncthreads();
+        const uint32_t pre = prefix;
+#pragma unroll
+        for (int j = 0; j < items; ++j) {
+            const int i = j * 256 + t;
+            if (i < n && (!skip_ninf || keys[j] > k_neg_inf) && (keys[j] & mask) == pre) {
+                atomicAdd(&hist[warp][(keys[j] >> shift) & 255u], 1u);
+            }
+        }
+        __syncthreads();
+        int count = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            count += (int) hist[w][255 - t];
+        }
+        const int need = rank;
+        int dummy_total = 0;
+        const int above = register_top_k_block_excl_sum<256>(count, warp_sums, dummy_total);
+        if (above < need && above + count >= need) {
+            prefix = pre | (uint32_t(255 - t) << shift);
+            rank   = need - above;
+        }
+        mask |= 0xffu << shift;
+        __syncthreads();
+    }
+
+    int ng = 0, ne = 0;
+    const uint32_t final_pre = prefix;
+#pragma unroll
+    for (int j = 0; j < items; ++j) {
+        const int i = j * 256 + t;
+        if (i < n) {
+            ng += (keys[j] > final_pre);
+            ne += (keys[j] == final_pre);
+        }
+    }
+    int total = 0, dummy_ne = 0;
+    bg = register_top_k_block_excl_sum<256>(ng, warp_sums, total);
+    __syncthreads();
+    int be = register_top_k_block_excl_sum<256>(ne, warp_sums, dummy_ne);
+#pragma unroll
+    for (int j = 0; j < items; ++j) {
+        const int i = j * 256 + t;
+        if (i >= n) continue;
+        int pos = -1;
+        if (keys[j] > final_pre) pos = bg++;
+        else if (keys[j] == final_pre) pos = total + be++;
+        if (pos >= 0 && pos < k) dst[(size_t) row * k + pos] = i;
+    }
+}
+
+// Sparse active-tile top-k select consuming live 64-pool tiles built by lightning_indexer_kernel_tile_sparse.
+static __global__ __launch_bounds__(256)
+void register_top_k_select_sparse(
+        const float * __restrict__ values,
+        int * __restrict__ dst,
+        int n, int k,
+        const int32_t * __restrict__ live_tile_ids,
+        const int32_t * __restrict__ live_tile_cnt,
+        int64_t n_tiles_stride,
+        int64_t m_repeat) {
+    constexpr uint32_t k_neg_inf   = 0x007fffffU;
+    constexpr int      COMPACT_MAX = 2048;
+
+    __shared__ uint32_t s_keys[COMPACT_MAX];
+    __shared__ int32_t  s_idxs[COMPACT_MAX];
+    __shared__ unsigned hist[8][256];
+    __shared__ int      warp_sums[8];
+    __shared__ uint32_t prefix;
+    __shared__ int      rank;
+
+    const int t    = threadIdx.x;
+    const int warp = t >> 5;
+    const int row  = blockIdx.x;
+    const int s    = (int) (row / m_repeat);
+
+    const float   * __restrict__ row_vals = values + (size_t) row * n;
+    const int32_t * __restrict__ my_tiles = live_tile_ids + (size_t) s * n_tiles_stride;
+    const int n_live_tiles = live_tile_cnt[s];
+    const int total_cand   = n_live_tiles << 6;
+
+    // Pass 1: Compact strictly finite entries (> -INFINITY) into SMEM in strictly increasing col order.
+    int n_gt = 0;
+    for (int base = 0; base < total_cand; base += 256) {
+        const int ci = base + t;
+        int col = n;
+        uint32_t key = 0u;
+        int is_gt = 0;
+        if (ci < total_cand) {
+            col = (my_tiles[ci >> 6] << 6) + (ci & 63);
+            if (col < n) {
+                key   = register_top_k_ordered(__float_as_uint(row_vals[col]));
+                is_gt = (key > k_neg_inf) ? 1 : 0;
+            }
+        }
+        int chunk_gt = 0;
+        const int pos_in_chunk = register_top_k_block_excl_sum<256>(is_gt, warp_sums, chunk_gt);
+        if (is_gt) {
+            const int dst_p = n_gt + pos_in_chunk;
+            if (dst_p < COMPACT_MAX) {
+                s_keys[dst_p] = key;
+                s_idxs[dst_p] = col;
+            }
+        }
+        n_gt += chunk_gt;
+        __syncthreads();
+    }
+
+    int * __restrict__ dst_row = dst + (size_t) row * k;
+
+    // Fast Path 1: All live pools fit in top-k -> emit directly, pad unused slots with -1.
+    if (n_gt <= k && n_gt <= COMPACT_MAX) {
+        for (int p = t; p < k; p += 256) {
+            dst_row[p] = (p < n_gt) ? s_idxs[p] : -1;
+        }
+        return;
+    }
+
+    if (!t) {
+        prefix = 0u;
+        rank   = k;
+    }
+    uint32_t mask = 0u;
+    __syncthreads();
+
+    // Fast Path 2: All live pools fit in SMEM (<= 2048 pools) -> 100%-SMEM 4-pass MSB radix select.
+    if (n_gt <= COMPACT_MAX) {
+        for (int shift = 24; shift >= 0; shift -= 8) {
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                hist[w][t] = 0u;
+            }
+            __syncthreads();
+            const uint32_t pre = prefix;
+            for (int j = t; j < n_gt; j += 256) {
+                const uint32_t kv = s_keys[j];
+                if ((kv & mask) == pre) {
+                    atomicAdd(&hist[warp][(kv >> shift) & 255u], 1u);
+                }
+            }
+            __syncthreads();
+            int count = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                count += (int) hist[w][255 - t];
+            }
+            const int need = rank;
+            int dummy_total = 0;
+            const int above = register_top_k_block_excl_sum<256>(count, warp_sums, dummy_total);
+            if (above < need && above + count >= need) {
+                prefix = pre | (uint32_t(255 - t) << shift);
+                rank   = need - above;
+            }
+            mask |= 0xffu << shift;
+            __syncthreads();
+        }
+
+        const uint32_t final_pre = prefix;
+        int my_ng = 0;
+        for (int j = t; j < n_gt; j += 256) {
+            my_ng += (s_keys[j] > final_pre) ? 1 : 0;
+        }
+        int total_gt = 0;
+        (void) register_top_k_block_excl_sum<256>(my_ng, warp_sums, total_gt);
+        __syncthreads();
+
+        int run_gt = 0;
+        int run_eq = 0;
+        for (int base = 0; base < n_gt; base += 256) {
+            const int j    = base + t;
+            const int is_g = (j < n_gt && s_keys[j] >  final_pre) ? 1 : 0;
+            const int is_e = (j < n_gt && s_keys[j] == final_pre) ? 1 : 0;
+            int cg = 0, ce = 0;
+            const int pg = register_top_k_block_excl_sum<256>(is_g, warp_sums, cg);
+            __syncthreads();
+            const int pe = register_top_k_block_excl_sum<256>(is_e, warp_sums, ce);
+            int pos = -1;
+            if (is_g)      { pos = run_gt + pg; }
+            else if (is_e) { pos = total_gt + run_eq + pe; }
+            if (pos >= 0 && pos < k) {
+                dst_row[pos] = s_idxs[j];
+            }
+            run_gt += cg;
+            run_eq += ce;
+            __syncthreads();
+        }
+        return;
+    }
+
+    // Fallback Path 3: > 2048 live pools -> live-tile streaming radix select (0 stack).
+    for (int shift = 24; shift >= 0; shift -= 8) {
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            hist[w][t] = 0u;
+        }
+        __syncthreads();
+        const uint32_t pre = prefix;
+        for (int ci = t; ci < total_cand; ci += 256) {
+            const int col = (my_tiles[ci >> 6] << 6) + (ci & 63);
+            if (col < n) {
+                const uint32_t kv = register_top_k_ordered(__float_as_uint(row_vals[col]));
+                if (kv > k_neg_inf && (kv & mask) == pre) {
+                    atomicAdd(&hist[warp][(kv >> shift) & 255u], 1u);
+                }
+            }
+        }
+        __syncthreads();
+        int count = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            count += (int) hist[w][255 - t];
+        }
+        const int need = rank;
+        int dummy_total = 0;
+        const int above = register_top_k_block_excl_sum<256>(count, warp_sums, dummy_total);
+        if (above < need && above + count >= need) {
+            prefix = pre | (uint32_t(255 - t) << shift);
+            rank   = need - above;
+        }
+        mask |= 0xffu << shift;
+        __syncthreads();
+    }
+
+    const uint32_t final_pre = prefix;
+    int my_ng = 0;
+    for (int ci = t; ci < total_cand; ci += 256) {
+        const int col = (my_tiles[ci >> 6] << 6) + (ci & 63);
+        if (col < n) {
+            const uint32_t kv = register_top_k_ordered(__float_as_uint(row_vals[col]));
+            my_ng += (kv > final_pre) ? 1 : 0;
+        }
+    }
+    int total_gt = 0;
+    (void) register_top_k_block_excl_sum<256>(my_ng, warp_sums, total_gt);
+    __syncthreads();
+
+    int run_gt = 0;
+    int run_eq = 0;
+    for (int base = 0; base < total_cand; base += 256) {
+        const int ci = base + t;
+        int col = n;
+        int is_g = 0, is_e = 0;
+        if (ci < total_cand) {
+            col = (my_tiles[ci >> 6] << 6) + (ci & 63);
+            if (col < n) {
+                const uint32_t kv = register_top_k_ordered(__float_as_uint(row_vals[col]));
+                if (kv > k_neg_inf) {
+                    is_g = (kv >  final_pre) ? 1 : 0;
+                    is_e = (kv == final_pre) ? 1 : 0;
+                }
+            }
+        }
+        int cg = 0, ce = 0;
+        const int pg = register_top_k_block_excl_sum<256>(is_g, warp_sums, cg);
+        __syncthreads();
+        const int pe = register_top_k_block_excl_sum<256>(is_e, warp_sums, ce);
+        int pos = -1;
+        if (is_g)      { pos = run_gt + pg; }
+        else if (is_e) { pos = total_gt + run_eq + pe; }
+        if (pos >= 0 && pos < k) {
+            dst_row[pos] = col;
+        }
+        run_gt += cg;
+        run_eq += ce;
+        __syncthreads();
+    }
+}
+
+static bool register_top_k_256_enabled() {
+    static const bool enabled = []() {
+        const char * e = std::getenv("GGML_CUDA_NO_TOPK_256");
+        return !(e != nullptr && std::atoi(e) != 0);
+    }();
+    return enabled;
+}
+
 static void register_top_k_launch(const float * values,int * dst,int n,int rows,int k,cudaStream_t stream) {
+    if (register_top_k_256_enabled() && n <= 4096) {
+        if      (n <=  256) register_top_k_select_256< 1><<<rows, 256, 0, stream>>>(values, dst, n, k);
+        else if (n <=  512) register_top_k_select_256< 2><<<rows, 256, 0, stream>>>(values, dst, n, k);
+        else if (n <= 1024) register_top_k_select_256< 4><<<rows, 256, 0, stream>>>(values, dst, n, k);
+        else if (n <= 2048) register_top_k_select_256< 8><<<rows, 256, 0, stream>>>(values, dst, n, k);
+        else                register_top_k_select_256<16><<<rows, 256, 0, stream>>>(values, dst, n, k);
+        return;
+    }
     if(n<=8192)register_top_k_select<8><<<rows,register_top_k_threads,0,stream>>>(values,dst,n,k);
     else if(n<=16384)register_top_k_select<16><<<rows,register_top_k_threads,0,stream>>>(values,dst,n,k);
     else if(n<=32768)register_top_k_select<32><<<rows,register_top_k_threads,0,stream>>>(values,dst,n,k);
@@ -596,7 +1049,8 @@ static bool register_top_k_wins(int64_t columns, int64_t rows, int64_t k) {
 #else
     const int64_t min_rows = 1;
 #endif
-    return columns > 1024 && columns <= 40960 && rows >= min_rows && rows <= 8192 && k >= 1 && k <= 4096 && k <= columns;
+    const int64_t min_cols = register_top_k_256_enabled() ? 1 : 1025;
+    return columns >= min_cols && columns <= 40960 && rows >= min_rows && rows <= 8192 && k >= 1 && k <= 4096 && k <= columns;
 }
 
 } // namespace
@@ -931,6 +1385,18 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool & pool  = ctx.pool();
     GGML_ASSERT(!stable || k <= 64);
 #if defined(GGML_CUDA_USE_CUB) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // When lightning_indexer_kernel_tile_sparse populated per-sequence live-tile metadata
+    // for this score buffer, read ONLY the live 64-pool tiles.
+    if (!stable) {
+        ggml_cuda_idx_sparse_view sv;
+        if (ggml_cuda_lookup_idx_sparse_meta(ctx, src0->data, ncols, nrows, sv)) {
+            register_top_k_select_sparse<<<(unsigned) nrows, 256, 0, stream>>>(
+                src0_d, dst_d, (int) ncols, (int) k,
+                sv.live_tile_ids, sv.live_tile_cnt, sv.n_tiles, sv.m_repeat);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     // For wide vocabularies with small batch (e.g. 32K..248K DFlash2 draft heads, nrows<=16),
     // multi-CTA block_top_k fills all SMs (~7 us) vs single-CTA-per-row register_top_k (~55 us).
     if (ncols >= 16384 && nrows <= 16 && k <= 32 && block_top_k_wins(ncols, nrows, k)) {

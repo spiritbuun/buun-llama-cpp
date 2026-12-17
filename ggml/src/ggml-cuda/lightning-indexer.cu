@@ -4,6 +4,11 @@
 #include "convert.cuh"
 #include "cp-async.cuh"
 
+#include <algorithm>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
 // the K row of key i_kv, read through the gather list when K is the ungathered source
 static __device__ __forceinline__ int64_t k_row_idx(const int32_t * K_idx, int64_t i_kv) {
     return K_idx ? K_idx[i_kv] : i_kv;
@@ -30,7 +35,7 @@ static __global__ void lightning_indexer_kernel_wmma(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem1, int64_t nem3
     ) {
 
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
@@ -209,7 +214,8 @@ static __global__ void lightning_indexer_kernel_wmma(
     if (tid < K_VECS_PER_BLOCK) {
         const int i_kv = start_kv + tid;
         if (i_kv < n_kv) {
-            const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
+            const int64_t m_repeat = n_batch / nem1;
+            const half * m_base = (const half *) ((const char *) M + (i_batch/m_repeat)*nbm1 + (i_stream%nem3)*nbm3);
             float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
             dst_base[i_kv] = score_k + __half2float(m_base[i_kv]);
         }
@@ -227,7 +233,7 @@ static __global__ void lightning_indexer_kernel_wmma(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem1, int64_t nem3
     ) {
     GGML_UNUSED_VARS(Q, K, K_idx, W, M, dst,
         n_stream, n_batch, n_kv,
@@ -235,7 +241,7 @@ static __global__ void lightning_indexer_kernel_wmma(
         nbq1, nbq2, nbq3,
         nbk1, nbk2, nbk3,
         nbw1, nbw2, nbw3,
-        nem3);
+        nem1, nem3);
     NO_DEVICE_CODE;
 }
 
@@ -258,7 +264,7 @@ static __global__ void lightning_indexer_kernel_vec(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem1, int64_t nem3
     ) {
 
     constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
@@ -384,7 +390,8 @@ static __global__ void lightning_indexer_kernel_vec(
     if (tid < K_VECS_PER_BLOCK) {
         int i_kv = start_kv_block + tid;
         if (i_kv < n_kv) {
-            const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
+            const int64_t m_repeat = n_batch / nem1;
+            const half * m_base = (const half *) ((const char *) M + (i_batch/m_repeat)*nbm1 + (i_stream%nem3)*nbm3);
             float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
             dst_base[i_kv] = dst_shared[tid] + __half2float(m_base[i_kv]);
         }
@@ -404,7 +411,7 @@ static __global__ void lightning_indexer_kernel_tile(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem1, int64_t nem3
     ) {
 
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
@@ -420,13 +427,47 @@ static __global__ void lightning_indexer_kernel_tile(
     const int start_batch = blockIdx.y * TOKENS_PER_BLOCK;
     const int i_stream    = blockIdx.z;
 
-    const int kl = tid % KEY_LANES;
-    const int tl = tid / KEY_LANES;
+    const int kl      = tid % KEY_LANES;
+    const int tl      = tid / KEY_LANES;
     const int i_batch = start_batch + tl;
-    const bool has_live = (i_batch < n_batch);
+
+    // Wave 16A: Bit-exact mask early-skip. In multi-stream decoding ~95% of (token, kv_pool)
+    // tiles are completely masked (-inf) across streams. Check M first before touching Q/K/FMAs.
+    // Wave 32: Compact per-sequence pool_mask (nem1 divides n_batch, e.g. m_repeat = B = 64)
+    // eliminates 64x redundant CPU fill + H2D AND keeps M resident in Blackwell's L2 across all QSA layers.
+    const int64_t m_repeat = n_batch / nem1;
+    half m_reg[KEYS_PER_THREAD];
+    bool has_live = false;
+    if (i_batch < n_batch) {
+        const half * m_base = (const half *) ((const char *) M + (i_batch/m_repeat)*nbm1 + (i_stream%nem3)*nbm3);
+#pragma unroll
+        for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+            const int i_kv = start_kv + kl + j*KEY_LANES;
+            if (i_kv < n_kv) {
+                const half mv = m_base[i_kv];
+                m_reg[j] = mv;
+                if (*reinterpret_cast<const uint16_t *>(&mv) != 0xfc00u) {
+                    has_live = true;
+                }
+            }
+        }
+    }
+    if (__syncthreads_or(has_live) == 0) {
+        if (i_batch < n_batch) {
+            float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
+#pragma unroll
+            for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                const int i_kv = start_kv + kl + j*KEY_LANES;
+                if (i_kv < n_kv) {
+                    dst_base[i_kv] = -INFINITY;
+                }
+            }
+        }
+        return;
+    }
 
     // Wave 17C: Stream N_EMBD in 2 halves (CHUNK_EMBD = N_EMBD / 2) to halve static SMEM
-    // (34 KB -> 16.8 KB -> ~3x CTA occupancy).
+    // (34 KB -> 16.8 KB -> 3x CTA occupancy on Blackwell for all 4,864 tiles, including dead tiles!).
     constexpr int CHUNK_EMBD = N_EMBD / 2;
     constexpr int CHUNK_H2   = CHUNK_EMBD / 2;
     constexpr int CHUNK_4    = CHUNK_EMBD / 4;
@@ -538,20 +579,19 @@ static __global__ void lightning_indexer_kernel_tile(
         }
     }
 
-    // phase 4 - add the mask and write, consecutive threads write consecutive keys
+    // phase 4 - add the already-loaded mask and write, consecutive threads write consecutive keys
 
-    if (!has_live) {
+    if (i_batch >= n_batch) {
         return;
     }
 
-    const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
     float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
 
 #pragma unroll
     for (int j = 0; j < KEYS_PER_THREAD; ++j) {
         const int i_kv = start_kv + kl + j*KEY_LANES;
         if (i_kv < n_kv) {
-            dst_base[i_kv] = score[j] + __half2float(m_base[i_kv]);
+            dst_base[i_kv] = score[j] + __half2float(m_reg[j]);
         }
     }
 }
@@ -744,6 +784,417 @@ static bool a5_idx_mma_enabled() {
 }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+#ifndef GGML_USE_MUSA
+// Wave 39: Sparse active-tile bypass for lightning_indexer -> register_top_k_select.
+// Scans the compact per-sequence F16 pool_mask [n_pool, nem1] once per step to build a dense
+// list of live 64-pool tiles per sequence, then runs lightning_indexer ONLY on live tiles
+// (skipping ~97% dead CTAs and ~130 MB/layer of -INFINITY DRAM writes).
+
+static __device__ __forceinline__ int idx_sparse_block_excl_sum_256(int val, int * warp_sums, int & total) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    int x = val;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int y = __shfl_up_sync(0xFFFFFFFFU, x, off);
+        if (lane >= off) {
+            x += y;
+        }
+    }
+    if (lane == 31) {
+        warp_sums[warp] = x;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        int w = (lane < 8) ? warp_sums[lane] : 0;
+#pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const int y = __shfl_up_sync(0xFFFFFFFFU, w, off);
+            if (lane >= off) {
+                w += y;
+            }
+        }
+        if (lane < 8) {
+            warp_sums[lane] = w;
+        }
+    }
+    __syncthreads();
+    total = warp_sums[7];
+    const int w_off = (warp > 0) ? warp_sums[warp - 1] : 0;
+    return w_off + x - val;
+}
+
+static __global__ void __launch_bounds__(256) idx_sparse_build_scan_kernel(
+        const half * __restrict__ M,
+        const int64_t n_pool,
+        const int64_t n_tiles,
+        const size_t  nbm1,
+        int32_t * __restrict__ live_tile_ids,
+        int32_t * __restrict__ live_tile_cnt) {
+    __shared__ uint8_t s_live[2048];
+    __shared__ int     s_wsums[8];
+
+    const int s    = blockIdx.x;
+    const int t    = threadIdx.x;
+    const int warp = t >> 5;
+    const int lane = t & 31;
+    const half * __restrict__ m_row = (const half *) ((const char *) M + (int64_t) s * nbm1);
+    const bool aligned4 = ((((uintptr_t) m_row) & 3u) == 0u);
+
+    for (int tile_base = 0; tile_base < (int) n_tiles; tile_base += 8) {
+        const int tile = tile_base + warp;
+        bool is_live = false;
+        if (tile < (int) n_tiles) {
+            const int c0 = (tile << 6) + (lane << 1);
+            if (c0 + 1 < (int) n_pool) {
+                if (aligned4) {
+                    const uint32_t h2 = *reinterpret_cast<const uint32_t *>(m_row + c0);
+                    is_live = ((h2 & 0xFFFFu) != 0xfc00u) || ((h2 >> 16) != 0xfc00u);
+                } else {
+                    const uint16_t a = *reinterpret_cast<const uint16_t *>(m_row + c0);
+                    const uint16_t b = *reinterpret_cast<const uint16_t *>(m_row + c0 + 1);
+                    is_live = (a != 0xfc00u) || (b != 0xfc00u);
+                }
+            } else if (c0 < (int) n_pool) {
+                is_live = (*reinterpret_cast<const uint16_t *>(m_row + c0) != 0xfc00u);
+            }
+        }
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFU, is_live);
+        if (lane == 0 && tile < (int) n_tiles) {
+            s_live[tile] = (mask != 0u) ? 1u : 0u;
+        }
+    }
+    __syncthreads();
+
+    int running = 0;
+    int32_t * __restrict__ dst_row = live_tile_ids + (int64_t) s * n_tiles;
+    for (int base = 0; base < (int) n_tiles; base += 256) {
+        const int idx = base + t;
+        const int v   = (idx < (int) n_tiles) ? (int) s_live[idx] : 0;
+        int chunk_tot = 0;
+        const int excl = idx_sparse_block_excl_sum_256(v, s_wsums, chunk_tot);
+        if (v) {
+            dst_row[running + excl] = idx;
+        }
+        running += chunk_tot;
+        __syncthreads();
+    }
+    if (t == 0) {
+        live_tile_cnt[s] = running;
+    }
+}
+
+static __global__ void __launch_bounds__(256) idx_sparse_build_pack_kernel(
+        const int32_t * __restrict__ live_tile_ids,
+        const int32_t * __restrict__ live_tile_cnt,
+        const int64_t nem1,
+        const int64_t n_tiles,
+        int32_t  * __restrict__ seq_tile_off,
+        uint32_t * __restrict__ work_item_packed) {
+    __shared__ int s_cnt[256];
+    __shared__ int s_off[256];
+    __shared__ int s_wsums[8];
+
+    const int t = threadIdx.x;
+    const int c = (t < (int) nem1) ? live_tile_cnt[t] : 0;
+    int total = 0;
+    const int off = idx_sparse_block_excl_sum_256(c, s_wsums, total);
+    if (t < (int) nem1) {
+        s_cnt[t] = c;
+        s_off[t] = off;
+        seq_tile_off[t] = off;
+    }
+    if (t == 0) {
+        seq_tile_off[nem1] = total;
+    }
+    __syncthreads();
+
+    for (int s = 0; s < (int) nem1; ++s) {
+        const int base = s_off[s];
+        const int cnt  = s_cnt[s];
+        const int32_t * __restrict__ src_row = live_tile_ids + (int64_t) s * n_tiles;
+        for (int j = t; j < cnt; j += 256) {
+            work_item_packed[base + j] = ((uint32_t) s << 16) | (uint32_t) src_row[j];
+        }
+    }
+}
+
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+static __global__ void lightning_indexer_kernel_tile_sparse(
+        const float * Q, const char * K, const int32_t * K_idx, const float * W, const half * M, float * dst,
+        int64_t n_batch, int64_t n_kv,
+        size_t nb1,
+        size_t nbq1, size_t nbq2,
+        size_t nbk2,
+        size_t nbw1,
+        size_t nbm1,
+        int64_t nem1, int64_t m_repeat,
+        const int32_t  * __restrict__ seq_tile_off,
+        const uint32_t * __restrict__ work_item_packed) {
+    constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
+    constexpr int TOKENS_PER_BLOCK  = LIGHTNING_INDEXER_TILE_TOKENS;
+    constexpr int KEY_LANES         = THREADS_PER_BLOCK / TOKENS_PER_BLOCK;
+    constexpr int KEYS_PER_THREAD   = K_VECS_PER_BLOCK / KEY_LANES;
+    constexpr int CHUNK_EMBD        = N_EMBD / 2;
+    constexpr int CHUNK_H2          = CHUNK_EMBD / 2;
+    constexpr int CHUNK_4           = CHUNK_EMBD / 4;
+
+    __shared__ half2  k_shared[K_VECS_PER_BLOCK][CHUNK_H2 + 1];
+    __shared__ float2 q_shared[N_HEAD][TOKENS_PER_BLOCK][CHUNK_H2];
+    __shared__ float  w_shared[N_HEAD][TOKENS_PER_BLOCK];
+
+    const int tid = threadIdx.y * WARP_SIZE + threadIdx.x;
+    const int kl  = tid % KEY_LANES;
+    const int tl  = tid / KEY_LANES;
+
+    const int total_seq_tiles   = seq_tile_off[nem1];
+    const int tok_tiles_per_seq = (int) (m_repeat / TOKENS_PER_BLOCK);
+    const int total_work        = total_seq_tiles * tok_tiles_per_seq;
+
+    for (int w_idx = blockIdx.x; w_idx < total_work; w_idx += gridDim.x) {
+        const int      seq_tile_i = w_idx / tok_tiles_per_seq;
+        const int      sub_tok    = w_idx - seq_tile_i * tok_tiles_per_seq;
+        const uint32_t packed     = work_item_packed[seq_tile_i];
+        const int      s_idx      = (int) (packed >> 16);
+        const int      kv_tile    = (int) (packed & 0xFFFFu);
+
+        const int start_kv    = kv_tile * K_VECS_PER_BLOCK;
+        const int start_batch = s_idx * (int) m_repeat + sub_tok * TOKENS_PER_BLOCK;
+        const int i_batch     = start_batch + tl;
+
+        half m_reg[KEYS_PER_THREAD];
+        bool has_live = false;
+        if (i_batch < n_batch) {
+            const half * m_base = (const half *) ((const char *) M + (int64_t) s_idx * nbm1);
+#pragma unroll
+            for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                const int i_kv = start_kv + kl + j * KEY_LANES;
+                if (i_kv < n_kv) {
+                    const half mv = m_base[i_kv];
+                    m_reg[j] = mv;
+                    if (*reinterpret_cast<const uint16_t *>(&mv) != 0xfc00u) {
+                        has_live = true;
+                    }
+                }
+            }
+        }
+
+        if (tid < N_HEAD * TOKENS_PER_BLOCK) {
+            const int h = tid / TOKENS_PER_BLOCK;
+            const int r = tid % TOKENS_PER_BLOCK;
+            w_shared[h][r] = (start_batch + r < n_batch)
+                ? ((const float *) ((const char *) W + (start_batch + r) * nbw1))[h]
+                : 0.0f;
+        }
+
+        float qk[N_HEAD][KEYS_PER_THREAD] = { { 0.0f } };
+
+#pragma unroll
+        for (int chunk = 0; chunk < 2; ++chunk) {
+            const int c4_base = chunk * CHUNK_4;
+
+#pragma unroll
+            for (int i = tid; i < K_VECS_PER_BLOCK * CHUNK_4; i += THREADS_PER_BLOCK) {
+                const int r  = i / CHUNK_4;
+                const int c4 = i % CHUNK_4;
+                const int g4 = c4_base + c4;
+
+                half2 lo = make_half2(0.0f, 0.0f);
+                half2 hi = lo;
+                if (start_kv + r < n_kv) {
+                    const char * k_row = K + k_row_idx(K_idx, start_kv + r) * nbk2;
+                    lo = ((const half2 *) k_row)[2 * g4 + 0];
+                    hi = ((const half2 *) k_row)[2 * g4 + 1];
+                }
+
+                k_shared[r][2 * c4 + 0] = lo;
+                k_shared[r][2 * c4 + 1] = hi;
+            }
+
+#pragma unroll
+            for (int i = tid; i < N_HEAD * TOKENS_PER_BLOCK * CHUNK_4; i += THREADS_PER_BLOCK) {
+                const int h  = i / (TOKENS_PER_BLOCK * CHUNK_4);
+                const int r  = (i / CHUNK_4) % TOKENS_PER_BLOCK;
+                const int c4 = i % CHUNK_4;
+                const int g4 = c4_base + c4;
+
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (start_batch + r < n_batch) {
+                    v = *(const float4 *) ((const char *) Q + h * nbq1 + (start_batch + r) * nbq2 + g4 * sizeof(float4));
+                }
+
+                q_shared[h][r][2 * c4 + 0] = make_float2(v.x, v.y);
+                q_shared[h][r][2 * c4 + 1] = make_float2(v.z, v.w);
+            }
+
+            __syncthreads();
+
+            if (has_live) {
+#pragma unroll 8
+                for (int c = 0; c < CHUNK_H2; ++c) {
+                    float2 k_val[KEYS_PER_THREAD];
+#pragma unroll
+                    for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                        k_val[j] = __half22float2(k_shared[kl + j * KEY_LANES][c]);
+                    }
+#pragma unroll
+                    for (int h = 0; h < N_HEAD; ++h) {
+                        const float2 q_val = q_shared[h][tl][c];
+#pragma unroll
+                        for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                            qk[h][j] = fmaf(k_val[j].x, q_val.x, qk[h][j]);
+                            qk[h][j] = fmaf(k_val[j].y, q_val.y, qk[h][j]);
+                        }
+                    }
+                }
+            }
+
+            __syncthreads();
+        }
+
+        if (i_batch < n_batch) {
+            float score[KEYS_PER_THREAD] = { 0.0f };
+            if (has_live) {
+#pragma unroll
+                for (int h = 0; h < N_HEAD; ++h) {
+#pragma unroll
+                    for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                        score[j] += fmaxf(qk[h][j], 0.0f) * w_shared[h][tl];
+                    }
+                }
+            }
+            float * dst_base = (float *) ((char *) dst + i_batch * nb1);
+#pragma unroll
+            for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                const int i_kv = start_kv + kl + j * KEY_LANES;
+                if (i_kv < n_kv) {
+                    dst_base[i_kv] = score[j] + __half2float(m_reg[j]);
+                }
+            }
+        }
+    }
+}
+
+struct idx_sparse_ctx_state {
+    void *   buf              = nullptr;
+    size_t   cap              = 0;
+    bool     used_in_graph    = false;
+    std::vector<void *> retired;
+
+    // Last scanned pool_mask within current graph eval (reused across all 10 QSA layers).
+    const void * cached_mask_ptr = nullptr;
+    int64_t      cached_n_pool   = 0;
+    int64_t      cached_nem1     = 0;
+    size_t       cached_nbm1     = 0;
+
+    // Active score tensor metadata published for the immediately following GGML_OP_TOP_K.
+    const void * score_ptr     = nullptr;
+    int64_t      score_n_pool  = 0;
+    int64_t      score_n_batch = 0;
+    int64_t      score_n_tiles = 0;
+    int64_t      score_m_rep   = 0;
+    int32_t *    live_tile_ids = nullptr;
+    int32_t *    live_tile_cnt = nullptr;
+    int32_t *    seq_tile_off  = nullptr;
+    uint32_t *   work_packed   = nullptr;
+};
+
+static std::mutex g_idx_sparse_mu;
+static std::unordered_map<const ggml_backend_cuda_context *, idx_sparse_ctx_state> g_idx_sparse_map;
+
+static bool idx_sparse_ensure_buf(idx_sparse_ctx_state & st, size_t nbytes, bool capturing, cudaStream_t stream) {
+    if (st.buf != nullptr && st.cap >= nbytes) {
+        if (capturing) {
+            st.used_in_graph = true;
+        }
+        return true;
+    }
+    if (capturing) {
+        return false;
+    }
+    size_t alloc_bytes = std::max(nbytes, size_t(512 * 1024));
+    if (st.cap > 0) {
+        alloc_bytes = std::max(alloc_bytes, st.cap * 2);
+    }
+    void * new_ptr = nullptr;
+    if (cudaMalloc(&new_ptr, alloc_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (st.buf != nullptr) {
+        if (st.used_in_graph) {
+            st.retired.push_back(st.buf);
+        } else {
+            (void) cudaStreamSynchronize(stream);
+            (void) cudaFree(st.buf);
+        }
+    }
+    st.buf           = new_ptr;
+    st.cap           = alloc_bytes;
+    st.used_in_graph = false;
+    return true;
+}
+#endif // !GGML_USE_MUSA
+
+void ggml_cuda_invalidate_idx_sparse_meta(const ggml_backend_cuda_context & ctx) {
+#ifndef GGML_USE_MUSA
+    std::lock_guard<std::mutex> lock(g_idx_sparse_mu);
+    auto it = g_idx_sparse_map.find(&ctx);
+    if (it != g_idx_sparse_map.end()) {
+        it->second.cached_mask_ptr = nullptr;
+        it->second.score_ptr       = nullptr;
+    }
+#else
+    GGML_UNUSED(ctx);
+#endif
+}
+
+void ggml_cuda_release_idx_sparse_meta(const ggml_backend_cuda_context & ctx) {
+#ifndef GGML_USE_MUSA
+    std::lock_guard<std::mutex> lock(g_idx_sparse_mu);
+    auto it = g_idx_sparse_map.find(&ctx);
+    if (it != g_idx_sparse_map.end()) {
+        if (it->second.buf != nullptr) {
+            (void) cudaFree(it->second.buf);
+            it->second.buf = nullptr;
+            it->second.cap = 0;
+        }
+        for (void * ptr : it->second.retired) {
+            if (ptr != nullptr) {
+                (void) cudaFree(ptr);
+            }
+        }
+        it->second.retired.clear();
+        g_idx_sparse_map.erase(it);
+    }
+#else
+    GGML_UNUSED(ctx);
+#endif
+}
+
+bool ggml_cuda_lookup_idx_sparse_meta(
+        const ggml_backend_cuda_context & ctx, const void * score_ptr, int64_t n_pool, int64_t n_batch,
+        ggml_cuda_idx_sparse_view & out) {
+#ifndef GGML_USE_MUSA
+    std::lock_guard<std::mutex> lock(g_idx_sparse_mu);
+    auto it = g_idx_sparse_map.find(&ctx);
+    if (it != g_idx_sparse_map.end()) {
+        const auto & st = it->second;
+        if (st.score_ptr == score_ptr && st.score_n_pool == n_pool && st.score_n_batch == n_batch &&
+                st.live_tile_ids != nullptr && st.live_tile_cnt != nullptr) {
+            out.live_tile_ids = st.live_tile_ids;
+            out.live_tile_cnt = st.live_tile_cnt;
+            out.n_tiles       = st.score_n_tiles;
+            out.m_repeat      = st.score_m_rep;
+            return true;
+        }
+    }
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(score_ptr); GGML_UNUSED(n_pool); GGML_UNUSED(n_batch); GGML_UNUSED(out);
+#endif
+    return false;
+}
+
 #define LIGHTNING_INDEXER_CASE(lightning_indexer_kernel, n_embd, n_head, K, type_K)         \
     if (K->type == (type_K)) {                                                              \
         lightning_indexer_kernel<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K> \
@@ -755,11 +1206,20 @@ static bool a5_idx_mma_enabled() {
             nbk1, k_nb2, nbk3,                                                             \
             nbw1, nbw2, nbw3,                                                               \
             nbm1, nbm2, nbm3,                                                               \
-            nem3                                                                            \
+            nem1, nem3                                                                      \
         );                                                                                  \
     } else
 
-void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool sparse_bypass) {
+#ifndef GGML_USE_MUSA
+    if (!sparse_bypass) {
+        std::lock_guard<std::mutex> lock(g_idx_sparse_mu);
+        auto it = g_idx_sparse_map.find(&ctx);
+        if (it != g_idx_sparse_map.end()) {
+            it->second.score_ptr = nullptr;
+        }
+    }
+#endif
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2]; // weights
@@ -912,6 +1372,86 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
         int num_batch_blocks = (n_batch + LIGHTNING_INDEXER_TILE_TOKENS - 1) / LIGHTNING_INDEXER_TILE_TOKENS;
 
+        if (sparse_bypass && k->type == GGML_TYPE_F16 && n_stream == 1 && nem3 == 1 &&
+                nem1 > 0 && nem1 <= 256 && (n_batch % nem1) == 0 && ((n_batch / nem1) % LIGHTNING_INDEXER_TILE_TOKENS) == 0 &&
+                n_kv > 0 && n_kv <= 131072 && num_kv_blocks <= 2048) {
+            const int64_t m_repeat = n_batch / nem1;
+            const size_t  n_tiles  = (size_t) num_kv_blocks;
+            const size_t  off_ids  = 0;
+            const size_t  sz_ids   = ((size_t) nem1 * n_tiles * sizeof(int32_t) + 255u) & ~size_t(255u);
+            const size_t  off_cnt  = off_ids + sz_ids;
+            const size_t  sz_cnt   = (((size_t) nem1 + 1u) * sizeof(int32_t) + 255u) & ~size_t(255u);
+            const size_t  off_soff = off_cnt + sz_cnt;
+            const size_t  sz_soff  = (((size_t) nem1 + 1u) * sizeof(int32_t) + 255u) & ~size_t(255u);
+            const size_t  off_pack = off_soff + sz_soff;
+            const size_t  sz_pack  = ((size_t) nem1 * n_tiles * sizeof(uint32_t) + 255u) & ~size_t(255u);
+            const size_t  tot_bytes = off_pack + sz_pack;
+
+            cudaStream_t stream = ctx.stream();
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            const bool capturing = ctx.external_capture ||
+                (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                 cap_status != cudaStreamCaptureStatusNone);
+
+            int32_t  * live_tile_ids = nullptr;
+            int32_t  * live_tile_cnt = nullptr;
+            int32_t  * seq_tile_off  = nullptr;
+            uint32_t * work_packed   = nullptr;
+            bool need_scan = true;
+            bool ready = false;
+            {
+                std::lock_guard<std::mutex> lock(g_idx_sparse_mu);
+                auto & st = g_idx_sparse_map[&ctx];
+                if (idx_sparse_ensure_buf(st, tot_bytes, capturing, stream)) {
+                    char * base = (char *) st.buf;
+                    live_tile_ids = (int32_t  *) (base + off_ids);
+                    live_tile_cnt = (int32_t  *) (base + off_cnt);
+                    seq_tile_off  = (int32_t  *) (base + off_soff);
+                    work_packed   = (uint32_t *) (base + off_pack);
+                    need_scan = capturing ||
+                        st.cached_mask_ptr != m_d || st.cached_n_pool != n_kv ||
+                        st.cached_nem1 != nem1 || st.cached_nbm1 != nbm1;
+                    st.cached_mask_ptr = m_d;
+                    st.cached_n_pool   = n_kv;
+                    st.cached_nem1     = nem1;
+                    st.cached_nbm1     = nbm1;
+                    st.score_ptr       = dst->data;
+                    st.score_n_pool    = n_kv;
+                    st.score_n_batch   = n_batch;
+                    st.score_n_tiles   = (int64_t) num_kv_blocks;
+                    st.score_m_rep     = m_repeat;
+                    st.live_tile_ids   = live_tile_ids;
+                    st.live_tile_cnt   = live_tile_cnt;
+                    st.seq_tile_off    = seq_tile_off;
+                    st.work_packed     = work_packed;
+                    ready = true;
+                } else {
+                    st.score_ptr = nullptr;
+                }
+            }
+            if (ready) {
+                if (need_scan) {
+                    idx_sparse_build_scan_kernel<<<(unsigned) nem1, 256, 0, stream>>>(
+                        m_d, n_kv, num_kv_blocks, nbm1, live_tile_ids, live_tile_cnt);
+                    idx_sparse_build_pack_kernel<<<1, 256, 0, stream>>>(
+                        live_tile_ids, live_tile_cnt, nem1, num_kv_blocks, seq_tile_off, work_packed);
+                }
+                const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+                const int grid_x = (int) std::min<int64_t>((int64_t) num_kv_blocks * num_batch_blocks, (int64_t) nsm * 4);
+                lightning_indexer_kernel_tile_sparse<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, 128, 4, GGML_TYPE_F16>
+                    <<<dim3(grid_x, 1, 1), block, 0, stream>>>(
+                        q_d, k_d, k_idx_d, w_d, m_d, dst_d,
+                        n_batch, n_kv,
+                        nb1,
+                        nbq1, nbq2,
+                        k_nb2,
+                        nbw1,
+                        nbm1,
+                        nem1, m_repeat,
+                        seq_tile_off, work_packed);
+                return;
+            }
+        }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         // a5: tensor-core scores for prefill-sized batches on Ampere+ (cp.async + mma.sync.m16n8k16)
         if (a5_idx_mma_enabled() && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE && turing_mma_available(cc) &&
