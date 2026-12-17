@@ -5662,10 +5662,10 @@ static __global__ void dsv4_hc_mix_down_q8_0_dp4a_v4(
     }
 }
 
-// Vectorized Q6_K up GEMV + sigmoid-gated HC mix (T=1..8): 4 cols x 4 HC streams per CTA (512 CTAs = 6.24 CTAs/SM),
-// coalesced 8B uint2 loads across all 4 streams; decodes each Q6_K block ONCE and reuses it across all nt tokens.
+// Vectorized Q6_K up GEMV + sigmoid-gated HC mix (T=1): 4 cols x 4 HC streams per CTA (512 CTAs = 6.24 CTAs/SM),
+// coalesced 8B uint2 loads across all 4 streams.
 template <int nt>
-__launch_bounds__(4 * WARP_SIZE, nt <= 4 ? 8 : 6)
+__launch_bounds__(4 * WARP_SIZE, 8)
 static __global__ void dsv4_hc_mix_up_q6_k_dp4a_v4(
         const float * __restrict__ x,
         const float * __restrict__ gamma,
@@ -5789,7 +5789,11 @@ static __global__ void dsv4_hc_mix_up_q6_k_dp4a_v4(
 // 4 cols/warp = 8 cols/CTA -> 256 CTAs), zero weight SMEM staging, register-hoisted lo_q8, and 6-shuffle
 // packed 4-token butterfly reduction + 4-lane parallel sigmoid for T=4.
 template <int nt>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_AMPERE
+__launch_bounds__(8 * WARP_SIZE, 4)
+#else
 __launch_bounds__(8 * WARP_SIZE, 6)
+#endif
 static __global__ void dsv4_hc_mix_up_q6_k_dp4a_v4_mt(
         const float * __restrict__ x,
         const float * __restrict__ gamma,

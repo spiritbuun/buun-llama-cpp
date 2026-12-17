@@ -1072,6 +1072,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         }
     }
     q8_cache.retired.clear();
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    ggml_cuda_moe_group_table_release_ctx(this);
+#endif
 
 #if !defined(GGML_USE_HIP)
     ggml_cuda_set_device(device);
@@ -9144,7 +9147,7 @@ static bool ggml_cuda_conv_inline_slot_safe(
 }
 
 static thread_local std::vector<ggml_cuda_conv_state_read_entry> * tl_conv_state_reads = nullptr;
-static void ggml_cuda_q8_cache_invalidate_node(ggml_backend_cuda_context & ctx, const ggml_tensor * node);
+static void ggml_cuda_q8_cache_invalidate_node(ggml_backend_cuda_context & ctx, const ggml_tensor * node, bool invalidate_moe_grp = true);
 
 // Materialize and consume a skipped conv-state GET_ROWS whenever an enclosing fusion
 // (or the ordinary CONCAT path) consumes its CONCAT node directly without the inline-gather
@@ -24562,12 +24565,29 @@ static int ggml_cuda_find_deferred_at(const ggml_cgraph * cgraph, const ggml_ten
     return 0;
 }
 
-static void ggml_cuda_q8_cache_invalidate_node(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+static void ggml_cuda_q8_cache_invalidate_node(ggml_backend_cuda_context & ctx, const ggml_tensor * node,
+        bool invalidate_moe_grp) {
     if (node == nullptr || ggml_cuda_is_view_or_noop(node)) {
         return;
     }
     const bool broad_write =
         node->op == GGML_OP_OPT_STEP_ADAMW || node->op == GGML_OP_OPT_STEP_SGD || node->op == GGML_OP_CUSTOM;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (invalidate_moe_grp) {
+        if (broad_write) {
+            ggml_cuda_moe_group_table_invalidate(ctx, nullptr, SIZE_MAX);
+        } else {
+            ggml_cuda_moe_group_table_invalidate(ctx, node->data, ggml_cuda_tensor_span_bytes(node));
+            if (node->op == GGML_OP_CPY && node->src[1] != nullptr) {
+                ggml_cuda_moe_group_table_invalidate(ctx, node->src[1]->data, ggml_cuda_tensor_span_bytes(node->src[1]));
+            } else if (node->op == GGML_OP_SET_ROWS && node->src[2] != nullptr) {
+                ggml_cuda_moe_group_table_invalidate(ctx, node->src[2]->data, ggml_cuda_tensor_span_bytes(node->src[2]));
+            }
+        }
+    }
+#else
+    GGML_UNUSED(invalidate_moe_grp);
+#endif
 #if !defined(GGML_USE_HIP)
     ggml_cuda_hc_mix_f16_invalidate(ctx, node, broad_write);
     if (!broad_write) {
@@ -25209,6 +25229,9 @@ static void ggml_cuda_graph_evaluate_and_capture(
                     }
                 }
                 int nodes_to_skip = 0;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                const uint64_t moe_grp_gen_before = ggml_cuda_moe_group_table_claim_gen();
+#endif
                 if (!has_gdn_ext_access || !gdn_ext_access[i]) {
                     const int gdn_barrier = has_gdn_ext_access ? next_gdn_barrier[i] : cgraph->n_nodes;
                     const int eff_fuse_end = std::min(fuse_end, gdn_barrier);
@@ -25226,8 +25249,13 @@ static void ggml_cuda_graph_evaluate_and_capture(
 
                 if (nodes_to_skip != 0) {
                     ggml_cuda_aux_join_verify(cuda_ctx, cgraph, i, nodes_to_skip);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                    const bool inval_moe_grp = (ggml_cuda_moe_group_table_claim_gen() == moe_grp_gen_before);
+#else
+                    const bool inval_moe_grp = false;
+#endif
                     for (int k = i; k <= i + nodes_to_skip; ++k) {
-                        ggml_cuda_q8_cache_invalidate_node(*cuda_ctx, cgraph->nodes[k]);
+                        ggml_cuda_q8_cache_invalidate_node(*cuda_ctx, cgraph->nodes[k], inval_moe_grp);
                     }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;

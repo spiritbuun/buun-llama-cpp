@@ -54,6 +54,7 @@ char * ggml_cuda_q8_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tens
                                 size_t q8_bytes, int64_t ne10_padded);
 void   ggml_cuda_q8_cache_invalidate_range(ggml_backend_cuda_context & ctx, const void * data, size_t nbytes);
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 struct moe_group_table {
     int32_t n_groups;
     int32_t expert_id[64];
@@ -62,10 +63,13 @@ struct moe_group_table {
     int32_t pair_slot[64];
 };
 
-// Persistent device-side moe_group_table cache shared between fused router top-k and grouped MoE kernels
-// on stream 0 (never freed during graph capture/replay).
-moe_group_table *       ggml_cuda_moe_group_table_claim(ggml_backend_cuda_context & ctx, const void * ids_data, int n_used, int n_tok);
-const moe_group_table * ggml_cuda_moe_group_table_consume(ggml_backend_cuda_context & ctx, const void * ids_data, int n_used, int n_tok);
+// Persistent per-context device-side moe_group_table cache shared between fused router top-k and grouped
+// MoE kernels on stream 0 (freed on context destruction after stream drain).
+moe_group_table * ggml_cuda_moe_group_table_claim(ggml_backend_cuda_context & ctx, const void * ids_data, size_t ids_bytes, int n_used, int n_tok);
+void              ggml_cuda_moe_group_table_invalidate(ggml_backend_cuda_context & ctx, const void * data, size_t nbytes);
+uint64_t          ggml_cuda_moe_group_table_claim_gen();
+void              ggml_cuda_moe_group_table_release_ctx(const ggml_backend_cuda_context * ctx);
+#endif
 
 void ggml_cuda_mul_mat_vec_q_fwht(ggml_backend_cuda_context & ctx,
     const ggml_tensor * input, const ggml_tensor * signs, ggml_tensor * dst);

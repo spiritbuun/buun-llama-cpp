@@ -27,6 +27,8 @@
 #include <cstdint>
 #include <limits>
 #include <type_traits>
+#include <unordered_map>
+#include <vector>
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
 // has little exposed latency left to hide and the extra requests cost more than they save.
@@ -3219,6 +3221,268 @@ char * ggml_cuda_q8_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tens
     return qe->ptr;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+struct moe_group_table_cache_slot {
+    moe_group_table * ptr       = nullptr;
+    const void *      ids_data  = nullptr;
+    size_t            ids_bytes = 0;
+    int               dev       = -1;
+    int               stream_no = -1;
+    uint64_t          epoch     = 0;
+    int               n_used    = 0;
+    int               n_tok     = 0;
+};
+
+static std::mutex g_moe_grp_cache_mu;
+static std::atomic<int> g_moe_grp_cache_active_ctxs{0};
+static std::atomic<uint64_t> g_moe_grp_claim_gen{0};
+static std::unordered_map<const ggml_backend_cuda_context *, std::vector<moe_group_table_cache_slot>> g_moe_grp_cache_by_ctx;
+
+uint64_t ggml_cuda_moe_group_table_claim_gen() {
+    return g_moe_grp_claim_gen.load(std::memory_order_relaxed);
+}
+
+moe_group_table * ggml_cuda_moe_group_table_claim(
+        ggml_backend_cuda_context & ctx, const void * ids_data, size_t ids_bytes, int n_used, int n_tok) {
+    if (ids_data == nullptr || ids_bytes == 0 || ctx.curr_stream_no != 0 || n_used * n_tok > 64) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_moe_grp_cache_mu);
+    auto ins = g_moe_grp_cache_by_ctx.emplace(&ctx, std::vector<moe_group_table_cache_slot>{});
+    if (ins.second) {
+        g_moe_grp_cache_active_ctxs.fetch_add(1, std::memory_order_relaxed);
+    }
+    auto & slots = ins.first->second;
+    int pick = -1;
+    for (int i = 0; i < (int) slots.size(); ++i) {
+        if (slots[i].dev == ctx.device && slots[i].ids_data == ids_data) {
+            pick = i;
+            break;
+        }
+    }
+    if (pick < 0) {
+        for (int i = 0; i < (int) slots.size(); ++i) {
+            if (slots[i].dev == ctx.device && slots[i].epoch != ctx.graph_epoch) {
+                pick = i;
+                break;
+            }
+        }
+    }
+    if (pick < 0) {
+        int dev_count = 0;
+        for (const auto & s : slots) {
+            if (s.dev == ctx.device) {
+                ++dev_count;
+            }
+        }
+        if (dev_count >= 16) {
+            return nullptr;
+        }
+        moe_group_table_cache_slot ns;
+        CUDA_CHECK(ggml_cuda_device_malloc((void **) &ns.ptr, sizeof(moe_group_table), ctx.device));
+        ns.dev = ctx.device;
+        slots.push_back(ns);
+        pick = (int) slots.size() - 1;
+    }
+    auto & s = slots[pick];
+    s.ids_data  = ids_data;
+    s.ids_bytes = ids_bytes;
+    s.stream_no = ctx.curr_stream_no;
+    s.epoch     = ctx.graph_epoch;
+    s.n_used    = n_used;
+    s.n_tok     = n_tok;
+    g_moe_grp_claim_gen.fetch_add(1, std::memory_order_relaxed);
+    return s.ptr;
+}
+
+static const moe_group_table * ggml_cuda_moe_group_table_lookup(
+        ggml_backend_cuda_context & ctx, const void * ids_data, int n_used, int n_tok, bool invalidate) {
+    if (ids_data == nullptr || ctx.curr_stream_no != 0 ||
+            g_moe_grp_cache_active_ctxs.load(std::memory_order_relaxed) == 0) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_moe_grp_cache_mu);
+    auto it = g_moe_grp_cache_by_ctx.find(&ctx);
+    if (it == g_moe_grp_cache_by_ctx.end()) {
+        return nullptr;
+    }
+    for (auto & s : it->second) {
+        if (s.ptr != nullptr && s.dev == ctx.device && s.epoch == ctx.graph_epoch &&
+                s.stream_no == ctx.curr_stream_no && s.ids_data == ids_data &&
+                s.n_used == n_used && s.n_tok == n_tok) {
+            if (invalidate) {
+                s.epoch = 0;
+            }
+            return s.ptr;
+        }
+    }
+    return nullptr;
+}
+
+void ggml_cuda_moe_group_table_invalidate(
+        ggml_backend_cuda_context & ctx, const void * data, size_t nbytes) {
+    if (nbytes == 0 || g_moe_grp_cache_active_ctxs.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    const bool broad = (data == nullptr && nbytes == SIZE_MAX);
+    if (!broad && data == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_moe_grp_cache_mu);
+    auto it = g_moe_grp_cache_by_ctx.find(&ctx);
+    if (it == g_moe_grp_cache_by_ctx.end()) {
+        return;
+    }
+    const uintptr_t p0 = reinterpret_cast<uintptr_t>(data);
+    const uintptr_t p1 = p0 + nbytes;
+    for (auto & s : it->second) {
+        if (s.dev == ctx.device && s.epoch == ctx.graph_epoch) {
+            if (broad) {
+                s.epoch = 0;
+            } else if (s.ids_data != nullptr && s.ids_bytes > 0) {
+                const uintptr_t ep0 = reinterpret_cast<uintptr_t>(s.ids_data);
+                const uintptr_t ep1 = ep0 + s.ids_bytes;
+                if (p0 < ep1 && ep0 < p1) {
+                    s.epoch = 0;
+                }
+            }
+        }
+    }
+}
+
+void ggml_cuda_moe_group_table_release_ctx(const ggml_backend_cuda_context * ctx) {
+    if (ctx == nullptr || g_moe_grp_cache_active_ctxs.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::vector<moe_group_table_cache_slot> to_free;
+    {
+        std::lock_guard<std::mutex> lk(g_moe_grp_cache_mu);
+        auto it = g_moe_grp_cache_by_ctx.find(ctx);
+        if (it == g_moe_grp_cache_by_ctx.end()) {
+            return;
+        }
+        to_free = std::move(it->second);
+        g_moe_grp_cache_by_ctx.erase(it);
+        g_moe_grp_cache_active_ctxs.fetch_sub(1, std::memory_order_relaxed);
+    }
+    for (const auto & s : to_free) {
+        if (s.ptr != nullptr) {
+            ggml_cuda_set_device(s.dev);
+            CUDA_CHECK(cudaFree(s.ptr));
+        }
+    }
+}
+
+// 1-warp kernel that sorts & groups <= 64 (tok, slot) MoE routing pairs by expert_id
+// so multi-token verify (2 <= T <= 8) reads each unique active expert weight matrix ONCE.
+static __global__ void moe_group_ids_kernel(
+        const int32_t * ids_ptr,
+        const int n_used, const int n_tok, const int stride_col_ids,
+        moe_group_table * tbl) {
+    const int lane = threadIdx.x;
+    const int N = n_used * n_tok;
+
+    __shared__ int32_t  s_exp[64];
+    __shared__ uint16_t s_ts[64];
+
+    ggml_cuda_pdl_sync();
+
+    for (int idx = lane; idx < 64; idx += 32) {
+        if (idx < N) {
+            const int tok  = idx / n_used;
+            const int slot = idx - tok * n_used;
+            s_exp[idx] = ids_ptr[(int64_t) tok * stride_col_ids + slot];
+            s_ts[idx]  = (uint16_t) ((tok << 8) | slot);
+        } else {
+            s_exp[idx] = INT32_MAX;
+            s_ts[idx]  = 0xFFFFu;
+        }
+    }
+    __syncwarp();
+
+    for (int k = 2; k <= 64; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int mask = j - 1;
+            const int i    = ((lane & ~mask) << 1) | (lane & mask);
+            const int ixj  = i | j;
+            const bool asc = (i & k) == 0;
+            const int32_t  ei = s_exp[i];
+            const int32_t  ej = s_exp[ixj];
+            const uint16_t ti = s_ts[i];
+            const uint16_t tj = s_ts[ixj];
+            const bool do_swap = asc ? (ei > ej || (ei == ej && ti > tj))
+                                     : (ei < ej || (ei == ej && ti < tj));
+            if (do_swap) {
+                s_exp[i] = ej; s_exp[ixj] = ei;
+                s_ts[i]  = tj; s_ts[ixj]  = ti;
+            }
+            __syncwarp();
+        }
+    }
+
+    // Warp-parallel group boundary detection (replaces serial lane==0 while loop).
+    const bool is_valid = (lane < N);
+    uint32_t head_lo = 0, head_hi = 0;
+    {
+        const int idx0 = lane;
+        const bool v0  = idx0 < N;
+        const bool h0  = v0 && (idx0 == 0 || s_exp[idx0] != s_exp[idx0 - 1]);
+        head_lo = __ballot_sync(0xffffffffu, h0);
+
+        const int idx1 = lane + 32;
+        const bool v1  = idx1 < N;
+        const bool h1  = v1 && (s_exp[idx1] != s_exp[idx1 - 1]);
+        head_hi = __ballot_sync(0xffffffffu, h1);
+    }
+    const int n_lo = __popc(head_lo);
+    const int n_hi = __popc(head_hi);
+    for (int idx = lane; idx < N; idx += 32) {
+        tbl->pair_tok[idx]  = (int32_t) (s_ts[idx] >> 8);
+        tbl->pair_slot[idx] = (int32_t) (s_ts[idx] & 0xFF);
+    }
+    const uint64_t head_mask = uint64_t(head_lo) | (uint64_t(head_hi) << 32);
+    const bool any_long = __any_sync(0xffffffffu,
+        (lane + 8 < N && s_exp[lane] == s_exp[lane + 8]) ||
+        (lane + 40 < N && s_exp[lane + 32] == s_exp[lane + 40]));
+    if (!any_long) {
+        if ((head_lo >> lane) & 1u) {
+            const int g = __popc(head_lo & ((1u << lane) - 1u));
+            tbl->expert_id[g] = s_exp[lane];
+            tbl->group_off[g] = lane;
+        }
+        if ((head_hi >> lane) & 1u) {
+            const int g = n_lo + __popc(head_hi & ((1u << lane) - 1u));
+            tbl->expert_id[g] = s_exp[lane + 32];
+            tbl->group_off[g] = lane + 32;
+        }
+        if (lane == 0) {
+            const int ng = n_lo + n_hi;
+            tbl->group_off[ng] = N;
+            tbl->n_groups = ng;
+        }
+    } else if (lane == 0) {
+        (void) head_mask;
+        (void) is_valid;
+        int ng = 0;
+        int p  = 0;
+        while (p < N) {
+            const int32_t exp = s_exp[p];
+            int q = p + 1;
+            while (q < N && s_exp[q] == exp && (q - p) < 8) {
+                ++q;
+            }
+            tbl->expert_id[ng] = exp;
+            tbl->group_off[ng] = p;
+            ++ng;
+            p = q;
+        }
+        tbl->group_off[ng] = N;
+        tbl->n_groups = ng;
+    }
+    ggml_cuda_pdl_lc();
+}
+#endif
+
 void ggml_cuda_q8_cache_invalidate_range(ggml_backend_cuda_context & ctx, const void * data, size_t nbytes) {
     if (data == nullptr || nbytes == 0) {
         return;
@@ -3692,196 +3956,6 @@ nvfp4_moe_gemv_reduce:
         s0, b0, s1, b1, s2, b2, s3, b3, weights_static);
     NO_DEVICE_CODE;
 #endif
-}
-
-struct moe_group_table_cache_slot {
-    moe_group_table * ptr      = nullptr;
-    const void *      ids_data = nullptr;
-    int               dev      = -1;
-    int               stream_no = -1;
-    uint64_t          epoch    = 0;
-    int               n_used   = 0;
-    int               n_tok    = 0;
-};
-
-static std::mutex g_moe_grp_cache_mu;
-static moe_group_table_cache_slot g_moe_grp_cache[16];
-
-moe_group_table * ggml_cuda_moe_group_table_claim(
-        ggml_backend_cuda_context & ctx, const void * ids_data, int n_used, int n_tok) {
-    if (ids_data == nullptr || ctx.curr_stream_no != 0 || n_used * n_tok > 64) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lk(g_moe_grp_cache_mu);
-    int pick = -1;
-    for (int i = 0; i < 16; ++i) {
-        if (g_moe_grp_cache[i].dev == ctx.device && g_moe_grp_cache[i].ids_data == ids_data) {
-            pick = i;
-            break;
-        }
-    }
-    if (pick < 0) {
-        for (int i = 0; i < 16; ++i) {
-            if (g_moe_grp_cache[i].ptr == nullptr || g_moe_grp_cache[i].epoch != ctx.graph_epoch) {
-                pick = i;
-                break;
-            }
-        }
-        if (pick < 0) {
-            pick = 0;
-        }
-    }
-    auto & s = g_moe_grp_cache[pick];
-    if (s.ptr == nullptr || s.dev != ctx.device) {
-        // Keep persistent device memory so captured CUDA graphs always reference valid pointers.
-        CUDA_CHECK(ggml_cuda_device_malloc((void **) &s.ptr, sizeof(moe_group_table), ctx.device));
-        s.dev = ctx.device;
-    }
-    s.ids_data  = ids_data;
-    s.stream_no = ctx.curr_stream_no;
-    s.epoch     = ctx.graph_epoch;
-    s.n_used    = n_used;
-    s.n_tok     = n_tok;
-    return s.ptr;
-}
-
-static const moe_group_table * ggml_cuda_moe_group_table_lookup(
-        ggml_backend_cuda_context & ctx, const void * ids_data, int n_used, int n_tok, bool invalidate) {
-    if (ids_data == nullptr || ctx.curr_stream_no != 0) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lk(g_moe_grp_cache_mu);
-    for (int i = 0; i < 16; ++i) {
-        auto & s = g_moe_grp_cache[i];
-        if (s.ptr != nullptr && s.dev == ctx.device && s.epoch == ctx.graph_epoch &&
-                s.stream_no == ctx.curr_stream_no && s.ids_data == ids_data &&
-                s.n_used == n_used && s.n_tok == n_tok) {
-            if (invalidate) {
-                s.epoch = 0;
-            }
-            return s.ptr;
-        }
-    }
-    return nullptr;
-}
-
-const moe_group_table * ggml_cuda_moe_group_table_consume(
-        ggml_backend_cuda_context & ctx, const void * ids_data, int n_used, int n_tok) {
-    return ggml_cuda_moe_group_table_lookup(ctx, ids_data, n_used, n_tok, true);
-}
-
-// 1-warp kernel that sorts & groups <= 64 (tok, slot) MoE routing pairs by expert_id
-// so multi-token verify (2 <= T <= 8) reads each unique active expert weight matrix ONCE.
-static __global__ void moe_group_ids_kernel(
-        const int32_t * ids_ptr,
-        const int n_used, const int n_tok, const int stride_col_ids,
-        moe_group_table * tbl) {
-    const int lane = threadIdx.x;
-    const int N = n_used * n_tok;
-
-    __shared__ int32_t  s_exp[64];
-    __shared__ uint16_t s_ts[64];
-
-    ggml_cuda_pdl_sync();
-
-    for (int idx = lane; idx < 64; idx += 32) {
-        if (idx < N) {
-            const int tok  = idx / n_used;
-            const int slot = idx - tok * n_used;
-            s_exp[idx] = ids_ptr[(int64_t) tok * stride_col_ids + slot];
-            s_ts[idx]  = (uint16_t) ((tok << 8) | slot);
-        } else {
-            s_exp[idx] = INT32_MAX;
-            s_ts[idx]  = 0xFFFFu;
-        }
-    }
-    __syncwarp();
-
-    for (int k = 2; k <= 64; k <<= 1) {
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            const int mask = j - 1;
-            const int i    = ((lane & ~mask) << 1) | (lane & mask);
-            const int ixj  = i | j;
-            const bool asc = (i & k) == 0;
-            const int32_t  ei = s_exp[i];
-            const int32_t  ej = s_exp[ixj];
-            const uint16_t ti = s_ts[i];
-            const uint16_t tj = s_ts[ixj];
-            const bool do_swap = asc ? (ei > ej || (ei == ej && ti > tj))
-                                     : (ei < ej || (ei == ej && ti < tj));
-            if (do_swap) {
-                s_exp[i] = ej; s_exp[ixj] = ei;
-                s_ts[i]  = tj; s_ts[ixj]  = ti;
-            }
-            __syncwarp();
-        }
-    }
-
-    // Warp-parallel group boundary detection (replaces serial lane==0 while loop).
-    // Note: max 8 pairs per group is guaranteed when n_tok <= 8 and each token routes distinct experts;
-    // still split any run > 8 by checking lane - run_start (or simply mark every 8th in a duplicate run).
-    const bool is_valid = (lane < N);
-    // Process lower 32 and upper 32 elements in parallel across the 32 lanes.
-    uint32_t head_lo = 0, head_hi = 0;
-    {
-        const int idx0 = lane;
-        const bool v0  = idx0 < N;
-        const bool h0  = v0 && (idx0 == 0 || s_exp[idx0] != s_exp[idx0 - 1]);
-        head_lo = __ballot_sync(0xffffffffu, h0);
-
-        const int idx1 = lane + 32;
-        const bool v1  = idx1 < N;
-        const bool h1  = v1 && (s_exp[idx1] != s_exp[idx1 - 1]);
-        head_hi = __ballot_sync(0xffffffffu, h1);
-    }
-    const int n_lo = __popc(head_lo);
-    const int n_hi = __popc(head_hi);
-    // Write pair_tok & pair_slot in parallel (2 elements per lane).
-    for (int idx = lane; idx < N; idx += 32) {
-        tbl->pair_tok[idx]  = (int32_t) (s_ts[idx] >> 8);
-        tbl->pair_slot[idx] = (int32_t) (s_ts[idx] & 0xFF);
-    }
-    // Check if any expert run exceeds 8 (defensive fallback for duplicate expert IDs within a token).
-    const uint64_t head_mask = uint64_t(head_lo) | (uint64_t(head_hi) << 32);
-    const bool any_long = __any_sync(0xffffffffu,
-        (lane + 8 < N && s_exp[lane] == s_exp[lane + 8]) ||
-        (lane + 40 < N && s_exp[lane + 32] == s_exp[lane + 40]));
-    if (!any_long) {
-        if ((head_lo >> lane) & 1u) {
-            const int g = __popc(head_lo & ((1u << lane) - 1u));
-            tbl->expert_id[g] = s_exp[lane];
-            tbl->group_off[g] = lane;
-        }
-        if ((head_hi >> lane) & 1u) {
-            const int g = n_lo + __popc(head_hi & ((1u << lane) - 1u));
-            tbl->expert_id[g] = s_exp[lane + 32];
-            tbl->group_off[g] = lane + 32;
-        }
-        if (lane == 0) {
-            const int ng = n_lo + n_hi;
-            tbl->group_off[ng] = N;
-            tbl->n_groups = ng;
-        }
-    } else if (lane == 0) {
-        (void) head_mask;
-        (void) is_valid;
-        int ng = 0;
-        int p  = 0;
-        while (p < N) {
-            const int32_t exp = s_exp[p];
-            int q = p + 1;
-            while (q < N && s_exp[q] == exp && (q - p) < 8) {
-                ++q;
-            }
-            tbl->expert_id[ng] = exp;
-            tbl->group_off[ng] = p;
-            ++ng;
-            p = q;
-        }
-        tbl->group_off[ng] = N;
-        tbl->n_groups = ng;
-    }
-    ggml_cuda_pdl_lc();
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
@@ -5582,6 +5656,7 @@ bool ggml_cuda_mmvq_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
 #endif
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 static __device__ __forceinline__ float iq4_xs_dot_subblock_loaded(
         const uint2 hdr, const uint2 q01, const uint2 q23, const int sb,
         const int u0, const int u1, const int u2, const int u3,
@@ -5614,7 +5689,11 @@ static __device__ __forceinline__ float iq4_xs_dot_subblock_loaded(
 // 8 warps/CTA (1 row/warp, 512 CTAs = 48 warps/SM on 3090 -> 100% SM occupancy), zero SMEM, zero __syncthreads(),
 // and rolling 2-in-flight weight pipelining (pass-0 up+gate -> overlap pass-1 loads with pass-0 compute) for
 // <= 36 regs/thread (zero register spills).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_AMPERE
+static __global__ __launch_bounds__(256, 4) void mul_mat_vec_q_iq4_xs_moe_gate_up_swiglu_t1(
+#else
 static __global__ __launch_bounds__(256, 6) void mul_mat_vec_q_iq4_xs_moe_gate_up_swiglu_t1(
+#endif
         const void * __restrict__ vx_up, const void * __restrict__ vx_gate,
         const block_q8_1 * __restrict__ vy, const int32_t * __restrict__ ids,
         float * __restrict__ dst,
@@ -5625,18 +5704,22 @@ static __global__ __launch_bounds__(256, 6) void mul_mat_vec_q_iq4_xs_moe_gate_u
     const int w        = threadIdx.y;
     const int row0     = (int) blockIdx.x * 8;
     const int exp_slot = (int) blockIdx.y;
+    const int r        = row0 + w;
 
     ggml_cuda_pdl_sync();
+
+    if (r >= (int) nrows_x) {
+        return;
+    }
 
     const int32_t expert = ids[exp_slot];
     if (expert < 0 || (uint32_t) expert >= n_experts) {
         if (lane == 0) {
-            dst[(size_t) exp_slot * stride_channel_dst + (row0 + w)] = 0.0f;
+            dst[(size_t) exp_slot * stride_channel_dst + r] = 0.0f;
         }
         return;
     }
 
-    const int r    = row0 + w;
     const int kbx0 = lane >> 3;
     const int sb   = lane & 7;
     const size_t row_off = (size_t) expert * stride_channel_x + (size_t) r * stride_row_x;
@@ -5726,7 +5809,6 @@ static __device__ __forceinline__ float iq4_xs_dot_decoded(
     return (d_sc * __low2float(y->ds)) * (float) sumi;
 }
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
 // Expert-grouped multi-token (2 <= T <= 8) IQ4_XS MoE gate+up+SwiGLU (K=2048).
 // Reads each unique active expert's up+gate IQ4_XS weights ONCE from DRAM and decodes nibbles
 // ONCE across all tokens routed to that expert; 8 warps/CTA (1 row/warp).
@@ -6356,12 +6438,13 @@ static void ggml_cuda_mul_mat_vec_q_impl(
     }
 #endif
 
-    // Fast single-token IQ4_XS MoE gate+up+SwiGLU path (K=2048): zero SMEM, zero spills,
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Fast single-token & expert-grouped IQ4_XS MoE gate+up+SwiGLU paths (K=2048): zero SMEM, zero spills,
     // 100% occupancy (48 warps/SM) with rolling 2-in-flight weight pipelining on L1/L2-cached act_q8.
     {
         const int dev_cc   = ggml_cuda_info().devices[ctx.device].cc;
         const int dev_warp = ggml_cuda_info().devices[ctx.device].warp_size;
-        if (GGML_CUDA_CC_IS_NVIDIA(dev_cc) && dev_warp == 32 &&
+        if (GGML_CUDA_CC_IS_NVIDIA(dev_cc) && dev_cc >= GGML_CUDA_CC_AMPERE && dev_warp == 32 &&
                 src0->type == GGML_TYPE_IQ4_XS && ids != nullptr &&
                 !x_routed && !fusion_local.x_table && !fusion_local.share.skip &&
                 fusion != nullptr && fusion->gate != nullptr && fusion->gate->type == GGML_TYPE_IQ4_XS &&
@@ -6384,9 +6467,8 @@ static void ggml_cuda_mul_mat_vec_q_impl(
                 (uint32_t) s01, (uint32_t) s02, (uint32_t) s1);
             return;
         }
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
         // Expert-grouped multi-token (2 <= T <= 8) IQ4_XS MoE gate+up+SwiGLU path (K=2048).
-        if (GGML_CUDA_CC_IS_NVIDIA(dev_cc) && dev_warp == 32 &&
+        if (GGML_CUDA_CC_IS_NVIDIA(dev_cc) && dev_cc >= GGML_CUDA_CC_AMPERE && dev_warp == 32 &&
                 src0->type == GGML_TYPE_IQ4_XS && ids != nullptr &&
                 !x_routed && !fusion_local.x_table && !fusion_local.share.skip &&
                 fusion != nullptr && fusion->gate != nullptr && fusion->gate->type == GGML_TYPE_IQ4_XS &&
@@ -6396,7 +6478,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
                 !situ_s && !conv_prefix && !fp8_marker &&
                 !post_silu && post_scale == 1.0f &&
                 ne00 == 2048 && nrows_x > 0 && (nrows_x % 8) == 0 && ne03 == 1 && ne13 == 1 &&
-                ne11 == 1 && ncols_dst >= 2 && ncols_dst <= 8 && nchannels_dst >= 1 &&
+                ne11 == 1 && ne12 == ncols_dst && ncols_dst >= 2 && ncols_dst <= 8 && nchannels_dst >= 1 &&
                 nchannels_dst * ncols_dst <= 64 &&
                 ((uintptr_t) vx_data & 7) == 0 && ((uintptr_t) fusion_local.gate & 7) == 0 &&
                 (src0->nb[1] % ts_src0) == 0 && (src0->nb[2] % ts_src0) == 0 &&
@@ -6421,8 +6503,8 @@ static void ggml_cuda_mul_mat_vec_q_impl(
                 (uint32_t) stride_col_y, (uint32_t) stride_channel_dst, (uint32_t) stride_col_dst);
             return;
         }
-#endif
     }
+#endif
 
     mul_mat_vec_q_switch_type(
         vx_data, src0->type, act_q8, ids_d, fusion_local, dst_d, ne00,
@@ -6431,11 +6513,16 @@ static void ggml_cuda_mul_mat_vec_q_impl(
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // Pipelined Q4_K MoE down_reduce (T=1..8, K=512, E=8) reading pre-quantized q8_1 activations (L1/L2 hit).
 // RPB=4 rows/CTA (512*T CTAs, 48 warps/SM on 3090 -> 100% SM occupancy), 144 B SMEM, zero register spills,
 // rolling 2-row weight pipelining, batched warp reductions, and 16-lane coalesced HC epilogue.
 template <bool HAS_SHEXP, bool HAS_HC_POST>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_AMPERE
+static __global__ __launch_bounds__(256, 4) void mul_mat_vec_q_moe_down_reduce_q4k_k512_t1(
+#else
 static __global__ __launch_bounds__(256, 6) void mul_mat_vec_q_moe_down_reduce_q4k_k512_t1(
+#endif
         const void * __restrict__ vx, const block_q8_1 * __restrict__ vy,
         const int32_t * __restrict__ ids,
         const float * __restrict__ expert_scale, const float * __restrict__ weights,
@@ -6764,6 +6851,7 @@ static __global__ __launch_bounds__(256, 4) void mul_mat_vec_q_moe_down_reduce_q
         }
     }
 }
+#endif
 
 template <ggml_type type, int nwarps_per_expert>
 static __global__ void mul_mat_vec_q_moe_down_reduce_kernel(
@@ -7075,10 +7163,11 @@ bool ggml_cuda_mmvq_moe_down_reduce(ggml_backend_cuda_context & ctx,
     const float * hc_res_d  = has_hc_post ? (const float *) hc_residual->data : nullptr;
     const float * hc_inj_d  = has_hc_post ? (const float *) hc_inject->data : nullptr;
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     // Fast pipelined T=1..8 Q4_K K=512 E=8 path:
     // For 2 <= T <= 4, use expert-grouped kernel reusing moe_group_table from router top-k so each
     // unique expert's Q4_K weights are read ONCE across all tokens sharing it.
-    if (down_w->type == GGML_TYPE_Q4_K && n_tokens >= 1 && n_tokens <= 8 && ne00 == 512 &&
+    if (cc >= GGML_CUDA_CC_AMPERE && down_w->type == GGML_TYPE_Q4_K && n_tokens >= 1 && n_tokens <= 8 && ne00 == 512 &&
             n_expert_used == 8 && (nrows_x % 4) == 0 && nchannels_y == 8 &&
             (!has_shexp || shexp_prescaled) && ((uintptr_t) down_w->data & 3) == 0) {
         if (n_tokens >= 2 && n_tokens <= 4) {
@@ -7144,6 +7233,7 @@ bool ggml_cuda_mmvq_moe_down_reduce(ggml_backend_cuda_context & ctx,
         }
         return true;
     }
+#endif
 
     constexpr int RPB = 4;
     const dim3 grid((unsigned) ((nrows_x + RPB - 1) / RPB), (unsigned) n_tokens, 1);
@@ -9559,6 +9649,7 @@ bool ggml_cuda_op_shexp_gate_scale_t1(
 #endif
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // 1-CTA-per-token fused shared-expert gate sigmoid + glu[tok][0..511] q8_1 quantization (T=1..8, K=512).
 // Computes sg[tok] = sigmoid(dot(shgate_w, shgate_x[tok])) into sg_out[tok] and quantizes glu[tok][0..511] into
 // glu_q8[tok*16..+15] in a single launch, eliminating the trailing shexp_gate_scale_t1_kernel overhang.
@@ -9570,7 +9661,6 @@ static __global__ __launch_bounds__(256, 1) void shexp_gate_quantize_q8_1_k512_t
         block_q8_1 * __restrict__ glu_q8,
         float * __restrict__ sg_out,
         const int ncols_gate) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     const int tok  = blockIdx.x;
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
@@ -9581,7 +9671,12 @@ static __global__ __launch_bounds__(256, 1) void shexp_gate_quantize_q8_1_k512_t
     for (int col2 = tid; col2 < ncols2; col2 += 256) {
         float2 tw;
         if constexpr (SHEXP_BF16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
             tw = __bfloat1622float2(reinterpret_cast<const nv_bfloat162 *>(shgate_w)[col2]);
+#else
+            const nv_bfloat162 hv = reinterpret_cast<const nv_bfloat162 *>(shgate_w)[col2];
+            tw = make_float2(__bfloat162float(hv.x), __bfloat162float(hv.y));
+#endif
         } else {
             tw = reinterpret_cast<const float2 *>(shgate_w)[col2];
         }
@@ -9620,15 +9715,16 @@ static __global__ __launch_bounds__(256, 1) void shexp_gate_quantize_q8_1_k512_t
             q8_t[ib].ds = make_half2(d, sum);
         }
     }
-#else
-    GGML_UNUSED_VARS(shgate_w, shgate_x, glu, glu_q8, sg_out, ncols_gate);
-#endif
 }
 
 // Single-pass Q8_0 shared-expert down projection (T=1..8, K=512) with fused FP32 gate scaling.
 // 8 warps/CTA (1 row/warp); reads each Q8_0 weight block ONCE into registers and reuses across all N_TOK tokens.
 template <int N_TOK>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_AMPERE
+static __global__ __launch_bounds__(256, 4) void shexp_down_q8_0_k512_scaled(
+#else
 static __global__ __launch_bounds__(256, 6) void shexp_down_q8_0_k512_scaled(
+#endif
         const void * __restrict__ vx,
         const block_q8_1 * __restrict__ vy,
         const float * __restrict__ sg_ptr,
@@ -9664,6 +9760,7 @@ static __global__ __launch_bounds__(256, 6) void shexp_down_q8_0_k512_scaled(
         }
     }
 }
+#endif
 
 bool ggml_cuda_op_shexp_down_q8_0_gated_t1(
         ggml_backend_cuda_context & ctx,

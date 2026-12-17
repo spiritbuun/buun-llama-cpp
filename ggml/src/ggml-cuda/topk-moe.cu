@@ -924,6 +924,7 @@ static __global__ void router_gemv_t1_topk_bf16_rn(const nv_bfloat16 * __restric
     topk_moe_select<n_experts, has_bias>(wt, weights, ids, bias, true, n_expert_used, clamp_val, scale_val, config, lane);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // Single-wave Ampere-tuned BF16 router GEMV + fused top-k for speculative verify (T = 2..4, 64 CTAs on 82 SMs):
 // Loads 4 BF16 expert rows ONCE across all nt tokens, piggybacks swizzled IQ4_XS q8_1 quantization onto idle
 // warps 4..4+nt-1, runs parallel per-token top-k in warps 0..nt-1 on the last block, and fuses 32-lane bitonic
@@ -1221,6 +1222,7 @@ static __global__ void router_gemv_multi_topk_bf16_rn(
         out_grp_tbl->n_groups = ng;
     }
 }
+#endif
 
 static __device__ __forceinline__ unsigned int router_block_ticket(unsigned int * counter, unsigned int n_blocks) {
     __shared__ unsigned int ticket;
@@ -2134,6 +2136,9 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
     const int64_t       s_w    = w_override ? w->ne[0] : (w->nb[1] / sizeof(T));
     const int64_t       s_x    = x->nb[1] / sizeof(float);
     const bool          static_w = (w_override != nullptr) || ggml_cuda_tensor_is_immutable_weights(w);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    ggml_cuda_moe_group_table_invalidate(ctx, ids, (size_t) n_experts * (size_t) x->ne[1] * sizeof(int32_t));
+#endif
     if (x->ne[1] == 1) {
         unsigned int * ticket_counter = ggml_cuda_ticket_counter(ctx, GGML_CUDA_TICKET_ROUTER_TOPK_MOE);
         if constexpr (std::is_same_v<T, nv_bfloat16>) {
@@ -2230,8 +2235,9 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
                 out_q8_swiz = reinterpret_cast<block_q8_1 *>(
                     ggml_cuda_q8_cache_claim(ctx, x, GGML_TYPE_IQ4_XS, q8_bytes, ne10_pad));
             }
+            const size_t ids_bytes = (size_t) n_experts * (size_t) nt * sizeof(int32_t);
             moe_group_table * out_grp_tbl = (n_expert_used * nt <= 64)
-                ? ggml_cuda_moe_group_table_claim(ctx, ids, n_expert_used, nt)
+                ? ggml_cuda_moe_group_table_claim(ctx, ids, ids_bytes, n_expert_used, nt)
                 : nullptr;
             unsigned int * ticket_counter = ggml_cuda_ticket_counter(ctx, GGML_CUDA_TICKET_ROUTER_TOPK_MOE);
             const dim3 grid(n_experts / 4, 1, 1);
