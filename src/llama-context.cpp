@@ -7016,19 +7016,27 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 // ones share one, separately for batches with and without outputs.
 int llama_context::graph_slot(const llama_ubatch & ubatch) const {
     if constexpr (GGML_SCHED_MAX_GRAPH_SLOTS == 16) {
-        // Partition the 16 scheduler slots asymmetrically:
-        //   0..6  (7 slots): n_outputs == 0 (prefill / MTP catch-up)
-        //   7..15 (9 slots): n_outputs >  0 (dedicated slots for T=1..8 and T>=9,
-        //                    so adaptive/confidence MTP widths T=2..7 and DFlash2 T=8
-        //                    never evict each other).
-        if (n_outputs == 0) {
-            if (ubatch.n_tokens <= 4)                { return (int) ubatch.n_tokens - 1; }
-            if (ubatch.n_tokens == cparams.n_ubatch) { return 6; }
-            if (ubatch.n_tokens <= 8)                { return 4; }
-            if (ubatch.n_tokens <= 32)               { return 5; }
-            return 6;
+        if (model.hparams.n_layer() <= 2) {
+            // Shallow draft models (e.g. 1-layer MTP) run variable-width n_outputs == 0
+            // catch-up batches (T=1..7) alongside T=1 chained decodes: keep 8+8 split.
+            if (n_outputs == 0) {
+                if (ubatch.n_tokens <= 6)                { return (int) ubatch.n_tokens - 1; }
+                if (ubatch.n_tokens == cparams.n_ubatch) { return 7; }
+                return 6;
+            }
+            return 8 + (int) std::min<uint32_t>(ubatch.n_tokens - 1, 7);
         }
-        return 7 + (int) std::min<uint32_t>(ubatch.n_tokens - 1, 8);
+        // Target models and DFlash drafters run prefill on n_outputs == 0 and
+        // variable speculative verify widths on n_outputs > 0:
+        //   0..2  (3 slots): n_outputs == 0 (prefill / tail chunks)
+        //   3..15 (13 slots): dedicated slots for T=1..12 and T>=13 so adaptive MTP
+        //                     (T=2..9) and DFlash2 (T=2..13) never evict each other.
+        if (n_outputs == 0) {
+            if (ubatch.n_tokens <= 8)                { return 0; }
+            if (ubatch.n_tokens <= 64)               { return 1; }
+            return 2;
+        }
+        return 3 + (int) std::min<uint32_t>(ubatch.n_tokens - 1, 12);
     }
     const int half = GGML_SCHED_MAX_GRAPH_SLOTS / 2;
     const int sub = (int) std::min<uint32_t>(ubatch.n_tokens - 1, half - 1);

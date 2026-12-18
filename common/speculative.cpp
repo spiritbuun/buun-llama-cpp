@@ -1893,10 +1893,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         int64_t bucket = 2048;
         while (bucket < position) { bucket *= 2; }
         if (dflash2_timing_bucket[seq_id] != bucket) {
+            const bool had_bucket = dflash2_timing_bucket[seq_id] != 0;
             dflash2_timing_bucket[seq_id] = bucket;
             dflash2_timings[seq_id] = {};
-            dflash2_dinkelbach[seq_id].reset_timing();
-            st = {};
+            if (had_bucket) {
+                dflash2_dinkelbach[seq_id].soften_timing();
+            }
+            if (!use_dflash2_dinkelbach()) {
+                st = {};
+            }
         }
         const int maximum = is_dflash2 ? std::min(params.n_max, block_size - 1) : params.n_max;
         if (use_dflash2_dinkelbach()) {
@@ -3925,10 +3930,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 if (adaptive_timing_key[seq_id] == 0) {
                     adaptive_timing_key[seq_id] = next_key;
                 } else if (adaptive_timing_key[seq_id] != next_key) {
+                    const bool same_mode_occ = ((adaptive_timing_key[seq_id] & 0x3FF) == (next_key & 0x3FF));
                     adaptive_timing_key[seq_id] = next_key;
                     adaptive_timings[seq_id] = {};
                     adaptive[seq_id].reset_timing();
-                    dinkelbach[seq_id].reset_timing();
+                    if (same_mode_occ) {
+                        dinkelbach[seq_id].soften_timing();
+                    } else {
+                        dinkelbach[seq_id].reset_timing();
+                    }
                 }
                 adaptive_prev_build_gen[seq_id] = build_gen;
                 adaptive_cycle_start_us[seq_id] = t_now;

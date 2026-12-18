@@ -536,15 +536,16 @@ private:
 };
 
 // Online Dinkelbach pooled-throughput per-step stopping controller for greedy
-// chained MTP drafting.
+// chained MTP drafting, grounded in HybridSpec (arXiv:2611.04055).
 //
 // Maximizes pooled throughput sum(G_r) / sum(L_r) via Dinkelbach's additive
-// score: continue drafting token k+1 iff calibrated cumulative survival
-//   S_k = prod_{j=0..k} clamp(alpha_j * q_j, 0, 1) >= rho * delta_L
-// where:
-//   - alpha_j is an online Bayesian-prior EMA calibrating raw drafter top-K
-//     peak probability q_j to conditional empirical acceptance P(A > j | A >= j),
-//   - rho is the online pooled decode throughput (emitted tokens / us),
+// score: continue drafting token k+1 iff expected marginal gain strictly exceeds
+// rho * delta_L (ties favor shorter drafts per HybridSpec Sec. 3.3), where:
+//   - c_j = calibrated_accept(q_j, j) is an online L2-regularized logistic
+//     model (HybridSpec App. A.2) over [1, logit(q_j), is_rec, logit(q_j)*is_rec,
+//     j/6], separating pos=0 (true target hidden state) from pos>=1 (recursive
+//     1-layer MTP hidden state) with smooth resolution up to q = 0.999,
+//   - rho is the online trimmed-mean pooled decode throughput (emitted / us),
 //   - delta_L is the marginal per-token cycle latency (us/token) estimated by
 //     online OLS over steady-state per-depth cycle latencies L(d).
 //
@@ -554,6 +555,7 @@ private:
 class common_speculative_mtp_dinkelbach {
 public:
     static constexpr int k_max_tracked = 16;
+    static constexpr int k_n_feat      = 4;
 
     explicit common_speculative_mtp_dinkelbach(int max_depth = 6)
         : max_depth_(std::clamp(max_depth, 1, k_max_tracked)) {
@@ -562,66 +564,111 @@ public:
 
     void reset_all() {
         reset_timing();
-        reset_request();
-        alpha_acc_.fill(0.0);
-        alpha_prob_.fill(0.0);
-        pos_acc_.fill(0.0);
-        pos_att_.fill(0.0);
+        w_ = k_w0_;
+        hess_.fill(0.0);
+        pi_hi_num_ = 0.50 * 4.0;
+        pi_hi_den_ = 4.0;
+        c_hi_acc_  = 0.94 * 4.0;
+        c_hi_att_  = 4.0;
+        c_lo_acc_  = 0.42 * 4.0;
+        c_lo_att_  = 4.0;
     }
 
     void reset_timing() {
         depth_us_.fill(0.0);
         depth_count_.fill(0);
         depth_visits_.fill(0);
-        ema_emitted_ = 0.0;
-        ema_cycle_us_ = 0.0;
-        rho_peak_ = 0.0;
+        ema_emitted_   = 0.0;
+        ema_cycle_us_  = 0.0;
+        ema_weight_    = 0.0;
         steady_cycles_ = 0;
     }
 
+    // Soften learned depth timings across context-bucket transitions without
+    // discarding the calibrated hardware latency curve.
+    void soften_timing() {
+        for (int d = 1; d <= k_max_tracked; ++d) {
+            depth_count_[d] = std::min(depth_count_[d], 4);
+        }
+    }
+
     void reset_request() {
-        // Keep learned hardware latency curve (depth_us_) and mild prior on
-        // alpha across requests, but soften rho and positional acceptance so a
-        // prose->code transition adapts within a few cycles.
-        ema_emitted_ *= 0.25;
-        ema_cycle_us_ *= 0.25;
-        rho_peak_ *= 0.90;
-        steady_cycles_ = std::min(steady_cycles_, 4);
-        for (int j = 0; j < k_max_tracked; ++j) {
-            pos_acc_[j] *= 0.25;
-            pos_att_[j] *= 0.25;
+        // Retain learned hardware latency curve and logistic calibration across
+        // requests, while softening rho to 4 cycles of prior weight (no cold
+        // blackout), capping Hessian inertia, and softening continuation branch
+        // stats to 3 observations so prose<->code transitions adapt in ~10 cycles.
+        if (ema_weight_ > 4.0) {
+            const double scale = 4.0 / ema_weight_;
+            ema_emitted_  *= scale;
+            ema_cycle_us_ *= scale;
+            ema_weight_    = 4.0;
+        }
+        for (int k = 0; k < k_n_feat; ++k) {
+            hess_[k] = std::min(hess_[k], 12.0);
+        }
+        if (pi_hi_den_ > 3.0) {
+            const double r = 3.0 / pi_hi_den_;
+            pi_hi_num_ *= r;
+            pi_hi_den_  = 3.0;
+        }
+        if (c_hi_att_ > 3.0) {
+            const double r = 3.0 / c_hi_att_;
+            c_hi_acc_ *= r;
+            c_hi_att_  = 3.0;
+        }
+        if (c_lo_att_ > 3.0) {
+            const double r = 3.0 / c_lo_att_;
+            c_lo_acc_ *= r;
+            c_lo_att_  = 3.0;
         }
     }
 
-    double alpha(int pos) const {
-        if (pos < 0 || pos >= k_max_tracked) {
-            return 0.85;
+    static double sigmoid(double x) {
+        if (x >= 0.0) {
+            const double e = std::exp(-std::min(x, 40.0));
+            return 1.0 / (1.0 + e);
         }
-        // Prior: 6 pseudo-observations at alpha_0 = 0.85 (slight raw overconfidence).
-        constexpr double n0 = 6.0;
-        constexpr double a0 = 0.85;
-        const double num = alpha_acc_[pos] + a0 * n0;
-        const double den = alpha_prob_[pos] + n0;
-        return std::clamp(num / den, 0.25, 1.10);
+        const double e = std::exp(std::max(x, -40.0));
+        return e / (1.0 + e);
     }
 
-    // Online conditional acceptance probability P(A > pos | A >= pos) used to
-    // estimate expected marginal gain E[gain(k+1)] = S_k * c_cond(k+1).
-    double cond_accept(int pos) const {
-        if (pos < 0 || pos >= k_max_tracked) {
-            return 0.65;
+    static double logit(double p) {
+        const double pc = std::clamp(p, 1e-3, 1.0 - 1e-4);
+        return std::log(pc / (1.0 - pc));
+    }
+
+    static void make_features(int pos, double q, double x[k_n_feat]) {
+        const double z   = logit(q);
+        const double rec = (pos >= 1) ? 1.0 : 0.0;
+        x[0] = 1.0;
+        x[1] = z;
+        x[2] = rec;
+        x[3] = std::max(0.0, z - 2.2); // high-confidence tail hinge (q > ~0.90)
+    }
+
+    double calibrated_accept(double q, int pos = 0) const {
+        double x[k_n_feat];
+        make_features(pos, q, x);
+        double dot = 0.0;
+        for (int k = 0; k < k_n_feat; ++k) {
+            dot += w_[k] * x[k];
         }
-        constexpr double n0 = 8.0;
-        constexpr double c0 = 0.65;
-        return std::clamp((pos_acc_[pos] + c0 * n0) / (pos_att_[pos] + n0), 0.20, 0.95);
+        return std::clamp(sigmoid(dot), 0.02, 0.995);
+    }
+
+    // Diagnostic accessor returning calibrated acceptance at representative
+    // confidence levels (0.50, 0.70, 0.85, 0.95).
+    double alpha(int idx) const {
+        static constexpr double k_q[4] = { 0.50, 0.70, 0.85, 0.95 };
+        const int i = std::clamp(idx, 0, 3);
+        return calibrated_accept(k_q[i], i == 0 ? 0 : 1);
     }
 
     double rho_tok_per_us() const {
-        if (steady_cycles_ < 6 || ema_cycle_us_ <= 0.0) {
+        if (ema_weight_ < 2.0 || ema_cycle_us_ <= 0.0) {
             return 0.0;
         }
-        const double cur = ema_emitted_ / ema_cycle_us_;
-        return std::max(cur, rho_peak_ * 0.90);
+        return ema_emitted_ / ema_cycle_us_;
     }
 
     double marginal_us() const {
@@ -657,7 +704,7 @@ public:
             return 0.0;
         }
         const double slope = num / den;
-        return std::clamp(slope, 0.06 * mean_y, 0.30 * mean_y);
+        return std::clamp(slope, 0.025 * mean_y, 0.30 * mean_y);
     }
 
     // Dinkelbach marginal cost threshold rho * delta_L (expected marginal tokens
@@ -666,23 +713,40 @@ public:
         const double rho = rho_tok_per_us();
         const double dl  = marginal_us();
         if (rho > 0.0 && dl > 0.0) {
-            return std::clamp(rho * dl, 0.18, 0.65);
+            return std::clamp(rho * dl, 0.16, 0.55);
         }
-        return 0.32;
+        return 0.26;
     }
 
     // Update running calibrated cumulative survival after draft step `pos`
-    // (0-indexed) and return true iff expected marginal gain
-    //   S_pos * E[accept pos+1 | reach pos+1, cal_c] >= rho * delta_L.
-    // Blending positional acceptance with current-token calibrated confidence
-    // captures local autocorrelation (e.g. code boilerplate streaks) while
-    // stopping early on uncertain tokens.
+    // (0-indexed) and return true iff the 2-branch Bellman continuation value
+    // over remaining steps r = 1 .. (max_depth_ - pos - 1) is strictly positive
+    // (ties favor shorter drafts per HybridSpec Sec. 3.3).
+    //
+    // Unlike myopic 1-step stopping (which kills moderate branch tokens at d=2
+    // when high throughput raises tau = rho * dL), Bellman continuation accounts
+    // for the option value of harvesting multi-token deterministic runs when the
+    // request exhibits high-confidence streaks (pi_hi large, c_hi ~ 0.95).
     bool should_continue(int pos, float raw_prob, float & survival) const {
-        const float cal_c = std::clamp((float) alpha(pos) * raw_prob, 0.0f, 1.0f);
-        survival *= cal_c;
-        const double next_c = 0.5 * cond_accept(pos + 1) + 0.5 * (double) cal_c;
-        const double exp_gain = (double) survival * next_c;
-        return exp_gain >= threshold();
+        const double cal_c = calibrated_accept((double) raw_prob, pos);
+        survival *= (float) cal_c;
+        const int rem = std::max(1, max_depth_ - pos - 1);
+        const double tau   = threshold();
+        const double pi_hi = std::clamp(pi_hi_num_ / std::max(1e-6, pi_hi_den_), 0.10, 0.92);
+        const double c_hi  = std::clamp(c_hi_acc_  / std::max(1e-6, c_hi_att_),  0.55, 0.98);
+        const double c_lo  = std::clamp(c_lo_acc_  / std::max(1e-6, c_lo_att_),  0.15, 0.80);
+
+        // Exact 2-state backward-induction Bellman value over r = rem-1 .. 0:
+        // at each step, with prob pi_hi the next token is high-confidence
+        // (earning s_r * c_hi - tau + max(0, V_{next})) and with prob 1-pi_hi
+        // it is low-confidence (earning s_r * c_lo - tau and stopping).
+        double v = 0.0;
+        for (int r = rem - 1; r >= 0; --r) {
+            const double s_r = (double) survival * std::pow(c_hi, r);
+            v = pi_hi * (s_r * c_hi - tau + std::max(0.0, v))
+              + (1.0 - pi_hi) * (s_r * c_lo - tau);
+        }
+        return v > 0.0;
     }
 
     void observe(int64_t elapsed_us, int drafted, int accepted, int emitted,
@@ -691,19 +755,49 @@ public:
             return;
         }
 
-        // 1. Update unbiased conditional per-position confidence calibration and
-        //    empirical conditional acceptance rate P(A > j | A >= j).
+        // 1. Update unbiased online regularized logistic calibration and
+        //    empirical positional acceptance P(A > j | A >= j).
+        //    Diagonal Newton step is damped by 1/k_n_feat so single misses
+        //    never cause multi-logit overshoot across correlated features.
+        static constexpr double k_lam[k_n_feat] = { 4.0, 6.0, 6.0, 6.0 };
+        constexpr double step_damp = 0.40;
         const int lim = std::min({ drafted, accepted + 1, n_probs, k_max_tracked });
         for (int j = 0; j < lim; ++j) {
-            const double q = std::clamp((double) probs[j], 0.01, 1.0);
+            const double q = std::clamp((double) probs[j], 0.0, 1.0);
             const double y = (accepted > j) ? 1.0 : 0.0;
-            alpha_acc_[j]  = alpha_acc_[j]  * 0.96 + y;
-            alpha_prob_[j] = alpha_prob_[j] * 0.96 + q;
-            pos_acc_[j]    = pos_acc_[j]    * 0.96 + y;
-            pos_att_[j]    = pos_att_[j]    * 0.96 + 1.0;
+            double x[k_n_feat];
+            make_features(j, q, x);
+            double dot = 0.0;
+            for (int k = 0; k < k_n_feat; ++k) {
+                dot += w_[k] * x[k];
+            }
+            const double c = std::clamp(sigmoid(dot), 0.02, 0.995);
+            const double v = c * (1.0 - c);
+            for (int k = 0; k < k_n_feat; ++k) {
+                hess_[k] = hess_[k] * 0.96 + v * x[k] * x[k];
+                const double grad = (c - y) * x[k] + 0.02 * k_lam[k] * (w_[k] - k_w0_[k]);
+                w_[k] -= step_damp * grad / (hess_[k] + k_lam[k]);
+            }
+            w_[0] = std::clamp(w_[0], -3.0, 3.0);
+            w_[1] = std::clamp(w_[1],  0.10, 2.5);
+            w_[2] = std::clamp(w_[2], -2.5, 1.5);
+            w_[3] = std::clamp(w_[3], -1.5, 2.5);
+
+            // Update fast per-request 2-branch Bellman continuation stats.
+            const bool is_hi = (c >= 0.78);
+            pi_hi_num_ = pi_hi_num_ * 0.94 + (is_hi ? 1.0 : 0.0);
+            pi_hi_den_ = pi_hi_den_ * 0.94 + 1.0;
+            if (is_hi) {
+                c_hi_acc_ = c_hi_acc_ * 0.94 + y;
+                c_hi_att_ = c_hi_att_ * 0.94 + 1.0;
+            } else {
+                c_lo_acc_ = c_lo_acc_ * 0.94 + y;
+                c_lo_att_ = c_lo_att_ * 0.94 + 1.0;
+            }
         }
 
-        // 2. Update steady-state per-depth latency L(d) and pooled throughput rho.
+        // 2. Update steady-state per-depth latency L(d) (lower-envelope ~P25 to
+        //    reject one-sided host/OS jitter) and pooled throughput rho.
         if (!steady || elapsed_us <= 0) {
             return;
         }
@@ -711,8 +805,6 @@ public:
         const double us = (double) elapsed_us;
 
         if (drafted >= 1 && drafted <= max_depth_) {
-            // Skip the first 2 visits at each depth to avoid cold CUDA graph /
-            // cache-fill spikes poisoning the OLS latency slope.
             const int visits = ++depth_visits_[drafted];
             if (visits >= 3) {
                 int & cnt = depth_count_[drafted];
@@ -721,9 +813,6 @@ public:
                     avg = us;
                     cnt = 1;
                 } else if (us < avg) {
-                    // GPU cycle latency has a hard hardware floor and one-sided
-                    // positive host jitter: track the lower envelope (~P25) fast
-                    // downward and slowly upward so host stalls never poison dL.
                     const double step = (cnt < 8) ? 0.50 : 0.20;
                     avg += step * (us - avg);
                     cnt = std::min(cnt + 1, 32);
@@ -731,24 +820,17 @@ public:
                     avg += 0.05 * (us - avg);
                     cnt = std::min(cnt + 1, 32);
                 }
-                // Positive outliers (> 1.20x lower envelope) are ignored for L(d).
             }
         }
 
-        // Update pooled throughput EMA (exclude positive host-jitter outliers).
         const double ref_us = (drafted >= 1 && drafted <= max_depth_ && depth_count_[drafted] >= 2 && depth_us_[drafted] > 0.0)
             ? depth_us_[drafted]
-            : (steady_cycles_ >= 4 && ema_cycle_us_ > 0.0
-                ? (ema_cycle_us_ / (1.0 - std::pow(0.92, std::min(steady_cycles_, 64))))
-                : us);
-        if (steady_cycles_ < 4 || us <= ref_us * 1.35) {
-            ema_emitted_  = ema_emitted_  * 0.92 + (double) total_emitted;
-            ema_cycle_us_ = ema_cycle_us_ * 0.92 + us;
+            : (ema_weight_ >= 2.0 && ema_cycle_us_ > 0.0 ? (ema_cycle_us_ / ema_weight_) : us);
+        if (ema_weight_ < 2.0 || us <= ref_us * 1.30) {
+            ema_emitted_  = ema_emitted_  * 0.96 + (double) total_emitted;
+            ema_cycle_us_ = ema_cycle_us_ * 0.96 + us;
+            ema_weight_   = ema_weight_   * 0.96 + 1.0;
             ++steady_cycles_;
-            if (steady_cycles_ >= 6 && ema_cycle_us_ > 0.0) {
-                const double cur_rho = ema_emitted_ / ema_cycle_us_;
-                rho_peak_ = std::max(rho_peak_ * 0.996, cur_rho);
-            }
         }
     }
 
@@ -757,16 +839,23 @@ public:
     int depth_count(int d) const { return (d >= 1 && d <= max_depth_) ? depth_count_[d] : 0; }
 
 private:
+    // Identity calibration prior for pos=0 with mild recursive offset for pos>=1.
+    static constexpr std::array<double, k_n_feat> k_w0_ = { 0.0, 1.0, -0.4, 0.0 };
+
     int max_depth_ = 6;
     std::array<double, k_max_tracked + 1> depth_us_{};
     std::array<int,    k_max_tracked + 1> depth_count_{};
     std::array<int,    k_max_tracked + 1> depth_visits_{};
-    std::array<double, k_max_tracked>     alpha_acc_{};
-    std::array<double, k_max_tracked>     alpha_prob_{};
-    std::array<double, k_max_tracked>     pos_acc_{};
-    std::array<double, k_max_tracked>     pos_att_{};
-    double ema_emitted_  = 0.0;
-    double ema_cycle_us_ = 0.0;
-    double rho_peak_     = 0.0;
+    std::array<double, k_n_feat>          w_{};
+    std::array<double, k_n_feat>          hess_{};
+    double pi_hi_num_     = 0.50 * 4.0;
+    double pi_hi_den_     = 4.0;
+    double c_hi_acc_      = 0.94 * 4.0;
+    double c_hi_att_      = 4.0;
+    double c_lo_acc_      = 0.42 * 4.0;
+    double c_lo_att_      = 4.0;
+    double ema_emitted_   = 0.0;
+    double ema_cycle_us_  = 0.0;
+    double ema_weight_    = 0.0;
     int    steady_cycles_ = 0;
 };

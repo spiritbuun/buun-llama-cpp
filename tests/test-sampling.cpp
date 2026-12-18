@@ -901,14 +901,19 @@ static void test_mtp_adaptive() {
         float surv_lo = 1.0f;
         GGML_ASSERT(!dk.should_continue(0, lo_probs[0], surv_lo));
 
-        // Overconfident raw drafter (predicts 0.95 but always rejected) must drive alpha down.
+        // Overconfident raw drafter (predicts 0.95 but always rejected) must drive
+        // online logistic calibration down and stop immediately.
         common_speculative_mtp_dinkelbach ov(6);
         for (int r = 0; r < 40; ++r) {
             ov.observe(5200, 1, 0, 1, false, /*steady=*/true, hi_probs, 1);
         }
-        GGML_ASSERT(ov.alpha(0) < 0.45);
+        GGML_ASSERT(ov.calibrated_accept(0.95) < 0.55);
         float surv_ov = 1.0f;
         GGML_ASSERT(!ov.should_continue(0, 0.95f, surv_ov));
+
+        // reset_request() softens rho weight without causing a cold blackout.
+        dk.reset_request();
+        GGML_ASSERT(dk.rho_tok_per_us() > 0.0);
     }
 
     // Online HybridSpec-style Dinkelbach Draft-Side Selector for DFlash2:
