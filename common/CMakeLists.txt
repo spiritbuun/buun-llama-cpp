@@ -78,6 +78,8 @@ add_library(${TARGET}
     console.h
     debug.cpp
     debug.h
+    decensor.cpp
+    decensor.h
     download.cpp
     download.h
     fit.cpp

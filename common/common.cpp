@@ -4,6 +4,7 @@
 
 #include "build-info.h"
 #include "common.h"
+#include "decensor.h"
 
 #include "../src/llama-batch.h"
 
@@ -1841,23 +1842,44 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
         if (params.control_vector_layer_end   <= 0) params.control_vector_layer_end   = llama_model_n_layer(model);
 
-        const auto cvec = common_control_vector_load(params.control_vectors);
+        const auto cvec = common_control_vector_load(params.control_vectors, llama_model_n_layer(model), params.control_vector_mode);
         if (cvec.n_embd == -1) {
             return res;
         }
 
-        int err = llama_set_adapter_cvec(
+        int err = llama_set_adapter_cvec_ex(
                 lctx,
                 cvec.data.data(),
                 cvec.data.size(),
                 cvec.n_embd,
+                cvec.n_dir,
                 params.control_vector_layer_start,
-                params.control_vector_layer_end);
+                params.control_vector_layer_end,
+                params.control_vector_mode,
+                cvec.scale);
         if (err) {
             return res;
         }
         params.control_vector_applied_digest = cvec.applied_digest;
         params.control_vector_applied_digest_valid = cvec.applied_digest_valid;
+        if (!params.decensor_spec.empty()) {
+            COM_WRN("%s", "decensor: explicit --control-vector supplied; skipping --decensor\n");
+        }
+    } else if (!params.decensor_spec.empty()) {
+        common_decensor_params dp;
+        dp.spec          = params.decensor_spec;
+        dp.cache_dir     = params.decensor_dir;
+        dp.hf_repo       = params.decensor_repo;
+        dp.hf_token      = params.hf_token;
+        dp.chat_template = params.chat_template;
+        dp.strength      = params.decensor_strength;
+        dp.layer_start   = params.control_vector_layer_start;
+        dp.layer_end     = params.control_vector_layer_end;
+        dp.offline       = params.offline;
+        dp.is_embedding  = params.embedding;
+        if (!common_decensor_apply(model, lctx, params.model.path, dp)) {
+            COM_WRN("%s", "decensor: failed to apply runtime decensoring map; continuing without it\n");
+        }
     }
 
     if (llama_pooling_type(lctx) == LLAMA_POOLING_TYPE_RANK) {
@@ -2378,8 +2400,11 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
 // Control vector utils
 //
 
-static common_control_vector_data common_control_vector_load_one(const common_control_vector_load_info & load_info) {
-    common_control_vector_data result = { -1, {} };
+static common_control_vector_data common_control_vector_load_one(
+        const common_control_vector_load_info & load_info,
+        int32_t n_layer,
+        enum llama_cvec_mode mode) {
+    common_control_vector_data result = { -1, 1, 1.0f, {} };
 
     ggml_context * ctx = nullptr;
     struct gguf_init_params meta_gguf_params = {
@@ -2396,6 +2421,16 @@ static common_control_vector_data common_control_vector_load_one(const common_co
     if (n_tensors == 0) {
         COM_WRN("no direction tensors found in %s\n", load_info.fname.c_str());
     }
+
+    const bool is_project = (mode != LLAMA_CVEC_MODE_ADD);
+    int32_t max_layer = 0;
+    int32_t max_dir   = 1;
+    struct parsed_dir {
+        int32_t layer_idx;
+        const ggml_tensor * tensor;
+    };
+    std::vector<parsed_dir> parsed;
+    parsed.reserve(n_tensors);
 
     for (int i = 0; i < n_tensors; i++) {
         std::string name = gguf_get_tensor_name(ctx_gguf, i);
@@ -2419,6 +2454,10 @@ static common_control_vector_data common_control_vector_load_one(const common_co
             COM_ERR("invalid (zero) direction tensor layer index in %s\n", load_info.fname.c_str());
             result.n_embd = -1;
             break;
+        } else if (n_layer > 0 && layer_idx > n_layer) {
+            COM_ERR("invalid (out-of-range) direction tensor layer index in %s\n", load_info.fname.c_str());
+            result.n_embd = -1;
+            break;
         }
 
         struct ggml_tensor * tensor = ggml_get_tensor(ctx, name.c_str());
@@ -2427,29 +2466,52 @@ static common_control_vector_data common_control_vector_load_one(const common_co
             result.n_embd = -1;
             break;
         }
-        if (ggml_n_dims(tensor) != 1) {
+        const int n_dims = ggml_n_dims(tensor);
+        if (is_project) {
+            if (n_dims != 1 && n_dims != 2) {
+                COM_ERR("invalid (non-1D/2D) direction tensor shape in %s\n", load_info.fname.c_str());
+                result.n_embd = -1;
+                break;
+            }
+        } else if (n_dims != 1) {
             COM_ERR("invalid (non-1D) direction tensor shape in %s\n", load_info.fname.c_str());
             result.n_embd = -1;
             break;
         }
 
+        const int32_t t_embd = (int32_t) tensor->ne[0];
+        const int32_t t_dir  = is_project ? (int32_t) tensor->ne[1] : 1;
         if (result.n_embd == -1) {
-            result.n_embd = ggml_nelements(tensor);
-        } else if (ggml_nelements(tensor) != result.n_embd) {
+            result.n_embd = t_embd;
+        } else if (t_embd != result.n_embd) {
             COM_ERR("direction tensor in %s does not match previous dimensions\n", load_info.fname.c_str());
             result.n_embd = -1;
             break;
         }
 
-        // extend if necessary - do not store data for layer 0 (it's not used)
-        result.data.resize(std::max(result.data.size(), static_cast<size_t>(result.n_embd * layer_idx)), 0.0f);
+        max_layer = std::max(max_layer, layer_idx);
+        max_dir   = std::max(max_dir, t_dir);
+        parsed.push_back({ layer_idx, tensor });
+    }
 
-        const float * src = (const float *) tensor->data;
-        float * dst = result.data.data() + result.n_embd * (layer_idx - 1);  // layer 1 at [0]
-        for (int j = 0; j < result.n_embd; j++) {
-            dst[j] += src[j] * load_info.strength;  // allows multiple directions for same layer in same file
+    if (result.n_embd != -1 && max_layer > 0) {
+        result.n_dir = is_project ? max_dir : 1;
+        result.scale = is_project ? load_info.strength : 1.0f;
+        const size_t layer_stride = (size_t) result.n_embd * (size_t) result.n_dir;
+        result.data.assign((size_t) max_layer * layer_stride, 0.0f);
+
+        for (const auto & item : parsed) {
+            const float * src = (const float *) item.tensor->data;
+            float * dst = result.data.data() + (size_t) (item.layer_idx - 1) * layer_stride;
+            if (is_project) {
+                const size_t n_copy = (size_t) result.n_embd * (size_t) item.tensor->ne[1];
+                std::memcpy(dst, src, n_copy * sizeof(float));
+            } else {
+                for (int j = 0; j < result.n_embd; j++) {
+                    dst[j] += src[j] * load_info.strength;  // allows multiple directions for same layer in same file
+                }
+            }
         }
-
     }
 
     if (result.n_embd == -1) {
@@ -2463,11 +2525,15 @@ static common_control_vector_data common_control_vector_load_one(const common_co
     return result;
 }
 
-common_control_vector_data common_control_vector_load(const std::vector<common_control_vector_load_info> & load_infos) {
-    common_control_vector_data result = { -1, {} };
+common_control_vector_data common_control_vector_load(
+        const std::vector<common_control_vector_load_info> & load_infos,
+        int32_t n_layer,
+        enum llama_cvec_mode mode) {
+    common_control_vector_data result = { -1, 1, 1.0f, {} };
+    const bool is_project = (mode != LLAMA_CVEC_MODE_ADD);
 
     for (const auto & info : load_infos) {
-        auto cur = common_control_vector_load_one(info);
+        auto cur = common_control_vector_load_one(info, n_layer, mode);
 
         if (cur.n_embd == -1) {
             result.n_embd = -1;
@@ -2481,11 +2547,36 @@ common_control_vector_data common_control_vector_load(const std::vector<common_c
 
         if (result.n_embd == -1) {
             result = std::move(cur);
-        } else {
+        } else if (!is_project) {
             result.data.resize(std::max(result.data.size(), cur.data.size()), 0.0f);  // extend if necessary
             for (size_t i = 0; i < cur.data.size(); i++) {
                 result.data[i] += cur.data[i];
             }
+        } else {
+            if (cur.scale != result.scale) {
+                COM_WRN("control vector projection mode uses a uniform scale (%.3f); ignoring differing scale %.3f for %s\n",
+                        result.scale, cur.scale, info.fname.c_str());
+            }
+            const size_t res_stride = (size_t) result.n_embd * (size_t) result.n_dir;
+            const size_t cur_stride = (size_t) cur.n_embd * (size_t) cur.n_dir;
+            const size_t res_layers = res_stride ? result.data.size() / res_stride : 0;
+            const size_t cur_layers = cur_stride ? cur.data.size() / cur_stride : 0;
+            const size_t out_layers = std::max(res_layers, cur_layers);
+            const int32_t out_dir   = result.n_dir + cur.n_dir;
+            const size_t out_stride = (size_t) result.n_embd * (size_t) out_dir;
+
+            std::vector<float> merged(out_layers * out_stride, 0.0f);
+            for (size_t l = 0; l < out_layers; ++l) {
+                float * dst = merged.data() + l * out_stride;
+                if (l < res_layers) {
+                    std::memcpy(dst, result.data.data() + l * res_stride, res_stride * sizeof(float));
+                }
+                if (l < cur_layers) {
+                    std::memcpy(dst + res_stride, cur.data.data() + l * cur_stride, cur_stride * sizeof(float));
+                }
+            }
+            result.n_dir = out_dir;
+            result.data  = std::move(merged);
         }
     }
 
@@ -2494,12 +2585,27 @@ common_control_vector_data common_control_vector_load(const std::vector<common_c
         result.data.clear();
     } else {
         llama_sha256_writer writer;
-        static constexpr char domain[] =
-            "llama.control-vector.applied-data/v1";
-        writer.string(domain, sizeof(domain) - 1);
-        writer.u32(uint32_t(result.n_embd));
-        writer.u64(uint64_t(result.data.size()));
-        writer.bytes(result.data.data(), result.data.size()*sizeof(float));
+        if (is_project) {
+            static constexpr char domain[] =
+                "llama.control-vector.applied-data/v2";
+            writer.string(domain, sizeof(domain) - 1);
+            writer.u32(uint32_t(mode));
+            writer.u32(uint32_t(result.n_embd));
+            writer.u32(uint32_t(result.n_dir));
+            uint32_t scale_bits = 0;
+            static_assert(sizeof(scale_bits) == sizeof(result.scale));
+            std::memcpy(&scale_bits, &result.scale, sizeof(scale_bits));
+            writer.u32(scale_bits);
+            writer.u64(uint64_t(result.data.size()));
+            writer.bytes(result.data.data(), result.data.size()*sizeof(float));
+        } else {
+            static constexpr char domain[] =
+                "llama.control-vector.applied-data/v1";
+            writer.string(domain, sizeof(domain) - 1);
+            writer.u32(uint32_t(result.n_embd));
+            writer.u64(uint64_t(result.data.size()));
+            writer.bytes(result.data.data(), result.data.size()*sizeof(float));
+        }
         result.applied_digest = writer.finish();
         result.applied_digest_valid = true;
     }
