@@ -7015,27 +7015,23 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 // Small batches (decode, speculative verify, draft catch-up) get a slot per token count and larger
 // ones share one, separately for batches with and without outputs.
 int llama_context::graph_slot(const llama_ubatch & ubatch) const {
-    const int half = GGML_SCHED_MAX_GRAPH_SLOTS / 2;
-    // Keep T=8 (block-8 speculative verify/draft) separate from T>=9 (fused
-    // inject+draft T=17 and larger prefills) when half == 8.
-    int sub = (int) std::min<uint32_t>(ubatch.n_tokens - 1, half - 1);
-    if (half == 8 && ubatch.n_tokens >= 5) {
+    if constexpr (GGML_SCHED_MAX_GRAPH_SLOTS == 16) {
+        // Partition the 16 scheduler slots asymmetrically:
+        //   0..6  (7 slots): n_outputs == 0 (prefill / MTP catch-up)
+        //   7..15 (9 slots): n_outputs >  0 (dedicated slots for T=1..8 and T>=9,
+        //                    so adaptive/confidence MTP widths T=2..7 and DFlash2 T=8
+        //                    never evict each other).
         if (n_outputs == 0) {
-            // Prefill / inject batches (n_outputs == 0) never run speculative verify widths
-            // (5..8). Dedicate slot 6 to full-ubatch chunks (e.g. ctx_dft 512, ctx_tgt 2048)
-            // and slot 5 to short prefix chunks (<= 32), so tail chunks never evict the
-            // steady-state full-ubatch graph.
-            if (ubatch.n_tokens == cparams.n_ubatch) { sub = 6; }
-            else if (ubatch.n_tokens <= 8)           { sub = 4; }
-            else if (ubatch.n_tokens <= 32)          { sub = 5; }
-            else                                     { sub = 7; }
-        } else {
-            if (ubatch.n_tokens <= 6)      { sub = 4; }
-            else if (ubatch.n_tokens == 7) { sub = 5; }
-            else if (ubatch.n_tokens == 8) { sub = 6; }
-            else                           { sub = 7; }
+            if (ubatch.n_tokens <= 4)                { return (int) ubatch.n_tokens - 1; }
+            if (ubatch.n_tokens == cparams.n_ubatch) { return 6; }
+            if (ubatch.n_tokens <= 8)                { return 4; }
+            if (ubatch.n_tokens <= 32)               { return 5; }
+            return 6;
         }
+        return 7 + (int) std::min<uint32_t>(ubatch.n_tokens - 1, 8);
     }
+    const int half = GGML_SCHED_MAX_GRAPH_SLOTS / 2;
+    const int sub = (int) std::min<uint32_t>(ubatch.n_tokens - 1, half - 1);
     return (n_outputs > 0 ? half : 0) + sub;
 }
 

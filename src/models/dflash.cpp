@@ -306,6 +306,13 @@ static bool llm_build_dflash2_selector(
                 block_q_rows = block_q_rows
                     ? ggml_concat(g.ctx0, block_q_rows, q_row, 1)
                     : q_row;
+            } else if (greedy_single_block) {
+                // Collect raw conditional top-K scores across steps and normalize
+                // with a single [top_k, n_steps] softmax after the loop for the
+                // DFlash2 Dinkelbach length selector.
+                block_q_rows = block_q_rows
+                    ? ggml_concat(g.ctx0, block_q_rows, selected_scores, 1)
+                    : selected_scores;
             }
 
             ggml_tensor * best;
@@ -336,6 +343,9 @@ static bool llm_build_dflash2_selector(
         }
         all_paths = all_paths ? ggml_concat(g.ctx0, all_paths, path, 0) : path;
         if (block_q_rows) {
+            if (greedy_single_block) {
+                block_q_rows = ggml_soft_max(g.ctx0, block_q_rows);
+            }
             block_q_rows = ggml_reshape_3d(g.ctx0, block_q_rows, top_k, n_steps, 1);
             all_q_rows = all_q_rows
                 ? ggml_concat(g.ctx0, all_q_rows, block_q_rows, 2)

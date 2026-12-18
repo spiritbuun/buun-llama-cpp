@@ -3,6 +3,7 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "speculative-mtp-adaptive.h"
+#include "speculative-dflash-adaptive.h"
 
 #include <random>
 
@@ -862,6 +863,84 @@ static void test_mtp_adaptive() {
                     /*copyspec_active=*/true, /*attempted_cap=*/cap, /*verified_width=*/vw);
         }
         GGML_ASSERT(!ext_cal.known(1));
+    }
+
+    // Online Dinkelbach per-step MTP stopping controller:
+    //   1. Learns linear marginal cost dL via OLS while ignoring positive host-jitter spikes.
+    //   2. Continues confident boilerplate streaks to deep K while stopping uncertain tokens early.
+    //   3. Calibrates overconfident raw drafter probabilities downward via online alpha.
+    {
+        common_speculative_mtp_dinkelbach dk(6);
+        const float hi_probs[6] = {0.96f, 0.95f, 0.94f, 0.93f, 0.92f, 0.91f};
+        const float lo_probs[6] = {0.35f, 0.35f, 0.35f, 0.35f, 0.35f, 0.35f};
+
+        // Feed steady samples across d=1..6 (L(d) = 4500 + 700*d us) plus huge positive spikes.
+        for (int r = 0; r < 10; ++r) {
+            for (int d = 1; d <= 6; ++d) {
+                const int64_t steady_us = 4500 + 700 * d;
+                const int acc = std::min(d, (d >= 4) ? 4 : d);
+                dk.observe(steady_us, d, acc, acc + 1, false, /*steady=*/true, hi_probs, d);
+                if (r >= 4) {
+                    // Inject 20ms host-jitter spike: lower-envelope filter must reject it.
+                    dk.observe(20000, d, acc, acc + 1, false, /*steady=*/true, hi_probs, d);
+                }
+            }
+        }
+        const double dl = dk.marginal_us();
+        GGML_ASSERT(dl >= 600.0 && dl <= 800.0);
+
+        // Confident streak must continue past step 0..3; uncertain token must stop at step 0.
+        float surv_hi = 1.0f;
+        int cont_hi = 0;
+        for (int k = 0; k < 5; ++k) {
+            if (!dk.should_continue(k, hi_probs[k], surv_hi)) { break; }
+            ++cont_hi;
+        }
+        GGML_ASSERT(cont_hi >= 3);
+
+        float surv_lo = 1.0f;
+        GGML_ASSERT(!dk.should_continue(0, lo_probs[0], surv_lo));
+
+        // Overconfident raw drafter (predicts 0.95 but always rejected) must drive alpha down.
+        common_speculative_mtp_dinkelbach ov(6);
+        for (int r = 0; r < 40; ++r) {
+            ov.observe(5200, 1, 0, 1, false, /*steady=*/true, hi_probs, 1);
+        }
+        GGML_ASSERT(ov.alpha(0) < 0.45);
+        float surv_ov = 1.0f;
+        GGML_ASSERT(!ov.should_continue(0, 0.95f, surv_ov));
+    }
+
+    // Online HybridSpec-style Dinkelbach Draft-Side Selector for DFlash2:
+    //   1. Learns linear marginal cost dL via OLS while ignoring positive host-jitter spikes.
+    //   2. Global argmax selects deep M on confident parallel blocks and M=1 on uncertain blocks.
+    {
+        common_speculative_dflash_dinkelbach df(7);
+        const float hi_probs[7] = {0.97f, 0.96f, 0.95f, 0.94f, 0.93f, 0.92f, 0.91f};
+        for (int r = 0; r < 10; ++r) {
+            for (int m = 1; m <= 7; ++m) {
+                const int64_t steady_us = 5000 + 460 * m;
+                const int acc = std::min(m, (m >= 5) ? 5 : m);
+                df.observe(steady_us, m, acc, acc + 1, /*steady=*/true, hi_probs, m);
+                if (r >= 4) {
+                    df.observe(22000, m, acc, acc + 1, /*steady=*/true, hi_probs, m);
+                }
+            }
+        }
+        const double dl = df.marginal_us();
+        GGML_ASSERT(dl >= 400.0 && dl <= 520.0);
+
+        float q_hi[7 * 4] = {};
+        float q_lo[7 * 4] = {};
+        for (int i = 0; i < 7; ++i) {
+            q_hi[i * 4 + 0] = 0.96f; q_hi[i * 4 + 1] = 0.02f; q_hi[i * 4 + 2] = 0.01f; q_hi[i * 4 + 3] = 0.01f;
+            q_lo[i * 4 + 0] = 0.25f; q_lo[i * 4 + 1] = 0.25f; q_lo[i * 4 + 2] = 0.25f; q_lo[i * 4 + 3] = 0.25f;
+        }
+        float out_p[7] = {};
+        const int m_hi = df.select(q_hi, 4, 7, 1, 7, out_p, 7);
+        const int m_lo = df.select(q_lo, 4, 7, 1, 7, out_p, 7);
+        GGML_ASSERT(m_hi >= 5);
+        GGML_ASSERT(m_lo == 1);
     }
 }
 

@@ -755,3 +755,253 @@ private:
     double selected_acceptance = 0.0;
     double prior_decay = 1.0;
 };
+
+// Online HybridSpec-style Dinkelbach Draft-Side Selector for parallel block
+// drafters (DFlash2).
+//
+// Because DFlash2 emits all D draft positions and their conditional top-K
+// softmax distributions Q[step][0..K-1] in a single parallel drafter pass
+// (sunk draft cost), we score EVERY candidate verification length
+// M in [min_d..max_d] simultaneously via Dinkelbach's pooled-throughput
+// objective (HybridSpec Eq. 5):
+//
+//   M* = argmax_{M in [min_d..max_d]} ( 1 + sum_{i=0}^{M-1} p_hat[i] - rho * C(M) )
+//
+// where:
+//   - p_hat[i] = prod_{j=0..i} clamp(alpha_j * q_j, 0, 1) is the calibrated
+//     cumulative survival probability using top-1 conditional probability q_j
+//     and online unbiased per-position calibration alpha_j,
+//   - rho is the online pooled throughput (emitted tokens / us),
+//   - C(M) is the online lower-envelope (~P25) steady-state round latency at
+//     verify length M, interpolated via weighted OLS for unvisited depths.
+class common_speculative_dflash_dinkelbach {
+public:
+    static constexpr int k_max_tracked = 32;
+
+    explicit common_speculative_dflash_dinkelbach(int max_depth = 15)
+        : max_depth_(std::clamp(max_depth, 1, k_max_tracked)) {
+        reset_all();
+    }
+
+    void set_max_depth(int max_depth) {
+        max_depth_ = std::clamp(max_depth, 1, k_max_tracked);
+    }
+
+    void reset_all() {
+        reset_timing();
+        reset_request();
+        alpha_acc_.fill(0.0);
+        alpha_prob_.fill(0.0);
+    }
+
+    void reset_timing() {
+        depth_us_.fill(0.0);
+        depth_count_.fill(0);
+        depth_visits_.fill(0);
+        ema_emitted_  = 0.0;
+        ema_cycle_us_ = 0.0;
+        rho_peak_     = 0.0;
+        steady_cycles_ = 0;
+    }
+
+    void reset_request() {
+        ema_emitted_  *= 0.25;
+        ema_cycle_us_ *= 0.25;
+        rho_peak_     *= 0.90;
+        steady_cycles_ = std::min(steady_cycles_, 4);
+    }
+
+    double alpha(int pos) const {
+        if (pos < 0 || pos >= k_max_tracked) {
+            return 0.75;
+        }
+        // Prior: 6 pseudo-observations at alpha_0 = 0.85 (matches empirical
+        // DFlash2 conditional top-K lattice calibration).
+        constexpr double n0 = 6.0;
+        constexpr double a0 = 0.85;
+        return std::clamp((alpha_acc_[pos] + a0 * n0) / (alpha_prob_[pos] + n0), 0.15, 1.15);
+    }
+
+    double rho_tok_per_us() const {
+        if (steady_cycles_ < 6 || ema_cycle_us_ <= 0.0) {
+            return 0.0;
+        }
+        const double cur = ema_emitted_ / ema_cycle_us_;
+        return std::max(cur, rho_peak_ * 0.90);
+    }
+
+    // Fit weighted OLS L(m) = intercept + slope * m over steady lower-envelope depths.
+    bool fit_cost_line(double & intercept, double & slope) const {
+        double sum_w = 0.0, sum_d = 0.0, sum_y = 0.0;
+        int n_depths = 0;
+        for (int d = 1; d <= max_depth_; ++d) {
+            if (depth_count_[d] >= 3 && depth_us_[d] > 0.0) {
+                const double w = (double) std::min(depth_count_[d], 16);
+                sum_w += w;
+                sum_d += w * (double) d;
+                sum_y += w * depth_us_[d];
+                ++n_depths;
+            }
+        }
+        if (n_depths < 2 || sum_w <= 0.0) {
+            return false;
+        }
+        const double mean_d = sum_d / sum_w;
+        const double mean_y = sum_y / sum_w;
+        double num = 0.0, den = 0.0;
+        for (int d = 1; d <= max_depth_; ++d) {
+            if (depth_count_[d] >= 3 && depth_us_[d] > 0.0) {
+                const double w = (double) std::min(depth_count_[d], 16);
+                const double dd = (double) d - mean_d;
+                num += w * dd * (depth_us_[d] - mean_y);
+                den += w * dd * dd;
+            }
+        }
+        if (den < 2.0) {
+            return false;
+        }
+        slope = std::clamp(num / den, 0.03 * mean_y, 0.25 * mean_y);
+        intercept = mean_y - slope * mean_d;
+        return true;
+    }
+
+    double marginal_us() const {
+        double a = 0.0, b = 0.0;
+        return fit_cost_line(a, b) ? b : 0.0;
+    }
+
+    // Select optimal verification length M* in [min_d..max_d] using HybridSpec
+    // Eq. 5 global argmax over all candidate depths. Also populates out_probs[0..D-1]
+    // with per-step top-1 conditional probabilities for unbiased post-verify calibration.
+    int select(const float * q_rows, int top_k, int n_steps, int min_d, int max_d,
+               float * out_probs, int out_cap) const {
+        const int d_lim = std::min({ n_steps, max_d, k_max_tracked });
+        const int d_min = std::clamp(min_d, 1, std::max(1, d_lim));
+        if (d_lim <= d_min || !q_rows || top_k <= 0) {
+            return d_lim;
+        }
+
+        double p_hat[k_max_tracked];
+        double surv = 1.0;
+        for (int i = 0; i < d_lim; ++i) {
+            const float * row = q_rows + (size_t) i * (size_t) top_k;
+            float q_max = 0.0f;
+            for (int c = 0; c < top_k; ++c) {
+                if (row[c] > q_max) {
+                    q_max = row[c];
+                }
+            }
+            if (out_probs && i < out_cap) {
+                out_probs[i] = q_max;
+            }
+            const double cal_c = std::clamp(alpha(i) * (double) q_max, 0.0, 1.0);
+            surv *= cal_c;
+            p_hat[i] = surv;
+        }
+
+        const double rho = rho_tok_per_us();
+        double intercept = 0.0, slope = 0.0;
+        const bool have_cost = (rho > 0.0) && fit_cost_line(intercept, slope);
+
+        int best_m = d_min;
+        double best_score = -std::numeric_limits<double>::infinity();
+        double cum_gain = 1.0;
+        for (int m = 1; m <= d_lim; ++m) {
+            cum_gain += p_hat[m - 1];
+            if (m < d_min) {
+                continue;
+            }
+            double cost_term = 0.0;
+            if (have_cost) {
+                const double c_us = (depth_count_[m] >= 3 && depth_us_[m] > 0.0)
+                    ? depth_us_[m]
+                    : (intercept + slope * (double) m);
+                cost_term = rho * c_us;
+            } else {
+                // Cold-start affine prior before 2 depths have steady timings:
+                // equivalent to rho * dL = 0.24 tokens per extra verify position.
+                cost_term = 0.24 * (double) m;
+            }
+            const double score = cum_gain - cost_term;
+            // Strict > favors shorter M on ties (HybridSpec Sec. 3.3).
+            if (score > best_score) {
+                best_score = score;
+                best_m = m;
+            }
+        }
+        return best_m;
+    }
+
+    void observe(int64_t elapsed_us, int drafted, int accepted, int emitted,
+                 bool steady, const float * probs, int n_probs) {
+        if (drafted <= 0 || accepted < 0 || accepted > drafted) {
+            return;
+        }
+
+        // Unbiased conditional per-position calibration: update position j only
+        // when positions 0..j-1 were all accepted.
+        const int lim = std::min({ drafted, accepted + 1, n_probs, k_max_tracked });
+        for (int j = 0; j < lim; ++j) {
+            const double q = std::clamp((double) probs[j], 0.01, 1.0);
+            const double y = (accepted > j) ? 1.0 : 0.0;
+            alpha_acc_[j]  = alpha_acc_[j]  * 0.96 + y;
+            alpha_prob_[j] = alpha_prob_[j] * 0.96 + q;
+        }
+
+        if (!steady || elapsed_us <= 0) {
+            return;
+        }
+        const int total_emitted = emitted > 0 ? emitted : (accepted + 1);
+        const double us = (double) elapsed_us;
+
+        if (drafted >= 1 && drafted <= max_depth_) {
+            const int visits = ++depth_visits_[drafted];
+            if (visits >= 3) {
+                int & cnt = depth_count_[drafted];
+                double & avg = depth_us_[drafted];
+                if (cnt == 0) {
+                    avg = us;
+                    cnt = 1;
+                } else if (us < avg) {
+                    const double step = (cnt < 8) ? 0.50 : 0.20;
+                    avg += step * (us - avg);
+                    cnt = std::min(cnt + 1, 32);
+                } else if (us <= avg * 1.20) {
+                    avg += 0.05 * (us - avg);
+                    cnt = std::min(cnt + 1, 32);
+                }
+            }
+        }
+
+        const double ref_us = (drafted >= 1 && drafted <= max_depth_ && depth_count_[drafted] >= 2 && depth_us_[drafted] > 0.0)
+            ? depth_us_[drafted]
+            : (steady_cycles_ >= 4 && ema_cycle_us_ > 0.0
+                ? (ema_cycle_us_ / (1.0 - std::pow(0.92, std::min(steady_cycles_, 64))))
+                : us);
+        if (steady_cycles_ < 4 || us <= ref_us * 1.35) {
+            ema_emitted_  = ema_emitted_  * 0.92 + (double) total_emitted;
+            ema_cycle_us_ = ema_cycle_us_ * 0.92 + us;
+            ++steady_cycles_;
+            if (steady_cycles_ >= 6 && ema_cycle_us_ > 0.0) {
+                const double cur_rho = ema_emitted_ / ema_cycle_us_;
+                rho_peak_ = std::max(rho_peak_ * 0.996, cur_rho);
+            }
+        }
+    }
+
+    int steady_cycles() const { return steady_cycles_; }
+    double depth_us(int d) const { return (d >= 1 && d <= max_depth_) ? depth_us_[d] : 0.0; }
+    int depth_count(int d) const { return (d >= 1 && d <= max_depth_) ? depth_count_[d] : 0; }
+
+private:
+    int max_depth_ = 15;
+    std::array<double, k_max_tracked + 1> depth_us_{};
+    std::array<int,    k_max_tracked + 1> depth_count_{};
+    std::array<int,    k_max_tracked + 1> depth_visits_{};
+    std::array<double, k_max_tracked>     alpha_acc_{};
+    std::array<double, k_max_tracked>     alpha_prob_{};
+    double ema_emitted_   = 0.0;
+    double ema_cycle_us_  = 0.0;
+    double rho_peak_      = 0.0;
+    int    steady_cycles_ = 0;
+};

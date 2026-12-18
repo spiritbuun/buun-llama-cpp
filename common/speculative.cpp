@@ -1265,11 +1265,22 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         int32_t cycle_depth = 0; // depth requested this cycle, before confidence truncation
         int32_t cycle_verified = 0; // actual draft tokens verified by target (including CopySpec extension)
         int32_t n_cycles = 0;
+        int64_t prev_build_gen = 0;
+        int32_t last_n_probs = 0;
+        std::array<float, common_speculative_dflash_dinkelbach::k_max_tracked> last_probs{};
     };
     std::vector<adaptive_seq_state> adpt;
     // Timing only: request acceptance and decisions remain in adpt and reset.
     std::vector<common_speculative_dflash_adaptive::calibration> dflash2_timings;
+    std::vector<common_speculative_dflash_dinkelbach> dflash2_dinkelbach;
     std::vector<int64_t> dflash2_timing_bucket;
+    bool dflash2_dinkelbach_en = false;
+
+    bool use_dflash2_dinkelbach() const {
+        return dflash2_dinkelbach_en && is_dflash2 && adaptive && cost_adaptive &&
+               sample_temp <= 0.0f && !has_copyspec && n_seq == 1 &&
+               params.n_max > std::max<int32_t>(1, params.n_min);
+    }
 
     // Request-seeded stochastic DFlash2 proposal state, kept independently for
     // every server sequence so a batched decode cannot couple slot RNGs.
@@ -1542,6 +1553,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         adpt.resize(n_seq);
         dspark_inj.resize(n_seq);
         dflash2_timings.resize(n_seq);
+        dflash2_dinkelbach.assign(n_seq, common_speculative_dflash_dinkelbach(std::max(1, block_size - 1)));
+        {
+            const char * dk = getenv("GGML_DFLASH2_DINKELBACH");
+            dflash2_dinkelbach_en = (dk == nullptr || atoi(dk) != 0);
+        }
         dflash2_timing_bucket.resize(n_seq, -1);
         proposal_rngs.resize(n_seq);
         proposal_uniforms.resize(n_seq);
@@ -1879,12 +1895,48 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (dflash2_timing_bucket[seq_id] != bucket) {
             dflash2_timing_bucket[seq_id] = bucket;
             dflash2_timings[seq_id] = {};
+            dflash2_dinkelbach[seq_id].reset_timing();
             st = {};
+        }
+        const int maximum = is_dflash2 ? std::min(params.n_max, block_size - 1) : params.n_max;
+        if (use_dflash2_dinkelbach()) {
+            auto & dk = dflash2_dinkelbach[seq_id];
+            dk.set_max_depth(maximum);
+            static const bool graph_reuse_disabled =
+                getenv("LLAMA_GRAPH_REUSE_DISABLE") && atoi(getenv("LLAMA_GRAPH_REUSE_DISABLE")) != 0;
+            const int64_t build_gen = !graph_reuse_disabled
+                ? (params.ctx_tgt ? llama_perf_context_graph_builds(params.ctx_tgt) : 0)
+                  + (params.ctx_dft ? llama_perf_context_graph_builds(params.ctx_dft) : 0)
+                : 0;
+            if (st.cycle_start_us > 0 && st.cycle_tokens > 0 && st.cycle_drafted > 0) {
+                const int64_t elapsed_us = ggml_time_us() - st.cycle_start_us;
+                const bool steady = (build_gen == st.prev_build_gen) &&
+                    (st.cycle_verified <= 0 || st.cycle_verified == st.cycle_drafted);
+                dk.observe(elapsed_us, st.cycle_drafted, st.cycle_accepted, st.cycle_tokens,
+                        steady, st.last_probs.data(), st.last_n_probs);
+                ++st.n_cycles;
+                static const bool trace = getenv("LLAMA_DECODE_TRACE") != nullptr;
+                if (trace && dk.steady_cycles() > 0 && (dk.steady_cycles() % 32) == 0) {
+                    LOG_INF("dflash2-dinkelbach seq %d pos %d rho=%.1ft/s dL=%.0fus a=[%.2f,%.2f,%.2f,%.2f]\n",
+                            (int) seq_id, (int) position,
+                            dk.rho_tok_per_us() * 1e6, dk.marginal_us(),
+                            dk.alpha(0), dk.alpha(1), dk.alpha(2), dk.alpha(3));
+                }
+            }
+            const int depth = std::min(maximum, n_max);
+            st.prev_build_gen = build_gen;
+            st.cycle_start_us = ggml_time_us();
+            st.cycle_depth    = depth;
+            st.cycle_verified = 0;
+            st.cycle_drafted  = -1;
+            st.cycle_accepted = 0;
+            st.cycle_tokens   = 0;
+            st.last_n_probs   = 0;
+            return depth;
         }
         auto * timing = n_seq == 1 ? &dflash2_timings[seq_id] : nullptr;
         // params.n_max is already clamped to the drafter's ceiling (a full block for anchor-first DSpark);
         // copyspec_budget is 0 when CopySpec extension is disabled, or the unclamped slot dp.n_max when enabled.
-        const int maximum = is_dflash2 ? std::min(params.n_max, block_size - 1) : params.n_max;
         const int verify_budget = copyspec_budget > 0 ? std::max(maximum, (int) copyspec_budget) : 0;
         const int before = st.dflash2.depth(maximum, params.n_min, timing, verify_budget);
         const bool was_searching = st.dflash2.searching();
@@ -1961,6 +2013,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         // fresh request: reset the adaptive draft-length state for this seq
         adpt[seq_id] = {};
+        dflash2_dinkelbach[seq_id].reset_request();
         proposals[seq_id] = {};
 
         pregate_empty[seq_id] = 0;
@@ -2653,8 +2706,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         llama_dflash_proposal_view proposal_view;
-        const bool have_proposal = is_dflash2 && sample_temp > 0.0f &&
-            llama_get_dflash_proposal(ctx_dft, &proposal_view);
+        const bool have_q_rows = is_dflash2 && llama_get_dflash_proposal(ctx_dft, &proposal_view);
+        const bool have_proposal = have_q_rows && sample_temp > 0.0f;
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
@@ -2725,8 +2778,29 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     result.push_back(id);
                 }
             } else {
+                // DFlash2 HybridSpec-style online Dinkelbach Draft-Side Selector:
+                // score every candidate verify length M in [min_d..n_emit_tokens]
+                // using the conditional top-K lattice probabilities already produced
+                // by the parallel drafter block.
+                int32_t n_emit_eff = n_emit_tokens;
+                if (use_dflash2_dinkelbach() && have_q_rows && g_ids && proposal_view.q_rows != nullptr) {
+                    const int32_t block = (beg - out_off) / block_size;
+                    if (block >= 0 && block < proposal_view.n_blocks) {
+                        const float * q_blk = proposal_view.q_rows +
+                            (size_t) block * (size_t) proposal_view.n_steps * (size_t) proposal_view.top_k;
+                        const int32_t min_d = std::max<int32_t>(1, params.n_min);
+                        n_emit_eff = dflash2_dinkelbach[seq_id].select(
+                            q_blk, proposal_view.top_k, proposal_view.n_steps,
+                            min_d, n_emit_tokens,
+                            adpt[seq_id].last_probs.data(),
+                            common_speculative_dflash_dinkelbach::k_max_tracked);
+                        adpt[seq_id].last_n_probs = std::min<int32_t>({
+                            proposal_view.n_steps, n_emit_tokens,
+                            (int32_t) common_speculative_dflash_dinkelbach::k_max_tracked });
+                    }
+                }
                 // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
-                for (int32_t i = 1; i < n_block_tokens && i <= n_emit_tokens; ++i) {
+                for (int32_t i = 1; i < n_block_tokens && i <= n_emit_eff; ++i) {
                     if (g_ids) {
                         const int32_t row = beg + i - out_off; // argmax rows are output rows
                         const llama_token id = (llama_token) g_ids[(size_t) row * g_K];
@@ -3090,22 +3164,34 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int32_t emitted   = 0;
         bool    is_other  = false;
         bool    valid     = false;
+        int32_t n_probs   = 0;
+        std::array<float, common_speculative_mtp_dinkelbach::k_max_tracked> probs{};
     };
     std::vector<common_speculative_mtp_adaptive> adaptive;
+    std::vector<common_speculative_mtp_dinkelbach> dinkelbach;
     std::vector<common_speculative_mtp_adaptive::calibration> adaptive_timings;
     std::vector<int64_t> adaptive_timing_key;
+    std::vector<int64_t> adaptive_prev_build_gen;
     std::vector<int64_t> adaptive_cycle_start_us;
     std::vector<llama_pos> adaptive_cycle_pos;
     std::vector<int32_t> adaptive_cycle_attempted;
     std::vector<int32_t> adaptive_cycle_verified;
     std::vector<adaptive_pending_outcome> adaptive_pending;
     std::vector<int32_t> adaptive_last_draft_size;
+    std::vector<int32_t> adaptive_last_n_probs;
+    std::vector<std::array<float, common_speculative_mtp_dinkelbach::k_max_tracked>> adaptive_last_probs;
+    bool dinkelbach_enabled = false;
 
     // Greedy single-sequence drafting chains its decodes on the device: each draft
     // graph feeds the next through ctx_dft's stages and the tokens are read once.
     bool draft_chain_supported = false;
     bool draft_chain_active    = false;
     bool mtp_h_stage_enabled   = false;
+
+    bool use_dinkelbach_chain() const {
+        return dinkelbach_enabled && adaptive_recursive_depth && draft_chain_active &&
+               params.p_min == 0.0f && params.n_max > adaptive_min_depth && !has_copyspec;
+    }
 
     void set_draft_chain(bool enable) {
         if (enable == draft_chain_active) {
@@ -3114,7 +3200,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = params.ctx_dft;
         // chained draft graphs emit no logits, so the backend sampler must be detached
         if (enable) {
-            llama_set_mtp_draft_chain_prob(ctx_dft, params.p_min > 0.0f);
+            const bool need_prob = params.p_min > 0.0f ||
+                (dinkelbach_enabled && adaptive_recursive_depth && params.n_max > adaptive_min_depth);
+            llama_set_mtp_draft_chain_prob(ctx_dft, need_prob);
             if (!llama_set_mtp_draft_chain(ctx_dft, true)) {
                 SPC_WRN("%s", "MTP draft chain unsupported; drafting step by step\n");
                 draft_chain_supported = false;
@@ -3219,14 +3307,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         adaptive.assign(n_seq, common_speculative_mtp_adaptive(
                 adaptive_min_depth,
                 this->params.n_max));
+        dinkelbach.assign(n_seq, common_speculative_mtp_dinkelbach(this->params.n_max));
+        const char * dk_env = getenv("GGML_MTP_DINKELBACH");
+        dinkelbach_enabled = (dk_env == nullptr || atoi(dk_env) != 0);
         adaptive_timings.assign(n_seq, {});
         adaptive_timing_key.assign(n_seq, 0);
+        adaptive_prev_build_gen.assign(n_seq, 0);
         adaptive_cycle_start_us.assign(n_seq, 0);
         adaptive_cycle_pos.assign(n_seq, 0);
         adaptive_cycle_attempted.assign(n_seq, 0);
         adaptive_cycle_verified.assign(n_seq, 0);
         adaptive_pending.assign(n_seq, {});
         adaptive_last_draft_size.assign(n_seq, 0);
+        adaptive_last_n_probs.assign(n_seq, 0);
+        adaptive_last_probs.assign(n_seq, {});
         if (adaptive_recursive_depth) {
             SPC_TRC("- adaptive draft depth: min %d, max %d\n",
                     adaptive_min_depth,
@@ -3350,7 +3444,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         adaptive_cycle_verified[seq_id] = 0;
         adaptive_pending[seq_id] = {};
         adaptive_last_draft_size[seq_id] = 0;
+        adaptive_last_n_probs[seq_id] = 0;
         adaptive[seq_id].begin();
+        dinkelbach[seq_id].reset_request();
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
             return;
@@ -3648,7 +3744,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     int32_t draft_cap(llama_seq_id seq_id, const common_speculative_draft_params & dp) const {
-        int32_t n_max_eff = adaptive_recursive_depth
+        int32_t n_max_eff = (adaptive_recursive_depth && !use_dinkelbach_chain())
             ? std::min(params.n_max, adaptive[seq_id].depth())
             : params.n_max;
         if (dp.n_max > 0) {
@@ -3664,6 +3760,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = params.ctx_dft;
 
         proposals[seq_id].clear();
+        adaptive_last_n_probs[seq_id] = 0;
         const float * carry = pending_h_lifecycle[seq_id].draft_carry(pending_h[seq_id].data());
         if (carry == nullptr) {
             return;
@@ -3673,7 +3770,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         llama_mtp_draft_chain_seed(ctx_dft, dp.id_last, carry);
 
         const int32_t n_draft = draft_cap(seq_id, dp);
+        static const bool chain_early_stop_en = [] {
+            const char * e = getenv("GGML_MTP_CHAIN_EARLY_STOP");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        const bool use_dk = use_dinkelbach_chain();
+        const bool early_stop = chain_early_stop_en && (use_dk || params.p_min > 0.0f) && n_draft > 1;
+        const int32_t min_stop_len = use_dk ? std::clamp<int32_t>(adaptive_min_depth, 1, std::max<int32_t>(1, n_draft)) : 1;
         int32_t n_done = 0;
+        float dk_survival = 1.0f;
+        int32_t dk_scored_up_to = 0;
         for (; n_done < n_draft; ++n_done) {
             // token and embd rows are placeholders: the chained graph reads the stages
             common_batch_clear(batch);
@@ -3685,18 +3791,41 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
             last_draft_model_decode_succeeded = true;
             llama_mtp_draft_chain_record(ctx_dft, n_done);
-        }
-        if (n_done > 0) {
-            // a low-confidence token still goes to verification but ends the draft
-            // (the decodes after it were issued blind and are discarded)
-            const float * probs = nullptr;
-            const llama_token * toks = llama_mtp_draft_chain_tokens(ctx_dft, &probs);
-            for (int32_t k = 0; k < n_done; ++k) {
-                dp.result->push_back(toks[k]);
-                if (probs[k] < params.p_min) {
+            if (early_stop && (n_done + 1) >= min_stop_len && (n_done + 1) < n_draft) {
+                const float * probs = nullptr;
+                (void) llama_mtp_draft_chain_tokens(ctx_dft, &probs);
+                if (use_dk) {
+                    bool cont = true;
+                    for (int32_t j = dk_scored_up_to; j <= n_done; ++j) {
+                        cont = dinkelbach[seq_id].should_continue(j, probs[j], dk_survival);
+                    }
+                    dk_scored_up_to = n_done + 1;
+                    if (!cont) {
+                        ++n_done;
+                        break;
+                    }
+                } else if (probs[n_done] < params.p_min) {
+                    ++n_done;
                     break;
                 }
             }
+        }
+        if (n_done > 0) {
+            // a low-confidence token still goes to verification but ends the draft
+            const float * probs = nullptr;
+            const llama_token * toks = llama_mtp_draft_chain_tokens(ctx_dft, &probs);
+            int32_t n_kept = 0;
+            for (int32_t k = 0; k < n_done; ++k) {
+                dp.result->push_back(toks[k]);
+                if (k < common_speculative_mtp_dinkelbach::k_max_tracked) {
+                    adaptive_last_probs[seq_id][k] = probs[k];
+                    n_kept = k + 1;
+                }
+                if (!use_dk && probs[k] < params.p_min) {
+                    break;
+                }
+            }
+            adaptive_last_n_probs[seq_id] = n_kept;
         }
     }
 
@@ -3714,8 +3843,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             static const bool graph_reuse_disabled =
                 getenv("LLAMA_GRAPH_REUSE_DISABLE") && atoi(getenv("LLAMA_GRAPH_REUSE_DISABLE")) != 0;
             static const bool trace = getenv("LLAMA_DECODE_TRACE") != nullptr;
-            const int64_t build_gen = (!graph_reuse_disabled && params.ctx_tgt)
-                ? llama_perf_context_graph_builds(params.ctx_tgt) : 0;
+            const int64_t build_gen = !graph_reuse_disabled
+                ? (params.ctx_tgt ? llama_perf_context_graph_builds(params.ctx_tgt) : 0)
+                  + (params.ctx_dft ? llama_perf_context_graph_builds(params.ctx_dft) : 0)
+                : 0;
 
             int32_t n_active_drafting = 0;
             for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
@@ -3745,31 +3876,48 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     const int64_t elapsed_us = (contiguous && adaptive_cycle_start_us[seq_id] > 0)
                         ? t_now - adaptive_cycle_start_us[seq_id] : 0;
                     if (elapsed_us > 0) {
-                        auto * timing = n_seq == 1 ? &adaptive_timings[seq_id] : nullptr;
-                        const int previous = adaptive[seq_id].depth();
-                        const bool was_searching = adaptive[seq_id].searching();
                         const int32_t verify_w = pend.verified > 0 ? pend.verified : pend.drafted;
-                        const int64_t shape_tag = (build_gen << 16) | (int64_t(verify_w) & 0xFFFF);
-
-                        adaptive[seq_id].accept_timed(elapsed_us, pend.drafted, pend.accepted,
-                                pend.is_other, shape_tag, timing, pend.emitted, has_copyspec,
-                                pend.attempted, verify_w);
-
-                        const int now = adaptive[seq_id].depth();
-                        if (trace && (!adaptive[seq_id].searching() && (was_searching || now != previous))) {
-                            std::string line;
-                            char buf[96];
-                            for (int d = params.n_max; d >= adaptive_min_depth; --d) {
-                                const int n_hw = timing ? timing->count(d) : 0;
-                                snprintf(buf, sizeof(buf), " d%d:%.0fus/%.2ftok(hw%d)",
-                                        d, adaptive[seq_id].depth_us(d), adaptive[seq_id].expected_emitted(d), n_hw);
-                                line += buf;
+                        if (use_dinkelbach_chain()) {
+                            const bool steady = !pend.is_other &&
+                                (verify_w == pend.drafted) &&
+                                (build_gen == adaptive_prev_build_gen[seq_id]);
+                            dinkelbach[seq_id].observe(elapsed_us, pend.drafted, pend.accepted,
+                                    pend.emitted, pend.is_other, steady,
+                                    pend.probs.data(), pend.n_probs);
+                            if (trace && dinkelbach[seq_id].steady_cycles() > 0 &&
+                                (dinkelbach[seq_id].steady_cycles() % 32) == 0) {
+                                const auto & dk = dinkelbach[seq_id];
+                                LOG_INF("mtp-dinkelbach seq %d pos %d rho=%.1ft/s dL=%.0fus thr=%.3f a=[%.2f,%.2f,%.2f,%.2f]\n",
+                                        (int) seq_id, (int) adaptive_cycle_pos[seq_id],
+                                        dk.rho_tok_per_us() * 1e6, dk.marginal_us(), dk.threshold(),
+                                        dk.alpha(0), dk.alpha(1), dk.alpha(2), dk.alpha(3));
                             }
-                            LOG_INF("mtp-rank seq %d pos %d %d->%d%s\n", (int) seq_id,
-                                    (int) adaptive_cycle_pos[seq_id], previous, now, line.c_str());
-                        }
-                        if (previous != now) {
-                            SPC_DBG("MTP seq %d adaptive draft cap %d -> %d\n", seq_id, previous, now);
+                        } else {
+                            auto * timing = n_seq == 1 ? &adaptive_timings[seq_id] : nullptr;
+                            const int previous = adaptive[seq_id].depth();
+                            const bool was_searching = adaptive[seq_id].searching();
+                            const int64_t shape_tag = (build_gen << 16) | (int64_t(verify_w) & 0xFFFF);
+
+                            adaptive[seq_id].accept_timed(elapsed_us, pend.drafted, pend.accepted,
+                                    pend.is_other, shape_tag, timing, pend.emitted, has_copyspec,
+                                    pend.attempted, verify_w);
+
+                            const int now = adaptive[seq_id].depth();
+                            if (trace && (!adaptive[seq_id].searching() && (was_searching || now != previous))) {
+                                std::string line;
+                                char buf[96];
+                                for (int d = params.n_max; d >= adaptive_min_depth; --d) {
+                                    const int n_hw = timing ? timing->count(d) : 0;
+                                    snprintf(buf, sizeof(buf), " d%d:%.0fus/%.2ftok(hw%d)",
+                                            d, adaptive[seq_id].depth_us(d), adaptive[seq_id].expected_emitted(d), n_hw);
+                                    line += buf;
+                                }
+                                LOG_INF("mtp-rank seq %d pos %d %d->%d%s\n", (int) seq_id,
+                                        (int) adaptive_cycle_pos[seq_id], previous, now, line.c_str());
+                            }
+                            if (previous != now) {
+                                SPC_DBG("MTP seq %d adaptive draft cap %d -> %d\n", seq_id, previous, now);
+                            }
                         }
                     }
                 }
@@ -3780,7 +3928,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     adaptive_timing_key[seq_id] = next_key;
                     adaptive_timings[seq_id] = {};
                     adaptive[seq_id].reset_timing();
+                    dinkelbach[seq_id].reset_timing();
                 }
+                adaptive_prev_build_gen[seq_id] = build_gen;
                 adaptive_cycle_start_us[seq_id] = t_now;
                 adaptive_cycle_pos[seq_id] = dparams[seq_id].pos0;
                 adaptive_cycle_attempted[seq_id] = draft_cap(seq_id, dparams[seq_id]);
@@ -4015,7 +4165,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 (int) n_accepted + 1,
                 is_other,
                 true,
+                adaptive_last_n_probs[seq_id],
+                adaptive_last_probs[seq_id],
             };
+            adaptive_last_n_probs[seq_id] = 0;
         }
 
         refresh_carry(seq_id, n_accepted);
@@ -4056,7 +4209,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         adaptive_cycle_attempted[seq_id] = 0;
         adaptive_cycle_verified[seq_id] = 0;
         adaptive_pending[seq_id] = {};
+        adaptive_last_n_probs[seq_id] = 0;
         adaptive[seq_id].begin();
+        dinkelbach[seq_id].reset_request();
         return common_speculative_mtp_carry_state_load(
             pending_h_lifecycle[seq_id], pending_h[seq_id], data);
     }
@@ -4077,7 +4232,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         adaptive_cycle_attempted[seq_id] = 0;
         adaptive_cycle_verified[seq_id] = 0;
         adaptive_pending[seq_id] = {};
+        adaptive_last_n_probs[seq_id] = 0;
         adaptive[seq_id].begin();
+        dinkelbach[seq_id].reset_request();
         if (chain_heads) {
             chain_h[seq_id].clear();
         }

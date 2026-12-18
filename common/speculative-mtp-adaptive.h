@@ -534,3 +534,239 @@ private:
     double sat_at_select = 0.0;
     double last_win_sat = 0.0;
 };
+
+// Online Dinkelbach pooled-throughput per-step stopping controller for greedy
+// chained MTP drafting.
+//
+// Maximizes pooled throughput sum(G_r) / sum(L_r) via Dinkelbach's additive
+// score: continue drafting token k+1 iff calibrated cumulative survival
+//   S_k = prod_{j=0..k} clamp(alpha_j * q_j, 0, 1) >= rho * delta_L
+// where:
+//   - alpha_j is an online Bayesian-prior EMA calibrating raw drafter top-K
+//     peak probability q_j to conditional empirical acceptance P(A > j | A >= j),
+//   - rho is the online pooled decode throughput (emitted tokens / us),
+//   - delta_L is the marginal per-token cycle latency (us/token) estimated by
+//     online OLS over steady-state per-depth cycle latencies L(d).
+//
+// Zero offline calibration dataset is needed; hardware latency estimates persist
+// across requests within the same context bucket while request acceptance/rho
+// adapt smoothly within ~10 cycles.
+class common_speculative_mtp_dinkelbach {
+public:
+    static constexpr int k_max_tracked = 16;
+
+    explicit common_speculative_mtp_dinkelbach(int max_depth = 6)
+        : max_depth_(std::clamp(max_depth, 1, k_max_tracked)) {
+        reset_all();
+    }
+
+    void reset_all() {
+        reset_timing();
+        reset_request();
+        alpha_acc_.fill(0.0);
+        alpha_prob_.fill(0.0);
+        pos_acc_.fill(0.0);
+        pos_att_.fill(0.0);
+    }
+
+    void reset_timing() {
+        depth_us_.fill(0.0);
+        depth_count_.fill(0);
+        depth_visits_.fill(0);
+        ema_emitted_ = 0.0;
+        ema_cycle_us_ = 0.0;
+        rho_peak_ = 0.0;
+        steady_cycles_ = 0;
+    }
+
+    void reset_request() {
+        // Keep learned hardware latency curve (depth_us_) and mild prior on
+        // alpha across requests, but soften rho and positional acceptance so a
+        // prose->code transition adapts within a few cycles.
+        ema_emitted_ *= 0.25;
+        ema_cycle_us_ *= 0.25;
+        rho_peak_ *= 0.90;
+        steady_cycles_ = std::min(steady_cycles_, 4);
+        for (int j = 0; j < k_max_tracked; ++j) {
+            pos_acc_[j] *= 0.25;
+            pos_att_[j] *= 0.25;
+        }
+    }
+
+    double alpha(int pos) const {
+        if (pos < 0 || pos >= k_max_tracked) {
+            return 0.85;
+        }
+        // Prior: 6 pseudo-observations at alpha_0 = 0.85 (slight raw overconfidence).
+        constexpr double n0 = 6.0;
+        constexpr double a0 = 0.85;
+        const double num = alpha_acc_[pos] + a0 * n0;
+        const double den = alpha_prob_[pos] + n0;
+        return std::clamp(num / den, 0.25, 1.10);
+    }
+
+    // Online conditional acceptance probability P(A > pos | A >= pos) used to
+    // estimate expected marginal gain E[gain(k+1)] = S_k * c_cond(k+1).
+    double cond_accept(int pos) const {
+        if (pos < 0 || pos >= k_max_tracked) {
+            return 0.65;
+        }
+        constexpr double n0 = 8.0;
+        constexpr double c0 = 0.65;
+        return std::clamp((pos_acc_[pos] + c0 * n0) / (pos_att_[pos] + n0), 0.20, 0.95);
+    }
+
+    double rho_tok_per_us() const {
+        if (steady_cycles_ < 6 || ema_cycle_us_ <= 0.0) {
+            return 0.0;
+        }
+        const double cur = ema_emitted_ / ema_cycle_us_;
+        return std::max(cur, rho_peak_ * 0.90);
+    }
+
+    double marginal_us() const {
+        double sum_w = 0.0;
+        double sum_d = 0.0;
+        double sum_y = 0.0;
+        int n_depths = 0;
+        for (int d = 1; d <= max_depth_; ++d) {
+            if (depth_count_[d] >= 3 && depth_us_[d] > 0.0) {
+                const double w = (double) std::min(depth_count_[d], 16);
+                sum_w += w;
+                sum_d += w * (double) d;
+                sum_y += w * depth_us_[d];
+                ++n_depths;
+            }
+        }
+        if (n_depths < 2 || sum_w <= 0.0) {
+            return 0.0;
+        }
+        const double mean_d = sum_d / sum_w;
+        const double mean_y = sum_y / sum_w;
+        double num = 0.0;
+        double den = 0.0;
+        for (int d = 1; d <= max_depth_; ++d) {
+            if (depth_count_[d] >= 3 && depth_us_[d] > 0.0) {
+                const double w = (double) std::min(depth_count_[d], 16);
+                const double dd = (double) d - mean_d;
+                num += w * dd * (depth_us_[d] - mean_y);
+                den += w * dd * dd;
+            }
+        }
+        if (den < 2.0) {
+            return 0.0;
+        }
+        const double slope = num / den;
+        return std::clamp(slope, 0.06 * mean_y, 0.30 * mean_y);
+    }
+
+    // Dinkelbach marginal cost threshold rho * delta_L (expected marginal tokens
+    // required from drafting step pos+1 to beat current pooled throughput rho).
+    double threshold() const {
+        const double rho = rho_tok_per_us();
+        const double dl  = marginal_us();
+        if (rho > 0.0 && dl > 0.0) {
+            return std::clamp(rho * dl, 0.18, 0.65);
+        }
+        return 0.32;
+    }
+
+    // Update running calibrated cumulative survival after draft step `pos`
+    // (0-indexed) and return true iff expected marginal gain
+    //   S_pos * E[accept pos+1 | reach pos+1, cal_c] >= rho * delta_L.
+    // Blending positional acceptance with current-token calibrated confidence
+    // captures local autocorrelation (e.g. code boilerplate streaks) while
+    // stopping early on uncertain tokens.
+    bool should_continue(int pos, float raw_prob, float & survival) const {
+        const float cal_c = std::clamp((float) alpha(pos) * raw_prob, 0.0f, 1.0f);
+        survival *= cal_c;
+        const double next_c = 0.5 * cond_accept(pos + 1) + 0.5 * (double) cal_c;
+        const double exp_gain = (double) survival * next_c;
+        return exp_gain >= threshold();
+    }
+
+    void observe(int64_t elapsed_us, int drafted, int accepted, int emitted,
+                 bool is_other, bool steady, const float * probs, int n_probs) {
+        if (is_other || drafted <= 0 || accepted < 0 || accepted > drafted) {
+            return;
+        }
+
+        // 1. Update unbiased conditional per-position confidence calibration and
+        //    empirical conditional acceptance rate P(A > j | A >= j).
+        const int lim = std::min({ drafted, accepted + 1, n_probs, k_max_tracked });
+        for (int j = 0; j < lim; ++j) {
+            const double q = std::clamp((double) probs[j], 0.01, 1.0);
+            const double y = (accepted > j) ? 1.0 : 0.0;
+            alpha_acc_[j]  = alpha_acc_[j]  * 0.96 + y;
+            alpha_prob_[j] = alpha_prob_[j] * 0.96 + q;
+            pos_acc_[j]    = pos_acc_[j]    * 0.96 + y;
+            pos_att_[j]    = pos_att_[j]    * 0.96 + 1.0;
+        }
+
+        // 2. Update steady-state per-depth latency L(d) and pooled throughput rho.
+        if (!steady || elapsed_us <= 0) {
+            return;
+        }
+        const int total_emitted = emitted > 0 ? emitted : (accepted + 1);
+        const double us = (double) elapsed_us;
+
+        if (drafted >= 1 && drafted <= max_depth_) {
+            // Skip the first 2 visits at each depth to avoid cold CUDA graph /
+            // cache-fill spikes poisoning the OLS latency slope.
+            const int visits = ++depth_visits_[drafted];
+            if (visits >= 3) {
+                int & cnt = depth_count_[drafted];
+                double & avg = depth_us_[drafted];
+                if (cnt == 0) {
+                    avg = us;
+                    cnt = 1;
+                } else if (us < avg) {
+                    // GPU cycle latency has a hard hardware floor and one-sided
+                    // positive host jitter: track the lower envelope (~P25) fast
+                    // downward and slowly upward so host stalls never poison dL.
+                    const double step = (cnt < 8) ? 0.50 : 0.20;
+                    avg += step * (us - avg);
+                    cnt = std::min(cnt + 1, 32);
+                } else if (us <= avg * 1.20) {
+                    avg += 0.05 * (us - avg);
+                    cnt = std::min(cnt + 1, 32);
+                }
+                // Positive outliers (> 1.20x lower envelope) are ignored for L(d).
+            }
+        }
+
+        // Update pooled throughput EMA (exclude positive host-jitter outliers).
+        const double ref_us = (drafted >= 1 && drafted <= max_depth_ && depth_count_[drafted] >= 2 && depth_us_[drafted] > 0.0)
+            ? depth_us_[drafted]
+            : (steady_cycles_ >= 4 && ema_cycle_us_ > 0.0
+                ? (ema_cycle_us_ / (1.0 - std::pow(0.92, std::min(steady_cycles_, 64))))
+                : us);
+        if (steady_cycles_ < 4 || us <= ref_us * 1.35) {
+            ema_emitted_  = ema_emitted_  * 0.92 + (double) total_emitted;
+            ema_cycle_us_ = ema_cycle_us_ * 0.92 + us;
+            ++steady_cycles_;
+            if (steady_cycles_ >= 6 && ema_cycle_us_ > 0.0) {
+                const double cur_rho = ema_emitted_ / ema_cycle_us_;
+                rho_peak_ = std::max(rho_peak_ * 0.996, cur_rho);
+            }
+        }
+    }
+
+    int steady_cycles() const { return steady_cycles_; }
+    double depth_us(int d) const { return (d >= 1 && d <= max_depth_) ? depth_us_[d] : 0.0; }
+    int depth_count(int d) const { return (d >= 1 && d <= max_depth_) ? depth_count_[d] : 0; }
+
+private:
+    int max_depth_ = 6;
+    std::array<double, k_max_tracked + 1> depth_us_{};
+    std::array<int,    k_max_tracked + 1> depth_count_{};
+    std::array<int,    k_max_tracked + 1> depth_visits_{};
+    std::array<double, k_max_tracked>     alpha_acc_{};
+    std::array<double, k_max_tracked>     alpha_prob_{};
+    std::array<double, k_max_tracked>     pos_acc_{};
+    std::array<double, k_max_tracked>     pos_att_{};
+    double ema_emitted_  = 0.0;
+    double ema_cycle_us_ = 0.0;
+    double rho_peak_     = 0.0;
+    int    steady_cycles_ = 0;
+};
