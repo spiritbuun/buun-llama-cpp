@@ -1805,6 +1805,7 @@ public:
 
     bool next()  override;
     bool apply() override;
+    bool update_preserves_graphs() const override { return preserve_graphs; }
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
@@ -1884,6 +1885,7 @@ private:
     //
 
     bool do_shift = false;
+    bool preserve_graphs = false;
 
     stream_copy_info sc_info;
 

@@ -1816,12 +1816,20 @@ bool llama_context::memory_update(bool optimize) {
                 }
         }
 
-        // reset the previous graph results to make sure that they won't be reused
-        // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
-        invalidate_graph_results();
+        // Recovery still runs. Reused graphs must pass the usual representation
+        // epoch, shape and input checks in process_ubatch().
+        const bool keep_graphs = mctx->update_preserves_graphs();
+        if (!keep_graphs) {
+            invalidate_graph_results();
+        }
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
+            if (keep_graphs) {
+                invalidate_graph_results();
+            }
+        } else if (keep_graphs) {
+            return true;
         }
     }
 

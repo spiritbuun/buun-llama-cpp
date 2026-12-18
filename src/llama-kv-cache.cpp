@@ -14120,8 +14120,17 @@ llama_kv_cache_context::llama_kv_cache_context(
     // Unresolved recovery work is an update: update() owns the quarantine drain and the
     // monotone re-arm, and a NO_UPDATE short-circuit here would starve a latched tracker on
     // quiet decode streams until an unrelated shift happened to run.
-    if (!do_shift && this->sc_info.empty() && !kv->vbr_recovery_service_pending()) {
-        status = LLAMA_MEMORY_STATUS_NO_UPDATE;
+    if (!do_shift && this->sc_info.empty()) {
+        if (!kv->vbr_recovery_service_pending()) {
+            status = LLAMA_MEMORY_STATUS_NO_UPDATE;
+        } else {
+            // Settling the recovery tracker alone does not move keys or run a graph.
+            static const bool reuse = [] {
+                const char * env = std::getenv("VBR_METADATA_REUSE");
+                return !env || std::strcmp(env, "0") != 0;
+            }();
+            preserve_graphs = reuse;
+        }
     }
 }
 

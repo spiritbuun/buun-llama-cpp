@@ -864,8 +864,9 @@ bool llama_memory_hybrid_idx_context::apply() {
         res = res & ctx_idx->apply();
     }
 
-    if (is_update) {
-        // a K-shift, defrag or stream copy moves indexer keys between cells
+    if (is_update && !update_preserves_graphs()) {
+        // Only invalidate all pools for physical updates. Metadata recovery
+        // leaves the per-sequence stale ranges from edits and rollback intact.
         mem->mem_idx_stale_set(-1, 0);
     }
 

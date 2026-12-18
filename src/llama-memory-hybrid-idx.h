@@ -189,6 +189,10 @@ public:
 
     bool next()  override;
     bool apply() override;
+    bool update_preserves_graphs() const override {
+        return llama_memory_hybrid_context::update_preserves_graphs() &&
+               (!ctx_idx || ctx_idx->get_status() == LLAMA_MEMORY_STATUS_NO_UPDATE || ctx_idx->update_preserves_graphs());
+    }
 
     //
     // llama_memory_hybrid_idx_context specific API

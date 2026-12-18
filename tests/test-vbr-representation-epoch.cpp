@@ -2849,24 +2849,33 @@ static bool run_operation_cpu_tests() {
 
     // --- transactional ubatch manifest -----------------------------------------------------
     {
-        llama_seq_id   ids[20];
-        llama_seq_id * seq_ptrs[20];
-        int32_t        n_seq_id[20];
-        llama_pos      pos[20];
-        for (int i = 0; i < 20; ++i) {
+        constexpr int capacity = vbr_operation_binding::MAX_TARGETS;
+        llama_seq_id   ids[capacity + 1];
+        llama_seq_id * seq_ptrs[capacity + 1];
+        int32_t        n_seq_id[capacity + 1];
+        llama_pos      pos[capacity + 1];
+        for (int i = 0; i <= capacity; ++i) {
             ids[i]      = i;
             seq_ptrs[i] = &ids[i];
             n_seq_id[i] = 1;
             pos[i]      = 100 + i;
         }
         llama_ubatch overflow_ub = {};
-        overflow_ub.n_tokens = 20;
+        overflow_ub.n_tokens = capacity;
         overflow_ub.pos      = pos;
         overflow_ub.n_seq_id = n_seq_id;
         overflow_ub.seq_id   = seq_ptrs;
         vbr_operation_binding manifest;
         manifest.kind        = vbr_operation_kind::decode;
         manifest.child_phase = vbr_operation_phase::mutate;
+        if (!llama_kv_cache::vbr_decode_targets_from_ubatch(
+                    manifest, vbr_controller_instance_id{1, 1}, false,
+                    VBR_STREAM_ANY, overflow_ub) ||
+                manifest.n_targets != capacity) {
+            fprintf(stderr, "exact-capacity decode manifest was not filled\n");
+            return false;
+        }
+        overflow_ub.n_tokens = capacity + 1;
         if (llama_kv_cache::vbr_decode_targets_from_ubatch(
                     manifest, vbr_controller_instance_id{1, 1}, false,
                     VBR_STREAM_ANY, overflow_ub) ||

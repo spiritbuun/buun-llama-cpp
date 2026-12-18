@@ -238,6 +238,10 @@ public:
 
     bool next()  override;
     bool apply() override;
+    bool update_preserves_graphs() const override {
+        return ctx_attn && ctx_attn->update_preserves_graphs() &&
+               ctx_recr && ctx_recr->get_status() == LLAMA_MEMORY_STATUS_NO_UPDATE;
+    }
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;

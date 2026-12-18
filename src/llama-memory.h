@@ -190,6 +190,10 @@ struct llama_memory_context_i {
     // return false on failure
     virtual bool apply() = 0;
 
+    // Only for init_update(): apply() must still run, but it changes neither
+    // the scheduler nor KV placement. Unknown memory implementations opt out.
+    virtual bool update_preserves_graphs() const { return false; }
+
     // get the current ubatch
     virtual const llama_ubatch & get_ubatch() const = 0;
 
