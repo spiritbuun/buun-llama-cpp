@@ -4266,6 +4266,12 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     // TODO: move reranking logic here and generalize
     llm->build_dense_out(dense_2_out_layers, dense_2_out_layers_b, dense_3_out_layers);
 
+    // Permit the backend to fuse an unobserved projection into greedy argmax.
+    // Don't mark it OUTPUT or leave a lazy-readback pointer to elided storage.
+    if (params.cparams.dflash_target_ids_only && llm->res->t_logits_argmax != nullptr &&
+            split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+        llm->res->t_logits = nullptr;
+    }
     llm->res->set_outputs(params);
 
     // On Ampere, narrow DFlash2 verification batches can run faster through

@@ -5189,8 +5189,17 @@ static __global__ void dsv4_hc_mix_norm_q8_1_kernel(
         float       * __restrict__ rs,
         const int n_embd,
         const float eps,
-        const dsv4_hc_mix_post_args hp = {}) {
+        const dsv4_hc_mix_post_args hp,
+        uint32_t * __restrict__ counters) {
     ggml_cuda_pdl_sync();
+
+    // The Q8/Q6 MMA path has r == QK_K. Its next two launches need
+    // one clean completion counter per group of 32 output channels.
+    if constexpr (!need_sum) {
+        if (counters && blockIdx.x == 0 && threadIdx.x < (n_embd + QK_K) / QK8_1) {
+            counters[threadIdx.x] = 0;
+        }
+    }
 
     const int b      = blockIdx.x;
     const int t      = b / DSV4_HC;
@@ -6095,38 +6104,6 @@ static __global__ void dsv4_hc_mix_up_q6_k_dp4a_v4_mt(
     }
 }
 
-struct dsv4_hc_up_q8_scratch {
-    uint32_t * up_cnt     = nullptr;
-    uint32_t * down_cnt   = nullptr;
-    uint32_t * split_done = nullptr;
-    int        cap_embd   = 0;
-};
-
-static dsv4_hc_up_q8_scratch dsv4_hc_up_q8_get_scratch(int device, int stream_no, int n_embd) {
-    static std::mutex mu;
-    static std::vector<dsv4_hc_up_q8_scratch> slots;
-    const size_t key = (size_t) device * 8u + (size_t) (stream_no & 7);
-    std::lock_guard<std::mutex> lk(mu);
-    if (key >= slots.size()) {
-        slots.resize(key + 1);
-    }
-    auto & s = slots[key];
-    if (s.cap_embd < n_embd) {
-        // Retire old buffers instead of freeing so any captured CUDA graph remains valid.
-        const int new_cap = std::max(n_embd, 2048);
-        const int n_grp   = new_cap / QK8_1;
-        const int total_u32 = n_grp + 64; // [0..n_grp-1] up_cnt, [+0..+31] down_cnt, [+32..+63] split_done
-        uint32_t * c = nullptr;
-        CUDA_CHECK(ggml_cuda_device_malloc((void **) &c, (size_t) total_u32 * sizeof(uint32_t), device));
-        CUDA_CHECK(cudaMemset(c, 0, (size_t) total_u32 * sizeof(uint32_t)));
-        s.up_cnt     = c;
-        s.down_cnt   = c + n_grp;
-        s.split_done = c + n_grp + 32;
-        s.cap_embd   = new_cap;
-    }
-    return s;
-}
-
 // INT8 Tensor Core (mma.m16n8k32.s8) 16-col/CTA Q6_K up GEMV + sigmoid-gated HC mix + fused mixed_q8 emit (T=2..8).
 // Grid: dim3(n_embd/16) = 128 CTAs (1.00 CTA/SM on 128-SM GPUs) x 128 threads (4 warps = 1 warp per HC stream).
 // Reads pre-quantized lo_q8 directly from L1 via __ldg (zero lo quantization inside UP, zero pre-compute CTA barrier).
@@ -6326,9 +6303,6 @@ static void dsv4_hc_mix_launch_q8_0_q6_k_dp4a(
     const int n_rows = r + n_inject;
     const int norm_threads = (n_embd == 2048) ? 512 : 256;
     const ggml_cuda_kernel_launch_params p_norm(dim3(DSV4_HC * nt), dim3(norm_threads), 0, stream);
-    ggml_cuda_kernel_launch(dsv4_hc_mix_norm_q8_1_kernel<false>, p_norm,
-            x, gamma, xn_q8, rs, n_embd, eps, hp);
-
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const bool down_v4_ok = (nt <= 8) && (n_embd == 2048) && (r == QK_K) &&
         (sw_down == (DSV4_HC * 2048) / QK8_0) &&
@@ -6348,18 +6322,22 @@ static void dsv4_hc_mix_launch_q8_0_q6_k_dp4a(
         (sw_up == 1) && ((n_embd % 32) == 0) && (((uintptr_t) w_up & 15) == 0);
 
     ggml_cuda_pool_alloc<block_q8_1> lo_q8;
-    dsv4_hc_up_q8_scratch            sc{};
+    // Counters must not alias another context's in-flight kernels on the same device.
+    ggml_cuda_pool_alloc<uint32_t> counters;
     if (use_up_mma) {
         lo_q8.alloc(ctx.pool(), (size_t) nt * (size_t) (r / QK8_1));
-        sc = dsv4_hc_up_q8_get_scratch(ctx.device, ctx.curr_stream_no, n_embd);
+        const size_t count = (n_embd + r) / QK8_1;
+        counters.alloc(ctx.pool(), count);
     }
+    ggml_cuda_kernel_launch(dsv4_hc_mix_norm_q8_1_kernel<false>, p_norm,
+            x, gamma, xn_q8, rs, n_embd, eps, hp, counters.get());
 
     if (down_v4_ok) {
         const ggml_cuda_kernel_launch_params p_down(dim3(n_rows), dim3(8 * WARP_SIZE), 0, stream);
         ggml_cuda_kernel_launch(dsv4_hc_mix_down_q8_0_dp4a_v4<nt>, p_down,
                 xn_q8, w_down, w_inject, lo,
                 use_up_mma ? lo_q8.get() : nullptr,
-                use_up_mma ? sc.down_cnt : nullptr,
+                use_up_mma ? counters.get() + n_embd / QK8_1 : nullptr,
                 inject, r, sw_down, sw_inject, scale);
     } else {
         const ggml_cuda_kernel_launch_params p_down(dim3((n_rows + 1) / 2), dim3(4 * WARP_SIZE), 0, stream);
@@ -6377,7 +6355,7 @@ static void dsv4_hc_mix_launch_q8_0_q6_k_dp4a(
         }
         const ggml_cuda_kernel_launch_params p_up(dim3(n_embd / 16), dim3(4 * WARP_SIZE), 0, stream);
         ggml_cuda_kernel_launch(dsv4_hc_mix_up_q6_k_mma_16col<nt>, p_up,
-                x, gamma, rs, lo_q8.get(), w_up, mixed, mixed_q8, mixed_q8 ? sc.up_cnt : nullptr, n_embd, scale);
+                x, gamma, rs, lo_q8.get(), w_up, mixed, mixed_q8, mixed_q8 ? counters.get() : nullptr, n_embd, scale);
     } else if ((nt <= 8) && (r == QK_K) && (sw_up == 1) &&
             ((nt == 1 ? (n_embd % 4) : (n_embd % 8)) == 0) && (((uintptr_t) w_up & 7) == 0)) {
         if constexpr (nt == 1) {
@@ -7084,7 +7062,7 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         ggml_cuda_pool_alloc<block_q8_1> xn_q8(ctx.pool(), (size_t) (hc * n_embd / QK8_1));
         const ggml_cuda_kernel_launch_params p_norm(dim3(DSV4_HC), dim3(256), 0, stream);
         ggml_cuda_kernel_launch(dsv4_hc_mix_norm_q8_1_kernel<true>, p_norm,
-                (const float *) x->data, (const float *) w_norm->data, xn_q8.get(), rs.get(), n_embd, eps, hp);
+                (const float *) x->data, (const float *) w_norm->data, xn_q8.get(), rs.get(), n_embd, eps, hp, (uint32_t *) nullptr);
         const ggml_cuda_kernel_launch_params p_down(dim3((n_rows + 1) / 2), dim3(4 * WARP_SIZE), 0, stream);
         ggml_cuda_kernel_launch(dsv4_hc_mix_down_q5_k_dp4a_t1, p_down,
                 xn_q8.get(), (const block_q5_K *) w_down->data, wi, lo.get(), inject,

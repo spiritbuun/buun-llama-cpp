@@ -294,6 +294,27 @@ void check_decoder(llama_model & model) {
     inject.ubatch = batches.ubatch_reserve(2, 1);
     inject.ubatch.token = nullptr;
     inject.ubatch.embd = features.data();
+    // The draft cache can split a single batched target injection, then
+    // reuse the graph for different source positions in the same batch.
+    {
+        inject.cparams.dflash_inject_rows = { 19, 4, 27, 8 };
+        llm_graph_input_dflash_stage_rows input(inject.cparams);
+        ggml_context_ptr arena(ggml_init({4096, nullptr, true}));
+        input.rows = ggml_new_tensor_1d(arena.get(), GGML_TYPE_I32, 2);
+        ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(arena.get(), ggml_backend_cpu_buffer_type()));
+        require(bool(buffer), "cannot allocate stage indices");
+        int32_t actual[2];
+        for (const auto & pair : { std::array<int32_t, 2>{0, 3}, std::array<int32_t, 2>{2, 1} }) {
+            inject.ubatch.data->batch_idxs.assign(pair.begin(), pair.end());
+            require(input.can_reuse(inject), "split injection graph reuse");
+            input.set_input(&inject.ubatch);
+            ggml_backend_tensor_get(input.rows, actual, 0, sizeof(actual));
+            require(actual[0] == inject.cparams.dflash_inject_rows[pair[0]] &&
+                    actual[1] == inject.cparams.dflash_inject_rows[pair[1]], "split injection row order");
+        }
+        inject.ubatch.data->batch_idxs = { 0, 1 };
+        inject.cparams.dflash_inject_rows.clear();
+    }
     inject.gtype = LLM_GRAPH_TYPE_DECODER;
     inject.loras = &loras;
     inject.mctx = memory.get();

@@ -1079,6 +1079,7 @@ struct llm_graph_params {
             cparams.dflash_topk             == other.cparams.dflash_topk             &&
             cparams.dflash_n_emit           == other.cparams.dflash_n_emit           &&
             cparams.dflash_target_argmax_k  == other.cparams.dflash_target_argmax_k  &&
+            cparams.dflash_target_ids_only  == other.cparams.dflash_target_ids_only  &&
             cparams.dflash_target_mmq_batch == other.cparams.dflash_target_mmq_batch &&
             cparams.capture_stage           == other.cparams.capture_stage           &&
             cparams.mtp_chain_tok           == other.cparams.mtp_chain_tok           &&

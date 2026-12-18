@@ -2439,8 +2439,9 @@ void llama_context::set_dflash_argmax(bool enable) {
     }
 }
 
-void llama_context::set_dflash_target_argmax(int32_t k) {
+void llama_context::set_dflash_target_argmax(int32_t k, bool ids_only) {
     cparams.dflash_target_argmax_k = k;
+    cparams.dflash_target_ids_only = ids_only && k == 1 && !preserve_raw_logits;
 }
 
 void llama_context::set_dflash_target_mmq_batch(int32_t n_tokens) {
@@ -6414,7 +6415,17 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
         if (dflash_stage_covered && n_tokens_prev == 0 && ubatch.n_tokens == n_tokens_all) {
             // the graph copied the captured layers into the device stage (interleaved);
             // skip the host D2H for those layers and mark the stage rows valid
+            // A single equal-sequence ubatch may still reorder the batch.
+            // In that case use the normal host extraction and row permutation.
+            const auto & indices = ubatch.data->batch_idxs;
+            GGML_ASSERT(indices.size() == n_tokens_all);
             dflash_stage_valid_n = (int32_t) n_tokens_all;
+            for (uint32_t r = 0; r < n_tokens_all; ++r) {
+                if (indices[r] != (int32_t) r) {
+                    dflash_stage_valid_n = 0;
+                    break;
+                }
+            }
         }
         bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
 

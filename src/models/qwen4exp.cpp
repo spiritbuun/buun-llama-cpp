@@ -11,6 +11,7 @@
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -1932,14 +1933,13 @@ struct qwen4exp_ple_pool {
     std::mutex               mu;
     std::mutex               run_mu;
     std::condition_variable  cv;
+    uint64_t                 next_gen = 0;
     std::atomic<uint64_t>    gen{0};
     std::atomic<size_t>      remaining{0};
-    std::atomic<int>         sleeping{0};
     std::atomic<bool>        stop{false};
 
     const std::function<void(size_t, size_t)> * cur_fn = nullptr;
     size_t cur_n_items   = 0;
-    size_t cur_n_threads = 1;
 
     static void cpu_pause() {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1954,9 +1954,8 @@ struct qwen4exp_ple_pool {
     qwen4exp_ple_pool() {
         const unsigned hc = std::thread::hardware_concurrency();
         const size_t nw = (hc >= 4) ? std::min<size_t>(MAX_WORKERS, (size_t) hc - 1) : 0;
-        workers.reserve(nw);
         for (size_t wi = 0; wi < nw; ++wi) {
-            workers.emplace_back([this, wi]() {
+            auto work = [this, wi]() {
                 uint64_t seen = 0;
                 int64_t last_active = ggml_time_us();
                 for (;;) {
@@ -1970,7 +1969,6 @@ struct qwen4exp_ple_pool {
                             g = gen.load(std::memory_order_acquire);
                             continue;
                         }
-                        sleeping.fetch_add(1, std::memory_order_acq_rel);
                         {
                             std::unique_lock<std::mutex> lk(mu);
                             cv.wait(lk, [&]() {
@@ -1978,14 +1976,15 @@ struct qwen4exp_ple_pool {
                                        stop.load(std::memory_order_relaxed);
                             });
                         }
-                        sleeping.fetch_sub(1, std::memory_order_acq_rel);
                         g = gen.load(std::memory_order_acquire);
                         if (stop.load(std::memory_order_relaxed)) {
                             return;
                         }
                     }
                     seen = g;
-                    const size_t nt = cur_n_threads;
+                    // An inactive worker can lag by several jobs. It must decide
+                    // whether to participate without touching a newer job's state.
+                    const size_t nt = g & 0xffu;
                     const size_t tid = wi + 1;
                     if (tid < nt) {
                         const size_t per = (cur_n_items + nt - 1) / nt;
@@ -1998,7 +1997,16 @@ struct qwen4exp_ple_pool {
                     }
                     last_active = ggml_time_us();
                 }
-            });
+            };
+            // Avoid unwinding joinable threads if the host hits its thread limit.
+            // run() already bounds participation by the actual pool size.
+            try {
+                workers.emplace_back(work);
+            } catch (const std::system_error &) {
+                break;
+            } catch (const std::bad_alloc &) {
+                break;
+            }
         }
     }
 
@@ -2023,13 +2031,14 @@ struct qwen4exp_ple_pool {
         std::lock_guard<std::mutex> run_lk(run_mu);
         cur_fn        = &fn;
         cur_n_items   = n_items;
-        cur_n_threads = nt;
         remaining.store(nt - 1, std::memory_order_release);
-        gen.fetch_add(1, std::memory_order_release);
-        if (sleeping.load(std::memory_order_acquire) > 0) {
+        {
+            // Publish the generation and its thread count together, interlocked
+            // with the condition-variable predicate to avoid missed wakeups.
             std::lock_guard<std::mutex> lk(mu);
-            cv.notify_all();
+            gen.store((++next_gen << 8) | nt, std::memory_order_release);
         }
+        cv.notify_all();
         const size_t per = (n_items + nt - 1) / nt;
         fn(0, std::min(n_items, per));
         while (remaining.load(std::memory_order_acquire) != 0) {

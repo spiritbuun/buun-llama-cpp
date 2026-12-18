@@ -777,7 +777,8 @@ private:
 //     (falling back to linear OLS when < 3 depths are observed).
 class common_speculative_dflash_dinkelbach {
 public:
-    static constexpr int k_max_tracked = 32;
+    // A 64-row DFlash2 block includes the anchor and up to 63 proposals.
+    static constexpr int k_max_tracked = 63;
 
     explicit common_speculative_dflash_dinkelbach(int max_depth = 15)
         : max_depth_(std::clamp(max_depth, 1, k_max_tracked)) {
@@ -965,9 +966,10 @@ public:
     // for unbiased post-verify calibration.
     int select(const float * q_rows, int top_k, int n_steps, int min_d, int max_d,
                float * out_probs, int out_cap) const {
-        const int d_lim = std::min({ n_steps, max_d, k_max_tracked });
+        const int d_lim = std::min({ n_steps, max_d, max_depth_ });
         const int d_min = std::clamp(min_d, 1, std::max(1, d_lim));
-        if (d_lim <= d_min || !q_rows || top_k <= 0) {
+        // Even a forced width supplies fresh confidence for observe().
+        if (d_lim <= 0 || !q_rows || top_k <= 0) {
             return d_lim;
         }
 

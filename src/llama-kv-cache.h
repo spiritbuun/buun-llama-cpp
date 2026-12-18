@@ -1790,12 +1790,12 @@ public:
             stream_copy_info sc_info);
 
     // used to create a batch processing context from a batch
-    // batch_stable: allow every ubatch to read up to the batch's last cell (caches sharing a KQ mask must agree)
+    // Default to the local device layout. Caches sharing a KQ mask pass the primary cache's decision.
     llama_kv_cache_context(
             llama_kv_cache * kv,
             slot_info_vec_t sinfos,
             std::vector<llama_ubatch> ubatches,
-            bool batch_stable = true);
+            std::optional<bool> batch_stable = std::nullopt);
 
     virtual ~llama_kv_cache_context();
 

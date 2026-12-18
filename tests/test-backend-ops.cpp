@@ -2841,11 +2841,13 @@ struct test_rope_set_rows : public test_case {
     const ggml_type type_idx;
     const std::array<int64_t, 4> ne_a;
     int mode;
+    const int64_t first_token;
     const int n_ctx{512};
     const int n_dims{128};
 
     std::string vars() override {
-        return VARS_TO_STR4(type, type_idx, ne_a, mode);
+        return VARS_TO_STR4(type, type_idx, ne_a, mode) +
+            (first_token ? ",first_token=" + std::to_string(first_token) : "");
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -2858,8 +2860,8 @@ struct test_rope_set_rows : public test_case {
     test_rope_set_rows(ggml_type type,
             ggml_type type_idx,
             std::array<int64_t, 4> ne_a,
-            int mode)
-        : type(type), type_idx(type_idx), ne_a(ne_a), mode(mode) {}
+            int mode, int64_t first_token = 0)
+        : type(type), type_idx(type_idx), ne_a(ne_a), mode(mode), first_token(first_token) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne_a[0], ne_a[1], ne_a[2], 1);
@@ -2896,12 +2898,13 @@ struct test_rope_set_rows : public test_case {
             rope = ggml_rope(ctx, a, pos, ne_a[0], mode);
         }
 
-        ggml_tensor * view = ggml_view_2d(ctx, rope, ne_a[0] * ne_a[1], ne_a[2], rope->nb[2], 0);
+        const int64_t n_rows = ne_a[2] - first_token;
+        ggml_tensor * view = ggml_view_2d(ctx, rope, ne_a[0] * ne_a[1], n_rows, rope->nb[2], first_token * rope->nb[2]);
 
         ggml_tensor * dst = ggml_new_tensor_4d(ctx, type, ne_a[0] * ne_a[1], ne_a[2] * ne_a[3], 1, 1);
         ggml_set_name(dst, "dst");
 
-        ggml_tensor * row_idxs = ggml_new_tensor_3d(ctx, type_idx, ne_a[2], 1, 1);
+        ggml_tensor * row_idxs = ggml_new_tensor_3d(ctx, type_idx, n_rows, 1, 1);
         ggml_set_name(row_idxs, "row_idxs");
 
         ggml_tensor * out = ggml_set_rows(ctx, dst, view, row_idxs);
@@ -13619,6 +13622,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, true));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, true));
 
+    // A slice is contiguous but must not fuse: only the last seven tokens have row IDs.
+    test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F16, GGML_TYPE_I64, { 256, 2, 8, 1 }, GGML_ROPE_TYPE_NEOX, 1));
     for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION, GGML_ROPE_TYPE_IMROPE }) {
         for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
             for (int ne2 : {1, 8, 512}) {
@@ -15748,6 +15753,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // reference fattn calls type_traits[K].vec_dot, which is NULL for turbo types (GPU-only
     // codecs) — segfault in ggml_compute_forward_flash_attn_ext. The fused (8,8) matched-turbo4
     // verify instances are validated at the server level (kill-switch A/B, greedy coherence).
+    // Two sequences enable the CUDA mask scanner; its last query tile has only one valid row.
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {8, 2}, 512, 129));
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));

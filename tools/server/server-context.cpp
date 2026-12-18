@@ -22828,7 +22828,7 @@ private:
                 }
             }
         }
-        ctx_tgt->set_dflash_target_argmax(dflash_target_argmax_k);
+        ctx_tgt->set_dflash_target_argmax(dflash_target_argmax_k, /*ids_only=*/true);
 
         // DFlash2's target verification is the only workload for which MMQ has
         // beaten Ampere's normal MMVQ choice. Arm the hint for

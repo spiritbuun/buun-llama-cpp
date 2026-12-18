@@ -936,7 +936,8 @@ void ggml_backend_cuda_context::reclaim_retired_weight_caches(bool force_all) {
 
 void ggml_backend_cuda_context::clear_weight_caches() {
     const bool has_derived =
-        !bf16_packed_weights.empty() || !loop_ctrl_wd_f16_cache.empty() || !humming_fp8_cache.empty();
+        !bf16_packed_weights.empty() || !loop_ctrl_wd_f16_cache.empty() || !humming_fp8_cache.empty() ||
+        !pruned_heads.empty();
 #ifdef USE_CUDA_GRAPH
     const bool has_graphs = !cuda_graphs.empty();
 #else
@@ -958,6 +959,7 @@ void ggml_backend_cuda_context::clear_weight_caches() {
         // std::bad_alloc leaves cached weights and epoch untouched for clean caller rollback.
         retired_weight_resources.reserve(
             retired_weight_resources.size() +
+            pruned_heads.size() +
             bf16_packed_weights.size() +
             loop_ctrl_wd_f16_cache.size() +
             humming_fp8_cache.size());
@@ -967,6 +969,14 @@ void ggml_backend_cuda_context::clear_weight_caches() {
     // so no graph can replay stale or freed device allocations.
     cuda_graphs.clear();
 #endif
+    for (const auto & head : pruned_heads) {
+        if (defer_free) {
+            retired_weight_resources.push_back(retired_weight_resource{pack_epoch, head.allocation, nullptr});
+        } else {
+            CUDA_CHECK(cudaFree(head.allocation));
+        }
+    }
+    pruned_heads.clear();
     for (auto & e : bf16_packed_weights) {
         if (defer_free) {
             if (e.dev_ptr != nullptr || e.ready_event != nullptr) {
@@ -1022,8 +1032,7 @@ static std::atomic<int> g_cuda_contexts_on_device[GGML_CUDA_MAX_DEVICES] = {};
 static void ggml_cuda_dispatch_pending_step_upload(ggml_backend_cuda_context * cuda_ctx);
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
-    const bool last_on_device =
-        g_cuda_contexts_on_device[ggml_cuda_get_physical_device(device)].fetch_sub(1, std::memory_order_acq_rel) == 1;
+    g_cuda_contexts_on_device[ggml_cuda_get_physical_device(device)].fetch_sub(1, std::memory_order_acq_rel);
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
@@ -1054,9 +1063,6 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_fattn_scratch_free(*this);
     ggml_cuda_vbr_transcode_workspace_free(*this);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (last_on_device) {
-        ggml_cuda_pruned_head_free_device(device);
-    }
     step_graph_epoch_refs.clear();
     clear_weight_caches();
     reclaim_retired_weight_caches(/*force_all=*/true);
@@ -8404,8 +8410,12 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
         return false;
     }
 
-    // The view should flatten two dims of rope into one dim
-    if (!ggml_is_contiguous(view) || view->ne[0] != rope->ne[0] * rope->ne[1]) {
+    // Fused kernels scatter every original token using row_indices[token].
+    // A contiguous slice can omit tokens and therefore have fewer row IDs.
+    if (view->src[0] != rope || set_rows->src[0] != view || view->view_offs != 0 ||
+            !ggml_is_contiguous(view) || view->ne[0] != rope->ne[0] * rope->ne[1] ||
+            view->ne[1] != rope->ne[2] || view->ne[2] != 1 || view->ne[3] != 1 ||
+            set_rows->src[1]->nb[0] != sizeof(int64_t)) {
         return false;
     }
 
@@ -11552,7 +11562,8 @@ static bool ggml_cuda_sel_mask_can_sparse_fill(
         const char * v = std::getenv("GGML_CUDA_NO_FATTN_SPARSE_MASK");
         return v && std::atoi(v) != 0;
     }();
-    if (disable_sparse_mask || ggml_cuda_info().devices[ctx.device].cc < GGML_CUDA_CC_AMPERE) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (disable_sparse_mask || !ampere_mma_available(cc)) {
         return false;
     }
     const ggml_tensor * cur = cgraph->nodes[sel_pos];
@@ -11564,6 +11575,10 @@ static bool ggml_cuda_sel_mask_can_sparse_fill(
     const int scan_end = std::min(cgraph->n_nodes, sel_pos + 16);
     for (int p = sel_pos + 1; p < scan_end; ++p) {
         const ggml_tensor * np = cgraph->nodes[p];
+        // A second selector can replace the single context-owned bitmap.
+        if (np->op == GGML_OP_FILL) {
+            return false;
+        }
         if ((np->op == GGML_OP_RESHAPE || np->op == GGML_OP_VIEW) && np->src[0] == cur && np->data == cur->data) {
             if ((np->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || ggml_node_get_use_count(cgraph, p) != 1) {
                 return false;
@@ -11595,8 +11610,9 @@ static bool ggml_cuda_sel_mask_can_sparse_fill(
     if (Q->ne[1] < 128 || K->ne[1] < 512 || K->ne[1] > 131072 || (K->ne[1] % 256) != 0 || K->ne[1] != mask->ne[0]) {
         return false;
     }
-    const int32_t n_kv_max = ggml_get_op_params_i32(fa, 4);
-    if (n_kv_max > 0 && K->ne[1] >= std::max<int64_t>(4096, 16LL * (int64_t) n_kv_max)) {
+    // The packed gather builds its lists by scanning every cell, including inactive tiles.
+    if (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, fa, 4, 8) ||
+            ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, fa, 8, 8)) {
         return false;
     }
     if (Q->ne[3] != 1 || mask->ne[1] != Q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1) {
@@ -11606,8 +11622,17 @@ static bool ggml_cuda_sel_mask_can_sparse_fill(
         return false;
     }
     if (mask->nb[1] != (size_t) mask->ne[0] * sizeof(half) ||
-            (Q->nb[1] % 16) != 0 || (K->nb[1] % 16) != 0 || (V->nb[1] % 16) != 0 || (mask->nb[1] % 16) != 0) {
+            mask->ne[0] != cgraph->nodes[sel_pos]->ne[0] ||
+            ggml_nelements(mask) != ggml_nelements(cgraph->nodes[sel_pos])) {
         return false;
+    }
+    // Match the GQA dispatch in ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2.
+    for (const ggml_tensor * t : {Q, K, V, mask}) {
+        for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+            if (t->nb[d] % 16 != 0) {
+                return false;
+            }
+        }
     }
     float max_bias = 0.0f, logit_softcap = 0.0f;
     std::memcpy(&max_bias,      (const float *) fa->op_params + 1, sizeof(float));
@@ -11626,6 +11651,11 @@ static bool ggml_cuda_sel_mask_can_sparse_fill(
 // pool_mask need never be written to DRAM or scanned by top-k.
 static bool ggml_cuda_lightning_indexer_can_sparse_bypass(
         const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int idx_pos) {
+#if !defined(GGML_CUDA_USE_CUB) || defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    // Only the CUDA CUB build has register_top_k_select_sparse.
+    GGML_UNUSED_VARS(ctx, cgraph, idx_pos);
+    return false;
+#else
     static const bool disable_bypass = []() {
         const char * v = std::getenv("GGML_CUDA_NO_IDX_SPARSE_BYPASS");
         return v && std::atoi(v) != 0;
@@ -11674,31 +11704,22 @@ static bool ggml_cuda_lightning_indexer_can_sparse_bypass(
     if (m_repeat < 8 || (m_repeat % 8) != 0) {
         return false;
     }
-    if (ggml_node_get_use_count(cgraph, idx_pos) != 2) {
+    if (ggml_node_get_use_count(cgraph, idx_pos) != 2 || idx_pos + 2 >= cgraph->n_nodes) {
         return false;
     }
-    const ggml_tensor * tk = nullptr;
-    bool sel_ok = false;
-    const int scan_end = std::min(cgraph->n_nodes, idx_pos + 64);
-    for (int p = idx_pos + 1; p < scan_end; ++p) {
-        const ggml_tensor * np = cgraph->nodes[p];
-        if (np->op == GGML_OP_TOP_K && np->src[0] == idx) {
-            if (ggml_top_k_is_stable(np) || np->ne[0] <= 0) {
-                return false;
-            }
-            tk = np;
-            continue;
-        }
-        if (tk != nullptr && np->op == GGML_OP_FILL) {
-            qsa_sel_mask_topk_match tm;
-            if (ggml_cuda_match_qsa_sel_mask_topk(cgraph, p, cgraph->n_nodes, /*check_alloc=*/true, &tm) &&
-                    tm.score == idx && tm.top_k == tk) {
-                sel_ok = true;
-                break;
-            }
-        }
+    // The sparse top-k pads short rows with -1. Only the fused scatter accepts
+    // this sentinel; an exported index or another GET_ROWS must never see it.
+    const ggml_tensor * tk = cgraph->nodes[idx_pos + 1];
+    if (tk->op != GGML_OP_TOP_K || tk->src[0] != idx || ggml_top_k_is_stable(tk) ||
+            (tk->flags & GGML_TENSOR_FLAG_OUTPUT) || !(tk->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+            ggml_node_get_use_count(cgraph, idx_pos + 1) != 2 ||
+            !(cgraph->nodes[idx_pos + 2]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+        return false;
     }
-    return tk != nullptr && sel_ok;
+    qsa_sel_mask_topk_match tm;
+    return ggml_cuda_match_qsa_sel_mask_topk(cgraph, idx_pos + 2, cgraph->n_nodes, /*check_alloc=*/true, &tm) &&
+           tm.score == idx && tm.top_k == tk;
+#endif
 }
 
 // Resolve compact per-sequence broadcast kq_mask:
@@ -11829,13 +11850,16 @@ static int ggml_cuda_try_fuse_sel_mask(ggml_backend_cuda_context & ctx, ggml_cgr
             const bool sparse_fill = ggml_cuda_sel_mask_can_sparse_fill(ctx, cgraph, i + m.n_skip);
             const ggml_tensor * mask_eff = m.kq_mask;
             int64_t mask_row_div = 1;
+#if !defined(GGML_USE_HIP)
             const ggml_tensor * mask_seq = nullptr;
             int64_t compact_div = 1;
-            if (ggml_cuda_sel_mask_compact_source(m.kq_mask, m.sel->ne[0], m.top_k->ne[1], &mask_seq, &compact_div) &&
+            if (ctx.qsa_deferred_mask_repeats.count(m.kq_mask->src[0]) &&
+                    ggml_cuda_sel_mask_compact_source(m.kq_mask, m.sel->ne[0], m.top_k->ne[1], &mask_seq, &compact_div) &&
                     mask_seq->data != nullptr && !ggml_cuda_tensors_overlap(m.sel, mask_seq)) {
                 mask_eff     = mask_seq;
                 mask_row_div = compact_div;
             }
+#endif
             ggml_cuda_op_sel_mask_topk(ctx, mask_eff, m.pool_idxs, m.top_k, m.score, m.extra_idxs, m.extra_live, m.sel, sparse_fill, mask_row_div);
             return m.n_skip;
         }
@@ -19674,7 +19698,7 @@ static thread_local const ggml_tensor * tl_aux_shexp_prescaled = nullptr;
 static const ggml_tensor * ggml_cuda_find_prescalable_shgate_w(
         const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int j, int fuse_end,
         const ggml_tensor * src1, const ggml_tensor * shexp_down) {
-    if (j < i + 6 || j + 2 >= fuse_end || !ggml_cuda_single_use(cgraph, shexp_down)) {
+    if (tl_aux_shexp_prescaled || j < i + 6 || j + 2 >= fuse_end || !ggml_cuda_single_use(cgraph, shexp_down)) {
         return nullptr;
     }
     const ggml_tensor * last_mmid = nullptr;
@@ -19734,9 +19758,25 @@ static const ggml_tensor * ggml_cuda_find_prescalable_shgate_w(
     const ggml_tensor * sh_mul = cgraph->nodes[j + 0];
     const ggml_tensor * sh_add = cgraph->nodes[j + 1];
     const ggml_tensor * sh_hc  = cgraph->nodes[j + 2];
+    // Scaling destroys the raw down projection. The three gate nodes must
+    // also be replaceable independently if the routed reduction declines.
+    if (!(sh_mm->flags & GGML_TENSOR_FLAG_COMPUTE) || !(sh_sig->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+            !(sh_mul->flags & GGML_TENSOR_FLAG_COMPUTE) || !ggml_cuda_single_use(cgraph, sh_mm) ||
+            !ggml_cuda_single_use(cgraph, sh_sig) || sh_mm->view_src || sh_sig->view_src ||
+            sh_mul->type != GGML_TYPE_F32 || !ggml_are_same_shape(sh_mul, shexp_down) ||
+            !ggml_is_contiguous(sh_mul) || !ggml_is_contiguous(shexp_down) ||
+            (sh_mul->data != shexp_down->data && ggml_cuda_tensors_overlap(sh_mul, shexp_down))) {
+        return nullptr;
+    }
     if (sh_mm->op == GGML_OP_MUL_MAT && sh_mm->src[0] != nullptr &&
             (sh_mm->src[0]->type == GGML_TYPE_BF16 || sh_mm->src[0]->type == GGML_TYPE_F32) &&
             sh_mm->src[0]->ne[1] == 1 && sh_mm->src[1] == src1 &&
+            ggml_is_matrix(sh_mm->src[0]) && ggml_cuda_tensor_is_immutable_weights(sh_mm->src[0]) &&
+            ggml_get_op_params_i32(sh_mm, 1) != GGML_HINT_SRC0_IS_HADAMARD &&
+            !ctx.is_retained_bf16_activation(src1) &&
+            (sh_mm->src[0]->type == GGML_TYPE_BF16
+                ? ggml_cuda_bf16_standalone_act_type(cc, warp_size, sh_mm)
+                : ggml_cuda_f32_standalone_act_type(cc, warp_size, sh_mm)) == GGML_TYPE_F32 &&
             sh_mm->src[2] == nullptr && sh_mm->src[3] == nullptr &&
             sh_sig->op == GGML_OP_UNARY && ggml_get_unary_op(sh_sig) == GGML_UNARY_OP_SIGMOID &&
             sh_sig->src[0] == sh_mm &&
@@ -19755,6 +19795,12 @@ static const ggml_tensor * ggml_cuda_find_prescalable_shgate_w(
             !ggml_cuda_tensors_overlap(sh_hc, shexp_down) &&
             !ggml_cuda_tensors_overlap(sh_hc, sh_hc->src[2]) &&
             (!ggml_cuda_tensors_overlap(sh_hc, sh_hc->src[1]) || sh_hc->data == sh_hc->src[1]->data)) {
+        for (int k = i; k < j - 2; ++k) {
+            const auto * writer = cgraph->nodes[k];
+            if (!ggml_cuda_is_view_or_noop(writer) && ggml_cuda_tensors_overlap(writer, sh_mm->src[0])) {
+                return nullptr;
+            }
+        }
         return sh_mm->src[0];
     }
     return nullptr;
@@ -19795,7 +19841,7 @@ static int ggml_cuda_try_fuse(
         ggml_tensor * mm = cgraph->nodes[i];
         int pos = i + 1;
         ggml_tensor * prev = mm;
-        bool chain_ok = (ggml_node_get_use_count(cgraph, i) == 1);
+        bool chain_ok = (mm->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_node_get_use_count(cgraph, i) == 1;
         while (chain_ok && pos < fuse_end && pos <= i + 4 &&
                 (cgraph->nodes[pos]->op == GGML_OP_RESHAPE || cgraph->nodes[pos]->op == GGML_OP_VIEW)) {
             ggml_tensor * vn = cgraph->nodes[pos];
@@ -19807,7 +19853,9 @@ static int ggml_cuda_try_fuse(
             prev = vn;
             ++pos;
         }
-        if (chain_ok && pos < fuse_end && cgraph->nodes[pos]->op == GGML_OP_ARGMAX &&
+        // Only identity views preserve both the vocabulary axis and every token.
+        if (chain_ok && prev->data == mm->data && ggml_are_same_shape(prev, mm) &&
+                pos < fuse_end && cgraph->nodes[pos]->op == GGML_OP_ARGMAX &&
                 cgraph->nodes[pos]->src[0] == prev) {
             ggml_tensor * am = cgraph->nodes[pos];
             if (!ggml_cuda_tensors_overlap(am, mm->src[0]) &&
@@ -21226,15 +21274,15 @@ static int ggml_cuda_try_fuse(
                                 cuda_ctx->join_aux_stream();
                             }
                             const bool is_prescaled = (shexp_out != nullptr && shexp_out == tl_aux_shexp_prescaled);
-                            if (is_prescaled) {
-                                tl_aux_shexp_prescaled = nullptr;
-                            }
                             if (ggml_cuda_mmvq_moe_down_reduce(
                                     *cuda_ctx, node->src[0], node->src[1], node->src[2],
                                     match.expert_scale, match.weights, cur_out,
                                     is_prescaled ? nullptr : shgate_w,
                                     is_prescaled ? nullptr : shgate_x,
                                     shexp_out, hc_res, hc_inj, hc_inj_scale)) {
+                                if (is_prescaled) {
+                                    tl_aux_shexp_prescaled = nullptr;
+                                }
                                 return (end_idx - i) - 1;
                             }
                         }
@@ -23967,15 +24015,15 @@ static int ggml_cuda_try_fuse(
                                     cuda_ctx->join_aux_stream();
                                 }
                                 const bool is_prescaled = (shexp_out != nullptr && shexp_out == tl_aux_shexp_prescaled);
-                                if (is_prescaled) {
-                                    tl_aux_shexp_prescaled = nullptr;
-                                }
                                 if (ggml_cuda_nvfp4_moe_down_reduce(
                                         *cuda_ctx, src0, src1, ids, scale, red_match.weights,
                                         is_prescaled ? nullptr : shgate_w,
                                         is_prescaled ? nullptr : shgate_x,
                                         shexp_out, hc_res, hc_inj, hc_inj_scale, cur_out,
                                         preload_before_sync, !ggml_cuda_mm_requires_f32_act(mm_node), x_bf16_int)) {
+                                    if (is_prescaled) {
+                                        tl_aux_shexp_prescaled = nullptr;
+                                    }
                                     if (x_bf16_int) {
                                         cuda_ctx->last_nvfp4_moe_bf16_dst = nullptr;
                                     }
@@ -25003,6 +25051,7 @@ static void ggml_cuda_graph_evaluate_and_capture(
 #endif
             cuda_ctx->precomputed_ssm_convs.clear();
 #if !defined(GGML_USE_HIP)
+            cuda_ctx->qsa_deferred_mask_repeats.clear();
             cuda_ctx->gdn_deferred_l2.clear();
             cuda_ctx->gdn_deferred_convs.clear();
             cuda_ctx->gdn_deferred_norm_nodes.clear();
@@ -25462,6 +25511,27 @@ static void ggml_cuda_graph_evaluate_and_capture(
                     }
                 }
                 int nodes_to_skip = 0;
+                // A base-only MoE reduction (or no fusion) can leave the
+                // prescaled projection live. Publish it at MUL, never gate it twice.
+                if (tl_aux_shexp_prescaled && node->op == GGML_OP_MUL_MAT && i + 2 < fuse_end) {
+                    const auto * sig = cgraph->nodes[i + 1];
+                    auto * mul = cgraph->nodes[i + 2];
+                    const auto * scaled = tl_aux_shexp_prescaled;
+                    if (sig->op == GGML_OP_UNARY && sig->src[0] == node && mul->op == GGML_OP_MUL &&
+                            ((mul->src[0] == scaled && mul->src[1] == sig) ||
+                             (mul->src[1] == scaled && mul->src[0] == sig))) {
+                        cuda_ctx->join_aux_stream();
+                        ggml_cuda_gdn_deferred_materialize_node(cuda_ctx->device, mul, cuda_ctx->stream());
+                        if (mul->data != scaled->data) {
+                            CUDA_CHECK(cudaMemcpyAsync(mul->data, scaled->data, ggml_nbytes(mul),
+                                                       cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+                        }
+                        tl_aux_shexp_prescaled = nullptr;
+                        ggml_cuda_q8_cache_invalidate_node(*cuda_ctx, mul);
+                        i += 2;
+                        continue;
+                    }
+                }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
                 const uint64_t moe_grp_gen_before = ggml_cuda_moe_group_table_claim_gen();
 #endif
@@ -25525,13 +25595,17 @@ static void ggml_cuda_graph_evaluate_and_capture(
                     ggml_cuda_materialize_conv_state_read(*cuda_ctx, node);
                 }
                 bool ok = true;
-                if (node->op == GGML_OP_LIGHTNING_INDEXER &&
+                // Both shortcuts depend on a later unbounded sel_mask_topk fusion.
+                const bool can_defer_qsa = !should_launch_concurrent_events && !has_gdn_ext_access &&
+                                           fuse_end == cgraph->n_nodes;
+                if (node->op == GGML_OP_LIGHTNING_INDEXER && can_defer_qsa &&
                         ggml_cuda_lightning_indexer_can_sparse_bypass(*cuda_ctx, cgraph, i)) {
                     ggml_cuda_lightning_indexer(*cuda_ctx, node, /*sparse_bypass=*/true);
-                } else if (node->op == GGML_OP_REPEAT &&
+#if !defined(GGML_USE_HIP)
+                } else if (node->op == GGML_OP_REPEAT && can_defer_qsa &&
                         ggml_cuda_kq_mask_repeat_can_defer(cgraph, i)) {
-                    // All consumers of RESHAPE(m_rep) are fused sel_mask_topk ops reading mask_seq directly.
-                    ok = true;
+                    cuda_ctx->qsa_deferred_mask_repeats.insert(node);
+#endif
                 } else {
                     ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 }

@@ -110,6 +110,7 @@ struct llama_cparams {
     // logits to the ordinary target graph, 0 = off. Unlike dflash_argmax, this is
     // architecture-independent and ignores the drafter's temperature/top-K controls.
     int32_t dflash_target_argmax_k = 0;
+    bool    dflash_target_ids_only = false; // no lazy host readback of the logits matrix
 
     // DFlash2 target verification can prefer CUDA's MMA-backed quantized
     // matrix path for one exact width during an explicitly marked verify

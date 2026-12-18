@@ -946,6 +946,22 @@ static void test_mtp_adaptive() {
         const int m_lo = df.select(q_lo, 4, 7, 1, 7, out_p, 7);
         GGML_ASSERT(m_hi >= 5);
         GGML_ASSERT(m_lo == 1);
+
+        // A one-token remaining budget still needs this cycle's confidence.
+        GGML_ASSERT(df.select(q_hi, 4, 7, 1, 1, out_p, 7) == 1);
+        GGML_ASSERT(out_p[0] == q_hi[0]);
+    }
+
+    // A supported 64-row DFlash2 block can require more than 32 proposals.
+    // Returning fewer than the configured minimum discards the entire draft.
+    {
+        common_speculative_dflash_dinkelbach df(63);
+        float q[63];
+        std::fill_n(q, 63, 1.0f);
+        float out[63] = {};
+        const int m = df.select(q, 1, 63, 33, 63, out, 63);
+        GGML_ASSERT(m >= 33 && m <= 63);
+        GGML_ASSERT(out[62] == 1.0f);
     }
 }
 

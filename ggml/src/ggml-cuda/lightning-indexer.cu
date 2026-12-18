@@ -1049,7 +1049,9 @@ static __global__ void lightning_indexer_kernel_tile_sparse(
                 }
             }
 
-            __syncthreads();
+            if (chunk == 0) {
+                __syncthreads();
+            }
         }
 
         if (i_batch < n_batch) {
@@ -1072,6 +1074,9 @@ static __global__ void lightning_indexer_kernel_tile_sparse(
                 }
             }
         }
+        // Warp 0 must not refill w_shared for the next work item while
+        // another warp is still applying this item's weights.
+        __syncthreads();
     }
 }
 
@@ -1082,7 +1087,7 @@ struct idx_sparse_ctx_state {
     std::vector<void *> retired;
 
     // Last scanned pool_mask within current graph eval (reused across all 10 QSA layers).
-    const void * cached_mask_ptr = nullptr;
+    const ggml_tensor * cached_mask_ptr = nullptr;
     int64_t      cached_n_pool   = 0;
     int64_t      cached_nem1     = 0;
     size_t       cached_nbm1     = 0;
@@ -1179,9 +1184,12 @@ bool ggml_cuda_lookup_idx_sparse_meta(
     std::lock_guard<std::mutex> lock(g_idx_sparse_mu);
     auto it = g_idx_sparse_map.find(&ctx);
     if (it != g_idx_sparse_map.end()) {
-        const auto & st = it->second;
+        auto & st = it->second;
         if (st.score_ptr == score_ptr && st.score_n_pool == n_pool && st.score_n_batch == n_batch &&
                 st.live_tile_ids != nullptr && st.live_tile_cnt != nullptr) {
+            // Only the immediate TOP_K may consume these scores. Its buffer
+            // can be recycled for an unrelated same-shaped tensor later.
+            st.score_ptr      = nullptr;
             out.live_tile_ids = st.live_tile_ids;
             out.live_tile_cnt = st.live_tile_cnt;
             out.n_tiles       = st.score_n_tiles;
@@ -1408,10 +1416,10 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     live_tile_cnt = (int32_t  *) (base + off_cnt);
                     seq_tile_off  = (int32_t  *) (base + off_soff);
                     work_packed   = (uint32_t *) (base + off_pack);
-                    need_scan = capturing ||
-                        st.cached_mask_ptr != m_d || st.cached_n_pool != n_kv ||
+                    need_scan = capturing || !(m->flags & GGML_TENSOR_FLAG_INPUT) ||
+                        st.cached_mask_ptr != m || st.cached_n_pool != n_kv ||
                         st.cached_nem1 != nem1 || st.cached_nbm1 != nbm1;
-                    st.cached_mask_ptr = m_d;
+                    st.cached_mask_ptr = m;
                     st.cached_n_pool   = n_kv;
                     st.cached_nem1     = nem1;
                     st.cached_nbm1     = nbm1;

@@ -60,7 +60,7 @@ const void * ggml_cuda_q8_cache_fresh_raw_data();
 void   ggml_cuda_q8_cache_invalidate_range(ggml_backend_cuda_context & ctx, const void * data, size_t nbytes,
                                            const void * skip_raw_data = nullptr);
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// The portable BF16 router also takes this pointer, always null on HIP/MUSA.
 struct moe_group_table {
     int32_t n_groups;
     int32_t expert_id[64];
@@ -69,6 +69,7 @@ struct moe_group_table {
     int32_t pair_slot[64];
 };
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // Persistent per-context device-side moe_group_table cache shared between fused router top-k and grouped
 // MoE kernels on stream 0 (freed on context destruction after stream drain).
 moe_group_table * ggml_cuda_moe_group_table_claim(ggml_backend_cuda_context & ctx, const void * ids_data, size_t ids_bytes, int n_used, int n_tok);

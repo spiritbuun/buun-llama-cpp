@@ -14129,10 +14129,10 @@ llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv,
         llama_kv_cache::slot_info_vec_t sinfos,
         std::vector<llama_ubatch> ubatches,
-        bool batch_stable) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), sinfos(std::move(sinfos)), ubatches(std::move(ubatches)) {
+        std::optional<bool> batch_stable) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), sinfos(std::move(sinfos)), ubatches(std::move(ubatches)) {
     // every ubatch of a multi-ubatch batch reads up to the batch's last cell, so their graphs keep one shape
     // and are reused, which pipeline parallelism needs to overlap them
-    if (batch_stable && kv->spans_devices() && this->sinfos.size() > 1) {
+    if (batch_stable.value_or(kv->spans_devices()) && this->sinfos.size() > 1) {
         for (const auto & sinfo : this->sinfos) {
             for (const auto & idxs : sinfo.idxs) {
                 for (const uint32_t idx : idxs) {

@@ -9,10 +9,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <mutex>
-#include <unordered_map>
-#include <vector>
-
 namespace {
 
 constexpr int   PH_MAX_M          = 8;
@@ -42,12 +38,8 @@ struct alignas(256) PrunedScratchHeader {
 };
 
 struct PrunedIndex {
-    int        device  = -1;
-    const void * w_ptr = nullptr;
-    int        cols    = 0;
-    int        rows    = 0;
-    uint64_t   w_epoch = 0;
-
+    int cols = 0;
+    int rows = 0;
     float    * mu       = nullptr; // [cols]
     uint32_t * plane012 = nullptr; // [n_row_tiles * htiles * 384] (3 planes x 128 u32 per tile/kt)
     uint2    * plane3   = nullptr; // [rows * htiles * 4]
@@ -57,8 +49,6 @@ struct PrunedIndex {
 };
 
 struct PrunedWorkspace {
-    int      device   = -1;
-    int      cap_rows = 0;
     PrunedScratchHeader * hdr = nullptr;
     float    * est         = nullptr; // [PH_MAX_M * cap_rows]
     int32_t  * surv3_rows  = nullptr;
@@ -68,38 +58,6 @@ struct PrunedWorkspace {
     float    * part_val    = nullptr; // [PH_MAX_M * PH_MAX_CTAS]
     int32_t  * part_idx    = nullptr; // [PH_MAX_M * PH_MAX_CTAS]
 };
-
-static std::mutex g_ph_mu;
-static std::vector<PrunedIndex> g_ph_indices;
-static PrunedWorkspace g_ph_ws[GGML_CUDA_MAX_DEVICES];
-
-static void free_index_locked(PrunedIndex & idx) {
-    if (idx.device >= 0) {
-        ggml_cuda_set_device(idx.device);
-        if (idx.mu)       { cudaFree(idx.mu); }
-        if (idx.plane012) { cudaFree(idx.plane012); }
-        if (idx.plane3)   { cudaFree(idx.plane3); }
-        if (idx.meta012)  { cudaFree(idx.meta012); }
-        if (idx.r3_w)     { cudaFree(idx.r3_w); }
-        if (idx.meta3)    { cudaFree(idx.meta3); }
-    }
-    idx = {};
-}
-
-static void free_workspace_locked(PrunedWorkspace & ws) {
-    if (ws.device >= 0) {
-        ggml_cuda_set_device(ws.device);
-        if (ws.hdr)         { cudaFree(ws.hdr); }
-        if (ws.est)         { cudaFree(ws.est); }
-        if (ws.surv3_rows)  { cudaFree(ws.surv3_rows); }
-        if (ws.surv4_rows)  { cudaFree(ws.surv4_rows); }
-        if (ws.surv3_masks) { cudaFree(ws.surv3_masks); }
-        if (ws.surv4_masks) { cudaFree(ws.surv4_masks); }
-        if (ws.part_val)    { cudaFree(ws.part_val); }
-        if (ws.part_idx)    { cudaFree(ws.part_idx); }
-    }
-    ws = {};
-}
 
 // ============================================================================
 // Device primitives
@@ -900,12 +858,13 @@ ph_filter_plane3_kernel(
     const int stride = static_cast<int>(gridDim.x) * 256;
     const int lane   = static_cast<int>(threadIdx.x) & 31;
 
-    for (int r = tid; r < rows; r += stride) {
-        const float2 rw = unpack_f16x2_u32(__ldg(r3_w + r));
+    // The compaction ballot below requires all lanes, including a partial final warp.
+    for (int r = tid; r < ((rows + 31) & ~31); r += stride) {
+        const float2 rw = r < rows ? unpack_f16x2_u32(__ldg(r3_w + r)) : make_float2(0.0f, 0.0f);
         uint32_t mask = 0u;
 #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
-            if (m < m_count) {
+            if (r < rows && m < m_count) {
                 const float e3 = __ldg(est + static_cast<size_t>(m) * rows + r);
                 const float ub = fmaf(rw.x, hat_n[m], fmaf(rw.y, err_e[m], e3));
                 if (ub >= thr[m]) {
@@ -1156,114 +1115,79 @@ ph_verify_stage2_kernel(
     }
 }
 
-static bool ensure_workspace_locked(int device, int rows, PrunedWorkspace & ws) {
-    if (ws.device == device && ws.cap_rows >= rows && ws.hdr != nullptr) {
-        return true;
-    }
-    free_workspace_locked(ws);
-    ggml_cuda_set_device(device);
-    const size_t v = static_cast<size_t>(rows);
-    auto alloc_ok = [&](void ** p, size_t bytes) -> bool {
-        if (cudaMalloc(p, bytes) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        return true;
-    };
-    ws.device = device;
-    if (!alloc_ok((void **) &ws.hdr,         sizeof(PrunedScratchHeader)) ||
-        !alloc_ok((void **) &ws.est,         static_cast<size_t>(PH_MAX_M) * v * sizeof(float)) ||
-        !alloc_ok((void **) &ws.surv3_rows,  v * sizeof(int32_t)) ||
-        !alloc_ok((void **) &ws.surv4_rows,  v * sizeof(int32_t)) ||
-        !alloc_ok((void **) &ws.surv3_masks, v * sizeof(uint32_t)) ||
-        !alloc_ok((void **) &ws.surv4_masks, v * sizeof(uint32_t)) ||
-        !alloc_ok((void **) &ws.part_val,    static_cast<size_t>(PH_MAX_M) * PH_MAX_CTAS * sizeof(float)) ||
-        !alloc_ok((void **) &ws.part_idx,    static_cast<size_t>(PH_MAX_M) * PH_MAX_CTAS * sizeof(int32_t))) {
-        free_workspace_locked(ws);
-        return false;
-    }
-    ws.cap_rows = rows;
-    return true;
+// Size first, then bind the same layout to a single allocation. CUDA graphs
+// retain these addresses until the context retires this weight epoch.
+template <typename T>
+static void bind_region(char * base, size_t & offset, T *& ptr, size_t count) {
+    offset = (offset + alignof(T) - 1) & ~(alignof(T) - 1);
+    ptr = base ? reinterpret_cast<T *>(base + offset) : nullptr;
+    offset += count * sizeof(T);
 }
 
-static const PrunedIndex * find_or_build_index(
-        int device, const void * w_ptr, int cols, int rows, uint64_t w_epoch,
-        cudaStream_t stream, bool is_capturing) {
-    std::lock_guard<std::mutex> lk(g_ph_mu);
-    for (const auto & e : g_ph_indices) {
-        if (e.device == device && e.w_ptr == w_ptr && e.cols == cols && e.rows == rows && e.w_epoch == w_epoch) {
-            return &e;
+static size_t bind_head(void * allocation, PrunedIndex & idx, PrunedWorkspace & ws) {
+    char * base = static_cast<char *>(allocation);
+    const size_t htiles = idx.cols >> 8;
+    const size_t v = idx.rows;
+    size_t off = 0;
+    bind_region(base, off, ws.hdr, 1);
+    bind_region(base, off, idx.mu, idx.cols);
+    bind_region(base, off, idx.plane012, ((v + 15) >> 4) * htiles * 384);
+    bind_region(base, off, idx.plane3, v * htiles * 4);
+    bind_region(base, off, idx.meta012, v);
+    bind_region(base, off, idx.r3_w, v);
+    bind_region(base, off, idx.meta3, v);
+    bind_region(base, off, ws.est, PH_MAX_M * v);
+    bind_region(base, off, ws.surv3_rows, v);
+    bind_region(base, off, ws.surv4_rows, v);
+    bind_region(base, off, ws.surv3_masks, v);
+    bind_region(base, off, ws.surv4_masks, v);
+    bind_region(base, off, ws.part_val, PH_MAX_M * PH_MAX_CTAS);
+    bind_region(base, off, ws.part_idx, PH_MAX_M * PH_MAX_CTAS);
+    return off;
+}
+
+static bool find_or_build_index(
+        ggml_backend_cuda_context & ctx, const block_q6_K * w, PrunedIndex & idx,
+        PrunedWorkspace & ws, cudaStream_t stream) {
+    if (ctx.cached_weight_epoch != ggml_cuda_weight_buffer_epoch().load(std::memory_order_relaxed)) {
+        return false;
+    }
+    for (const auto & entry : ctx.pruned_heads) {
+        if (entry.weights == w && entry.cols == idx.cols && entry.rows == idx.rows) {
+            bind_head(entry.allocation, idx, ws);
+            return true;
         }
     }
-    if (is_capturing) {
-        return nullptr; // never run index build kernels inside CUDA graph capture
-    }
-    // Evict stale weight-epoch entries for this device before allocating a new index.
-    for (auto it = g_ph_indices.begin(); it != g_ph_indices.end(); ) {
-        if (it->device == device && it->w_epoch != w_epoch) {
-            free_index_locked(*it);
-            it = g_ph_indices.erase(it);
-        } else {
-            ++it;
-        }
+    cudaStreamCaptureStatus status;
+    if (cudaStreamIsCapturing(stream, &status) != cudaSuccess || status != cudaStreamCaptureStatusNone) {
+        return false;
     }
 
-    ggml_cuda_set_device(device);
-    const size_t htiles      = static_cast<size_t>(cols >> 8);
-    const size_t n_row_tiles = static_cast<size_t>((rows + 15) >> 4);
-    const size_t v           = static_cast<size_t>(rows);
-
-    // Require >= 512 MiB VRAM headroom after index allocation so we never OOM.
-    const size_t need_bytes =
-        static_cast<size_t>(cols) * sizeof(float) +
-        n_row_tiles * htiles * 384 * sizeof(uint32_t) +
-        v * htiles * 4 * sizeof(uint2) +
-        v * (sizeof(float4) + sizeof(uint32_t) + sizeof(float4));
+    const size_t need_bytes = bind_head(nullptr, idx, ws);
     size_t free_mem = 0, total_mem = 0;
     if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess || free_mem < need_bytes + (512ull << 20)) {
         (void) cudaGetLastError();
-        return nullptr;
+        return false;
     }
 
-    PrunedIndex idx{};
-    idx.device  = device;
-    idx.w_ptr   = w_ptr;
-    idx.cols    = cols;
-    idx.rows    = rows;
-    idx.w_epoch = w_epoch;
-
-    auto alloc_ok = [&](void ** p, size_t bytes) -> bool {
-        if (cudaMalloc(p, bytes) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        return true;
-    };
-    if (!alloc_ok((void **) &idx.mu,       static_cast<size_t>(cols) * sizeof(float)) ||
-        !alloc_ok((void **) &idx.plane012, n_row_tiles * htiles * 384 * sizeof(uint32_t)) ||
-        !alloc_ok((void **) &idx.plane3,   v * htiles * 4 * sizeof(uint2)) ||
-        !alloc_ok((void **) &idx.meta012,  v * sizeof(float4)) ||
-        !alloc_ok((void **) &idx.r3_w,     v * sizeof(uint32_t)) ||
-        !alloc_ok((void **) &idx.meta3,    v * sizeof(float4))) {
-        free_index_locked(idx);
-        return nullptr;
+    ctx.pruned_heads.reserve(ctx.pruned_heads.size() + 1);
+    void * allocation = nullptr;
+    if (cudaMalloc(&allocation, need_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
     }
-
-    ph_compute_mu_q6k_kernel<<<dim3(static_cast<unsigned>(htiles)), dim3(256), 0, stream>>>(
-        static_cast<const block_q6_K *>(w_ptr), idx.mu, rows, cols);
-    ph_build_index_q6k_kernel<<<dim3(static_cast<unsigned>(n_row_tiles)), dim3(128), 0, stream>>>(
-        static_cast<const block_q6_K *>(w_ptr), idx.mu,
-        idx.plane012, idx.plane3, idx.meta012, idx.r3_w, idx.meta3,
-        rows, cols);
+    bind_head(allocation, idx, ws);
+    ph_compute_mu_q6k_kernel<<<idx.cols >> 8, 256, 0, stream>>>(w, idx.mu, idx.rows, idx.cols);
+    ph_build_index_q6k_kernel<<<(idx.rows + 15) >> 4, 128, 0, stream>>>(
+        w, idx.mu, idx.plane012, idx.plane3, idx.meta012, idx.r3_w, idx.meta3, idx.rows, idx.cols);
     if (cudaGetLastError() != cudaSuccess) {
-        free_index_locked(idx);
-        return nullptr;
+        cudaFree(allocation);
+        return false;
     }
 
-    g_ph_indices.push_back(idx);
-    return &g_ph_indices.back();
+    ctx.pruned_heads.push_back({w, idx.cols, idx.rows, allocation});
+    return true;
 }
-
 template <int MAX_M>
 static void launch_pruned_head_typed(
         const PrunedIndex & idx,
@@ -1328,8 +1252,7 @@ bool ggml_cuda_op_pruned_head_q6k_argmax(
         return false;
     }
     const auto & dev_info = ggml_cuda_info().devices[ctx.device];
-    if (!GGML_CUDA_CC_IS_NVIDIA(dev_info.cc) || dev_info.cc < GGML_CUDA_CC_AMPERE ||
-            dev_info.cc >= 1000 || dev_info.warp_size != 32) {
+    if (!ampere_mma_available(dev_info.cc) || dev_info.cc >= 900 || dev_info.warp_size != 32) {
         return false;
     }
     if (ctx.curr_stream_no != 0 || ctx.has_concurrent_events) {
@@ -1344,11 +1267,12 @@ bool ggml_cuda_op_pruned_head_q6k_argmax(
     const int64_t rows    = w->ne[1];
     const int64_t m_count = x->ne[1];
     if (x->ne[0] != cols || cols < 256 || cols > PH_MAX_K_TILES * 256 || (cols % 256) != 0 ||
-            rows < 32768 || m_count < 1 || m_count > PH_MAX_M) {
+            rows < 32768 || rows > INT32_MAX - 65536 || m_count < 1 || m_count > PH_MAX_M) {
         return false;
     }
     const size_t bp_smem_chk = static_cast<size_t>(m_count) * static_cast<size_t>(cols >> 8) * 32 * sizeof(uint4);
-    if (bp_smem_chk > 48u * 1024u) {
+    // Pass 1 also needs two static [MAX_M][8] reduction arrays.
+    if (bp_smem_chk + PH_MAX_M * 8 * (sizeof(float) + sizeof(int32_t)) > 48u * 1024u) {
         return false;
     }
     if (!ggml_cuda_tensor_is_immutable_weights(w)) {
@@ -1364,64 +1288,30 @@ bool ggml_cuda_op_pruned_head_q6k_argmax(
     memcpy(&K_param, &am->op_params[3], sizeof(int32_t));
     const uint64_t seed = (static_cast<uint64_t>(seed_hi) << 32) | seed_lo;
     const bool output_raw_val = (K_param < 0);
-    const int32_t K = output_raw_val ? -K_param : (K_param > 0 ? K_param : 1);
-    const bool output_logprob = !output_raw_val && ggml_nelements(am) >= 2 * m_count;
-    if (K != 1 || seed != 0 || output_logprob || temp < 0.0f) {
+    if (K_param < -1 || K_param > 1 || seed != 0 || temp < 0.0f ||
+            ggml_nelements(am) != (output_raw_val ? 2 : 1) * m_count) {
         return false;
     }
     const float inv_temp = (temp > 0.0f) ? (1.0f / temp) : 1.0f;
 
     cudaStream_t stream = ctx.stream();
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    const bool is_capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-                               cap_status != cudaStreamCaptureStatusNone);
-
-    const uint64_t w_epoch = ggml_cuda_weight_buffer_epoch().load(std::memory_order_relaxed);
-    const PrunedIndex * idx = find_or_build_index(
-        ctx.device, w->data, static_cast<int>(cols), static_cast<int>(rows), w_epoch, stream, is_capturing);
-    if (idx == nullptr) {
+    const auto * w_d = static_cast<const block_q6_K *>(w->data);
+    PrunedIndex idx{static_cast<int>(cols), static_cast<int>(rows)};
+    PrunedWorkspace ws{};
+    if (!find_or_build_index(ctx, w_d, idx, ws, stream)) {
         return false;
     }
-
-    PrunedWorkspace ws_copy{};
-    {
-        std::lock_guard<std::mutex> lk(g_ph_mu);
-        if (is_capturing && (g_ph_ws[ctx.device].device != ctx.device || g_ph_ws[ctx.device].cap_rows < rows)) {
-            return false;
-        }
-        if (!ensure_workspace_locked(ctx.device, static_cast<int>(rows), g_ph_ws[ctx.device])) {
-            return false;
-        }
-        ws_copy = g_ph_ws[ctx.device];
-    }
-
-    const block_q6_K * w_d   = static_cast<const block_q6_K *>(w->data);
     const float      * x_d   = static_cast<const float *>(x->data);
     int32_t          * dst_d = static_cast<int32_t *>(am->data);
 
     if (m_count == 1) {
-        launch_pruned_head_typed<1>(*idx, ws_copy, w_d, x_d, dst_d, 1, dev_info.nsm, inv_temp, output_raw_val, stream);
+        launch_pruned_head_typed<1>(idx, ws, w_d, x_d, dst_d, 1, dev_info.nsm, inv_temp, output_raw_val, stream);
     } else if (m_count <= 4) {
-        launch_pruned_head_typed<4>(*idx, ws_copy, w_d, x_d, dst_d, static_cast<int>(m_count), dev_info.nsm, inv_temp, output_raw_val, stream);
+        launch_pruned_head_typed<4>(idx, ws, w_d, x_d, dst_d, static_cast<int>(m_count), dev_info.nsm, inv_temp, output_raw_val, stream);
     } else {
-        launch_pruned_head_typed<8>(*idx, ws_copy, w_d, x_d, dst_d, static_cast<int>(m_count), dev_info.nsm, inv_temp, output_raw_val, stream);
+        launch_pruned_head_typed<8>(idx, ws, w_d, x_d, dst_d, static_cast<int>(m_count), dev_info.nsm, inv_temp, output_raw_val, stream);
     }
     return true;
-}
-
-void ggml_cuda_pruned_head_free_device(int device) {
-    std::lock_guard<std::mutex> lk(g_ph_mu);
-    for (auto it = g_ph_indices.begin(); it != g_ph_indices.end(); ) {
-        if (it->device == device) {
-            free_index_locked(*it);
-            it = g_ph_indices.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
-        free_workspace_locked(g_ph_ws[device]);
-    }
 }
 
 #endif

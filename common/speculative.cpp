@@ -2067,14 +2067,29 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         const int32_t n_tokens = batch_in.n_tokens;
 
-        // per-seq inclusive batch range (assumes each seq's tokens are contiguous in the batch)
+        // Most batches have one span per sequence. Only build a gather
+        // list when the same sequence resumes after another slot's rows.
         std::vector<int32_t> i_batch_beg(n_seq, -1);
         std::vector<int32_t> i_batch_end(n_seq, -1);
+        std::vector<std::vector<int32_t>> scattered;
         for (int32_t k = 0; k < n_tokens; ++k) {
             GGML_ASSERT(batch_in.n_seq_id[k] == 1);
             const llama_seq_id seq_id = batch_in.seq_id[k][0];
             if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
                 continue;
+            }
+            if (i_batch_beg[seq_id] >= 0 && i_batch_end[seq_id] != k - 1) {
+                if (scattered.empty()) {
+                    scattered.resize(n_seq);
+                }
+                if (scattered[seq_id].empty()) {
+                    for (int32_t row = i_batch_beg[seq_id]; row <= i_batch_end[seq_id]; ++row) {
+                        scattered[seq_id].push_back(row);
+                    }
+                }
+            }
+            if (!scattered.empty() && !scattered[seq_id].empty()) {
+                scattered[seq_id].push_back(k);
             }
             i_batch_end[seq_id] = k;
             if (i_batch_beg[seq_id] < 0) {
@@ -2127,7 +2142,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (oneg()) {
             for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
                 if (i_batch_beg[s] >= 0 && stash[s].pending &&
-                        !(use_stage && spools(s, batch_in, i_batch_beg[s], i_batch_end[s]))) {
+                        !(use_stage && (scattered.empty() || scattered[s].empty()) &&
+                          spools(s, batch_in, i_batch_beg[s], i_batch_end[s]))) {
                     const llama_pos target_pos0 = batch_in.pos[i_batch_beg[s]];
                     const llama_pos dft_pos0    = target_pos0 - positions[s].target_base;
                     const int32_t n_acc = (!positions[s].rebase_pending && dft_pos0 > stash[s].pos0)
@@ -2160,7 +2176,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (i_batch_beg[seq_id] < 0) {
                 continue;
             }
-            const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+            const bool contiguous = scattered.empty() || scattered[seq_id].empty();
+            const int32_t n_rows = contiguous ? i_batch_end[seq_id] - i_batch_beg[seq_id] + 1
+                                              : (int32_t) scattered[seq_id].size();
+            const auto batch_row = [&](int32_t i) {
+                return contiguous ? i_batch_beg[seq_id] + i : scattered[seq_id][i];
+            };
             const llama_pos target_pos0 = batch_in.pos[i_batch_beg[seq_id]];
             auto & pstate = positions[seq_id];
             llama_pos dft_pos_max = llama_memory_seq_pos_max(
@@ -2207,7 +2228,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             // Only rows committed by then get injected, dropping the historical
             // inject-rejected-then-trim round trip on this path. The carry copy keeps
             // the rows alive past the next target decode.
-            if (oneg() && use_stage && seq_in_gen[seq_id]) {
+            if (oneg() && use_stage && contiguous && seq_in_gen[seq_id]) {
                 // a pending stash here is spooling (others were flushed above)
                 auto & st = stash[seq_id];
                 const int32_t row0 = st.pending ? st.n_rows : 0;
@@ -2245,7 +2266,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 n_rows > 1 && n_rows <= block_size;
             if (record_dspark_hist) {
                 if (use_stage) {
-                    if (carry_handle != nullptr && n_rows <= carry_rows_per_seq &&
+                    if (contiguous && carry_handle != nullptr && n_rows <= carry_rows_per_seq &&
                             llama_dflash_draft_stage_carry_on(ctx_tgt, ctx_dft, i_batch_beg[seq_id], n_rows,
                                     (int32_t) seq_id * carry_rows_per_seq)) {
                         dspark_inj[seq_id].pos0       = dft_pos0;
@@ -2263,7 +2284,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             if (use_stage && fused_inject && !is_dspark && !is_mrope) {
                 for (int32_t i = 0; i < n_rows; ++i) {
-                    batched_staged_inj.push_back({ seq_id, dft_pos0 + i, i_batch_beg[seq_id] + i });
+                    batched_staged_inj.push_back({ seq_id, dft_pos0 + i, batch_row(i) });
                 }
                 continue;
             }
@@ -2274,7 +2295,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 if (use_stage) {
                     stage_rows.resize(n_chunk);
                     for (int32_t i = 0; i < n_chunk; ++i) {
-                        stage_rows[i] = i_batch_beg[seq_id] + offset + i;
+                        stage_rows[i] = batch_row(offset + i);
                     }
                     llama_set_dflash_inject_rows(ctx_dft, stage_rows.data(), n_chunk);
                 } else {
@@ -2294,7 +2315,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         }
                         for (int32_t i = 0; i < n_chunk; ++i) {
                             float       * dst = gather_dst + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                            const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
+                            const float * src = layer + (size_t) batch_row(offset + i) * n_embd_tgt;
                             std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
                         }
                     }

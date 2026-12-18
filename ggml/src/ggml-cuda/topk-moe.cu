@@ -2440,7 +2440,7 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
             else      { launch_rn(std::false_type{}); }
             return;
         }
-        if (cc >= GGML_CUDA_CC_AMPERE && cc < 890 &&
+        if (ampere_mma_available(cc) && cc < 890 &&
                 x->ne[1] >= 2 && x->ne[1] <= 8 && (n_experts % 16) == 0 && n_experts >= 128 &&
                 w->ne[0] >= 512 && (w->ne[0] % 512) == 0 &&
                 ((uintptr_t) w_data % 16) == 0 && (s_w % 8) == 0 &&
@@ -2522,7 +2522,7 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
                     weights, ids, bias, ticket_counter, (int) w->ne[0], s_w, s_x, n_expert_used, clamp_val,
                     scale_val, config, out_q8_swiz, out_grp_tbl);
             };
-            const bool fast_top8 = (n_experts == 256 && !bias && n_expert_used == 8 && config.with_norm &&
+            const bool fast_top8 = (WARP_SIZE == 32 && n_experts == 256 && !bias && n_expert_used == 8 && config.with_norm &&
                     !config.use_sigmoid && !config.use_sqrt_softplus && !config.delayed_softmax &&
                     config.norm_bias == 0.0f && clamp_val <= 0.015625f);
             const auto launch_r2_ncols = [&](auto has_bias_tag, auto static_w_tag, auto fast8_tag) {

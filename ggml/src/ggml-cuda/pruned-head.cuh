@@ -16,6 +16,4 @@ bool ggml_cuda_op_pruned_head_q6k_argmax(
         const ggml_tensor * x,
         ggml_tensor * am);
 
-void ggml_cuda_pruned_head_free_device(int device);
-
 #endif

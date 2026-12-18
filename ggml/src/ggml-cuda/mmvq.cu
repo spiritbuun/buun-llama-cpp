@@ -3306,11 +3306,12 @@ struct moe_group_table_cache_slot {
 
 static std::mutex g_moe_grp_cache_mu;
 static std::atomic<int> g_moe_grp_cache_active_ctxs{0};
-static std::atomic<uint64_t> g_moe_grp_claim_gen{0};
+// Only a claim made by this synchronous fusion attempt can skip invalidation.
+static thread_local uint64_t tl_moe_grp_claim_gen = 0;
 static std::unordered_map<const ggml_backend_cuda_context *, std::vector<moe_group_table_cache_slot>> g_moe_grp_cache_by_ctx;
 
 uint64_t ggml_cuda_moe_group_table_claim_gen() {
-    return g_moe_grp_claim_gen.load(std::memory_order_relaxed);
+    return tl_moe_grp_claim_gen;
 }
 
 moe_group_table * ggml_cuda_moe_group_table_claim(
@@ -3362,12 +3363,12 @@ moe_group_table * ggml_cuda_moe_group_table_claim(
     s.epoch     = ctx.graph_epoch;
     s.n_used    = n_used;
     s.n_tok     = n_tok;
-    g_moe_grp_claim_gen.fetch_add(1, std::memory_order_relaxed);
+    ++tl_moe_grp_claim_gen;
     return s.ptr;
 }
 
 static const moe_group_table * ggml_cuda_moe_group_table_lookup(
-        ggml_backend_cuda_context & ctx, const void * ids_data, int n_used, int n_tok, bool invalidate) {
+        ggml_backend_cuda_context & ctx, const void * ids_data, int n_used, int n_tok, size_t ids_stride, bool invalidate) {
     if (ids_data == nullptr || ctx.curr_stream_no != 0 ||
             g_moe_grp_cache_active_ctxs.load(std::memory_order_relaxed) == 0) {
         return nullptr;
@@ -3380,7 +3381,7 @@ static const moe_group_table * ggml_cuda_moe_group_table_lookup(
     for (auto & s : it->second) {
         if (s.ptr != nullptr && s.dev == ctx.device && s.epoch == ctx.graph_epoch &&
                 s.stream_no == ctx.curr_stream_no && s.ids_data == ids_data &&
-                s.n_used == n_used && s.n_tok == n_tok) {
+                s.n_used == n_used && s.n_tok == n_tok && s.ids_bytes == ids_stride * n_tok * sizeof(int32_t)) {
             if (invalidate) {
                 s.epoch = 0;
             }
@@ -6073,6 +6074,7 @@ static __global__ __launch_bounds__(8 * WARP_SIZE, 2) void shexp_gate_up_swiglu_
 
     auto run_pass = [&](const block_q8_0 * mat_q8, float (&acc)[4]) {
         for (int blk_base = warp * 8; blk_base < n_blk; blk_base += 64) {
+            __syncwarp(); // Finish reading the previous tile before staging another one.
 #ifdef CP_ASYNC_AVAILABLE
 #pragma unroll
             for (int o = lane; o < U4_TILE; o += 32) {
@@ -6901,7 +6903,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
                 (src0->nb[1] % ts_src0) == 0 && (src0->nb[2] % ts_src0) == 0 &&
                 ids->nb[0] == sizeof(int32_t) && (ids->nb[1] % sizeof(int32_t)) == 0) {
             const moe_group_table * cached_tbl = ggml_cuda_moe_group_table_lookup(
-                ctx, ids_d, (int) nchannels_dst, (int) ncols_dst, /*invalidate=*/ false);
+                ctx, ids_d, (int) nchannels_dst, (int) ncols_dst, ids_stride, /*invalidate=*/ false);
             ggml_cuda_pool_alloc<moe_group_table> grp_tbl(ctx.pool());
             const moe_group_table * tbl_ptr = cached_tbl;
             if (tbl_ptr == nullptr) {
@@ -7219,6 +7221,7 @@ static __global__ __launch_bounds__(256, 2) void mul_mat_vec_q_moe_down_reduce_q
             continue;
         }
         const block_q4_K * exp_base = vx_q4 + (size_t) expert * stride_channel_x + (size_t) row0 * 2u + kbx;
+        __syncwarp();
 #ifdef CP_ASYNC_AVAILABLE
 #pragma unroll
         for (int o = lane; o < U4_BLK; o += 32) {
@@ -7935,7 +7938,7 @@ bool ggml_cuda_mmvq_moe_down_reduce(ggml_backend_cuda_context & ctx,
         }
         if (n_tokens >= 2 && n_tokens <= 8) {
             const moe_group_table * cached_tbl = ggml_cuda_moe_group_table_lookup(
-                ctx, down_ids->data, (int) n_expert_used, (int) n_tokens, /*invalidate=*/ true);
+                ctx, down_ids->data, (int) n_expert_used, (int) n_tokens, ids_stride, /*invalidate=*/ true);
             ggml_cuda_pool_alloc<moe_group_table> grp_tbl(ctx.pool());
             const moe_group_table * tbl_ptr = cached_tbl;
             if (tbl_ptr == nullptr) {
@@ -11039,6 +11042,7 @@ static __global__ __launch_bounds__(8 * WARP_SIZE, 2) void mul_mat_vec_q8_0_hc_p
     float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
     for (int blk_base = warp * 8; blk_base < n_blk; blk_base += 64) {
+        __syncwarp();
 #ifdef CP_ASYNC_AVAILABLE
 #pragma unroll
         for (int o = lane; o < U4_TILE; o += 32) {
@@ -11464,6 +11468,7 @@ static __global__ __launch_bounds__(8 * WARP_SIZE, 2) void mul_mat_vec_q8_0_mult
     float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
     for (int blk_base = warp * 8; blk_base < n_blk; blk_base += 64) {
+        __syncwarp();
 #ifdef CP_ASYNC_AVAILABLE
 #pragma unroll
         for (int o = lane; o < U4_TILE; o += 32) {

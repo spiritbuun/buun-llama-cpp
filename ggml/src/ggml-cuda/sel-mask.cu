@@ -43,7 +43,9 @@ static __global__ void sel_mask_f(T * dst, const T * mask, const int64_t n_kv, c
 
 void ggml_cuda_op_sel_mask(ggml_backend_cuda_context & ctx, const ggml_tensor * mask,
         const sel_mask_scatter * scatters, int n_scatters, ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP)
     ctx.invalidate_sel_tile_bmp();
+#endif
     GGML_ASSERT(n_scatters >= 1 && n_scatters <= 2);
     const sel_mask_scatter none = {};
     const sel_mask_scatter & sc1 = n_scatters > 1 ? scatters[1] : none;
@@ -122,7 +124,9 @@ static __global__ void __launch_bounds__(256) sel_mask_live_kernel(
 
 void ggml_cuda_op_sel_mask_live(ggml_backend_cuda_context & ctx, const ggml_tensor * mask,
         const ggml_tensor * sel_idx, const ggml_tensor * live, ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP)
     ctx.invalidate_sel_tile_bmp();
+#endif
     const int64_t n_kv     = dst->ne[0];
     const int64_t n_sel    = sel_idx->ne[0];
     const int64_t n_tokens = sel_idx->ne[1];
@@ -479,24 +483,28 @@ void ggml_cuda_op_sel_mask_topk(ggml_backend_cuda_context & ctx,
     const int64_t n_tokens   = top_k->ne[1];
     const int64_t n_extra    = extra_idxs ? extra_idxs->ne[0] : 0;
     if (n_tokens <= 0 || n_kv <= 0) {
+#if !defined(GGML_USE_HIP)
         ctx.invalidate_sel_tile_bmp();
+#endif
         return;
     }
-    static const bool disable_bmp = []() {
-        const char * e = std::getenv("GGML_CUDA_NO_SEL_TILE_BMP");
-        return e != nullptr && std::atoi(e) != 0;
-    }();
     static const bool disable_sparse_fill = []() {
         const char * e = std::getenv("GGML_CUDA_NO_SEL_SPARSE_FILL");
         return e != nullptr && std::atoi(e) != 0;
     }();
     uint32_t * tile_bmp = nullptr;
     int64_t n_bmp_words = 0;
-    if (!disable_bmp && dst->type == GGML_TYPE_F16 && (n_kv % 32) == 0 && n_kv <= 131072) {
-        tile_bmp = ctx.acquire_sel_tile_bmp(dst->data, n_kv, n_tokens, n_bmp_words, ctx.stream());
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool disable_bmp = []() {
+        const char * e = std::getenv("GGML_CUDA_NO_SEL_TILE_BMP");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    if (!disable_bmp && !ctx.has_concurrent_events && dst->type == GGML_TYPE_F16 && (n_kv % 32) == 0 && n_kv <= 131072) {
+        tile_bmp = ctx.acquire_sel_tile_bmp(dst, n_kv, n_tokens, n_bmp_words, ctx.stream());
     } else {
         ctx.invalidate_sel_tile_bmp();
     }
+#endif
     const size_t smem_bytes = (size_t) (n_top_pool + (tile_bmp ? n_bmp_words : 0)) * sizeof(int32_t);
     if (dst->type == GGML_TYPE_F16) {
         if (sparse_fill_only && !disable_sparse_fill && tile_bmp != nullptr) {

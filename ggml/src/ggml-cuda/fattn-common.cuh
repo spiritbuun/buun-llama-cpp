@@ -1807,10 +1807,24 @@ void launch_fattn(
             sparse_packed);
     }
 
+    const uint32_t * sel_tile_bmp = nullptr;
+    int64_t sel_tile_bmp_stride = 0;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (mask && mask->type == GGML_TYPE_F16 && mask->ne[1] == Q->ne[1] &&
+            mask->ne[2] == 1 && mask->ne[3] == 1 && Q->ne[3] == 1 &&
+            mask->nb[1] == (size_t) mask->ne[0] * sizeof(half) && nbatch_fa == 32) {
+        sel_tile_bmp = ctx.lookup_sel_tile_bmp(mask, mask->ne[0], mask->ne[1], sel_tile_bmp_stride);
+    }
+#endif
+
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
-    const bool scan_mask = !ordered_ids && !use_sparse && mask && mask->ne[2] == 1 && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
+    // The scanner reads complete query tiles. Sparse fill leaves inactive cells unwritten.
+    const bool scan_mask = !sel_tile_bmp && !ordered_ids && !use_sparse && mask && mask->ne[2] == 1 &&
+        mask->ne[1] >= int64_t(ntiles_x) * ncols1 && mask->ne[3] == Q->ne[3] &&
+        K->ne[1] % FATTN_KQ_STRIDE == 0 &&
+        (Q->ne[1] >= 1024 || Q->ne[3] > 1);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
@@ -1969,19 +1983,6 @@ void launch_fattn(
     const uint3 ne01 = init_fastdiv_values(Q->ne[1]);
 
     GGML_ASSERT(block_dim.x % warp_size == 0);
-
-    const uint32_t * sel_tile_bmp = nullptr;
-    int64_t sel_tile_bmp_stride = 0;
-    static const bool disable_sel_tile_bmp = []() {
-        const char * e = std::getenv("GGML_CUDA_NO_SEL_TILE_BMP");
-        return e != nullptr && std::atoi(e) != 0;
-    }();
-    if (!disable_sel_tile_bmp && mask != nullptr && mask->type == GGML_TYPE_F16 &&
-            mask->ne[1] == Q->ne[1] && mask->ne[2] == 1 && mask->ne[3] == 1 && Q->ne[3] == 1 &&
-            mask->nb[1] == (size_t) mask->ne[0] * sizeof(half) &&
-            nbatch_fa == 32) {
-        sel_tile_bmp = ctx.lookup_sel_tile_bmp(mask->data, mask->ne[0], mask->ne[1], sel_tile_bmp_stride);
-    }
 
     const fattn_bias_indexed bias_arg = {
         bias      ? (const float   *) bias->data      : nullptr,

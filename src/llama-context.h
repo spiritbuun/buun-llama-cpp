@@ -774,7 +774,7 @@ public:
     void set_dflash_block_size(int n);
     void set_dflash_n_emit(int n);
     void set_dflash_argmax(bool enable);
-    void set_dflash_target_argmax(int32_t k);
+    void set_dflash_target_argmax(int32_t k, bool ids_only = false);
     void set_dflash_target_mmq_batch(int32_t n_tokens);
     void set_dflash_fused_inject(bool enable);
 
