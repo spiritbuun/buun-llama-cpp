@@ -2815,13 +2815,143 @@ bool llama_context::set_mtp_h_feed(llama_context * src_ctx, const llama_mtp_h_ov
         return false;
     }
 
-    mtp_h_feed.src_ctx = src_ctx;
+    mtp_h_feed.src_ctx   = src_ctx;
+    mtp_h_feed.preloaded = false;
     if (overrides != nullptr && n_overrides > 0) {
         mtp_h_feed.overrides.assign(overrides, overrides + n_overrides);
     } else {
         mtp_h_feed.overrides.clear();
     }
     cparams.mtp_h_dev_input = mtp_h_feed_buf;
+    return true;
+}
+
+bool llama_context::mtp_preload_h_feed(
+        llama_context * src_ctx,
+        llama_seq_id    seq_id,
+        const float *   host_row0,
+        int32_t         stage_row0,
+        int32_t         n_stage_rows) {
+    if (!src_ctx || src_ctx == this || seq_id < 0 || stage_row0 < 0 || n_stage_rows <= 0) {
+        return false;
+    }
+    const int64_t n_embd_out = (int64_t) model.hparams.n_embd_out();
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || model.arch != LLM_ARCH_QWEN4EXP ||
+            mtp_h_feed_buf == nullptr || mtp_carry_buf == nullptr || mtp_h_feed_backend == nullptr ||
+            src_ctx->mtp_h_stage == nullptr || src_ctx->mtp_h_stage_backend == nullptr ||
+            n_embd_out <= 0 ||
+            mtp_h_feed_buf->ne[0] != n_embd_out ||
+            src_ctx->mtp_h_stage->ne[0] != n_embd_out ||
+            seq_id >= mtp_carry_buf->ne[1] ||
+            stage_row0 + n_stage_rows > src_ctx->mtp_h_stage_valid_rows ||
+            stage_row0 + n_stage_rows > src_ctx->mtp_h_stage->ne[1] ||
+            1 + n_stage_rows > mtp_h_feed_buf->ne[1]) {
+        return false;
+    }
+    ggml_backend_t backend_src = src_ctx->mtp_h_stage_backend;
+    ggml_backend_t backend_dst = mtp_h_feed_backend;
+    if (ggml_backend_get_device(backend_src) != ggml_backend_get_device(backend_dst)) {
+        return false;
+    }
+
+    const size_t row_bytes = (size_t) n_embd_out * sizeof(float);
+
+    // 1) Populate row 0 of mtp_h_feed_buf from host_row0 (if given) or mtp_carry_buf[seq_id] (GPU D2D).
+    if (host_row0 != nullptr) {
+        ggml_backend_tensor_set_async(backend_dst, mtp_h_feed_buf, host_row0, 0, row_bytes);
+    } else {
+        ggml_tensor src0 = *mtp_carry_buf;
+        src0.ne[0] = n_embd_out; src0.ne[1] = 1; src0.ne[2] = 1; src0.ne[3] = 1;
+        src0.nb[0] = sizeof(float); src0.nb[1] = row_bytes; src0.nb[2] = row_bytes; src0.nb[3] = row_bytes;
+        src0.data  = (char *) mtp_carry_buf->data + (size_t) seq_id * row_bytes;
+
+        ggml_tensor dst0 = *mtp_h_feed_buf;
+        dst0.ne[0] = n_embd_out; dst0.ne[1] = 1; dst0.ne[2] = 1; dst0.ne[3] = 1;
+        dst0.nb[0] = sizeof(float); dst0.nb[1] = row_bytes; dst0.nb[2] = row_bytes; dst0.nb[3] = row_bytes;
+        dst0.data  = mtp_h_feed_buf->data;
+
+        ggml_backend_tensor_copy_async(backend_dst, backend_dst, &src0, &dst0);
+    }
+
+    // 2) Copy rows 1..n_stage_rows from ctx_tgt->mtp_h_stage[stage_row0..] on backend_dst's stream.
+    ggml_tensor src_s = *src_ctx->mtp_h_stage;
+    src_s.ne[0] = n_embd_out; src_s.ne[1] = n_stage_rows; src_s.ne[2] = 1; src_s.ne[3] = 1;
+    src_s.nb[0] = sizeof(float); src_s.nb[1] = row_bytes;
+    src_s.nb[2] = row_bytes * (size_t) n_stage_rows; src_s.nb[3] = src_s.nb[2];
+    src_s.data  = (char *) src_ctx->mtp_h_stage->data + (size_t) stage_row0 * row_bytes;
+
+    ggml_tensor dst_s = *mtp_h_feed_buf;
+    dst_s.ne[0] = n_embd_out; dst_s.ne[1] = n_stage_rows; dst_s.ne[2] = 1; dst_s.ne[3] = 1;
+    dst_s.nb[0] = sizeof(float); dst_s.nb[1] = row_bytes;
+    dst_s.nb[2] = row_bytes * (size_t) n_stage_rows; dst_s.nb[3] = dst_s.nb[2];
+    dst_s.data  = (char *) mtp_h_feed_buf->data + row_bytes;
+
+    if (backend_src != backend_dst && src_ctx->mtp_h_stage_ready_event != nullptr) {
+        ggml_backend_event_wait(backend_dst, src_ctx->mtp_h_stage_ready_event);
+        ggml_backend_tensor_copy_async(backend_dst, backend_dst, &src_s, &dst_s);
+        if (src_ctx->mtp_h_stage_read_done_event != nullptr) {
+            ggml_backend_event_record(src_ctx->mtp_h_stage_read_done_event, backend_dst);
+            src_ctx->mtp_h_stage_read_done_armed = true;
+        }
+    } else {
+        if (backend_src != backend_dst) {
+            if (mtp_h_feed_done_event != nullptr) {
+                ggml_backend_event_record(mtp_h_feed_done_event, backend_dst);
+                ggml_backend_event_wait(backend_src, mtp_h_feed_done_event);
+            } else {
+                ggml_backend_synchronize(backend_dst);
+            }
+        }
+        ggml_backend_tensor_copy_async(backend_src, backend_dst, &src_s, &dst_s);
+    }
+    is_synchronized = false;
+    return true;
+}
+
+void llama_context::set_mtp_h_feed_preloaded(bool enable) {
+    mtp_h_feed.src_ctx = nullptr;
+    mtp_h_feed.overrides.clear();
+    if (enable && mtp_h_feed_buf != nullptr) {
+        mtp_h_feed.preloaded    = true;
+        cparams.mtp_h_dev_input = mtp_h_feed_buf;
+    } else {
+        mtp_h_feed.preloaded    = false;
+        cparams.mtp_h_dev_input = nullptr;
+    }
+}
+
+bool llama_context::mtp_carry_from_feed(llama_seq_id seq_id, int32_t feed_row) {
+    if (seq_id < 0 || feed_row < 0 || mtp_h_feed_buf == nullptr || mtp_carry_buf == nullptr ||
+            mtp_h_feed_backend == nullptr || seq_id >= mtp_carry_buf->ne[1] ||
+            feed_row >= mtp_h_feed_buf->ne[1]) {
+        return false;
+    }
+    const int64_t n_embd_out = mtp_h_feed_buf->ne[0];
+    const size_t  row_bytes  = (size_t) n_embd_out * sizeof(float);
+
+    ggml_tensor src_v = *mtp_h_feed_buf;
+    src_v.ne[0] = n_embd_out; src_v.ne[1] = 1; src_v.ne[2] = 1; src_v.ne[3] = 1;
+    src_v.nb[0] = sizeof(float); src_v.nb[1] = row_bytes; src_v.nb[2] = row_bytes; src_v.nb[3] = row_bytes;
+    src_v.data  = (char *) mtp_h_feed_buf->data + (size_t) feed_row * row_bytes;
+
+    ggml_tensor dst_v = *mtp_carry_buf;
+    dst_v.ne[0] = n_embd_out; dst_v.ne[1] = 1; dst_v.ne[2] = 1; dst_v.ne[3] = 1;
+    dst_v.nb[0] = sizeof(float); dst_v.nb[1] = row_bytes; dst_v.nb[2] = row_bytes; dst_v.nb[3] = row_bytes;
+    dst_v.data  = (char *) mtp_carry_buf->data + (size_t) seq_id * row_bytes;
+
+    ggml_backend_tensor_copy_async(mtp_h_feed_backend, mtp_h_feed_backend, &src_v, &dst_v);
+    is_synchronized = false;
+    return true;
+}
+
+bool llama_context::mtp_feed_row_to_host(int32_t feed_row, float * dst) {
+    if (!dst || feed_row < 0 || mtp_h_feed_buf == nullptr || mtp_h_feed_backend == nullptr ||
+            feed_row >= mtp_h_feed_buf->ne[1]) {
+        return false;
+    }
+    const size_t row_bytes = (size_t) mtp_h_feed_buf->ne[0] * sizeof(float);
+    ggml_backend_tensor_get_async(mtp_h_feed_backend, mtp_h_feed_buf, dst, (size_t) feed_row * row_bytes, row_bytes);
+    ggml_backend_synchronize(mtp_h_feed_backend);
     return true;
 }
 
@@ -6051,7 +6181,7 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
 
     const int64_t n_vocab = vocab.n_tokens();
     const bool    mtp_embd = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                             (batch_inp.embd != nullptr || mtp_h_feed.src_ctx != nullptr);
+                             (batch_inp.embd != nullptr || mtp_h_feed.src_ctx != nullptr || mtp_h_feed.preloaded);
     // DFlash fused injection: embd batches carry raw concatenated target features
     // (encoder input width); the decode graph applies fc + enc-norm itself
     const bool    dflash_fused = cparams.dflash_fused_inject && batch_inp.embd;
@@ -10214,6 +10344,25 @@ void llama_mtp_draft_chain_seed(llama_context * ctx, llama_token token, const fl
 
 bool llama_mtp_draft_chain_seed_from_carry(llama_context * ctx, llama_seq_id seq_id, llama_token token) {
     return ctx ? ctx->mtp_draft_chain_seed_from_carry(seq_id, token) : false;
+}
+
+bool llama_mtp_preload_h_feed(llama_context * ctx_dft, llama_context * ctx_tgt,
+        llama_seq_id seq_id, const float * host_row0, int32_t stage_row0, int32_t n_stage_rows) {
+    return ctx_dft ? ctx_dft->mtp_preload_h_feed(ctx_tgt, seq_id, host_row0, stage_row0, n_stage_rows) : false;
+}
+
+void llama_mtp_set_h_feed_preloaded(llama_context * ctx_dft, bool enable) {
+    if (ctx_dft) {
+        ctx_dft->set_mtp_h_feed_preloaded(enable);
+    }
+}
+
+bool llama_mtp_carry_from_feed(llama_context * ctx_dft, llama_seq_id seq_id, int32_t feed_row) {
+    return ctx_dft ? ctx_dft->mtp_carry_from_feed(seq_id, feed_row) : false;
+}
+
+bool llama_mtp_feed_row_to_host(llama_context * ctx_dft, int32_t feed_row, float * dst) {
+    return ctx_dft ? ctx_dft->mtp_feed_row_to_host(feed_row, dst) : false;
 }
 
 void llama_mtp_draft_chain_record(llama_context * ctx, int32_t i) {

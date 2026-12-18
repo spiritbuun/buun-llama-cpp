@@ -528,13 +528,17 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     int sections[4];
     std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
 
-    // Greedy draft chain: a 1-token draft step reads its token and hidden row from
-    // the device stages and writes its argmax token and next hidden row back.
-    const bool chain = cparams.mtp_chain_tok && n_tokens == 1 && n_outputs == 1;
+    // Greedy draft chain:
+    // - chain_out (n_outputs == 1): writes argmax token, prob, and next hidden row to device stages.
+    // - chain_in  (n_tokens == 1 && chain_out): reads token and hidden row from device stages.
+    // - fused catch-up + draft 0 (n_tokens > 1 && chain_out): populates KV for all n_tokens rows
+    //   from mtp_h_dev_input, slices to the single output row before FFN/LM-head, and writes stages.
+    const bool chain_out = cparams.mtp_chain_tok != nullptr && n_outputs == 1;
+    const bool chain_in  = chain_out && n_tokens == 1;
 
-    ggml_tensor * tokens = chain ? cparams.mtp_chain_tok : nullptr;
-    ggml_tensor * h      = chain ? ggml_reshape_2d(ctx0, cparams.mtp_chain_h, hparams.n_embd_out(), 1) : nullptr;
-    if (!chain) {
+    ggml_tensor * tokens = chain_in ? cparams.mtp_chain_tok : nullptr;
+    ggml_tensor * h      = chain_in ? ggml_reshape_2d(ctx0, cparams.mtp_chain_h, hparams.n_embd_out(), 1) : nullptr;
+    if (!chain_in) {
         auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_out());
 
         inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
@@ -562,7 +566,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     }
 
     ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
-    ggml_tensor * tok_embd = chain && cparams.mtp_chain_e
+    ggml_tensor * tok_embd = chain_in && cparams.mtp_chain_e
             ? ggml_reshape_2d(ctx0, cparams.mtp_chain_e, n_embd, 1)
             : build_get_rows_embd(tok_embd_w, tokens);
     cb(tok_embd, "mtp_tok_embd", il);
@@ -629,6 +633,21 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
         // Its attention/FFN outputs do not feed a later layer or recurrent state.
         return;
     }
+
+    // Fused catch-up + draft-0: KV/kpool for all n_tokens rows is now populated.
+    // Slice to the single output row before HC combine, MoE FFN, HC head, and LM head
+    // so everything below runs at T=1 speed.
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    bool sliced_early = false;
+    if (inp_out_ids != nullptr && chain_out && !chain_in) {
+        cur    = ggml_get_rows(ctx0, cur, inp_out_ids);
+        inpL   = ggml_reshape_3d(ctx0,
+                    ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, inpL, hc*n_embd, n_tokens), inp_out_ids),
+                    n_embd, hc, n_outputs);
+        inject = ggml_get_rows(ctx0, inject, inp_out_ids);
+        sliced_early = true;
+    }
+
     inpL = build_hc_combine(inpL, cur, inject, il);
     cb(inpL, "mtp_hc_attn_post", il);
 
@@ -643,21 +662,20 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     inpL = build_hc_combine(inpL, cur, inject, il);
     cb(inpL, "mtp_l_out", il);
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
-    ggml_tensor * flat = ggml_reshape_2d(ctx0, inpL, hc*n_embd, n_tokens);
-    ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
+    ggml_tensor * flat     = ggml_reshape_2d(ctx0, inpL, hc*n_embd, sliced_early ? n_outputs : n_tokens);
+    ggml_tensor * flat_out = (!sliced_early && inp_out_ids) ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
 
     if (cparams.embeddings) {
         res->t_embd = flat_out;
     }
 
-    if (cparams.embeddings_nextn && !chain) {
+    if (cparams.embeddings_nextn && !chain_out) {
         ggml_tensor * h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
         cb(h_nextn, "h_nextn", -1);
         res->t_h_nextn = h_nextn;
     }
 
-    if (inp_out_ids) {
+    if (!sliced_early && inp_out_ids) {
         inpL = ggml_reshape_3d(ctx0, flat_out, n_embd, hc, n_outputs);
     }
 
@@ -686,7 +704,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     cb(cur, "result_output", -1);
     // a trimmed target head maps its rows back to target token ids
     const bool d2t_head = d2t_eff != nullptr;
-    if (chain) {
+    if (chain_out) {
         ggml_tensor * head_tok = ggml_argmax(ctx0, cur);
         ggml_tensor * tok = head_tok;
         if (d2t_head) {

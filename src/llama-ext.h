@@ -289,6 +289,16 @@ LLAMA_API void llama_mtp_draft_chain_seed(struct llama_context * ctx, llama_toke
 // Seed the stages asynchronously from the device-resident carry row for seq_id (no host sync).
 // Returns false when unsupported (host-embedding trimmed vocab or carry buffer unavailable).
 LLAMA_API bool llama_mtp_draft_chain_seed_from_carry(struct llama_context * ctx, llama_seq_id seq_id, llama_token token);
+// Preload ctx_dft->mtp_h_feed_buf[0..n_stage_rows] on GPU D2D (row 0 = carry/host_row0, rows 1..n_stage_rows = ctx_tgt->mtp_h_stage[stage_row0..]).
+LLAMA_API bool llama_mtp_preload_h_feed(struct llama_context * ctx_dft, struct llama_context * ctx_tgt,
+                                        llama_seq_id seq_id, const float * host_row0,
+                                        int32_t stage_row0, int32_t n_stage_rows);
+// Bind/unbind preloaded mtp_h_feed_buf directly as graph input without copying in process_ubatch.
+LLAMA_API void llama_mtp_set_h_feed_preloaded(struct llama_context * ctx_dft, bool enable);
+// Copy mtp_h_feed_buf[feed_row] -> mtp_carry_buf[seq_id] on GPU D2D (same stream, zero sync).
+LLAMA_API bool llama_mtp_carry_from_feed(struct llama_context * ctx_dft, llama_seq_id seq_id, int32_t feed_row);
+// Read mtp_h_feed_buf[feed_row] back to host (lazy fallback for get_state).
+LLAMA_API bool llama_mtp_feed_row_to_host(struct llama_context * ctx_dft, int32_t feed_row, float * dst);
 // After a draft decode: queue the drafted token and its confidence (top-1 share
 // of the top-10 softmax) into history slot i (async).
 LLAMA_API void llama_mtp_draft_chain_record(struct llama_context * ctx, int32_t i);

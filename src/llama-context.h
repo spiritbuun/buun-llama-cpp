@@ -796,6 +796,11 @@ public:
     bool    set_mtp_h_feed(llama_context * src_ctx, const llama_mtp_h_override * overrides, int32_t n_overrides);
     bool    mtp_carry_from_stage(llama_context * src_ctx, llama_seq_id seq_id, int32_t stage_row);
     bool    mtp_carry_to_host(llama_seq_id seq_id, float * dst);
+    bool    mtp_preload_h_feed(llama_context * src_ctx, llama_seq_id seq_id, const float * host_row0,
+                               int32_t stage_row0, int32_t n_stage_rows);
+    void    set_mtp_h_feed_preloaded(bool enable);
+    bool    mtp_carry_from_feed(llama_seq_id seq_id, int32_t feed_row);
+    bool    mtp_feed_row_to_host(int32_t feed_row, float * dst);
     // staged injection (this ctx = drafter): bind the target's stage + set rows
     void set_dflash_inject_stage(ggml_tensor * stage);
     void set_dflash_inject_rows(const int32_t * rows, int32_t n);
@@ -976,7 +981,8 @@ public:
     bool                       ensure_mtp_h_feed_buf(ggml_backend_dev_t dev);
 
     struct mtp_h_feed_state {
-        llama_context *                   src_ctx = nullptr;
+        llama_context *                   src_ctx   = nullptr;
+        bool                              preloaded = false;
         std::vector<llama_mtp_h_override> overrides;
     } mtp_h_feed;
 
