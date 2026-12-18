@@ -946,14 +946,16 @@ clip_image_size mtmd_image_preprocessor_longest_edge::get_target_size(const clip
 
     // the original pixtral model doesn't have n_merge
     const int cur_merge = hparams.n_merge == 0 ? 1 : hparams.n_merge;
+    const int longest_edge = (hparams.image_floor_before_align || hparams.image_round_half_even)
+        ? std::min(hparams.image_longest_edge, std::max(size.width, size.height))
+        : hparams.image_longest_edge;
     return img_tool::calc_size_preserved_ratio(
         size,
         {
             /* align_size   */ hparams.patch_size * cur_merge,
             /* min_pixels   */ std::max(0, hparams.image_min_pixels),
             /* max_pixels   */ std::max(0, hparams.image_max_pixels),
-            /* longest_edge */ std::min(hparams.image_longest_edge,
-                                        std::max(size.width, size.height)),
+            /* longest_edge */ longest_edge,
         });
 }
 

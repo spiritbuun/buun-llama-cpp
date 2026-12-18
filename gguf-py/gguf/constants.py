@@ -672,7 +672,6 @@ class MODEL_ARCH(IntEnum):
     EAGLE3           = auto()
     DFLASH           = auto()
     MISTRAL4         = auto()
-    NEMOCHONK        = auto()
     PADDLEOCR        = auto()
     MIMO2            = auto()
     STEP35           = auto()
@@ -696,6 +695,7 @@ class MODEL_ARCH(IntEnum):
     DEEPSEEK41 = 252
     INKLING2 = 253
     INKLING2_LOOP = 254
+    NEMOCHONK = 255
 
 
 class VISION_PROJECTOR_TYPE(IntEnum):

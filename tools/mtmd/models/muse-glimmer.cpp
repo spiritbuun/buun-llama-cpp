@@ -62,6 +62,9 @@ ggml_cgraph * clip_graph_muse_glimmer::build() {
         x = build_inp_temporal_merge();                                        // [n_patches_x, n_patches_y, n_embd, 1]
         x = ggml_reshape_2d(ctx0, x, n_tok, n_embd);
         x = ggml_cont(ctx0, ggml_transpose(ctx0, x));                          // [n_embd, n_tok]
+        if (model.patch_bias != nullptr) {
+            x = ggml_add(ctx0, x, model.patch_bias);
+        }
     } else if (n_batch == 2) {
         ggml_tensor * inp_raw = build_inp_raw();
         const size_t nb1 = ggml_row_size(inp_raw->type, img.nx());
@@ -72,6 +75,9 @@ ggml_cgraph * clip_graph_muse_glimmer::build() {
         x = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_avg, patch_size, patch_size, 0, 0, 1, 1);
         x = ggml_reshape_2d(ctx0, x, n_tok, n_embd);
         x = ggml_cont(ctx0, ggml_transpose(ctx0, x));                          // [n_embd, n_tok]
+        if (model.patch_bias != nullptr) {
+            x = ggml_add(ctx0, x, model.patch_bias);
+        }
     } else {
         x = build_inp();                                                       // [n_embd, n_tok, 1]
     }
