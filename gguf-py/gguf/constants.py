@@ -6436,6 +6436,7 @@ class VisionProjectorType:
     MIMO_AUDIO     = "mimo_audio"
     GRANITE4_VISION = "granite4_vision"
     MUSE_GLIMMER   = "muse-glimmer"
+    MUSE_GLIMMER_1_5 = "muse-glimmer-1.5"
     INKLING2V      = "inkling2v"
 
 

@@ -27,7 +27,7 @@
 #include <vector>
 
 // remember to bump this if the serialization format changes
-#define MTMD_SERIALIZATION_VERSION 2
+#define MTMD_SERIALIZATION_VERSION 3
 
 struct mtmd_serialization {
     // note: using 64-bit here for future-proofing
@@ -121,6 +121,7 @@ void clip_image_f32::deserialize(mtmd_serialization & ser) {
 void clip_image_f32_batch::serialize(mtmd_serialization & ser) const {
     // remember to bump MTMD_SERIALIZATION_VERSION if this is changed
     ser.write(is_audio);
+    ser.write(is_video);
     ser.write<uint64_t>(entries.size());
     for (const auto & entry : entries) {
         entry.serialize(ser);
@@ -128,6 +129,7 @@ void clip_image_f32_batch::serialize(mtmd_serialization & ser) const {
 }
 void clip_image_f32_batch::deserialize(mtmd_serialization & ser) {
     is_audio = ser.read<bool>();
+    is_video = ser.read<bool>();
     uint64_t n = ser.read<uint64_t>();
     constexpr size_t min_entry_bytes = sizeof(uint8_t) * 2 + sizeof(int32_t) * 3;
     if (n > (ser.data.size() - ser.read_pos) / min_entry_bytes) {
@@ -499,6 +501,8 @@ struct mtmd_context {
     // these are not token, but strings used to mark the beginning and end of image/audio embeddings
     std::string img_beg;
     std::string img_end;
+    std::string vid_beg;
+    std::string vid_end;
     std::string aud_beg;
     std::string aud_end;
 
@@ -710,9 +714,12 @@ struct mtmd_context {
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
                 } break;
             case PROJECTOR_TYPE_MUSE_GLIMMER:
+            case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
                 {
                     img_beg = "<|image_start|>";
                     img_end = "<|image_end|>";
+                    vid_beg = "<|vid_start|>";
+                    vid_end = "<|vid_end|>";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_muse_glimmer>(ctx_v);
                 } break;
             case PROJECTOR_TYPE_INKLING2V:
@@ -1233,6 +1240,8 @@ struct mtmd_tokenizer {
         for (auto & p : parts) {
             if (p.bitmap != nullptr && p.bitmap->lazy_callback) {
                 LOG_DBG("%s: expanding lazy bitmap\n", __func__);
+                const size_t start_idx = expanded.size();
+                bool has_video_frame = false;
                 for (size_t i = 0;; i++) {
                     char * out_str = nullptr;
                     mtmd_bitmap * out_bm = nullptr;
@@ -1246,12 +1255,15 @@ struct mtmd_tokenizer {
                     if (res == 0) {
                         // OK, append the returned chunk; lazy part is not yet added
                         if (out_bm) {
+                            if (out_bm->mergeable) {
+                                has_video_frame = true;
+                            }
                             auto & ptr = bm_from_lazy.emplace_back(out_bm); // remember to free it later
                             expanded.push_back({"", ptr.ptr.get()});
                             LOG_DBG("%s: lazy callback returned bitmap with dimensions %d x %d\n", __func__, out_bm->nx, out_bm->ny);
                         } else if (out_str) {
                             auto & ptr = text_from_lazy.emplace_back(out_str); // remember to free it later
-                            expanded.push_back({ptr, nullptr, parse_special});
+                            expanded.push_back({ptr, nullptr, parse_special || has_video_frame});
                             LOG_DBG("%s: lazy callback returned text: %s\n", __func__, out_str);
                         }
                     } else if (res == -1) {
@@ -1260,6 +1272,19 @@ struct mtmd_tokenizer {
                     } else if (res == -2) {
                         // error
                         throw std::runtime_error(string_format("lazy callback returned error"));
+                    }
+                }
+                if (has_video_frame) {
+                    for (size_t j = start_idx; j < expanded.size(); ++j) {
+                        if (expanded[j].bitmap == nullptr) {
+                            expanded[j].parse_special = true;
+                        }
+                    }
+                    if (!ctx->vid_beg.empty()) {
+                        expanded.insert(expanded.begin() + start_idx, {ctx->vid_beg, nullptr, true});
+                    }
+                    if (!ctx->vid_end.empty()) {
+                        expanded.push_back({ctx->vid_end, nullptr, true});
                     }
                 }
             } else {
@@ -1379,7 +1404,13 @@ struct mtmd_tokenizer {
                 return 2;
             }
 
-            if (!ctx->img_beg.empty()) {
+            // MuseGlimmer wraps the whole video with <|vid_start|>...<|vid_end|> and separates groups with
+            // <|vid_frame_separator|> (no <|image_start|>/<|image_end|> around individual video frame pairs).
+            const bool is_video = bitmaps[0]->mergeable;
+            const bool is_glimmer = ctx->proj_type_v() == PROJECTOR_TYPE_MUSE_GLIMMER ||
+                                    ctx->proj_type_v() == PROJECTOR_TYPE_MUSE_GLIMMER_1_5;
+            const bool emit_img_markers = !(is_glimmer && is_video);
+            if (emit_img_markers && !ctx->img_beg.empty()) {
                 add_text(ctx->img_beg, true); // add image begin token
             }
 
@@ -1405,7 +1436,9 @@ struct mtmd_tokenizer {
                 img_u8.cpy_buf(bmp->get_ro_buf());
 
                 // preprocess image
-                mtmd_image_preproc_out tmp_preproc_out = ctx->image_preproc->preprocess(img_u8);
+                mtmd_image_preproc_out tmp_preproc_out = is_video
+                    ? ctx->image_preproc->preprocess_video_frame(img_u8)
+                    : ctx->image_preproc->preprocess(img_u8);
 
                 // move entries and grid dimensions to the "global" preproc_out
                 for (auto & entry : tmp_preproc_out.entries) {
@@ -1522,7 +1555,7 @@ struct mtmd_tokenizer {
 
                 size_t n_tokens = 0;
                 for (auto & e : preproc_out.entries) {
-                    n_tokens += clip_n_output_tokens(ctx->ctx_v, &e);
+                    n_tokens += clip_n_output_tokens(ctx->ctx_v, &e, is_video);
                     if (clip_model_n_temporal_merge(ctx->ctx_v) == 2) {
                         // [QWEN_VIDEO] pair input is merged to the same embd, so only count as one image
                         break;
@@ -1536,8 +1569,8 @@ struct mtmd_tokenizer {
 
                 if (mtmd_decode_use_mrope(ctx)) {
                     // for Qwen2VL, we need this information for M-RoPE decoding positions
-                    image_tokens->nx = clip_n_output_tokens_x(ctx->ctx_v, &preproc_out.entries[0]);
-                    image_tokens->ny = clip_n_output_tokens_y(ctx->ctx_v, &preproc_out.entries[0]);
+                    image_tokens->nx = clip_n_output_tokens_x(ctx->ctx_v, &preproc_out.entries[0], is_video);
+                    image_tokens->ny = clip_n_output_tokens_y(ctx->ctx_v, &preproc_out.entries[0], is_video);
                 } else {
                     // other models, we only need the total number of tokens
                     image_tokens->nx = n_tokens;
@@ -1555,6 +1588,7 @@ struct mtmd_tokenizer {
 
                 clip_image_f32_batch batch_f32;
                 batch_f32.is_audio = false;
+                batch_f32.is_video = is_video;
                 batch_f32.entries = std::move(preproc_out.entries);
                 // do NOT use preproc_out from this point on, it's moved
 
@@ -1575,7 +1609,7 @@ struct mtmd_tokenizer {
                 cur.entries.emplace_back(std::move(chunk));
             }
 
-            if (!ctx->img_end.empty()) {
+            if (emit_img_markers && !ctx->img_end.empty()) {
                 add_text(ctx->img_end, true); // add image end token
             }
 

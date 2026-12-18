@@ -76,12 +76,12 @@ void clip_free(struct clip_ctx * ctx);
 // TODO: should be enum, not string
 const char * clip_patch_merge_type(const struct clip_ctx * ctx);
 
-int clip_n_output_tokens(const clip_ctx * ctx, const clip_image_f32 * img);
+int clip_n_output_tokens(const clip_ctx * ctx, const clip_image_f32 * img, bool is_video = false);
 
 // for M-RoPE, this will be the number of token positions in X and Y directions
 // for other models, X will be the total number of tokens and Y will be 1
-int clip_n_output_tokens_x(const clip_ctx * ctx, const clip_image_f32 * img);
-int clip_n_output_tokens_y(const clip_ctx * ctx, const clip_image_f32 * img);
+int clip_n_output_tokens_x(const clip_ctx * ctx, const clip_image_f32 * img, bool is_video = false);
+int clip_n_output_tokens_y(const clip_ctx * ctx, const clip_image_f32 * img, bool is_video = false);
 
 // this should be equal to the embedding dimension of the text model
 int clip_n_mmproj_embd(const struct clip_ctx * ctx);
