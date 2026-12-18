@@ -958,7 +958,9 @@ public:
     ggml_tensor *              mtp_chain_e       = nullptr;
     ggml_tensor *              mtp_chain_embd    = nullptr;
     bool                       mtp_chain_need_prob = true;
-    static constexpr int32_t   mtp_chain_hist_max = 64; // history: tokens, then as many probs
+    static constexpr int32_t   mtp_chain_hist_max  = 64; // history: tokens, then as many probs
+    static constexpr int32_t   mtp_chain_seed_ring = 16; // pinned seed token slots to avoid H2D overwrite races
+    uint32_t                   mtp_chain_seed_slot = 0;
 
     // MTP device-resident t_h_nextn staging (target ctx) + device-resident D2D feed (draft ctx)
     ggml_context_ptr           mtp_h_stage_ctx;

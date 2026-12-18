@@ -500,7 +500,9 @@ llama_model_qwen4exp::~llama_model_qwen4exp() {
 
 void llama_model_qwen4exp::prefetch_tokens(const llama_ubatch & ubatch, const llama_memory_i * mem) const {
     if (hparams.ple_n_heads == 0 || per_layer_tok_embd == nullptr ||
-            ubatch.token == nullptr || ubatch.n_tokens == 0 || mem == nullptr) {
+            ubatch.token == nullptr || ubatch.pos == nullptr ||
+            ubatch.n_seq_id == nullptr || ubatch.seq_id == nullptr ||
+            ubatch.n_tokens == 0 || mem == nullptr) {
         return;
     }
 

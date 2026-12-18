@@ -19829,6 +19829,7 @@ static const ggml_tensor * ggml_cuda_find_prescalable_shgate_w(
     return nullptr;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // Fuse MTP draft-chain tail:
 //   head_tok = ARGMAX(logits) -> [GET_ROWS(d2t, head_tok)] -> CPY(mtp_chain_tok)
 //   -> SOFT_MAX(reshape(logits)) -> ARGMAX(probs) -> GET_ROWS(reshape(probs), am_probs) -> CPY(mtp_chain_p)
@@ -19918,7 +19919,7 @@ static int ggml_cuda_try_fuse_argmax_top1_prob(
     memcpy(&sm_scale, &sm->op_params[0], sizeof(float));
     memcpy(&sm_bias,  &sm->op_params[1], sizeof(float));
     if (sm->src[0] != sm_in || sm->src[1] != nullptr || sm->src[2] != nullptr ||
-            sm_scale != 1.0f || sm_bias != 0.0f ||
+            sm->view_src != nullptr || sm_scale != 1.0f || sm_bias != 0.0f ||
             (sm->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
             ggml_node_get_use_count(cgraph, pos) != 2 ||
             sm->type != GGML_TYPE_F32 || !ggml_is_contiguous(sm)) {
@@ -19999,6 +20000,7 @@ static int ggml_cuda_try_fuse_argmax_top1_prob(
     ggml_cuda_argmax_top1_prob(ctx, logits, d2t, cpy_tok, cpy_p);
     return pos - i;
 }
+#endif // !GGML_USE_HIP && !GGML_USE_MUSA
 
 static int ggml_cuda_try_fuse(
         ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,

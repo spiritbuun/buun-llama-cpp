@@ -3205,13 +3205,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             common_batch_add(batch, deferred_catchup_tokens[r], deferred_catchup_pos[r], { 0 }, false);
         }
         float * saved_embd = batch.embd;
+        struct preload_scope_guard {
+            llama_context * ctx;
+            llama_batch   * b;
+            float         * orig_embd;
+            ~preload_scope_guard() {
+                llama_mtp_set_h_feed_preloaded(ctx, false);
+                b->embd = orig_embd;
+            }
+        } guard { ctx_dft, &batch, saved_embd };
         batch.embd = nullptr;
         llama_mtp_set_h_feed_preloaded(ctx_dft, true);
         const int32_t rc = llama_decode(ctx_dft, batch);
-        llama_mtp_set_h_feed_preloaded(ctx_dft, false);
-        batch.embd = saved_embd;
         if (rc != 0) {
             SPC_ERR("flush_deferred_catchup: llama_decode(ctx_dft) failed rc=%d\n", (int) rc);
+            sequence_transition(0, common_speculative_sequence_event::target_restored_without_draft);
             return false;
         }
         if (llama_mtp_carry_from_feed(ctx_dft, 0, n_keep)) {
@@ -3616,7 +3624,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // only need the final row in pending_h.
         // When device staging is active, keep carry & verify rows on GPU (zero D2H sync).
         auto retain_target_hidden_rows = [&]() -> bool {
-            if (use_dev_h_stage) {
+            // Device-resident verify rows reference ctx_tgt->mtp_h_stage directly; restrict to
+            // single-slot so another slot's batch_reeval decode cannot overwrite stage rows before
+            // this slot's refresh_carry() runs.
+            if (use_dev_h_stage && n_seq == 1) {
                 bool all_dev_ok = true;
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     if (seq_rows[seq_id].empty()) {
@@ -3732,6 +3743,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             const auto preflight = common_speculative_mtp_process_preflight_resolve(
                 pending_h_lifecycle, i_batch_beg, batch_in.pos);
             if (preflight == common_speculative_mtp_process_preflight::target_only) {
+                deferred_catchup_valid = false;
+                deferred_catchup_keep  = 0;
                 auto * mem_dft = llama_get_memory(ctx_dft);
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     if (i_batch_beg[seq_id] >= 0) {
@@ -3745,6 +3758,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        // Flush any deferred catch-up BEFORE rewinding ctx_dft KV for this batch so
+        // an overlapping/rewound batch cannot have its freshly cleared range repopulated.
+        if (deferred_catchup_valid) {
+            if (!flush_deferred_catchup()) {
+                return false;
+            }
+        }
+
         // draft() may have advanced the MTP KV beyond this target batch. Rewind
         // to the verified frontier before replaying target hidden rows; M-RoPE
         // requires the stored position to be no greater than the incoming one.
@@ -3752,12 +3773,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (i_batch_beg[seq_id] >= 0) {
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id,
                     batch_in.pos[i_batch_beg[seq_id]], -1);
-            }
-        }
-
-        if (deferred_catchup_valid) {
-            if (!flush_deferred_catchup()) {
-                return false;
             }
         }
 
@@ -3795,7 +3810,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         deferred_catchup_pos.assign(batch_in.pos, batch_in.pos + n_tokens);
                         deferred_catchup_valid = true;
                         deferred_catchup_keep  = 0;
-                        verify_h_rows[0]       = n_tokens;
+                        verify_h_rows[0]       = 0;
                         verify_h_on_dev[0]     = 0;
                         pending_h_lifecycle[0].target_process_refreshed();
                         return true;
@@ -4014,23 +4029,33 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
                 common_batch_add(batch, dp.id_last, dp.pos0, { seq_id }, true);
 
-                float * saved_embd = batch.embd;
-                batch.embd = nullptr;
-                llama_mtp_set_h_feed_preloaded(ctx_dft, true);
-                const int ret = llama_decode(ctx_dft, batch);
-                llama_mtp_set_h_feed_preloaded(ctx_dft, false);
-                batch.embd = saved_embd;
+                int ret = 0;
+                {
+                    float * saved_embd = batch.embd;
+                    struct preload_scope_guard {
+                        llama_context * ctx;
+                        llama_batch   * b;
+                        float         * orig_embd;
+                        ~preload_scope_guard() {
+                            llama_mtp_set_h_feed_preloaded(ctx, false);
+                            b->embd = orig_embd;
+                        }
+                    } guard { ctx_dft, &batch, saved_embd };
+                    batch.embd = nullptr;
+                    llama_mtp_set_h_feed_preloaded(ctx_dft, true);
+                    ret = llama_decode(ctx_dft, batch);
+                }
 
                 // Update persistent carry for the next cycle from mtp_h_feed_buf[n_keep] (= h_tgt[n_accepted]).
+                if (ret != 0) {
+                    SPC_ERR("llama_decode[fused_0] returned %d\n", ret);
+                    sequence_transition(seq_id, common_speculative_sequence_event::target_restored_without_draft);
+                    return;
+                }
                 if (llama_mtp_carry_from_feed(ctx_dft, seq_id, n_keep)) {
                     pending_h_on_dev[seq_id] = 1;
                 } else if (llama_mtp_feed_row_to_host(ctx_dft, n_keep, pending_h[seq_id].data())) {
                     pending_h_on_dev[seq_id] = 0;
-                }
-
-                if (ret != 0) {
-                    SPC_ERR("llama_decode[fused_0] returned %d\n", ret);
-                    return;
                 }
                 last_draft_model_decode_succeeded = true;
                 llama_mtp_draft_chain_record(ctx_dft, 0);
@@ -4069,7 +4094,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             last_draft_model_decode_succeeded = true;
             llama_mtp_draft_chain_record(ctx_dft, n_done);
             // Overlap NVMe/mmap PLE prefetch for already-known draft tokens with the GPU step in flight.
-            if (early_toks != nullptr && n_done > n_prefetched_draft) {
+            if (early_toks != nullptr && std::min<int32_t>(n_done, 16) > n_prefetched_draft) {
                 prefetch_known_drafts(n_done);
             }
             if (check_early_stop()) {
@@ -4219,7 +4244,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         if (deferred_catchup_valid) {
-            flush_deferred_catchup();
+            if (!flush_deferred_catchup()) {
+                finish_draft(dparams);
+                return;
+            }
         }
 
         common_batch_clear(batch);
@@ -4469,6 +4497,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
         if (verify_h_on_dev[seq_id]) {
+            // Consume device verify rows so a second refresh_carry() after a subsequent
+            // ctx_tgt batch_reeval decode cannot read overwritten mtp_h_stage rows.
+            verify_h_on_dev[seq_id] = 0;
+            verify_h_rows[seq_id]   = 0;
             if (i_h == n_rows - 1) {
                 // mtp_carry_buf[seq_id] already holds rows.back() from retain_target_hidden_rows().
                 pending_h_on_dev[seq_id] = 1;
@@ -4487,8 +4519,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
-        std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
-        pending_h_on_dev[seq_id] = 0;
+        if ((size_t) (i_h + 1) * n_embd <= verify_h[seq_id].size()) {
+            std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
+            pending_h_on_dev[seq_id] = 0;
+        }
     }
 
     bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
@@ -4496,15 +4530,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return false;
         }
         if (seq_id == 0 && deferred_catchup_valid) {
-            const int32_t n_tot = (int32_t) deferred_catchup_tokens.size();
-            const int32_t n_keep = (deferred_catchup_keep > 0 && deferred_catchup_keep <= n_tot)
-                ? deferred_catchup_keep : n_tot;
-            std::vector<float> tmp_h(n_embd, 0.0f);
-            if (!llama_mtp_feed_row_to_host(params.ctx_dft, n_keep, tmp_h.data())) {
+            // Flush deferred catch-up into ctx_dft KV before checkpointing so the saved
+            // ctx_dft state has no KV hole ahead of the saved carry hidden state.
+            if (!const_cast<common_speculative_impl_draft_mtp *>(this)->flush_deferred_catchup()) {
                 return false;
             }
-            return common_speculative_mtp_carry_state_save(
-                pending_h_lifecycle[seq_id], tmp_h, data);
         }
         if (pending_h_on_dev[seq_id]) {
             std::vector<float> tmp_h(n_embd, 0.0f);

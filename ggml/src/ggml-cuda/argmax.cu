@@ -517,7 +517,14 @@ static __device__ __forceinline__ void online_softmax_merge(
     if (o_idx < 0) {
         return;
     }
-    if (argmax < 0) {
+    if (o_sum == 0.0f) {
+        if (sum_exp == 0.0f && (argmax < 0 || o_idx < argmax)) {
+            maxval = o_val;
+            argmax = o_idx;
+        }
+        return;
+    }
+    if (sum_exp == 0.0f) {
         maxval  = o_val;
         argmax  = o_idx;
         sum_exp = o_sum;
@@ -527,10 +534,12 @@ static __device__ __forceinline__ void online_softmax_merge(
         sum_exp = sum_exp * expf(maxval - o_val) + o_sum;
         maxval  = o_val;
         argmax  = o_idx;
-    } else {
-        if (o_val == maxval && o_idx < argmax) {
+    } else if (o_val == maxval) {
+        if (o_idx < argmax) {
             argmax = o_idx;
         }
+        sum_exp += o_sum;
+    } else {
         sum_exp += o_sum * expf(o_val - maxval);
     }
 }
@@ -556,14 +565,24 @@ static __global__ void __launch_bounds__(ARGMAX_PART_THREADS) argmax_prob_f32_st
     const int64_t row = blockIdx.y;
     const float * rowx = x + row * ncols;
 
-    float maxval  = -FLT_MAX;
+    float maxval  = -INFINITY;
     int   argmax  = -1;
     float sum_exp = 0.0f;
 
     const int64_t stride = (int64_t) gridDim.x * ARGMAX_PART_THREADS;
     for (int64_t col = (int64_t) blockIdx.x * ARGMAX_PART_THREADS + threadIdx.x; col < ncols; col += stride) {
         const float v = rowx[col] * inv_temp;
-        if (argmax < 0) {
+        if (isnan(v)) {
+            continue;
+        }
+        if (v == -INFINITY) {
+            if (sum_exp == 0.0f && (argmax < 0 || (int) col < argmax)) {
+                maxval = v;
+                argmax = (int) col;
+            }
+            continue;
+        }
+        if (sum_exp == 0.0f) {
             maxval  = v;
             argmax  = (int) col;
             sum_exp = 1.0f;
@@ -571,10 +590,12 @@ static __global__ void __launch_bounds__(ARGMAX_PART_THREADS) argmax_prob_f32_st
             sum_exp = sum_exp * expf(maxval - v) + 1.0f;
             maxval  = v;
             argmax  = (int) col;
-        } else {
-            if (v == maxval && (int) col < argmax) {
+        } else if (v == maxval) {
+            if ((int) col < argmax) {
                 argmax = (int) col;
             }
+            sum_exp += 1.0f;
+        } else {
             sum_exp += expf(v - maxval);
         }
     }
@@ -595,7 +616,7 @@ static __global__ void __launch_bounds__(ARGMAX_PART_THREADS) argmax_prob_f32_st
     __syncthreads();
 
     if (warp == 0) {
-        maxval  = lane < n_warps ? s_val[lane] : -FLT_MAX;
+        maxval  = lane < n_warps ? s_val[lane] : -INFINITY;
         argmax  = lane < n_warps ? s_idx[lane] : -1;
         sum_exp = lane < n_warps ? s_sum[lane] : 0.0f;
         online_softmax_warp_reduce(maxval, argmax, sum_exp);
@@ -618,7 +639,7 @@ static __global__ void argmax_prob_f32_stage2(
         const int64_t nrows,
         const bool store_logprob_in_dst) {
     const int64_t row = blockIdx.x;
-    float maxval  = -FLT_MAX;
+    float maxval  = -INFINITY;
     int   argmax  = -1;
     float sum_exp = 0.0f;
     for (int i = threadIdx.x; i < n_parts; i += blockDim.x) {
@@ -630,7 +651,8 @@ static __global__ void argmax_prob_f32_stage2(
     online_softmax_warp_reduce(maxval, argmax, sum_exp);
 
     if (threadIdx.x == 0) {
-        const int32_t tok = (d2t != nullptr && argmax >= 0) ? d2t[argmax] : argmax;
+        const int32_t idx = argmax >= 0 ? argmax : 0;
+        const int32_t tok = (d2t != nullptr) ? d2t[idx] : idx;
         dst_tok[row] = tok;
         if (store_logprob_in_dst) {
             const float lp = (sum_exp > 0.0f) ? -logf(sum_exp) : -FLT_MAX;
