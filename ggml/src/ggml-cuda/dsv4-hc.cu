@@ -5196,8 +5196,11 @@ static __global__ void dsv4_hc_mix_norm_q8_1_kernel(
     // The Q8/Q6 MMA path has r == QK_K. Its next two launches need
     // one clean completion counter per group of 32 output channels.
     if constexpr (!need_sum) {
-        if (counters && blockIdx.x == 0 && threadIdx.x < (n_embd + QK_K) / QK8_1) {
-            counters[threadIdx.x] = 0;
+        if (counters && blockIdx.x == 0) {
+            const int n_cnt = (n_embd + QK_K) / QK8_1;
+            for (int c = threadIdx.x; c < n_cnt; c += blockDim.x) {
+                counters[c] = 0;
+            }
         }
     }
 

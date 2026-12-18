@@ -11709,16 +11709,39 @@ static bool ggml_cuda_lightning_indexer_can_sparse_bypass(
     }
     // The sparse top-k pads short rows with -1. Only the fused scatter accepts
     // this sentinel; an exported index or another GET_ROWS must never see it.
+    // On the first QSA layer, hoisted kq_mask/live_tail setup nodes can sit
+    // between TOP_K and FILL without touching score or top_k.
     const ggml_tensor * tk = cgraph->nodes[idx_pos + 1];
     if (tk->op != GGML_OP_TOP_K || tk->src[0] != idx || ggml_top_k_is_stable(tk) ||
             (tk->flags & GGML_TENSOR_FLAG_OUTPUT) || !(tk->flags & GGML_TENSOR_FLAG_COMPUTE) ||
-            ggml_node_get_use_count(cgraph, idx_pos + 1) != 2 ||
-            !(cgraph->nodes[idx_pos + 2]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            ggml_node_get_use_count(cgraph, idx_pos + 1) != 2) {
         return false;
     }
-    qsa_sel_mask_topk_match tm;
-    return ggml_cuda_match_qsa_sel_mask_topk(cgraph, idx_pos + 2, cgraph->n_nodes, /*check_alloc=*/true, &tm) &&
-           tm.score == idx && tm.top_k == tk;
+    const int scan_end = std::min(cgraph->n_nodes, idx_pos + 16);
+    for (int p = idx_pos + 2; p < scan_end; ++p) {
+        const ggml_tensor * np = cgraph->nodes[p];
+        if (np->op == GGML_OP_FILL) {
+            if (!(np->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                return false;
+            }
+            qsa_sel_mask_topk_match tm;
+            return ggml_cuda_match_qsa_sel_mask_topk(cgraph, p, cgraph->n_nodes, /*check_alloc=*/true, &tm) &&
+                   tm.score == idx && tm.top_k == tk;
+        }
+        if (np->op == GGML_OP_LIGHTNING_INDEXER) {
+            return false;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (np->src[s] == idx || np->src[s] == tk) {
+                return false;
+            }
+        }
+        if (!ggml_cuda_is_view_or_noop(np) &&
+                (ggml_cuda_tensors_overlap(np, idx) || ggml_cuda_tensors_overlap(np, tk))) {
+            return false;
+        }
+    }
+    return false;
 #endif
 }
 
