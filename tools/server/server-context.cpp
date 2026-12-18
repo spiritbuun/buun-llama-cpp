@@ -13422,13 +13422,14 @@ private:
     // frontier only when an incoming host hit actually needs it. The existing
     // occupied import still authenticates the complete recovery image and
     // preserves foreign sequences; no whole-tree clear or relaxed guard.
-    bool ensure_vbr_replacement_recovery(server_slot & slot, bool refresh = false) {
+    bool ensure_vbr_replacement_recovery(
+            server_slot & slot, bool refresh, bool allow_capture) {
         const auto adapter = lora_config_identity(slot.lora);
         if (!refresh && prompt_cache->contains_vbr_frontier(
                 slot.prompt, frontier_execution_identity, adapter)) {
             return true;
         }
-        if (slot.state != SLOT_STATE_IDLE || slot.is_processing() ||
+        if (!allow_capture || slot.state != SLOT_STATE_IDLE || slot.is_processing() ||
             slot.hard_lease_blocks_live_prefix() ||
             queue_tasks.has_deferred_for_slot(slot.id)) {
             return false;
@@ -13812,7 +13813,28 @@ private:
                 }
             }
             if (occupied_candidate && !cleared_for_empty_handoff) {
-                if (!ensure_vbr_replacement_recovery(slot)) {
+                // Avoid copying the entire incumbent when the draft would
+                // already fail the occupied import's rollback check.
+                if (ctx_dft) {
+                    auto * draft = llama_get_memory(ctx_dft.get());
+                    if (draft) {
+                        const llama_pos lo = llama_memory_seq_pos_min(draft, slot.id);
+                        const llama_pos hi = llama_memory_seq_pos_max(draft, slot.id);
+                        const llama_pos terminal = slot.prompt.tokens.pos_next() - 1;
+                        if (!server_vbr_draft_recovery_compatible(lo, hi, terminal)) {
+                            SLT_DBG(slot, "VBR recovery skipped: draft range %d..%d, target terminal %d\n",
+                                    lo, hi, terminal);
+                            vbr_automatic_restore_occupied_fallbacks++;
+                            return false;
+                        }
+                    }
+                }
+                // Small hits can use an existing backup, but don't serialize
+                // a fresh whole-tree backup per slot to recover them.
+                const bool allow_capture = slots.size() == 1 || resume_keeps_sources_live() ||
+                    task.tokens.has_media() || slot.prompt.tokens.has_media() ||
+                    candidate.prefix_tokens() >= SERVER_PROMPT_CACHE_MIN_RETENTION_REUSE_TOKENS;
+                if (!ensure_vbr_replacement_recovery(slot, /* refresh */ false, allow_capture)) {
                     vbr_automatic_restore_occupied_fallbacks++;
                     return false;
                 }
@@ -13963,7 +13985,7 @@ private:
                          imported.occupied_guard_status == guard_status::generation_mismatch ||
                          imported.occupied_guard_status == guard_status::representation_mismatch)) {
                         ticket = {};
-                        if (ensure_vbr_replacement_recovery(slot, true)) {
+                        if (ensure_vbr_replacement_recovery(slot, /* refresh */ true, allow_capture)) {
                             return try_automatic_vbr_restore(
                                 slot, task, incoming_family, restored_prefix, true);
                         }
@@ -15922,8 +15944,7 @@ private:
                 if (!source || source->empty()) {
                     return false;
                 }
-                const auto view = source->view();
-                output.write(view.data(), view.size());
+                output.write(source->data(), source->size());
                 return true;
             };
             if (codec.kind == vbr_artifact_companion_kind::recurrent) {
@@ -15936,9 +15957,8 @@ private:
                     if (!source || source->empty()) {
                         return false;
                     }
-                    const auto view = source->view();
                     return vbr_explicit_recurrent_companion_terminal(
-                        view.data(), view.size(), output);
+                        source->data(), source->size(), output);
                 };
             } else if (codec.kind == vbr_artifact_companion_kind::qsa_index) {
                 provider.terminal_position = [](
@@ -15950,9 +15970,8 @@ private:
                     if (!source || source->empty()) {
                         return false;
                     }
-                    const auto view = source->view();
                     return vbr_qsa_index_companion_terminal(
-                        view.data(), view.size(), output);
+                        source->data(), source->size(), output);
                 };
             } else if (codec.kind ==
                     vbr_artifact_companion_kind::typed_accelerator) {
@@ -15965,9 +15984,8 @@ private:
                     if (!source || source->empty()) {
                         return false;
                     }
-                    const auto view = source->view();
                     return common_speculative_ring_state_serialized_terminal(
-                        view.data(), view.size(), output);
+                        source->data(), source->size(), output);
                 };
             }
             request.companions.push_back(provider);
@@ -16735,20 +16753,26 @@ private:
             return false;
         }
         const size_t common = source.prompt.tokens.get_common_prefix(task.tokens);
-        // A long answer can push a short prompt past the retention threshold.
-        // Retrying that same prompt rewinds the answer, not the input. Don't
-        // synchronously archive the discarded answer. This is a size gate on
-        // displacement only; live prefix credit still uses message spans.
         const auto & prev = source.task_prev;
-        if (common == task.tokens.size() && common > 0 &&
-            common < SERVER_PROMPT_CACHE_MIN_RETENTION_REUSE_TOKENS &&
-            slots.size() == 1 && !resume_keeps_sources_live() &&
-            prev && prev->type == SERVER_TASK_TYPE_COMPLETION && !prev->is_parent() &&
-            prev->tokens.size() == common && !prev->tokens.has_media() &&
-            !task.tokens.has_media() && !source.prompt.tokens.has_media() &&
-            source.lora.empty() && task.params.lora.empty() && params_base.lora_adapters.empty() &&
-            prev->tokens.get_common_prefix(task.tokens) == common) {
-            return false;
+        // Gate synchronous displacement by actual size. Live prefix credit
+        // still uses message spans, which can include a template system header.
+        if (prev && prev->type == SERVER_TASK_TYPE_COMPLETION && !prev->is_parent() &&
+            !prev->tokens.empty() && prev->tokens.size() < SERVER_PROMPT_CACHE_MIN_RETENTION_REUSE_TOKENS &&
+            !resume_keeps_sources_live() && !prev->tokens.has_media() && !task.tokens.has_media() &&
+            !source.prompt.tokens.has_media() && source.lora.empty() && task.params.lora.empty() &&
+            params_base.lora_adapters.empty()) {
+            // A single-slot retry discards only the previous answer.
+            if (slots.size() == 1 && common == task.tokens.size() && prev->tokens.size() == common &&
+                prev->tokens.get_common_prefix(task.tokens) == common) {
+                return false;
+            }
+            // If only the combined prompt and answer reach the floor,
+            // leave publication to idle time instead of blocking the batch.
+            if (slots.size() > 1 && !prev->is_child() &&
+                source.prompt.tokens.size() - prev->tokens.size() < SERVER_PROMPT_CACHE_MIN_RETENTION_REUSE_TOKENS &&
+                prev->tokens.get_common_prefix(source.prompt.tokens) == prev->tokens.size()) {
+                return false;
+            }
         }
         return common < source.prompt.tokens.size() - common;
     }

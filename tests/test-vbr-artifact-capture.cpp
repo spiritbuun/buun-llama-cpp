@@ -6402,12 +6402,24 @@ static void benchmark_fragmented_range_packing() {
            (long long) elapsed);
 }
 
+static void test_draft_recovery_frontier() {
+    CHECK(server_vbr_draft_recovery_compatible(-1, -1, 66));
+    CHECK(server_vbr_draft_recovery_compatible(0, 66, 66));
+    CHECK(server_vbr_draft_recovery_compatible(42, 66, 66));
+    CHECK(!server_vbr_draft_recovery_compatible(0, 65, 66));
+    CHECK(!server_vbr_draft_recovery_compatible(0, 67, 66));
+    CHECK(!server_vbr_draft_recovery_compatible(-1, 66, 66));
+    CHECK(!server_vbr_draft_recovery_compatible(67, 66, 66));
+    CHECK(!server_vbr_draft_recovery_compatible(-1, -1, -1));
+}
+
 int main(int argc, char ** argv) {
     if (argc == 2 &&
         std::string(argv[1]) == "--range-pack-bench") {
         benchmark_fragmented_range_packing();
         return failures == 0 ? 0 : 1;
     }
+    test_draft_recovery_frontier();
     test_exact_capture_pretransfer_quote();
     test_attention_stem_prefix_planner();
     test_segment_chain_offsets();

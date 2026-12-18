@@ -1125,8 +1125,10 @@ static void test_validation_and_ordering() {
               bad_consistency, encoded, 1024*1024) !=
           vbr_artifact_status::ok);
 
+    CHECK(vbr_artifact_preflight_placement(package.manifest));
     auto bad_placement_set = package;
     bad_placement_set.manifest.stream_placements[0].cells[1].physical_cell = 2;
+    CHECK(!vbr_artifact_preflight_placement(bad_placement_set.manifest));
     CHECK(vbr_artifact_encode_vector(
               bad_placement_set, encoded, 1024*1024) !=
           vbr_artifact_status::ok);
@@ -1135,10 +1137,12 @@ static void test_validation_and_ordering() {
         .logical_position = 0;
     // A repeated temporal position with different spatial coordinates is a
     // legitimate M-RoPE cell, including in a co-resident of a text capture.
+    CHECK(vbr_artifact_preflight_placement(duplicate_position.manifest));
     CHECK(vbr_artifact_encode_vector(
               duplicate_position, encoded, 1024*1024) == vbr_artifact_status::ok);
     duplicate_position.manifest.stream_placements[0].cells[1].ext_x = 10;
     duplicate_position.manifest.stream_placements[0].cells[1].ext_y = 20;
+    CHECK(!vbr_artifact_preflight_placement(duplicate_position.manifest));
     CHECK(vbr_artifact_encode_vector(
               duplicate_position, encoded, 1024*1024) !=
           vbr_artifact_status::ok);
@@ -1179,6 +1183,7 @@ static void test_validation_and_ordering() {
         .cells[0].logical_position = 1;
     cross_stream_duplicate_position.manifest.stream_placements[1].cells[0].ext_x = 11;
     cross_stream_duplicate_position.manifest.stream_placements[1].cells[0].ext_y = 21;
+    CHECK(!vbr_artifact_preflight_placement(cross_stream_duplicate_position.manifest));
     CHECK(vbr_artifact_encode_vector(
               cross_stream_duplicate_position, encoded, 1024*1024) !=
           vbr_artifact_status::ok);
@@ -1186,6 +1191,7 @@ static void test_validation_and_ordering() {
     auto beyond_frontier = package;
     beyond_frontier.manifest.stream_placements[0].cells[1]
         .logical_position = 2;
+    CHECK(!vbr_artifact_preflight_placement(beyond_frontier.manifest));
     CHECK(vbr_artifact_encode_vector(
               beyond_frontier, encoded, 1024*1024) !=
           vbr_artifact_status::ok);

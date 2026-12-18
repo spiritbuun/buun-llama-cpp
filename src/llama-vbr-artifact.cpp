@@ -3230,6 +3230,12 @@ bool vector_read(
 
 } // namespace
 
+bool vbr_artifact_preflight_placement(
+        const vbr_artifact_reference_manifest & manifest) {
+    return !artifact_has_reference_placement(manifest.version) ||
+        placement_valid(manifest, nullptr);
+}
+
 bool vbr_artifact_validate_portable_accounting(
         const std::vector<vbr_artifact_portable_topology> & topologies,
         const std::vector<vbr_artifact_portable_accounting_row> & rows) noexcept {

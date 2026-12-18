@@ -4282,7 +4282,9 @@ static bool import_target_snapshot_core(
                     output = {};
                     return false;
                 }
-                output.companions.push_back({
+                // Capture emits recurrent state before provider companions
+                // (including QSA), regardless of memory-tree traversal order.
+                output.companions.insert(output.companions.begin(), {
                     vbr_artifact_companion_kind::recurrent, 1,
                     tagged_digest(
                         VBR_RECURRENT_CODEC_DOMAIN, 1),
@@ -5068,6 +5070,15 @@ vbr_explicit_capture_result vbr_prepare_explicit_manifest(
                     std::move(reference));
                 ++global_unit;
             }
+        }
+
+        // A shared attention layout can contain cells that cannot be bound
+        // to this sequence. Reject the same invalid placement as publication
+        // before transferring and hashing the entire tree for each slot.
+        if (!vbr_artifact_preflight_placement(package.manifest)) {
+            result.inner_stream_status = vbr_capture_stream_status::format_rejected;
+            result.status = stream_status(result.inner_stream_status);
+            return result;
         }
 
         std::vector<vbr_explicit_capture_operation::impl::pending_companion>

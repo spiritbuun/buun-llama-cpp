@@ -525,6 +525,11 @@ vbr_artifact_status vbr_artifact_decode_vector(
     const vbr_artifact_decode_limits & limits,
     vbr_artifact_package & output) noexcept;
 
+// Metadata-only rejection before an exact capture reserves or copies payloads.
+// Success does not replace the publication-time manifest validation.
+bool vbr_artifact_preflight_placement(
+    const vbr_artifact_reference_manifest & manifest);
+
 bool vbr_artifact_validate_portable_accounting(
     const std::vector<vbr_artifact_portable_topology> & topologies,
     const std::vector<vbr_artifact_portable_accounting_row> & rows) noexcept;

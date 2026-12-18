@@ -29,6 +29,14 @@ bool server_vbr_companion_codec_for(
     vbr_artifact_companion_kind kind,
     server_vbr_companion_codec & output) noexcept;
 
+// An empty draft is its own recovery. Otherwise the live draft must
+// cover the incumbent frontier before it can serve as rollback state.
+inline bool server_vbr_draft_recovery_compatible(
+        llama_pos first, llama_pos last, llama_pos terminal) noexcept {
+    return terminal >= 0 && ((first < 0 && last < 0) ||
+        (first >= 0 && first <= terminal && last == terminal));
+}
+
 enum class server_vbr_artifact_capture_status : uint8_t {
     ok = 0,
     unsupported,

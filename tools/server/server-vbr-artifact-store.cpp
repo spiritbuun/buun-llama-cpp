@@ -396,11 +396,8 @@ public:
                 llama_memory_seq_pos_min(memory, destination);
             const size_t live_bytes = llama_state_seq_get_size_ext(
                 target->ctx, destination, LLAMA_STATE_SEQ_FLAGS_NONE);
-            // an empty draft sequence is its own recovery: nothing to restore
-            if (((recovery_live_min >= 0 || image->recovery_live_terminal >= 0) &&
-                 (image->recovery_live_terminal != target->recovery_terminal ||
-                  recovery_live_min < 0 ||
-                  recovery_live_min > target->recovery_terminal)) ||
+            if (!server_vbr_draft_recovery_compatible(
+                    recovery_live_min, image->recovery_live_terminal, target->recovery_terminal) ||
                 live_bytes == 0 ||
                 live_bytes != recovery->bytes ||
                 recovery->source->size() != recovery->bytes) {
