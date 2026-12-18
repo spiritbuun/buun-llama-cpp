@@ -498,6 +498,86 @@ llama_model_qwen4exp::~llama_model_qwen4exp() {
 #endif
 }
 
+void llama_model_qwen4exp::prefetch_tokens(const llama_ubatch & ubatch, const llama_memory_i * mem) const {
+    if (hparams.ple_n_heads == 0 || per_layer_tok_embd == nullptr ||
+            ubatch.token == nullptr || ubatch.n_tokens == 0 || mem == nullptr) {
+        return;
+    }
+
+    const llama_kv_cache * kv = nullptr;
+    if (const auto * hyb = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+        kv = hyb->get_mem_attn();
+    } else {
+        kv = dynamic_cast<const llama_kv_cache *>(mem);
+    }
+    if (kv == nullptr || !kv->has_cell_ext()) {
+        return;
+    }
+
+    const int64_t n_tokens = ubatch.n_tokens;
+    const int64_t n_gram   = hparams.ple_ngram_size;
+    const int64_t n_heads  = hparams.ple_n_heads;
+    const int64_t per_gram = hparams.ple_heads_per_ngram;
+    const int64_t eos      = hparams.ple_eos_token_id;
+    const int64_t n_prev   = n_gram - 1;
+    if (n_gram < 2 || n_gram > LLAMA_MAX_PLE_NGRAM || per_gram <= 0) {
+        return;
+    }
+
+    std::vector<llama_token> prev;
+    kv->get_prev_tokens(ubatch, (uint32_t) n_prev, prev);
+    // Hinted tokens are not yet in the KV cache: fill predecessors that fall inside the hint itself.
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        for (int64_t j = 0; j < n_prev; ++j) {
+            const int64_t d = n_prev - j;
+            if (d <= i) {
+                prev[(size_t) (i * n_prev + j)] = ubatch.token[i - d];
+            }
+        }
+    }
+
+    std::vector<int32_t> idx((size_t) (n_tokens * n_heads));
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        int64_t ctx[LLAMA_MAX_PLE_NGRAM];
+        ctx[0] = ubatch.token[i];
+        bool cut = false;
+        for (int64_t s = 1; s < n_gram; ++s) {
+            const llama_token t = cut ? LLAMA_TOKEN_NULL : prev[(size_t) (i * n_prev + (n_prev - s))];
+            cut = cut || t < 0 || t == eos;
+            ctx[s] = cut ? eos : t;
+        }
+        for (int64_t n = 2; n <= n_gram; ++n) {
+            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
+            for (int64_t j = 1; j < n; ++j) {
+                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
+            }
+            const int64_t base = (n - 2) * per_gram;
+            for (int64_t g = 0; g < per_gram; ++g) {
+                const int64_t h_i = base + g;
+                idx[(size_t) (i * n_heads + h_i)] =
+                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+            }
+        }
+    }
+
+#ifdef __linux__
+    if (ple_fd >= 0) {
+        const size_t  row_size = per_layer_tok_embd->nb[1];
+        const int64_t n_rows   = per_layer_tok_embd->ne[1];
+        for (int32_t r : idx) {
+            if (r >= 0 && r < n_rows) {
+                const off_t offs = (off_t) (ple_offs + (size_t) r * row_size);
+                (void) posix_fadvise(ple_fd, offs, (off_t) row_size, POSIX_FADV_WILLNEED);
+            }
+        }
+        return;
+    }
+#endif
+    if (can_prefetch.count(const_cast<ggml_tensor *>(per_layer_tok_embd))) {
+        llama_prefetch_rows(per_layer_tok_embd, idx.data(), idx.size(), /*async=*/true);
+    }
+}
+
 std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const llm_graph_params & params) const {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
         return std::make_unique<graph_mtp>(*this, params);

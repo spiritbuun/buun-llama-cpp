@@ -2749,6 +2749,8 @@ struct llama_model_qwen4exp : public llama_model_base {
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 
+    void prefetch_tokens(const llama_ubatch & ubatch, const llama_memory_i * mem) const override;
+
     ~llama_model_qwen4exp() override;
 
     // The lazily read PLE table is read row by row from its file rather than through the mapping,

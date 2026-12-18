@@ -3962,12 +3962,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         float dk_survival = 1.0f;
         int32_t dk_scored_up_to = 0;
 
+        const llama_token * early_toks = nullptr;
+        int32_t n_prefetched_draft = 0;
+
         auto check_early_stop = [&]() -> bool {
             if (!early_stop || (n_done + 1) < min_stop_len || (n_done + 1) >= n_draft) {
                 return false;
             }
             const float * probs = nullptr;
-            (void) llama_mtp_draft_chain_tokens(ctx_dft, &probs);
+            early_toks = llama_mtp_draft_chain_tokens(ctx_dft, &probs);
             if (use_dk) {
                 bool cont = true;
                 for (int32_t j = dk_scored_up_to; j <= n_done; ++j) {
@@ -3977,6 +3980,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 return !cont;
             }
             return probs[n_done] < params.p_min;
+        };
+
+        auto prefetch_known_drafts = [&](int32_t count) {
+            if (params.ctx_tgt == nullptr || early_toks == nullptr || count <= n_prefetched_draft) {
+                return;
+            }
+            llama_token hint[1 + 16];
+            const int32_t lim = std::min<int32_t>(count, 16);
+            hint[0] = dp.id_last;
+            for (int32_t k = 0; k < lim; ++k) {
+                hint[1 + k] = early_toks[k];
+            }
+            llama_prefetch_tokens(params.ctx_tgt, seq_id, dp.pos0, hint, 1 + lim);
+            n_prefetched_draft = lim;
         };
 
         bool fused_step0  = false;
@@ -4051,6 +4068,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
             last_draft_model_decode_succeeded = true;
             llama_mtp_draft_chain_record(ctx_dft, n_done);
+            // Overlap NVMe/mmap PLE prefetch for already-known draft tokens with the GPU step in flight.
+            if (early_toks != nullptr && n_done > n_prefetched_draft) {
+                prefetch_known_drafts(n_done);
+            }
             if (check_early_stop()) {
                 ++n_done;
                 break;
