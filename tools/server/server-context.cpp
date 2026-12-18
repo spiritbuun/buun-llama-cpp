@@ -16735,6 +16735,21 @@ private:
             return false;
         }
         const size_t common = source.prompt.tokens.get_common_prefix(task.tokens);
+        // A long answer can push a short prompt past the retention threshold.
+        // Retrying that same prompt rewinds the answer, not the input. Don't
+        // synchronously archive the discarded answer. This is a size gate on
+        // displacement only; live prefix credit still uses message spans.
+        const auto & prev = source.task_prev;
+        if (common == task.tokens.size() && common > 0 &&
+            common < SERVER_PROMPT_CACHE_MIN_RETENTION_REUSE_TOKENS &&
+            slots.size() == 1 && !resume_keeps_sources_live() &&
+            prev && prev->type == SERVER_TASK_TYPE_COMPLETION && !prev->is_parent() &&
+            prev->tokens.size() == common && !prev->tokens.has_media() &&
+            !task.tokens.has_media() && !source.prompt.tokens.has_media() &&
+            source.lora.empty() && task.params.lora.empty() && params_base.lora_adapters.empty() &&
+            prev->tokens.get_common_prefix(task.tokens) == common) {
+            return false;
+        }
         return common < source.prompt.tokens.size() - common;
     }
 
