@@ -539,6 +539,16 @@ struct llama_layer {
     struct ggml_tensor * hc_ffn_fn    = nullptr;
     struct ggml_tensor * hc_ffn_base  = nullptr;
     struct ggml_tensor * hc_ffn_scale = nullptr;
+
+    // NemoChonk hyper-connection stream mix/read/write & shortcut MoE pre-norm
+    struct ggml_tensor * hc_attn_mix      = nullptr;
+    struct ggml_tensor * hc_moe_read      = nullptr;
+    struct ggml_tensor * hc_attn_read     = nullptr;
+    struct ggml_tensor * hc_attn_write    = nullptr;
+    struct ggml_tensor * hc_ffn_mix       = nullptr;
+    struct ggml_tensor * hc_ffn_read      = nullptr;
+    struct ggml_tensor * hc_ffn_write     = nullptr;
+    struct ggml_tensor * ffn_pre_exp_norm = nullptr;
     struct ggml_tensor * attn_comp_wkv   = nullptr;
     struct ggml_tensor * attn_comp_wgate = nullptr;
     struct ggml_tensor * attn_comp_ape   = nullptr;
@@ -614,6 +624,8 @@ struct llama_layer {
     // DSA (deepseek sparse attention)
     struct ggml_tensor * indexer_k_norm   = nullptr;
     struct ggml_tensor * indexer_k_norm_b = nullptr;
+    struct ggml_tensor * indexer_q_norm   = nullptr;
+    struct ggml_tensor * indexer_q_norm_b = nullptr;
     struct ggml_tensor * indexer_proj     = nullptr;
     struct ggml_tensor * indexer_attn_k   = nullptr;
     struct ggml_tensor * indexer_attn_q_b = nullptr; // note: for lora a/b, not bias
@@ -788,6 +800,7 @@ struct llama_model {
 
     // DeepSeek-V4
     struct ggml_tensor * hc_head_fn    = nullptr;
+    struct ggml_tensor * hc_head_read  = nullptr;
     struct ggml_tensor * hc_head_base  = nullptr;
     struct ggml_tensor * hc_head_scale = nullptr;
 

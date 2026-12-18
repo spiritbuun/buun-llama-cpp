@@ -261,6 +261,12 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_EXPERT_GROUP_SCALE,                hparams.expert_group_scale);
     add_kv(LLM_KV_EXPERTS_PER_GROUP,                 hparams.n_group_experts);
     add_kv(LLM_KV_MOE_EVERY_N_LAYERS,                hparams.moe_every_n_layers);
+    if (hparams.moe_latent_size > 0) {
+        add_kv(LLM_KV_MOE_LATENT_SIZE,               hparams.moe_latent_size);
+    }
+    if (model->arch == LLM_ARCH_NEMOCHONK) {
+        add_kv(LLM_KV_ROUTER_BIAS_SPACE,             hparams.router_bias_on_logits ? std::string("logit") : std::string("score"));
+    }
     add_kv(LLM_KV_NEXTN_PREDICT_LAYERS,              hparams.n_layer_nextn);
     add_kv(LLM_KV_NUM_DEEPSTACK_LAYERS,              hparams.n_deepstack_layers);
     add_kv(LLM_KV_DEEPSTACK_MAPPING,                 hparams.deepstack_mapping_arr);
@@ -434,6 +440,9 @@ void llama_model_saver::add_kv_from_model() {
 
     add_kv(LLM_KV_SSM_INNER_SIZE,                    hparams.ssm_d_inner);
     add_kv(LLM_KV_SSM_CONV_KERNEL,                   hparams.ssm_d_conv);
+    if (hparams.ssm_decay_min < 0.0f) {
+        add_kv(LLM_KV_SSM_DECAY_MIN,                 hparams.ssm_decay_min);
+    }
     add_kv(LLM_KV_SSM_STATE_SIZE,                    hparams.ssm_d_state);
     add_kv(LLM_KV_SSM_TIME_STEP_RANK,                hparams.ssm_dt_rank);
     add_kv(LLM_KV_SSM_GROUP_COUNT,                   hparams.ssm_n_group);
@@ -541,6 +550,7 @@ void llama_model_saver::add_tensors_from_model() {
     add_tensor(model->cls_norm);
     add_tensor(model->hrm_z_l_init);
     add_tensor(model->hc_head_fn);
+    add_tensor(model->hc_head_read);
     add_tensor(model->hc_head_base);
     add_tensor(model->hc_head_scale);
     add_tensor(model->per_layer_tok_embd);
