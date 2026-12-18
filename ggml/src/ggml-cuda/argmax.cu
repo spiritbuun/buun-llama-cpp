@@ -511,6 +511,168 @@ static __global__ void argmax_f32_stage2(
     }
 }
 
+static __device__ __forceinline__ void online_softmax_merge(
+        float & maxval, int & argmax, float & sum_exp,
+        const float o_val, const int o_idx, const float o_sum) {
+    if (o_idx < 0) {
+        return;
+    }
+    if (argmax < 0) {
+        maxval  = o_val;
+        argmax  = o_idx;
+        sum_exp = o_sum;
+        return;
+    }
+    if (o_val > maxval) {
+        sum_exp = sum_exp * expf(maxval - o_val) + o_sum;
+        maxval  = o_val;
+        argmax  = o_idx;
+    } else {
+        if (o_val == maxval && o_idx < argmax) {
+            argmax = o_idx;
+        }
+        sum_exp += o_sum * expf(o_val - maxval);
+    }
+}
+
+static __device__ __forceinline__ void online_softmax_warp_reduce(
+        float & maxval, int & argmax, float & sum_exp) {
+#pragma unroll
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        const float o_val = __shfl_xor_sync(0xFFFFFFFFULL, maxval,  offset, WARP_SIZE);
+        const int   o_idx = __shfl_xor_sync(0xFFFFFFFFULL, argmax,  offset, WARP_SIZE);
+        const float o_sum = __shfl_xor_sync(0xFFFFFFFFULL, sum_exp, offset, WARP_SIZE);
+        online_softmax_merge(maxval, argmax, sum_exp, o_val, o_idx, o_sum);
+    }
+}
+
+static __global__ void __launch_bounds__(ARGMAX_PART_THREADS) argmax_prob_f32_stage1(
+        const float * __restrict__ x,
+        float * __restrict__ part_val,
+        int32_t * __restrict__ part_idx,
+        float * __restrict__ part_sum,
+        const int64_t ncols,
+        const float inv_temp) {
+    const int64_t row = blockIdx.y;
+    const float * rowx = x + row * ncols;
+
+    float maxval  = -FLT_MAX;
+    int   argmax  = -1;
+    float sum_exp = 0.0f;
+
+    const int64_t stride = (int64_t) gridDim.x * ARGMAX_PART_THREADS;
+    for (int64_t col = (int64_t) blockIdx.x * ARGMAX_PART_THREADS + threadIdx.x; col < ncols; col += stride) {
+        const float v = rowx[col] * inv_temp;
+        if (argmax < 0) {
+            maxval  = v;
+            argmax  = (int) col;
+            sum_exp = 1.0f;
+        } else if (v > maxval) {
+            sum_exp = sum_exp * expf(maxval - v) + 1.0f;
+            maxval  = v;
+            argmax  = (int) col;
+        } else {
+            if (v == maxval && (int) col < argmax) {
+                argmax = (int) col;
+            }
+            sum_exp += expf(v - maxval);
+        }
+    }
+
+    online_softmax_warp_reduce(maxval, argmax, sum_exp);
+
+    constexpr int n_warps = ARGMAX_PART_THREADS / WARP_SIZE;
+    __shared__ float s_val[n_warps];
+    __shared__ int   s_idx[n_warps];
+    __shared__ float s_sum[n_warps];
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int warp = threadIdx.x / WARP_SIZE;
+    if (lane == 0) {
+        s_val[warp] = maxval;
+        s_idx[warp] = argmax;
+        s_sum[warp] = sum_exp;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        maxval  = lane < n_warps ? s_val[lane] : -FLT_MAX;
+        argmax  = lane < n_warps ? s_idx[lane] : -1;
+        sum_exp = lane < n_warps ? s_sum[lane] : 0.0f;
+        online_softmax_warp_reduce(maxval, argmax, sum_exp);
+        if (lane == 0) {
+            part_val[row * gridDim.x + blockIdx.x] = maxval;
+            part_idx[row * gridDim.x + blockIdx.x] = argmax;
+            part_sum[row * gridDim.x + blockIdx.x] = sum_exp;
+        }
+    }
+}
+
+static __global__ void argmax_prob_f32_stage2(
+        const float * __restrict__ part_val,
+        const int32_t * __restrict__ part_idx,
+        const float * __restrict__ part_sum,
+        const int32_t * __restrict__ d2t,
+        int32_t * __restrict__ dst_tok,
+        float * __restrict__ dst_prob,
+        const int n_parts,
+        const int64_t nrows,
+        const bool store_logprob_in_dst) {
+    const int64_t row = blockIdx.x;
+    float maxval  = -FLT_MAX;
+    int   argmax  = -1;
+    float sum_exp = 0.0f;
+    for (int i = threadIdx.x; i < n_parts; i += blockDim.x) {
+        online_softmax_merge(maxval, argmax, sum_exp,
+            part_val[row * n_parts + i],
+            part_idx[row * n_parts + i],
+            part_sum[row * n_parts + i]);
+    }
+    online_softmax_warp_reduce(maxval, argmax, sum_exp);
+
+    if (threadIdx.x == 0) {
+        const int32_t tok = (d2t != nullptr && argmax >= 0) ? d2t[argmax] : argmax;
+        dst_tok[row] = tok;
+        if (store_logprob_in_dst) {
+            const float lp = (sum_exp > 0.0f) ? -logf(sum_exp) : -FLT_MAX;
+            int32_t bits;
+            memcpy(&bits, &lp, sizeof(float));
+            dst_tok[nrows + row] = bits;
+        } else if (dst_prob != nullptr) {
+            dst_prob[row] = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+        }
+    }
+}
+
+void ggml_cuda_argmax_top1_prob(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src_logits,
+        const ggml_tensor * d2t,
+        ggml_tensor * dst_tok,
+        ggml_tensor * dst_prob) {
+    GGML_ASSERT(src_logits->type == GGML_TYPE_F32 && ggml_is_contiguous(src_logits));
+    GGML_ASSERT(dst_tok->type == GGML_TYPE_I32 && dst_prob->type == GGML_TYPE_F32);
+    GGML_ASSERT(d2t == nullptr || (d2t->type == GGML_TYPE_I32 && ggml_is_contiguous(d2t)));
+
+    const int64_t ne00  = src_logits->ne[0];
+    const int64_t nrows = ggml_nrows(src_logits);
+    GGML_ASSERT(nrows == 1);
+
+    const float   * src_d  = (const float   *) src_logits->data;
+    const int32_t * d2t_d  = d2t ? (const int32_t *) d2t->data : nullptr;
+    int32_t       * tok_d  = (int32_t *) dst_tok->data;
+    float         * prob_d = (float   *) dst_prob->data;
+    cudaStream_t stream = ctx.stream();
+
+    const int n_parts = (int) std::min<int64_t>(ARGMAX_PART_BLOCKS, std::max<int64_t>(1, (ne00 + ARGMAX_PART_THREADS - 1) / ARGMAX_PART_THREADS));
+    ggml_cuda_pool_alloc<float>   part_val(ctx.pool(), (size_t) nrows * n_parts);
+    ggml_cuda_pool_alloc<int32_t> part_idx(ctx.pool(), (size_t) nrows * n_parts);
+    ggml_cuda_pool_alloc<float>   part_sum(ctx.pool(), (size_t) nrows * n_parts);
+    argmax_prob_f32_stage1<<<dim3((unsigned) n_parts, (unsigned) nrows, 1), dim3(ARGMAX_PART_THREADS, 1, 1), 0, stream>>>(
+        src_d, part_val.get(), part_idx.get(), part_sum.get(), ne00, 1.0f);
+    argmax_prob_f32_stage2<<<dim3((unsigned) nrows, 1, 1), dim3(WARP_SIZE, 1, 1), 0, stream>>>(
+        part_val.get(), part_idx.get(), part_sum.get(), d2t_d, tok_d, prob_d, n_parts, nrows, /*store_logprob_in_dst=*/false);
+}
+
 void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 
@@ -554,13 +716,21 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const dim3 blocks_num(num_blocks, 1, 1);
 
     if (K == 1) {
-        if (!output_logprob && seed == 0 && ne00 >= 32768 && nrows >= 1 && nrows <= 16) {
+        if (seed == 0 && ne00 >= 32768 && nrows >= 1 && nrows <= 16) {
             ggml_cuda_pool_alloc<float>   part_val(ctx.pool(), (size_t) nrows * ARGMAX_PART_BLOCKS);
             ggml_cuda_pool_alloc<int32_t> part_idx(ctx.pool(), (size_t) nrows * ARGMAX_PART_BLOCKS);
-            argmax_f32_stage1<<<dim3(ARGMAX_PART_BLOCKS, (unsigned) nrows, 1), dim3(ARGMAX_PART_THREADS, 1, 1), 0, stream>>>(
-                src0_d, part_val.get(), part_idx.get(), ne00, inv_temp);
-            argmax_f32_stage2<<<dim3((unsigned) nrows, 1, 1), dim3(WARP_SIZE, 1, 1), 0, stream>>>(
-                part_val.get(), part_idx.get(), dst_d, ARGMAX_PART_BLOCKS, nrows, output_raw_val);
+            if (output_logprob) {
+                ggml_cuda_pool_alloc<float> part_sum(ctx.pool(), (size_t) nrows * ARGMAX_PART_BLOCKS);
+                argmax_prob_f32_stage1<<<dim3(ARGMAX_PART_BLOCKS, (unsigned) nrows, 1), dim3(ARGMAX_PART_THREADS, 1, 1), 0, stream>>>(
+                    src0_d, part_val.get(), part_idx.get(), part_sum.get(), ne00, inv_temp);
+                argmax_prob_f32_stage2<<<dim3((unsigned) nrows, 1, 1), dim3(WARP_SIZE, 1, 1), 0, stream>>>(
+                    part_val.get(), part_idx.get(), part_sum.get(), nullptr, dst_d, nullptr, ARGMAX_PART_BLOCKS, nrows, /*store_logprob_in_dst=*/true);
+            } else {
+                argmax_f32_stage1<<<dim3(ARGMAX_PART_BLOCKS, (unsigned) nrows, 1), dim3(ARGMAX_PART_THREADS, 1, 1), 0, stream>>>(
+                    src0_d, part_val.get(), part_idx.get(), ne00, inv_temp);
+                argmax_f32_stage2<<<dim3((unsigned) nrows, 1, 1), dim3(WARP_SIZE, 1, 1), 0, stream>>>(
+                    part_val.get(), part_idx.get(), dst_d, ARGMAX_PART_BLOCKS, nrows, output_raw_val);
+            }
         } else {
             argmax_f32<<<blocks_num, blocks_dim, 0, stream>>>(src0_d, dst_d, ne00, nrows, inv_temp, seed, output_logprob, output_raw_val);
         }

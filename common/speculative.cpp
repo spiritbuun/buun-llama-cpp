@@ -3164,6 +3164,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // call to pair with, so it's stashed here until that next call fires.
     std::vector<std::vector<float>> pending_h;   // [n_seq][n_embd]
     std::vector<common_speculative_mtp_carry_lifecycle> pending_h_lifecycle;
+    std::vector<uint8_t> pending_h_on_dev;       // 1 if ctx_dft->mtp_carry_buf[seq_id] holds latest carry
 
     std::vector<int32_t> i_batch_beg;
     std::vector<int32_t> i_batch_end;
@@ -3172,7 +3173,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // Row 0 corresponds to the sampled token, row N to the Nth accepted draft token.
     std::vector<std::vector<float>> verify_h;
     std::vector<int32_t> verify_h_rows;
+    std::vector<uint8_t> verify_h_on_dev;        // 1 if verify rows remain in ctx_tgt->mtp_h_stage
+    std::vector<int32_t> verify_h_stage_beg;
     int32_t verify_h_cap = 18;
+
+    void sync_pending_h_host(llama_seq_id seq_id) {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) pending_h_on_dev.size() && pending_h_on_dev[seq_id]) {
+            if (llama_mtp_carry_to_host(params.ctx_dft, seq_id, pending_h[seq_id].data())) {
+                pending_h_on_dev[seq_id] = 0;
+            }
+        }
+    }
 
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
@@ -3369,6 +3380,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
         pending_h_lifecycle.resize(n_seq);
+        pending_h_on_dev.assign(n_seq, 0);
 
         i_last.assign(n_seq, -1);
         i_batch_beg.assign(n_seq, -1);
@@ -3376,6 +3388,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         verify_h.assign(n_seq, {});
         verify_h_rows.assign(n_seq, 0);
+        verify_h_on_dev.assign(n_seq, 0);
+        verify_h_stage_beg.assign(n_seq, 0);
 
         // Retain enough verify rows for EVERY enabled proposal source (e.g. ngram-simple
         // proposing 32 tokens alongside MTP depth 3, or CopySpec/suffix extensions) so
@@ -3544,15 +3558,58 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const bool use_dev_h_stage = all_contiguous && !is_mem_shared && mtp_h_stage_enabled &&
             llama_mtp_h_stage_valid_n(ctx_tgt) == n_tokens;
 
+        // Any previous target batch's mtp_h_stage rows have been replaced by this batch.
+        std::fill(verify_h_on_dev.begin(), verify_h_on_dev.end(), 0);
+
         // Retain per-row verify_h whenever a sequence's batch can be rolled back
         // (short batches within any enabled drafter's max proposal length, or any
         // multi-output verification batch with >1 requested logit rows).
         // Pure long prompt prefills (single or zero output logits and n_rows > verify_h_cap)
         // only need the final row in pending_h.
-        // Bulk-read llama_get_embeddings_nextn() once whenever any active sequence needs
-        // verify_h (avoiding per-row D2H waits on long multi-output batches); keep the
-        // single-row tail getter strictly for true tail-only prefills under device staging.
+        // When device staging is active, keep carry & verify rows on GPU (zero D2H sync).
         auto retain_target_hidden_rows = [&]() -> bool {
+            if (use_dev_h_stage) {
+                bool all_dev_ok = true;
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (seq_rows[seq_id].empty()) {
+                        continue;
+                    }
+                    const auto & rows = seq_rows[seq_id];
+                    if (!llama_mtp_carry_from_stage(ctx_dft, ctx_tgt, seq_id, rows.back())) {
+                        all_dev_ok = false;
+                        break;
+                    }
+                }
+                if (all_dev_ok) {
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                        if (seq_rows[seq_id].empty()) {
+                            continue;
+                        }
+                        const auto & rows = seq_rows[seq_id];
+                        const int32_t n_rows = (int32_t) rows.size();
+                        int32_t n_logits = 0;
+                        if (batch_in.logits != nullptr) {
+                            for (const int32_t k : rows) {
+                                if (batch_in.logits[k] != 0) {
+                                    ++n_logits;
+                                }
+                            }
+                        }
+                        if (n_rows <= verify_h_cap || n_logits > 1) {
+                            verify_h_rows[seq_id]      = n_rows;
+                            verify_h_on_dev[seq_id]    = 1;
+                            verify_h_stage_beg[seq_id] = rows.front();
+                        } else {
+                            verify_h_rows[seq_id]      = 0;
+                            verify_h_on_dev[seq_id]    = 0;
+                        }
+                        pending_h_on_dev[seq_id] = 1;
+                        pending_h_lifecycle[seq_id].target_process_refreshed();
+                    }
+                    return true;
+                }
+            }
+
             std::vector<uint8_t> seq_needs_verify_h(n_seq, 0);
             bool any_needs_verify_h = false;
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -3613,6 +3670,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                     std::memcpy(pending_h[seq_id].data(), h_last, row_bytes);
                 }
+                pending_h_on_dev[seq_id] = 0;
                 pending_h_lifecycle[seq_id].target_process_refreshed();
             }
             return true;
@@ -3673,11 +3731,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     batch_in.pos[i_batch_beg[seq_id]]);
                 if (mode == common_speculative_mtp_carry_lifecycle::process_mode::cold_zero) {
                     std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+                    pending_h_on_dev[seq_id] = 0;
                 }
                 GGML_ASSERT(mode != common_speculative_mtp_carry_lifecycle::process_mode::target_only);
                 if (use_dev_h_stage) {
-                    dev_overrides.push_back({ i_batch_beg[seq_id], pending_h[seq_id].data() });
+                    if (pending_h_on_dev[seq_id]) {
+                        dev_overrides.push_back({ i_batch_beg[seq_id], nullptr, seq_id });
+                    } else {
+                        dev_overrides.push_back({ i_batch_beg[seq_id], pending_h[seq_id].data(), -1 });
+                    }
                 } else {
+                    sync_pending_h_host(seq_id);
                     set_h(i_batch_beg[seq_id], pending_h[seq_id].data());
                 }
             }
@@ -3700,6 +3764,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     std::memcpy(batch.embd + (size_t) 1 * n_embd, h_tgt, row_bytes * (n_tokens - 1));
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                         if (i_batch_beg[seq_id] >= 0) {
+                            sync_pending_h_host(seq_id);
                             set_h(i_batch_beg[seq_id], pending_h[seq_id].data());
                         }
                     }
@@ -3709,6 +3774,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         if (rows.empty()) {
                             continue;
                         }
+                        sync_pending_h_host(seq_id);
                         set_h(rows[0], pending_h[seq_id].data());
                         for (size_t r = 1; r < rows.size(); ++r) {
                             set_h(rows[r], h_tgt + (size_t) rows[r - 1] * n_embd);
@@ -3787,13 +3853,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         proposals[seq_id].clear();
         adaptive_last_n_probs[seq_id] = 0;
-        const float * carry = pending_h_lifecycle[seq_id].draft_carry(pending_h[seq_id].data());
-        if (carry == nullptr) {
+        if (!pending_h_lifecycle[seq_id].draft_ready()) {
             return;
         }
         llama_model_mtp_draft_vocab_ingest(llama_get_model(ctx_dft), &dp.id_last, 1);
         llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, dp.pos0, -1);
-        llama_mtp_draft_chain_seed(ctx_dft, dp.id_last, carry);
+        if (!pending_h_on_dev[seq_id] || !llama_mtp_draft_chain_seed_from_carry(ctx_dft, seq_id, dp.id_last)) {
+            sync_pending_h_host(seq_id);
+            const float * carry = pending_h_lifecycle[seq_id].draft_carry(pending_h[seq_id].data());
+            if (carry == nullptr) {
+                return;
+            }
+            llama_mtp_draft_chain_seed(ctx_dft, dp.id_last, carry);
+        }
 
         const int32_t n_draft = draft_cap(seq_id, dp);
         static const bool chain_early_stop_en = [] {
@@ -3993,6 +4065,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             proposals[seq_id].clear();
+            sync_pending_h_host(seq_id);
             const float * carry = pending_h_lifecycle[seq_id].draft_carry(
                     pending_h[seq_id].data());
             if (carry == nullptr) {
@@ -4217,13 +4290,40 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
+        if (verify_h_on_dev[seq_id]) {
+            if (i_h == n_rows - 1) {
+                // mtp_carry_buf[seq_id] already holds rows.back() from retain_target_hidden_rows().
+                pending_h_on_dev[seq_id] = 1;
+                return;
+            }
+            if (llama_mtp_carry_from_stage(params.ctx_dft, params.ctx_tgt, seq_id, verify_h_stage_beg[seq_id] + i_h)) {
+                pending_h_on_dev[seq_id] = 1;
+                return;
+            }
+            // Fallback: pull the exact row from ctx_tgt if device carry failed.
+            const float * h_row = llama_get_embeddings_nextn_ith(params.ctx_tgt, verify_h_stage_beg[seq_id] + i_h);
+            if (h_row != nullptr) {
+                std::memcpy(pending_h[seq_id].data(), h_row, (size_t) n_embd * sizeof(float));
+                pending_h_on_dev[seq_id] = 0;
+            }
+            return;
+        }
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
+        pending_h_on_dev[seq_id] = 0;
     }
 
     bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return false;
+        }
+        if (pending_h_on_dev[seq_id]) {
+            std::vector<float> tmp_h(n_embd, 0.0f);
+            if (!llama_mtp_carry_to_host(params.ctx_dft, seq_id, tmp_h.data())) {
+                return false;
+            }
+            return common_speculative_mtp_carry_state_save(
+                pending_h_lifecycle[seq_id], tmp_h, data);
         }
         return common_speculative_mtp_carry_state_save(
             pending_h_lifecycle[seq_id], pending_h[seq_id], data);
@@ -4236,6 +4336,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // A restored state changes the drafter's hidden state, so any recorded
         // q rows no longer match it: drop the in-flight proposal (no replay).
         proposals[seq_id].clear();
+        pending_h_on_dev[seq_id] = 0;
+        verify_h_on_dev[seq_id]  = 0;
         adaptive_cycle_start_us[seq_id] = 0;
         adaptive_cycle_attempted[seq_id] = 0;
         adaptive_cycle_verified[seq_id] = 0;
@@ -4255,6 +4357,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         pending_h_lifecycle[seq_id].sequence_transition(event);
+        pending_h_on_dev[seq_id] = 0;
+        verify_h_on_dev[seq_id]  = 0;
         proposals[seq_id].clear();
         verify_h_rows[seq_id] = 0;
         i_last[seq_id] = -1;

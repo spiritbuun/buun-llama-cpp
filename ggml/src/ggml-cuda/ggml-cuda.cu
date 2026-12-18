@@ -19829,6 +19829,177 @@ static const ggml_tensor * ggml_cuda_find_prescalable_shgate_w(
     return nullptr;
 }
 
+// Fuse MTP draft-chain tail:
+//   head_tok = ARGMAX(logits) -> [GET_ROWS(d2t, head_tok)] -> CPY(mtp_chain_tok)
+//   -> SOFT_MAX(reshape(logits)) -> ARGMAX(probs) -> GET_ROWS(reshape(probs), am_probs) -> CPY(mtp_chain_p)
+// into a single 2-stage online-softmax argmax + top-1 prob launch (2 kernels instead of 8).
+static int ggml_cuda_try_fuse_argmax_top1_prob(
+        ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i, int fuse_end) {
+    if (i < 0 || i + 6 >= fuse_end) {
+        return 0;
+    }
+    const ggml_tensor * head_tok = cgraph->nodes[i];
+    if (head_tok->op != GGML_OP_ARGMAX || !head_tok->src[0] ||
+            (head_tok->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+            ggml_node_get_use_count(cgraph, i) != 1 ||
+            head_tok->type != GGML_TYPE_I32 || ggml_nelements(head_tok) != 1) {
+        return 0;
+    }
+    float temp0 = 0.0f;
+    uint32_t s0_lo = 0, s0_hi = 0;
+    int32_t k0 = 0;
+    memcpy(&temp0, &head_tok->op_params[0], sizeof(float));
+    memcpy(&s0_lo, &head_tok->op_params[1], sizeof(uint32_t));
+    memcpy(&s0_hi, &head_tok->op_params[2], sizeof(uint32_t));
+    memcpy(&k0,    &head_tok->op_params[3], sizeof(int32_t));
+    if (temp0 != 0.0f || s0_lo != 0 || s0_hi != 0 || k0 != 0) {
+        return 0;
+    }
+
+    const ggml_tensor * logits = head_tok->src[0];
+    if (logits->type != GGML_TYPE_F32 || !ggml_is_contiguous(logits) ||
+            ggml_nrows(logits) != 1 || logits->ne[0] < 1) {
+        return 0;
+    }
+
+    int pos = i + 1;
+    const ggml_tensor * tok = head_tok;
+    const ggml_tensor * d2t = nullptr;
+
+    // Optional d2t lookup: GET_ROWS(reshape_2d(d2t, 1, V), head_tok)
+    if (pos < fuse_end && cgraph->nodes[pos]->op == GGML_OP_GET_ROWS) {
+        const ggml_tensor * gr = cgraph->nodes[pos];
+        if (gr->src[1] != head_tok || !gr->src[0] ||
+                (gr->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                ggml_node_get_use_count(cgraph, pos) != 1 ||
+                gr->type != GGML_TYPE_I32 || ggml_nelements(gr) != 1 ||
+                gr->src[0]->type != GGML_TYPE_I32 || !ggml_is_contiguous(gr->src[0]) ||
+                gr->src[0]->ne[0] != 1 || gr->src[0]->ne[1] != logits->ne[0]) {
+            return 0;
+        }
+        d2t = gr->src[0];
+        tok = gr;
+        ++pos;
+    }
+
+    // CPY(tok -> dst_tok)
+    if (pos >= fuse_end || cgraph->nodes[pos]->op != GGML_OP_CPY) {
+        return 0;
+    }
+    ggml_tensor * cpy_tok = cgraph->nodes[pos];
+    if (cpy_tok->src[0] != tok || !cpy_tok->src[1] ||
+            (cpy_tok->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+            ggml_node_get_use_count(cgraph, pos) != 0 ||
+            cpy_tok->type != GGML_TYPE_I32 || ggml_nelements(cpy_tok) != 1 ||
+            !ggml_is_contiguous(cpy_tok)) {
+        return 0;
+    }
+    ++pos;
+
+    // Optional RESHAPE(logits -> [V, 1])
+    const ggml_tensor * sm_in = logits;
+    if (pos < fuse_end && cgraph->nodes[pos]->op == GGML_OP_RESHAPE) {
+        const ggml_tensor * r = cgraph->nodes[pos];
+        if (r->src[0] != logits || (r->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                ggml_node_get_use_count(cgraph, pos) != 1 ||
+                !ggml_is_contiguous(r) || r->ne[0] != logits->ne[0] || ggml_nrows(r) != 1) {
+            return 0;
+        }
+        sm_in = r;
+        ++pos;
+    }
+
+    // SOFT_MAX(sm_in) with scale=1, max_bias=0, no mask/sinks
+    if (pos >= fuse_end || cgraph->nodes[pos]->op != GGML_OP_SOFT_MAX) {
+        return 0;
+    }
+    const ggml_tensor * sm = cgraph->nodes[pos];
+    float sm_scale = 0.0f, sm_bias = 0.0f;
+    memcpy(&sm_scale, &sm->op_params[0], sizeof(float));
+    memcpy(&sm_bias,  &sm->op_params[1], sizeof(float));
+    if (sm->src[0] != sm_in || sm->src[1] != nullptr || sm->src[2] != nullptr ||
+            sm_scale != 1.0f || sm_bias != 0.0f ||
+            (sm->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+            ggml_node_get_use_count(cgraph, pos) != 2 ||
+            sm->type != GGML_TYPE_F32 || !ggml_is_contiguous(sm)) {
+        return 0;
+    }
+    ++pos;
+
+    // RESHAPE(sm -> [1, V]) and ARGMAX(sm) in either order
+    const ggml_tensor * sm_2d = nullptr;
+    const ggml_tensor * am_p  = nullptr;
+    for (int step = 0; step < 2; ++step) {
+        if (pos >= fuse_end) {
+            return 0;
+        }
+        const ggml_tensor * n = cgraph->nodes[pos];
+        if (n->op == GGML_OP_RESHAPE && sm_2d == nullptr) {
+            if (n->src[0] != sm || (n->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                    ggml_node_get_use_count(cgraph, pos) != 1 ||
+                    !ggml_is_contiguous(n) || n->ne[0] != 1 || n->ne[1] != logits->ne[0]) {
+                return 0;
+            }
+            sm_2d = n;
+        } else if (n->op == GGML_OP_ARGMAX && am_p == nullptr) {
+            float t1 = 0.0f;
+            uint32_t s1_lo = 0, s1_hi = 0;
+            int32_t k1 = 0;
+            memcpy(&t1,    &n->op_params[0], sizeof(float));
+            memcpy(&s1_lo, &n->op_params[1], sizeof(uint32_t));
+            memcpy(&s1_hi, &n->op_params[2], sizeof(uint32_t));
+            memcpy(&k1,    &n->op_params[3], sizeof(int32_t));
+            if (n->src[0] != sm || (n->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                    ggml_node_get_use_count(cgraph, pos) != 1 ||
+                    n->type != GGML_TYPE_I32 || ggml_nelements(n) != 1 ||
+                    t1 != 0.0f || s1_lo != 0 || s1_hi != 0 || k1 != 0) {
+                return 0;
+            }
+            am_p = n;
+        } else {
+            return 0;
+        }
+        ++pos;
+    }
+
+    // GET_ROWS(sm_2d, am_p)
+    if (pos >= fuse_end || cgraph->nodes[pos]->op != GGML_OP_GET_ROWS) {
+        return 0;
+    }
+    const ggml_tensor * p_row = cgraph->nodes[pos];
+    if (p_row->src[0] != sm_2d || p_row->src[1] != am_p ||
+            (p_row->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+            ggml_node_get_use_count(cgraph, pos) != 1 ||
+            p_row->type != GGML_TYPE_F32 || ggml_nelements(p_row) != 1) {
+        return 0;
+    }
+    ++pos;
+
+    // CPY(p_row -> dst_p)
+    if (pos >= fuse_end || cgraph->nodes[pos]->op != GGML_OP_CPY) {
+        return 0;
+    }
+    ggml_tensor * cpy_p = cgraph->nodes[pos];
+    if (cpy_p->src[0] != p_row || !cpy_p->src[1] ||
+            ggml_node_get_use_count(cgraph, pos) != 0 ||
+            cpy_p->type != GGML_TYPE_F32 || ggml_nelements(cpy_p) != 1 ||
+            !ggml_is_contiguous(cpy_p)) {
+        return 0;
+    }
+
+    // Verify no aliasing between inputs and outputs
+    if (ggml_cuda_tensors_overlap(cpy_tok, logits) ||
+            ggml_cuda_tensors_overlap(cpy_p, logits) ||
+            ggml_cuda_tensors_overlap(cpy_tok, cpy_p) ||
+            (d2t != nullptr && (ggml_cuda_tensors_overlap(cpy_tok, d2t) ||
+                                ggml_cuda_tensors_overlap(cpy_p, d2t)))) {
+        return 0;
+    }
+
+    ggml_cuda_argmax_top1_prob(ctx, logits, d2t, cpy_tok, cpy_p);
+    return pos - i;
+}
+
 static int ggml_cuda_try_fuse(
         ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,
         int fuse_end = -1, bool strict_bounded = false) {
@@ -19853,6 +20024,12 @@ static int ggml_cuda_try_fuse(
     }
     if (cgraph->nodes[i]->op == GGML_OP_TURBO_WHT && ggml_cuda_fuse_turbo_gate(*cuda_ctx, cgraph, i, fuse_end)) {
         return 6;
+    }
+    if (cgraph->nodes[i]->op == GGML_OP_ARGMAX) {
+        const int n_fused = ggml_cuda_try_fuse_argmax_top1_prob(*cuda_ctx, cgraph, i, fuse_end);
+        if (n_fused > 0) {
+            return n_fused;
+        }
     }
     // Exact pruned 4-bitplane Q6_K LM-head argmax: fuse MUL_MAT(Q6_K, x) -> [VIEW/RESHAPE*] -> ARGMAX
     // when logits are consumed solely by ARGMAX (greedy decode, MTP, DFlash2 verify).

@@ -1544,12 +1544,16 @@ extern "C" {
     // GPU->Host->Host->GPU round-trip while preserving transparent host readback.
     struct llama_mtp_h_override {
         int32_t       row_idx;
-        const float * data;
+        const float * data;         // host row ptr; if NULL, copy GPU D2D from carry_seq_id
+        int32_t       carry_seq_id; // used only when data == NULL
     };
     LLAMA_API bool    llama_mtp_h_stage_init(struct llama_context * ctx_tgt, struct llama_context * ctx_dft);
     LLAMA_API int32_t llama_mtp_h_stage_valid_n(const struct llama_context * ctx_tgt);
     LLAMA_API bool    llama_mtp_set_h_feed(struct llama_context * ctx_dft, struct llama_context * ctx_tgt,
                                            const struct llama_mtp_h_override * overrides, int32_t n_overrides);
+    LLAMA_API bool    llama_mtp_carry_from_stage(struct llama_context * ctx_dft, struct llama_context * ctx_tgt,
+                                                 llama_seq_id seq_id, int32_t stage_row);
+    LLAMA_API bool    llama_mtp_carry_to_host(struct llama_context * ctx_dft, llama_seq_id seq_id, float * dst);
 
     // Upstream drafter single-graph fused cycle (phase C). The carry tensor (allocated by
     // stage_init when n_carry_rows > 0, TARGET ctx) holds deferred inject rows copied out

@@ -286,6 +286,9 @@ LLAMA_API bool llama_set_mtp_draft_chain(struct llama_context * ctx, bool enable
 LLAMA_API void llama_set_mtp_draft_chain_prob(struct llama_context * ctx, bool need_prob);
 // Seed the stages for the first draft decode (synchronous upload).
 LLAMA_API void llama_mtp_draft_chain_seed(struct llama_context * ctx, llama_token token, const float * h);
+// Seed the stages asynchronously from the device-resident carry row for seq_id (no host sync).
+// Returns false when unsupported (host-embedding trimmed vocab or carry buffer unavailable).
+LLAMA_API bool llama_mtp_draft_chain_seed_from_carry(struct llama_context * ctx, llama_seq_id seq_id, llama_token token);
 // After a draft decode: queue the drafted token and its confidence (top-1 share
 // of the top-10 softmax) into history slot i (async).
 LLAMA_API void llama_mtp_draft_chain_record(struct llama_context * ctx, int32_t i);

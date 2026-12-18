@@ -965,6 +965,14 @@ llama_context::~llama_context() {
         ggml_backend_event_free(mtp_h_feed_done_event);
         mtp_h_feed_done_event = nullptr;
     }
+    if (mtp_h_stage_ready_event != nullptr) {
+        ggml_backend_event_free(mtp_h_stage_ready_event);
+        mtp_h_stage_ready_event = nullptr;
+    }
+    if (mtp_h_stage_read_done_event != nullptr) {
+        ggml_backend_event_free(mtp_h_stage_read_done_event);
+        mtp_h_stage_read_done_event = nullptr;
+    }
 
     delete crosskv_proj;
 
@@ -1664,6 +1672,17 @@ void llama_context::dtr_end(uint32_t n_tokens) {
     dtr_tokens = 0;
 }
 
+void llama_context::flush_logits_argmax_pinned() {
+    if (!logits_argmax_pinned_pending) {
+        return;
+    }
+    if (logits_argmax_pinned != nullptr && logits_argmax_pinned_count > 0) {
+        logits_argmax_buf.resize(logits_argmax_pinned_count);
+        std::memcpy(logits_argmax_buf.data(), logits_argmax_pinned, logits_argmax_pinned_count * sizeof(int32_t));
+    }
+    logits_argmax_pinned_pending = false;
+}
+
 void llama_context::synchronize() {
     if (!sched) {
         return;
@@ -1677,6 +1696,8 @@ void llama_context::synchronize() {
             g_dtr_sync_us += ggml_time_us() - t_sync_us;
         }
     }
+
+    flush_logits_argmax_pinned();
 
     // The scheduler fence above is the per-family success boundary for the
     // deferred append/reuse extents — promote submitted -> committed here. No new fences.
@@ -1953,6 +1974,9 @@ int32_t * llama_context::get_logits_argmax() {
 }
 
 const int32_t * llama_context::get_logits_argmax_ith(int32_t i) {
+    if (logits_argmax_pinned_pending) {
+        synchronize();
+    }
     output_reorder();
     try {
         const int64_t row = output_resolve_row(i);
@@ -2619,19 +2643,24 @@ bool llama_context::ensure_mtp_h_feed_buf(ggml_backend_dev_t dev) {
     if (mtp_h_feed_buf != nullptr) {
         return mtp_h_feed_backend == gpu_backend &&
                mtp_h_feed_buf->ne[0] == (int64_t) n_embd_out &&
-               mtp_h_feed_buf->ne[1] >= (int64_t) max_rows;
+               mtp_h_feed_buf->ne[1] >= (int64_t) max_rows &&
+               mtp_carry_buf != nullptr &&
+               mtp_carry_buf->ne[1] >= (int64_t) std::max<uint32_t>(1, cparams.n_seq_max);
     }
 
+    const uint32_t max_seqs = std::max<uint32_t>(1, cparams.n_seq_max);
     ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(gpu_backend);
-    ggml_init_params ctx_params = { 2 * ggml_tensor_overhead(), nullptr, true };
+    ggml_init_params ctx_params = { 4 * ggml_tensor_overhead(), nullptr, true };
     ggml_context * feed_ctx = ggml_init(ctx_params);
-    ggml_tensor * feed_buf = ggml_new_tensor_2d(feed_ctx, GGML_TYPE_F32, n_embd_out, max_rows);
-    ggml_format_name(feed_buf, "mtp_h_feed_buf");
+    ggml_tensor * feed_buf  = ggml_new_tensor_2d(feed_ctx, GGML_TYPE_F32, n_embd_out, max_rows);
+    ggml_tensor * carry_buf = ggml_new_tensor_2d(feed_ctx, GGML_TYPE_F32, n_embd_out, max_seqs);
+    ggml_format_name(feed_buf,  "mtp_h_feed_buf");
+    ggml_format_name(carry_buf, "mtp_carry_buf");
 
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(feed_ctx, buft);
     if (!buf) {
         LLAMA_LOG_WARN("%s: failed to allocate MTP draft hidden feed buffer (%.1f MiB) - keeping host path\n",
-                __func__, (double) n_embd_out * max_rows * sizeof(float) / (1024.0 * 1024.0));
+                __func__, (double) n_embd_out * (max_rows + max_seqs) * sizeof(float) / (1024.0 * 1024.0));
         ggml_free(feed_ctx);
         return false;
     }
@@ -2645,6 +2674,7 @@ bool llama_context::ensure_mtp_h_feed_buf(ggml_backend_dev_t dev) {
     mtp_h_feed_ctx.reset(feed_ctx);
     mtp_h_feed_buf_owner.reset(buf);
     mtp_h_feed_buf     = feed_buf;
+    mtp_carry_buf      = carry_buf;
     mtp_h_feed_backend = gpu_backend;
 
     LLAMA_LOG_INFO("%s: MTP draft hidden feed buffer: %u embd x %u rows (%.1f MiB on %s)\n",
@@ -2730,6 +2760,18 @@ bool llama_context::mtp_h_stage_init(llama_context * ctx_dft) {
     mtp_h_stage_backend     = gpu_backend;
     mtp_h_stage_valid_rows  = 0;
     mtp_h_stage_host_synced = true;
+    {
+        ggml_backend_dev_props props = {};
+        ggml_backend_dev_get_props(stage_dev, &props);
+        if (props.caps.events) {
+            if (mtp_h_stage_ready_event == nullptr) {
+                mtp_h_stage_ready_event = ggml_backend_event_new(stage_dev);
+            }
+            if (mtp_h_stage_read_done_event == nullptr) {
+                mtp_h_stage_read_done_event = ggml_backend_event_new(stage_dev);
+            }
+        }
+    }
 
     LLAMA_LOG_INFO("%s: MTP hidden staging: %u embd x %u rows (%.1f MiB on %s)\n",
             __func__, n_embd_out, max_rows,
@@ -2780,6 +2822,83 @@ bool llama_context::set_mtp_h_feed(llama_context * src_ctx, const llama_mtp_h_ov
         mtp_h_feed.overrides.clear();
     }
     cparams.mtp_h_dev_input = mtp_h_feed_buf;
+    return true;
+}
+
+bool llama_context::mtp_carry_from_stage(llama_context * src_ctx, llama_seq_id seq_id, int32_t stage_row) {
+    if (!src_ctx || src_ctx == this || seq_id < 0 || stage_row < 0) {
+        return false;
+    }
+    const int64_t n_embd_out = (int64_t) model.hparams.n_embd_out();
+    if (mtp_carry_buf == nullptr || mtp_h_feed_backend == nullptr ||
+            src_ctx->mtp_h_stage == nullptr || src_ctx->mtp_h_stage_backend == nullptr ||
+            stage_row >= src_ctx->mtp_h_stage_valid_rows ||
+            stage_row >= src_ctx->mtp_h_stage->ne[1] ||
+            seq_id >= mtp_carry_buf->ne[1] ||
+            mtp_carry_buf->ne[0] != n_embd_out ||
+            src_ctx->mtp_h_stage->ne[0] != n_embd_out) {
+        return false;
+    }
+    ggml_backend_t backend_src = src_ctx->mtp_h_stage_backend;
+    ggml_backend_t backend_dst = mtp_h_feed_backend;
+    if (ggml_backend_get_device(backend_src) != ggml_backend_get_device(backend_dst)) {
+        return false;
+    }
+
+    const size_t row_bytes = (size_t) n_embd_out * sizeof(float);
+    ggml_tensor src_view = *src_ctx->mtp_h_stage;
+    src_view.ne[0] = n_embd_out;
+    src_view.ne[1] = 1;
+    src_view.ne[2] = 1;
+    src_view.ne[3] = 1;
+    src_view.nb[0] = sizeof(float);
+    src_view.nb[1] = row_bytes;
+    src_view.nb[2] = row_bytes;
+    src_view.nb[3] = row_bytes;
+    src_view.data  = (char *) src_ctx->mtp_h_stage->data + (size_t) stage_row * row_bytes;
+
+    ggml_tensor dst_view = *mtp_carry_buf;
+    dst_view.ne[0] = n_embd_out;
+    dst_view.ne[1] = 1;
+    dst_view.ne[2] = 1;
+    dst_view.ne[3] = 1;
+    dst_view.nb[0] = sizeof(float);
+    dst_view.nb[1] = row_bytes;
+    dst_view.nb[2] = row_bytes;
+    dst_view.nb[3] = row_bytes;
+    dst_view.data  = (char *) mtp_carry_buf->data + (size_t) seq_id * row_bytes;
+
+    if (backend_src != backend_dst && src_ctx->mtp_h_stage_ready_event != nullptr) {
+        // Order on backend_dst's stream so we never stall backend_src (target ctx).
+        ggml_backend_event_wait(backend_dst, src_ctx->mtp_h_stage_ready_event);
+        ggml_backend_tensor_copy_async(backend_dst, backend_dst, &src_view, &dst_view);
+        if (src_ctx->mtp_h_stage_read_done_event != nullptr) {
+            ggml_backend_event_record(src_ctx->mtp_h_stage_read_done_event, backend_dst);
+            src_ctx->mtp_h_stage_read_done_armed = true;
+        }
+    } else {
+        if (backend_src != backend_dst) {
+            if (mtp_h_feed_done_event != nullptr) {
+                ggml_backend_event_record(mtp_h_feed_done_event, backend_dst);
+                ggml_backend_event_wait(backend_src, mtp_h_feed_done_event);
+            } else {
+                ggml_backend_synchronize(backend_dst);
+            }
+        }
+        ggml_backend_tensor_copy_async(backend_src, backend_dst, &src_view, &dst_view);
+    }
+    is_synchronized = false;
+    return true;
+}
+
+bool llama_context::mtp_carry_to_host(llama_seq_id seq_id, float * dst) {
+    if (!dst || seq_id < 0 || mtp_carry_buf == nullptr || mtp_h_feed_backend == nullptr ||
+            seq_id >= mtp_carry_buf->ne[1]) {
+        return false;
+    }
+    const size_t row_bytes = (size_t) mtp_carry_buf->ne[0] * sizeof(float);
+    ggml_backend_tensor_get_async(mtp_h_feed_backend, mtp_carry_buf, dst, (size_t) seq_id * row_bytes, row_bytes);
+    ggml_backend_synchronize(mtp_h_feed_backend);
     return true;
 }
 
@@ -4976,10 +5095,10 @@ bool llama_context::set_mtp_draft_chain(bool enable) {
             ggml_backend_tensor_set(embd, rows.data(), 0, rows.size());
         }
 
-        // pinned so the per-draft readback stays asynchronous
+        // pinned so the per-draft readback and seed upload stay asynchronous
         ggml_backend_buffer_type_t hist_buft = ggml_backend_dev_host_buffer_type(dev);
         mtp_chain_hist_buf.reset(ggml_backend_buft_alloc_buffer(hist_buft ? hist_buft : ggml_backend_cpu_buffer_type(),
-                mtp_chain_hist_max * (sizeof(llama_token) + sizeof(float))));
+                mtp_chain_hist_max * (sizeof(llama_token) + sizeof(float)) + sizeof(llama_token)));
         if (!mtp_chain_hist_buf) {
             mtp_chain_buf.reset();
             return false;
@@ -5021,6 +5140,39 @@ void llama_context::mtp_draft_chain_seed(llama_token token, const float * h) {
         ggml_get_type_traits(src->type)->to_float(row.data(), e.data(), src->ne[0]);
         ggml_backend_tensor_set(mtp_chain_e, e.data(), 0, ggml_nbytes(mtp_chain_e));
     }
+}
+
+bool llama_context::mtp_draft_chain_seed_from_carry(llama_seq_id seq_id, llama_token token) {
+    if (!cparams.mtp_chain_tok || !mtp_chain_h || !mtp_chain_backend || mtp_chain_e != nullptr ||
+            !mtp_carry_buf || !mtp_h_feed_backend || !mtp_chain_hist_buf ||
+            seq_id < 0 || seq_id >= mtp_carry_buf->ne[1]) {
+        return false;
+    }
+    const int64_t n_embd_out = mtp_carry_buf->ne[0];
+    if (mtp_chain_h->ne[0] != n_embd_out) {
+        return false;
+    }
+    // Async 4-byte token upload from pinned slot + GPU D2D carry copy (zero host sync).
+    auto * base = (uint8_t *) ggml_backend_buffer_get_base(mtp_chain_hist_buf.get());
+    auto * tok_slot = (llama_token *) (base + mtp_chain_hist_max * (sizeof(llama_token) + sizeof(float)));
+    *tok_slot = token;
+    ggml_backend_tensor_set_async(mtp_chain_backend, mtp_chain_tok, tok_slot, 0, sizeof(llama_token));
+
+    const size_t row_bytes = (size_t) n_embd_out * sizeof(float);
+    ggml_tensor src_view = *mtp_carry_buf;
+    src_view.ne[0] = n_embd_out;
+    src_view.ne[1] = 1;
+    src_view.ne[2] = 1;
+    src_view.ne[3] = 1;
+    src_view.nb[0] = sizeof(float);
+    src_view.nb[1] = row_bytes;
+    src_view.nb[2] = row_bytes;
+    src_view.nb[3] = row_bytes;
+    src_view.data  = (char *) mtp_carry_buf->data + (size_t) seq_id * row_bytes;
+
+    ggml_backend_tensor_copy_async(mtp_h_feed_backend, mtp_chain_backend, &src_view, mtp_chain_h);
+    is_synchronized = false;
+    return true;
 }
 
 void llama_context::mtp_draft_chain_record(int32_t i) {
@@ -5364,7 +5516,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         const size_t row_bytes = (size_t) n_embd_out * sizeof(float);
-        bool synced_dst_to_src = false;
+        const bool copy_on_dst = (backend_src != backend_dst) &&
+                (src_ctx->mtp_h_stage_ready_event != nullptr) &&
+                (ggml_backend_get_device(backend_src) == ggml_backend_get_device(backend_dst));
+        bool waited_stage_ready = false;
+        bool synced_dst_to_src  = false;
         auto copy_d2d_run = [&](int64_t src_r0, int64_t dst_r0, int64_t n_run) -> bool {
             if (n_run <= 0) {
                 return true;
@@ -5374,18 +5530,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     dst_r0 < 0 || dst_r0 + n_run > dst_h->ne[1]) {
                 return false;
             }
-            // Order backend_src's D2D write into mtp_h_feed_buf strictly after any
-            // previous ubatch compute on backend_dst finished reading mtp_h_feed_buf.
-            if (!synced_dst_to_src && backend_src != backend_dst) {
-                if (mtp_h_feed_done_event != nullptr) {
-                    ggml_backend_event_record(mtp_h_feed_done_event, backend_dst);
-                    ggml_backend_event_wait(backend_src, mtp_h_feed_done_event);
-                } else {
-                    ggml_backend_synchronize(backend_dst);
-                }
-                synced_dst_to_src = true;
-            }
-
             ggml_tensor src_view = *src_ctx->mtp_h_stage;
             src_view.ne[0] = n_embd_out;
             src_view.ne[1] = n_run;
@@ -5408,14 +5552,33 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             dst_view.nb[3] = dst_view.nb[2];
             dst_view.data  = (char *) dst_h->data + (size_t) dst_r0 * row_bytes;
 
-            ggml_backend_tensor_copy_async(backend_src, backend_dst, &src_view, &dst_view);
+            if (copy_on_dst) {
+                if (!waited_stage_ready) {
+                    ggml_backend_event_wait(backend_dst, src_ctx->mtp_h_stage_ready_event);
+                    waited_stage_ready = true;
+                }
+                ggml_backend_tensor_copy_async(backend_dst, backend_dst, &src_view, &dst_view);
+            } else {
+                // Order backend_src's D2D write into mtp_h_feed_buf strictly after any
+                // previous ubatch compute on backend_dst finished reading mtp_h_feed_buf.
+                if (!synced_dst_to_src && backend_src != backend_dst) {
+                    if (mtp_h_feed_done_event != nullptr) {
+                        ggml_backend_event_record(mtp_h_feed_done_event, backend_dst);
+                        ggml_backend_event_wait(backend_src, mtp_h_feed_done_event);
+                    } else {
+                        ggml_backend_synchronize(backend_dst);
+                    }
+                    synced_dst_to_src = true;
+                }
+                ggml_backend_tensor_copy_async(backend_src, backend_dst, &src_view, &dst_view);
+            }
             return true;
         };
 
-        auto find_override = [&](int32_t bidx) -> const float * {
+        auto find_override = [&](int32_t bidx) -> const llama_mtp_h_override * {
             for (const auto & ov : mtp_h_feed.overrides) {
-                if (ov.row_idx == bidx && ov.data != nullptr) {
-                    return ov.data;
+                if (ov.row_idx == bidx && (ov.data != nullptr || ov.carry_seq_id >= 0)) {
+                    return &ov;
                 }
             }
             return nullptr;
@@ -5462,10 +5625,43 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_FAILED;
             return nullptr;
         }
+        if (waited_stage_ready && src_ctx->mtp_h_stage_read_done_event != nullptr) {
+            ggml_backend_event_record(src_ctx->mtp_h_stage_read_done_event, backend_dst);
+            src_ctx->mtp_h_stage_read_done_armed = true;
+        }
         // Enqueue tiny sequence-start overrides after D2D so dst_stream waits on copy_event first.
         for (int64_t k = 0; k < u_len; ++k) {
-            if (const float * ov_data = find_override(bidxs[k])) {
-                ggml_backend_tensor_set_async(backend_dst, dst_h, ov_data, (size_t) k * row_bytes, row_bytes);
+            if (const llama_mtp_h_override * ov = find_override(bidxs[k])) {
+                if (ov->data != nullptr) {
+                    ggml_backend_tensor_set_async(backend_dst, dst_h, ov->data, (size_t) k * row_bytes, row_bytes);
+                } else if (mtp_carry_buf != nullptr && ov->carry_seq_id >= 0 && ov->carry_seq_id < mtp_carry_buf->ne[1]) {
+                    ggml_tensor src_view = *mtp_carry_buf;
+                    src_view.ne[0] = n_embd_out;
+                    src_view.ne[1] = 1;
+                    src_view.ne[2] = 1;
+                    src_view.ne[3] = 1;
+                    src_view.nb[0] = sizeof(float);
+                    src_view.nb[1] = row_bytes;
+                    src_view.nb[2] = row_bytes;
+                    src_view.nb[3] = row_bytes;
+                    src_view.data  = (char *) mtp_carry_buf->data + (size_t) ov->carry_seq_id * row_bytes;
+
+                    ggml_tensor dst_view = *dst_h;
+                    dst_view.ne[0] = n_embd_out;
+                    dst_view.ne[1] = 1;
+                    dst_view.ne[2] = 1;
+                    dst_view.ne[3] = 1;
+                    dst_view.nb[0] = sizeof(float);
+                    dst_view.nb[1] = row_bytes;
+                    dst_view.nb[2] = row_bytes;
+                    dst_view.nb[3] = row_bytes;
+                    dst_view.data  = (char *) dst_h->data + (size_t) k * row_bytes;
+
+                    ggml_backend_tensor_copy_async(backend_dst, backend_dst, &src_view, &dst_view);
+                } else {
+                    ret = GGML_STATUS_FAILED;
+                    return nullptr;
+                }
             }
         }
     }
@@ -5490,6 +5686,8 @@ int llama_context::encode(const llama_batch & batch_inp, const llama_batch_ext *
 
     logits_argmax_buf.clear();
     logits_argmax_prob_buf.clear();
+    logits_argmax_pinned_pending = false;
+    logits_argmax_pinned_count   = 0;
     logits_argmax_count = 0;
     logits_argmax_k = 1;
     raw_logits_host_row_valid.clear();
@@ -5824,6 +6022,8 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
     // let a graph without an argmax tail expose ids from the previous batch.
     logits_argmax_buf.clear();
     logits_argmax_prob_buf.clear();
+    logits_argmax_pinned_pending = false;
+    logits_argmax_pinned_count   = 0;
     logits_argmax_count = 0;
     logits_argmax_k = 1;
     raw_logits_host_row_valid.clear();
@@ -6023,14 +6223,13 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
             n_tokens_all <= (uint32_t) cparams.dflash_draft_stage->ne[1] &&
             n_tokens_all <= cparams.n_ubatch;
 
-    // MTP device-resident t_h_nextn staging: on long unmasked prefills (> 32 tokens),
-    // copy t_h_nextn D2D into mtp_h_stage instead of 64 MiB GPU->Host D2H.
-    // Small verify/decode batches stay on the direct host path.
+    // MTP device-resident t_h_nextn staging: keep unmasked target hidden rows on GPU
+    // in mtp_h_stage so both prefill and speculative verify/decode avoid GPU->Host->GPU round-trips.
     bool mtp_h_stage_active = mtp_h_stage != nullptr &&
             mtp_h_stage_backend != nullptr &&
             cparams.embeddings_nextn && !cparams.embeddings_nextn_masked &&
             cparams.pooling_type == LLAMA_POOLING_TYPE_NONE &&
-            n_tokens_all > 32 &&
+            n_tokens_all > 0 &&
             (int64_t) n_tokens_all <= mtp_h_stage->ne[1];
     int64_t mtp_h_stage_staged_rows = 0;
 
@@ -6294,11 +6493,35 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
                 disjoint_meta_argmax = (n_bufs > 1 && any_sharded && ne0_sum == src0->ne[0]);
             }
             if (ids_only) {
-                ggml_backend_tensor_get_async(backend_argmax, t_argmax,
-                        logits_argmax_buf.data() + dst_offset,
-                        0, n_ids * sizeof(int32_t));
-                if (disjoint_meta_argmax) {
-                    synced_argmax_backend = backend_argmax;
+                // Use pinned host staging for small async D2H so cudaMemcpyAsync does not
+                // synchronously block the CPU while the target verify graph is still running.
+                const size_t total_ids = (size_t) n_outputs_all * K;
+                if (!disjoint_meta_argmax && total_ids <= 1024) {
+                    if (logits_argmax_pinned == nullptr) {
+                        auto * out_dev = model.dev_output();
+                        auto * host_buft = out_dev ? ggml_backend_dev_host_buffer_type(out_dev) : nullptr;
+                        if (host_buft != nullptr) {
+                            logits_argmax_pinned_buf.reset(ggml_backend_buft_alloc_buffer(host_buft, 1024 * sizeof(int32_t)));
+                            if (logits_argmax_pinned_buf) {
+                                logits_argmax_pinned     = (int32_t *) ggml_backend_buffer_get_base(logits_argmax_pinned_buf.get());
+                                logits_argmax_pinned_cap = 1024;
+                            }
+                        }
+                    }
+                }
+                if (!disjoint_meta_argmax && logits_argmax_pinned != nullptr && total_ids <= logits_argmax_pinned_cap) {
+                    ggml_backend_tensor_get_async(backend_argmax, t_argmax,
+                            logits_argmax_pinned + dst_offset,
+                            0, n_ids * sizeof(int32_t));
+                    logits_argmax_pinned_pending = true;
+                    logits_argmax_pinned_count   = total_ids;
+                } else {
+                    ggml_backend_tensor_get_async(backend_argmax, t_argmax,
+                            logits_argmax_buf.data() + dst_offset,
+                            0, n_ids * sizeof(int32_t));
+                    if (disjoint_meta_argmax) {
+                        synced_argmax_backend = backend_argmax;
+                    }
                 }
             } else {
                 // Single readback of [ids | probs] avoids 2x D2H transfers + 2x multi-GPU syncs
@@ -6482,6 +6705,10 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
                         dst_view.nb[3] = dst_view.nb[2];
                         dst_view.data  = (char *) mtp_h_stage->data + (size_t) offset * row_bytes;
 
+                        if (mtp_h_stage_read_done_armed && mtp_h_stage_read_done_event != nullptr) {
+                            ggml_backend_event_wait(backend_h, mtp_h_stage_read_done_event);
+                            mtp_h_stage_read_done_armed = false;
+                        }
                         ggml_backend_tensor_copy_async(backend_h, mtp_h_stage_backend, &src_view, &dst_view);
                         mtp_h_stage_host_synced  = false;
                         mtp_h_stage_staged_rows  = offset + n_rows;
@@ -6535,6 +6762,9 @@ int llama_context::decode(const llama_batch & batch_inp, const llama_batch_ext *
 
     if (mtp_h_stage_active && mtp_h_stage_staged_rows == (int64_t) n_tokens_all) {
         mtp_h_stage_valid_rows = (int32_t) n_tokens_all;
+        if (mtp_h_stage_ready_event != nullptr) {
+            ggml_backend_event_record(mtp_h_stage_ready_event, mtp_h_stage_backend);
+        }
     } else if (!mtp_h_stage_host_synced) {
         ensure_embd_nextn_host((int32_t) mtp_h_stage_staged_rows);
     }
@@ -7027,7 +7257,7 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 // ones share one, separately for batches with and without outputs.
 int llama_context::graph_slot(const llama_ubatch & ubatch) const {
     if constexpr (GGML_SCHED_MAX_GRAPH_SLOTS == 16) {
-        if (model.hparams.n_layer() <= 2) {
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || model.hparams.n_layer() <= 2) {
             // Shallow draft models (e.g. 1-layer MTP) run variable-width n_outputs == 0
             // catch-up batches (T=1..7) alongside T=1 chained decodes: keep 8+8 split.
             if (n_outputs == 0) {
@@ -9982,6 +10212,10 @@ void llama_mtp_draft_chain_seed(llama_context * ctx, llama_token token, const fl
     ctx->mtp_draft_chain_seed(token, h);
 }
 
+bool llama_mtp_draft_chain_seed_from_carry(llama_context * ctx, llama_seq_id seq_id, llama_token token) {
+    return ctx ? ctx->mtp_draft_chain_seed_from_carry(seq_id, token) : false;
+}
+
 void llama_mtp_draft_chain_record(llama_context * ctx, int32_t i) {
     ctx->mtp_draft_chain_record(i);
 }
@@ -10076,6 +10310,15 @@ int32_t llama_mtp_h_stage_valid_n(const llama_context * ctx_tgt) {
 bool llama_mtp_set_h_feed(llama_context * ctx_dft, llama_context * ctx_tgt,
         const llama_mtp_h_override * overrides, int32_t n_overrides) {
     return ctx_dft ? ctx_dft->set_mtp_h_feed(ctx_tgt, overrides, n_overrides) : false;
+}
+
+bool llama_mtp_carry_from_stage(llama_context * ctx_dft, llama_context * ctx_tgt,
+        llama_seq_id seq_id, int32_t stage_row) {
+    return ctx_dft ? ctx_dft->mtp_carry_from_stage(ctx_tgt, seq_id, stage_row) : false;
+}
+
+bool llama_mtp_carry_to_host(llama_context * ctx_dft, llama_seq_id seq_id, float * dst) {
+    return ctx_dft ? ctx_dft->mtp_carry_to_host(seq_id, dst) : false;
 }
 
 void llama_set_dflash_inject_stage(llama_context * ctx, void * stage) {
