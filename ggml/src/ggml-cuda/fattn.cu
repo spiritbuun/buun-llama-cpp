@@ -3597,12 +3597,12 @@ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
 // Grid: (n_head, 1, 1), Block: (32, 8, 1) -> 1 CTA per query head, 8 warps split KV with fast __expf()
 // and 32-token masked-block skip, then warps 0..3 own 1 exact 32-element block_q8_1 each (D=128 = 4 * 32).
 static __global__ __launch_bounds__(256, 2) void flash_attn_t1_d128_f16_gate_q8_kernel(
-        const char * __restrict__ Q_ptr,
+        const char * Q_ptr,
         const char * __restrict__ K_ptr,
         const char * __restrict__ V_ptr,
         const char * __restrict__ mask_ptr,
-        const float * __restrict__ gate,
-        float * __restrict__ mul_dst,
+        const float * gate,
+        float * mul_dst,
         block_q8_1 * __restrict__ q8_dst,
         const float scale,
         const int n_kv,
@@ -3625,7 +3625,8 @@ static __global__ __launch_bounds__(256, 2) void flash_attn_t1_d128_f16_gate_q8_
 
     ggml_cuda_pdl_sync();
 
-    float4 qv = __ldg(reinterpret_cast<const float4 *>(Q_ptr + (int64_t) head * nb02) + lane);
+    // The allocator can reuse Q or gate for mul_dst after this head consumes it.
+    float4 qv = reinterpret_cast<const float4 *>(Q_ptr + (int64_t) head * nb02)[lane];
     qv.x *= scale;
     qv.y *= scale;
     qv.z *= scale;
@@ -3727,7 +3728,7 @@ static __global__ __launch_bounds__(256, 2) void flash_attn_t1_d128_f16_gate_q8_
         }
         const float attn_out = (den > 0.0f) ? (num / den) : 0.0f;
         const int   out_idx  = head * 128 + d;
-        const float val      = attn_out * __ldg(gate + out_idx);
+        const float val      = attn_out * gate[out_idx];
         mul_dst[out_idx] = val;
 
         if (q8_dst != nullptr) {

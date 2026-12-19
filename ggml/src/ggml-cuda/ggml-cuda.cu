@@ -20050,7 +20050,8 @@ static int ggml_cuda_try_fuse(
         const ggml_tensor * gate = (mul->src[0] == rsh) ? mul->src[1] : ((mul->src[1] == rsh) ? mul->src[0] : nullptr);
         static constexpr ggml_op ops3[3] = { GGML_OP_FLASH_ATTN_EXT, GGML_OP_RESHAPE, GGML_OP_MUL };
         const int out3 = i + 2;
-        if (gate != nullptr && ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out3, 1)) {
+        if (gate != nullptr && gate != fa && gate != rsh && (mul->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out3, 1)) {
             bool mem_ok = (mul->data == gate->data || !ggml_cuda_tensors_overlap(mul, gate));
             for (int s = 0; s < GGML_MAX_SRC && mem_ok; ++s) {
                 const ggml_tensor * src = fa->src[s];
@@ -20580,7 +20581,7 @@ static int ggml_cuda_try_fuse(
     }
 #endif
 
-    if (i + 1 < cgraph->n_nodes && node->op == GGML_OP_MUL_MAT &&
+    if (i + 1 < fuse_end && node->op == GGML_OP_MUL_MAT &&
             node->src[0] != nullptr && node->src[1] != nullptr && node->src[1]->ne[1] >= 2) {
         ggml_tensor * pair = cgraph->nodes[i + 1];
         const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
@@ -20590,12 +20591,16 @@ static int ggml_cuda_try_fuse(
             w_type == GGML_TYPE_Q8_0_G128 || w_type == GGML_TYPE_Q4_K ||
             w_type == GGML_TYPE_Q4_0      || w_type == GGML_TYPE_Q8_0;
         if (pair_type_ok && pair->op == GGML_OP_MUL_MAT &&
+                (pair->flags & GGML_TENSOR_FLAG_COMPUTE) &&
                 cuda_ctx->mmq_q8_reuse_requests.count(node->src[1]) == 0 &&
                 node->src[2] == nullptr && pair->src[2] == nullptr &&
                 node->src[3] == nullptr && pair->src[3] == nullptr &&
                 node->src[1]->type == GGML_TYPE_F32 &&
                 node->type == GGML_TYPE_F32 && pair->type == GGML_TYPE_F32 &&
                 pair->src[0] != nullptr && pair->src[0]->type == w_type &&
+                !ggml_cuda_mul_mat_bad_padding_clear(node->src[0]) &&
+                !ggml_cuda_mul_mat_bad_padding_clear(pair->src[0]) &&
+                node->src[1]->nb[0] == sizeof(float) &&
                 !ggml_cuda_marlin_owner_is_repacked(node->src[0]) &&
                 !ggml_cuda_marlin_owner_is_repacked(pair->src[0]) &&
                 ggml_cuda_quantized_layout_aligned(node->src[0]) &&
