@@ -6328,16 +6328,6 @@ static __global__ __launch_bounds__(256, 4) void mul_mat_vec_q_iq4_xs_moe_groupe
 #endif
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-// Opt-in for power-limited RTX 3090s. Only the measured Glimmer decode shapes
-// use this policy; keep the usual launch sizes for other GPUs and workloads.
-static bool glimmer_low_power(int cc) {
-    static const bool enabled = [] {
-        const char * env = std::getenv("GGML_CUDA_GLIMMER_LOW_POWER");
-        return env != nullptr && std::atoi(env) == 1;
-    }();
-    return enabled && cc == 860;
-}
-
 // Four lanes share a Q4_K block. Each lane decodes both 32-value groups
 // packed into its 32 bytes and applies the corresponding Q8_1 sums once.
 template <int NW, bool paired>
@@ -7113,7 +7103,7 @@ static void ggml_cuda_mul_mat_vec_q_impl(
                 (uint32_t) stride_col_y, (uint32_t) stride_channel_dst, (uint32_t) stride_col_dst);
             return;
         }
-        const bool glimmer_q4 = src0->type == GGML_TYPE_Q4_K && glimmer_low_power(dev_cc) &&
+        const bool glimmer_q4 = src0->type == GGML_TYPE_Q4_K && ggml_cuda_info().devices[ctx.device].glimmer_low_power &&
                 dev_warp == 32 && !ids && !situ_s && !conv_prefix && !fp8_marker &&
                 !post_silu && post_scale == 1.0f && !fwht_input && !src1_mul &&
                 ne11 == 1 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
@@ -12071,13 +12061,14 @@ static void mul_mat_vec_q_multi_launch_tokens(
             const char * e = std::getenv("GGML_CUDA_MULTI_Q8_MMA");
             return e == nullptr || std::atoi(e) != 0;
         }();
-        const int dev_cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+        const int dev_cc = dev.cc;
         if (multi_q8_mma_en && n_tokens == 1 && warp_size == 32 &&
                 GGML_CUDA_CC_IS_NVIDIA(dev_cc) && dev_cc >= GGML_CUDA_CC_AMPERE &&
                 ncols_x >= 1024 && (ncols_x % QK8_0) == 0) {
             const dim3 grid((unsigned) args.row_end[n_mats - 1]);
             if constexpr (n_mats == 4) {
-                if (ncols_x == 6656 && glimmer_low_power(dev_cc)) {
+                if (ncols_x == 6656 && dev.glimmer_low_power) {
                     const ggml_cuda_kernel_launch_params p(grid, dim3(32), 0, stream);
                     ggml_cuda_kernel_launch(mul_mat_vec_q8_0_multi_t1_fast<4, 1>, p, args, ncols_x);
                     return;

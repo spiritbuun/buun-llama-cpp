@@ -432,6 +432,11 @@ static ggml_cuda_device_info ggml_cuda_init() {
                       id, prop.name, prop.major, prop.minor, device_vmm ? "yes" : "no",
                       device_vram_mib);
         std::string device_name(prop.name);
+        // Faster at both 250 W and factory power on RTX 3090. Other SM86
+        // devices can opt in, and an explicit 0 restores the original kernels.
+        const char * glimmer = std::getenv("GGML_CUDA_GLIMMER_LOW_POWER");
+        info.devices[id].glimmer_low_power = info.devices[id].cc == 860 &&
+                (glimmer ? std::atoi(glimmer) == 1 : device_name == "NVIDIA GeForce RTX 3090");
         if (device_name == "NVIDIA GeForce MX450") {
             turing_devices_without_mma.push_back({ id, device_name });
         } else if (device_name == "NVIDIA GeForce MX550") {
