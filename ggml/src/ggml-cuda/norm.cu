@@ -1798,7 +1798,7 @@ static dual_rms_mcta_sync * get_dual_rms_mcta_sync(int device, cudaStream_t stre
 // preloaded up front in a single DRAM round-trip), synchronizes via a self-resetting 2-phase
 // GPU barrier (100% CUDA-Graph safe, zero cudaMemsetAsync), and writes add_dst + norm2_dst + q8_dst.
 template <bool write_q8>
-static __global__ __launch_bounds__(512, 2) void rms_norm_mul_add_rms_norm_mul_f32_vec4_mcta(
+static __global__ __launch_bounds__(256, 2) void rms_norm_mul_add_rms_norm_mul_f32_vec4_mcta(
         const float * __restrict__ x,
         const float * __restrict__ w1,
         const float * __restrict__ resid,
@@ -1813,7 +1813,7 @@ static __global__ __launch_bounds__(512, 2) void rms_norm_mul_add_rms_norm_mul_f
         const float                eps2) {
     ggml_cuda_pdl_lc();
     const int tid   = threadIdx.x;
-    const int idx   = (int) blockIdx.x * 512 + tid;
+    const int idx   = (int) blockIdx.x * 256 + tid;
     const int nvec4 = ncols >> 2;
 
     const float4 * x4     = reinterpret_cast<const float4 *>(x);
@@ -1836,7 +1836,7 @@ static __global__ __launch_bounds__(512, 2) void rms_norm_mul_add_rms_norm_mul_f
     }
 
     __shared__ float s_sum[32];
-    const float cta_sum1 = block_reduce<block_reduce_method::SUM, 512>(sq1, s_sum);
+    const float cta_sum1 = block_reduce<block_reduce_method::SUM, 256>(sq1, s_sum);
     if (tid == 0) {
         atomicAdd(&sync->sum[0], cta_sum1);
         __threadfence();
@@ -1874,7 +1874,7 @@ static __global__ __launch_bounds__(512, 2) void rms_norm_mul_add_rms_norm_mul_f
     }
 
     __syncthreads();
-    const float cta_sum2 = block_reduce<block_reduce_method::SUM, 512>(sq2, s_sum);
+    const float cta_sum2 = block_reduce<block_reduce_method::SUM, 256>(sq2, s_sum);
     if (tid == 0) {
         atomicAdd(&sync->sum[1], cta_sum2);
         __threadfence();
@@ -2030,13 +2030,13 @@ bool ggml_cuda_op_rms_norm_fused_add_rms_norm_mul(ggml_backend_cuda_context & ct
     }();
     const auto & dev_info = ggml_cuda_info().devices[ctx.device];
     const int nvec4 = (int) (ncols >> 2);
-    const int n_cta = (nvec4 + 511) / 512;
+    const int n_cta = (nvec4 + 255) / 256;
     if (dual_rms_mcta_en && nrows == 1 && ncols >= 2048 && ncols <= 8192 && (ncols % 128) == 0 &&
             GGML_CUDA_CC_IS_NVIDIA(dev_info.cc) && dev_info.cc >= GGML_CUDA_CC_VOLTA && dev_info.warp_size == 32 &&
             n_cta >= 2 && n_cta <= 16 && n_cta <= dev_info.nsm / 2) {
         dual_rms_mcta_sync * sync = get_dual_rms_mcta_sync(ctx.device, stream);
         if (sync != nullptr) {
-            const ggml_cuda_kernel_launch_params lp_mcta{dim3((unsigned) n_cta, 1, 1), dim3(512, 1, 1), 0, stream};
+            const ggml_cuda_kernel_launch_params lp_mcta{dim3((unsigned) n_cta, 1, 1), dim3(256, 1, 1), 0, stream};
             if (q8_dst != nullptr) {
                 ggml_cuda_kernel_launch(rms_norm_mul_add_rms_norm_mul_f32_vec4_mcta<true>, lp_mcta,
                     (const float *) x->data, (const float *) w1->data, (const float *) resid->data, (const float *) w2->data,

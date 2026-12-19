@@ -3694,7 +3694,7 @@ static __global__ __launch_bounds__(256, 2) void flash_attn_t1_d128_f16_gate_q8_
 
     __shared__ float s_m[8];
     __shared__ float s_l[8];
-    __shared__ float s_o[8][128];
+    __shared__ float s_o[8][132];
 
     if (lane == 0) {
         s_m[w] = m;

@@ -6327,6 +6327,95 @@ static __global__ __launch_bounds__(256, 4) void mul_mat_vec_q_iq4_xs_moe_groupe
 }
 #endif
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// High-occupancy dense Q4_K T=1 fused gate+up+SwiGLU GEMV (4 warps/CTA, 1 row/CTA, __launch_bounds__(128, 4)).
+static __global__ __launch_bounds__(128, 4) void mul_mat_vec_q4_K_swiglu_t1_fast(
+        const void * __restrict__ vx_up, const void * __restrict__ vx_gate,
+        const block_q8_1 * __restrict__ vy,
+        float * __restrict__ dst,
+        const int n_blk, const int64_t stride_row_up, const int64_t stride_row_gate) {
+    ggml_cuda_pdl_lc();
+    const int row  = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid  = warp * 32 + lane;
+    const int kqs  = 2 * (tid & 15);
+    const int kbx0 = tid >> 4;
+    const int bq8_offset = 2 * ((kqs >> 1) >> 2);
+    const int lane4 = (kqs >> 1) & 3;
+    const int j     = bq8_offset >> 1;
+    const int jm    = j & 1;
+    const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
+
+    const block_q4_K * up_row   = reinterpret_cast<const block_q4_K *>(vx_up)   + (int64_t) row * stride_row_up;
+    const block_q4_K * gate_row = reinterpret_cast<const block_q4_K *>(vx_gate) + (int64_t) row * stride_row_gate;
+
+    ggml_cuda_pdl_sync();
+
+    float su = 0.0f;
+    float sg = 0.0f;
+    for (int kbx = kbx0; kbx < n_blk; kbx += 8) {
+        int u[4];
+        float2 ds8[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const block_q8_1 * yb = vy + kbx * 8 + bq8_offset + i;
+            ds8[i] = __half22float2(__ldg(&yb->ds));
+            const int * q8 = reinterpret_cast<const int *>(yb->qs) + lane4;
+            u[2 * i + 0] = __ldg(&q8[0]);
+            u[2 * i + 1] = __ldg(&q8[4]);
+        }
+        auto eval = [&](const block_q4_K * b) -> float {
+            const int * q4 = reinterpret_cast<const int *>(b->qs + 16 * bq8_offset + 4 * lane4);
+            const int v0 = __ldg(&q4[0]);
+            const int v1 = __ldg(&q4[4]);
+            const uint16_t * scales = reinterpret_cast<const uint16_t *>(b->scales);
+            const uint32_t s0 = __ldg(&scales[jm + 0]);
+            const uint32_t s2 = __ldg(&scales[jm + 2]);
+            const uint32_t s4 = __ldg(&scales[jm + 4]);
+            uint16_t aux[2];
+            aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+            aux[1] = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+            const uint8_t * sc = reinterpret_cast<const uint8_t *>(aux);
+            const uint8_t * m  = sc + 2;
+            float sd = 0.0f;
+            float sm = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int d = ggml_cuda_dp4a((v1 >> (4 * i)) & 0x0f0f0f0f, u[2 * i + 1],
+                              ggml_cuda_dp4a((v0 >> (4 * i)) & 0x0f0f0f0f, u[2 * i + 0], 0));
+                sd = fmaf(ds8[i].x, (float) (d * (int) sc[i]), sd);
+                sm = fmaf(ds8[i].y, (float) m[i], sm);
+            }
+            const float2 dm = __half22float2(__ldg(&b->dm));
+            return fmaf(dm.x, sd, (-0.25f * dm.y) * sm);
+        };
+        su += eval(up_row   + kbx);
+        sg += eval(gate_row + kbx);
+    }
+
+    __shared__ float sr[4][2];
+    const bool p0 = (lane & 1) != 0;
+    float vr = (p0 ? sg : su) + __shfl_xor_sync(0xffffffffu, p0 ? su : sg, 1);
+    vr += __shfl_xor_sync(0xffffffffu, vr, 2);
+    vr += __shfl_xor_sync(0xffffffffu, vr, 4);
+    vr += __shfl_xor_sync(0xffffffffu, vr, 8);
+    vr += __shfl_xor_sync(0xffffffffu, vr, 16);
+    const float fu = __shfl_sync(0xffffffffu, vr, 0);
+    const float fg = __shfl_sync(0xffffffffu, vr, 1);
+    if (lane == 0) {
+        sr[warp][0] = fu;
+        sr[warp][1] = fg;
+    }
+    __syncthreads();
+    if (warp == 0 && lane == 0) {
+        const float tu = (sr[0][0] + sr[1][0]) + (sr[2][0] + sr[3][0]);
+        const float tg = (sr[0][1] + sr[1][1]) + (sr[2][1] + sr[3][1]);
+        dst[row] = tu * ggml_cuda_op_silu_single(tg);
+    }
+}
+#endif
+
 static void ggml_cuda_mul_mat_vec_q_impl(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion, float post_scale, bool post_silu,
@@ -6930,6 +7019,31 @@ static void ggml_cuda_mul_mat_vec_q_impl(
                 (uint32_t) nrows_x, (uint32_t) ne02,
                 (uint32_t) s01, (uint32_t) s02,
                 (uint32_t) stride_col_y, (uint32_t) stride_channel_dst, (uint32_t) stride_col_dst);
+            return;
+        }
+        // High-occupancy dense Q4_K T=1 fused gate+up+SwiGLU fast path (sm_80+, 4 warps/CTA, __launch_bounds__(128, 4)).
+        static const bool dense_t1_fast_en = [] {
+            const char * e = std::getenv("GGML_CUDA_DENSE_T1_FAST");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        if (dense_t1_fast_en && GGML_CUDA_CC_IS_NVIDIA(dev_cc) && dev_cc >= GGML_CUDA_CC_AMPERE && dev_warp == 32 &&
+                src0->type == GGML_TYPE_Q4_K && ids == nullptr &&
+                !x_routed && !fusion_local.x_table && !fusion_local.share.skip &&
+                fusion != nullptr && fusion->gate != nullptr && fusion->gate->type == GGML_TYPE_Q4_K &&
+                fusion->glu_op == GGML_GLU_OP_SWIGLU && fusion->glu_limit == 0.0f &&
+                !fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale &&
+                !fusion->shared_up && !fusion->residual &&
+                !situ_s && !conv_prefix && !fp8_marker && !post_silu && post_scale == 1.0f &&
+                ncols_dst == 1 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+                nchannels_dst == 1 && ne3 == 1 &&
+                ne00 >= 2048 && (ne00 % QK_K) == 0 && (src0->nb[1] % ts_src0) == 0 &&
+                (fusion->gate->nb[1] % ts_src0) == 0 && ggml_is_contiguous(dst)) {
+            const int n_blk = (int) (ne00 / QK_K);
+            const int64_t s01_gate = (int64_t) (fusion->gate->nb[1] / ts_src0);
+            const ggml_cuda_kernel_launch_params p(dim3((unsigned) nrows_x, 1, 1), dim3(32, 4, 1), 0, stream);
+            ggml_cuda_kernel_launch(mul_mat_vec_q4_K_swiglu_t1_fast, p,
+                vx_data, fusion_local.gate, reinterpret_cast<const block_q8_1 *>(act_q8), dst_d,
+                n_blk, (int64_t) s01, s01_gate);
             return;
         }
     }
@@ -11759,19 +11873,18 @@ static __global__ __launch_bounds__(8 * WARP_SIZE, 2) void mul_mat_vec_q8_0_mult
     NO_DEVICE_CODE;
 #endif
 }
-// Double-buffered 128-bit cp.async.cg.16 + dp4a multi-matrix Q8_0 GEMV for T=1.
-// 4 warps/CTA (1 row/warp, 4.35 KB SMEM -> 100% SM occupancy), zero MMA waste, optional sigmoid epilogue on last matrix.
+// High-occupancy direct-load multi-matrix Q8_0 GEMV for T=1 (4 warps/CTA, 1 row/CTA, zero SMEM weight staging).
+// 4 lanes per block_q8_0 (32 blocks/iter = 1,088 B contiguous per row), optional sigmoid epilogue on last matrix.
 template <int n_mats>
-static __global__ __launch_bounds__(4 * WARP_SIZE, 8) void mul_mat_vec_q8_0_multi_t1_u4(
+static __global__ __launch_bounds__(4 * WARP_SIZE, 4) void mul_mat_vec_q8_0_multi_t1_fast(
         const mmvq_multi_args args, const int ncols_x) {
-    constexpr int U4_CHUNK = (16 * (int) sizeof(block_q8_0)) / 16; // 544 / 16 = 34 uint4s per 16 blocks
     ggml_cuda_pdl_lc();
 
-    const int lane = threadIdx.x; // 0..31
-    const int warp = threadIdx.y; // 0..3
-    const int row  = (int) blockIdx.x * 4 + warp;
-
-    __shared__ __align__(16) uint4 s_w[4][2][U4_CHUNK]; // 4,352 B
+    const int row    = (int) blockIdx.x;
+    const int lane   = threadIdx.x; // 0..31
+    const int warp   = threadIdx.y; // 0..3
+    const int b_in_w = lane >> 2;   // 0..7
+    const int q_in_b = lane & 3;    // 0..3
 
     ggml_cuda_pdl_sync();
 
@@ -11797,76 +11910,39 @@ static __global__ __launch_bounds__(4 * WARP_SIZE, 8) void mul_mat_vec_q8_0_mult
         }
     }
 
-    const uint4 * row_u4 = reinterpret_cast<const uint4 *>(
-        static_cast<const block_q8_0 *>(vx) + (int64_t) local * srx);
-    const block_q8_1 * vy = static_cast<const block_q8_1 *>(vy_ptr);
-    const int  n_chunks = ncols_x >> 9; // ncols_x / 512 (16 blocks/chunk)
-    const int  b_loc    = lane >> 1;    // 0..15
-    const int  half     = lane & 1;     // 0..1
-    const int  w0       = (b_loc * (int) sizeof(block_q8_0)) >> 2;
-    const bool odd_b    = (b_loc & 1) != 0;
-
-#ifdef CP_ASYNC_AVAILABLE
-    const uint32_t smem_0 = ggml_cuda_cvta_generic_to_shared(s_w[warp][0]);
-    const uint32_t smem_1 = ggml_cuda_cvta_generic_to_shared(s_w[warp][1]);
-    auto issue_chunk = [&](uint32_t smem_dst, int c) {
-        const uint4 * src = row_u4 + c * U4_CHUNK;
-        cp_async_cg_16<0>(smem_dst + (uint32_t) lane * 16u, src + lane);
-        if (lane < U4_CHUNK - 32) {
-            cp_async_cg_16<0>(smem_dst + (uint32_t) (lane + 32) * 16u, src + lane + 32);
-        }
-        mmvq_cp_async_commit();
-    };
-    issue_chunk(smem_0, 0);
-#endif
+    const block_q8_0 * x_row = static_cast<const block_q8_0 *>(vx) + (int64_t) local * srx;
+    const block_q8_1 * vy    = static_cast<const block_q8_1 *>(vy_ptr);
+    const int n_blk = ncols_x >> 5;
 
     float sum = 0.0f;
-    for (int c = 0; c < n_chunks; ++c) {
-        const int cur = c & 1;
-#ifdef CP_ASYNC_AVAILABLE
-        if (c + 1 < n_chunks) {
-            issue_chunk(cur == 0 ? smem_1 : smem_0, c + 1);
-            mmvq_cp_async_wait_group<1>();
-        } else {
-            cp_async_wait_all();
-        }
-#else
-        const uint4 * src = row_u4 + c * U4_CHUNK;
-        s_w[warp][cur][lane] = __ldg(src + lane);
-        if (lane < U4_CHUNK - 32) {
-            s_w[warp][cur][lane + 32] = __ldg(src + lane + 32);
-        }
-#endif
-        __syncwarp();
+    for (int b0 = warp * 8 + b_in_w; b0 < n_blk; b0 += 32) {
+        const block_q8_1 * yb = vy + b0;
+        const int * yq = reinterpret_cast<const int *>(yb->qs);
+        const int u0 = __ldg(&yq[q_in_b]);
+        const int u1 = __ldg(&yq[q_in_b + 4]);
+        const float dy = __low2float(__ldg(&yb->ds));
 
-        const uint32_t * s4 = reinterpret_cast<const uint32_t *>(s_w[warp][cur]);
-        const uint32_t u0 = s4[w0];
-        const float    dw = __half2float(__ushort_as_half((uint16_t) (odd_b ? (u0 >> 16) : (u0 & 0xFFFFu))));
-        const int      off = w0 + half * 4;
-        const uint32_t a0 = (half == 0) ? u0 : s4[off + 0];
-        const uint32_t a1 = s4[off + 1];
-        const uint32_t a2 = s4[off + 2];
-        const uint32_t a3 = s4[off + 3];
-        const uint32_t a4 = s4[off + 4];
-        const uint32_t sel = odd_b ? 0x7654u : 0x5432u;
-        const int v0 = (int) __byte_perm(a0, a1, sel);
-        const int v1 = (int) __byte_perm(a1, a2, sel);
-        const int v2 = (int) __byte_perm(a2, a3, sel);
-        const int v3 = (int) __byte_perm(a3, a4, sel);
-        const block_q8_1 * yb = vy + c * 16 + b_loc;
-        const int q4 = half * 4;
-        int dp = ggml_cuda_dp4a(v0, get_int_b4(yb->qs, q4 + 0), 0);
-        dp     = ggml_cuda_dp4a(v1, get_int_b4(yb->qs, q4 + 1), dp);
-        dp     = ggml_cuda_dp4a(v2, get_int_b4(yb->qs, q4 + 2), dp);
-        dp     = ggml_cuda_dp4a(v3, get_int_b4(yb->qs, q4 + 3), dp);
-        sum = fmaf(dw * __low2float(yb->ds), (float) dp, sum);
+        const block_q8_0 * xb = x_row + b0;
+        const float dx = __half2float(__ldg(&xb->d));
+        const uint16_t * p0 = reinterpret_cast<const uint16_t *>(xb->qs + q_in_b * 4);
+        const uint16_t * p1 = reinterpret_cast<const uint16_t *>(xb->qs + (q_in_b + 4) * 4);
+        const int v0 = (int) (__ldg(&p0[0]) | ((uint32_t) __ldg(&p0[1]) << 16));
+        const int v1 = (int) (__ldg(&p1[0]) | ((uint32_t) __ldg(&p1[1]) << 16));
+        const int dp = ggml_cuda_dp4a(v0, u0, ggml_cuda_dp4a(v1, u1, 0));
+        sum = fmaf(dx * dy, (float) dp, sum);
     }
 
-    sum = warp_reduce_sum<32>(sum);
+    __shared__ float sr[4];
+    const float ws = warp_reduce_sum<32>(sum);
     if (lane == 0) {
-        dst[local] = sum;
+        sr[warp] = ws;
+    }
+    __syncthreads();
+    if (warp == 0 && lane == 0) {
+        const float t = (sr[0] + sr[1]) + (sr[2] + sr[3]);
+        dst[local] = t;
         if (is_last && args.sigmoid_dst) {
-            args.sigmoid_dst[local] = ggml_cuda_op_sigmoid_single(sum);
+            args.sigmoid_dst[local] = ggml_cuda_op_sigmoid_single(t);
         }
     }
 }
@@ -11884,20 +11960,12 @@ static void mul_mat_vec_q_multi_launch_tokens(
         }();
         const int dev_cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         if (multi_q8_mma_en && n_tokens == 1 && warp_size == 32 &&
-                GGML_CUDA_CC_IS_NVIDIA(dev_cc) && dev_cc >= GGML_CUDA_CC_AMPERE && (ncols_x % 512) == 0) {
-            bool aligned_16 = true;
-            for (int k = 0; k < n_mats; ++k) {
-                if ((args.stride_row_x[k] % 8) != 0 || (((uintptr_t) args.w[k] & 15) != 0)) {
-                    aligned_16 = false;
-                    break;
-                }
-            }
-            if (aligned_16) {
-                const ggml_cuda_kernel_launch_params p_u4(
-                    dim3((unsigned) ((args.row_end[n_mats - 1] + 3) / 4)), dim3(32, 4), 0, stream);
-                ggml_cuda_kernel_launch(mul_mat_vec_q8_0_multi_t1_u4<n_mats>, p_u4, args, ncols_x);
-                return;
-            }
+                GGML_CUDA_CC_IS_NVIDIA(dev_cc) && dev_cc >= GGML_CUDA_CC_AMPERE &&
+                ncols_x >= 1024 && (ncols_x % QK8_0) == 0) {
+            const ggml_cuda_kernel_launch_params p_fast(
+                dim3((unsigned) args.row_end[n_mats - 1], 1, 1), dim3(32, 4, 1), 0, stream);
+            ggml_cuda_kernel_launch(mul_mat_vec_q8_0_multi_t1_fast<n_mats>, p_fast, args, ncols_x);
+            return;
         }
         if (multi_q8_mma_en && n_tokens >= 2 && n_tokens <= 16 && warp_size == 32 &&
                 ampere_mma_available(dev_cc) && (ncols_x % 256) == 0) {
