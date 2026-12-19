@@ -4,6 +4,8 @@
 #include "unary.cuh"
 #include "fp8-channel-bf16.cuh"
 #include <cstdint>
+#include <mutex>
+#include <vector>
 
 // Decode-only, one complete normalization row per block. Load both inputs
 // before the reduction barrier so an exactly in-place F32 output is safe.
@@ -1751,6 +1753,185 @@ static __global__ void rms_norm_mul_add_rms_norm_mul_f32_vec4(
         }
     }
 }
+
+struct dual_rms_mcta_sync {
+    float        sum[2];
+    unsigned int count[2];
+    unsigned int ready[2];
+};
+
+static dual_rms_mcta_sync * get_dual_rms_mcta_sync(int device, cudaStream_t stream) {
+    struct entry { int dev; cudaStream_t stream; dual_rms_mcta_sync * ptr; };
+    static std::mutex mtx;
+    static std::vector<entry> entries;
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        for (const auto & e : entries) {
+            if (e.dev == device && e.stream == stream) {
+                return e.ptr;
+            }
+        }
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    dual_rms_mcta_sync * ptr = nullptr;
+    if (cudaMalloc(&ptr, sizeof(dual_rms_mcta_sync)) != cudaSuccess || ptr == nullptr) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    CUDA_CHECK(cudaMemsetAsync(ptr, 0, sizeof(dual_rms_mcta_sync), stream));
+    std::lock_guard<std::mutex> lk(mtx);
+    for (const auto & e : entries) {
+        if (e.dev == device && e.stream == stream) {
+            cudaFree(ptr);
+            return e.ptr;
+        }
+    }
+    entries.push_back({device, stream, ptr});
+    return ptr;
+}
+
+// Multi-CTA dual-RMS norm (nrows == 1, ncols % 128 == 0):
+// Spreads all 4 input loads (x, w1, resid, w2) across n_cta SMs in parallel (1 float4/thread,
+// preloaded up front in a single DRAM round-trip), synchronizes via a self-resetting 2-phase
+// GPU barrier (100% CUDA-Graph safe, zero cudaMemsetAsync), and writes add_dst + norm2_dst + q8_dst.
+template <bool write_q8>
+static __global__ __launch_bounds__(512, 2) void rms_norm_mul_add_rms_norm_mul_f32_vec4_mcta(
+        const float * __restrict__ x,
+        const float * __restrict__ w1,
+        const float * __restrict__ resid,
+        const float * __restrict__ w2,
+        float *       __restrict__ add_dst,
+        float *       __restrict__ norm2_dst,
+        block_q8_1 *  __restrict__ q8_dst,
+        dual_rms_mcta_sync *       sync,
+        const int                  ncols,
+        const unsigned int         n_cta,
+        const float                eps1,
+        const float                eps2) {
+    ggml_cuda_pdl_lc();
+    const int tid   = threadIdx.x;
+    const int idx   = (int) blockIdx.x * 512 + tid;
+    const int nvec4 = ncols >> 2;
+
+    const float4 * x4     = reinterpret_cast<const float4 *>(x);
+    const float4 * r4     = reinterpret_cast<const float4 *>(resid);
+    const float4 * w1_4   = reinterpret_cast<const float4 *>(w1);
+    const float4 * w2_4   = reinterpret_cast<const float4 *>(w2);
+    float4 *       add4   = reinterpret_cast<float4 *>(add_dst);
+    float4 *       norm24 = reinterpret_cast<float4 *>(norm2_dst);
+
+    ggml_cuda_pdl_sync();
+
+    float4 xv = {}, w1v = {}, rv_in = {}, w2v = {};
+    float sq1 = 0.0f;
+    if (idx < nvec4) {
+        xv    = __ldg(&x4[idx]);
+        w1v   = __ldg(&w1_4[idx]);
+        rv_in = __ldg(&r4[idx]);
+        w2v   = __ldg(&w2_4[idx]);
+        sq1   = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+    }
+
+    __shared__ float s_sum[32];
+    const float cta_sum1 = block_reduce<block_reduce_method::SUM, 512>(sq1, s_sum);
+    if (tid == 0) {
+        atomicAdd(&sync->sum[0], cta_sum1);
+        __threadfence();
+        const unsigned int c = atomicAdd(&sync->count[0], 1u) + 1u;
+        if (c == n_cta) {
+            sync->sum[1]   = 0.0f;
+            sync->count[1] = 0u;
+            sync->ready[1] = 0u;
+            __threadfence();
+            atomicExch(&sync->ready[0], 1u);
+        } else {
+            unsigned int r = 0u;
+            do {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(r) : "l"(&sync->ready[0]) : "memory");
+#else
+                r = atomicAdd(&sync->ready[0], 0u);
+#endif
+            } while (r == 0u);
+        }
+        s_sum[0] = sync->sum[0];
+    }
+    __syncthreads();
+    const float s1 = rsqrtf(s_sum[0] / (float) ncols + eps1);
+
+    float4 rv = {};
+    float sq2 = 0.0f;
+    if (idx < nvec4) {
+        rv.x = s1 * xv.x * w1v.x + rv_in.x;
+        rv.y = s1 * xv.y * w1v.y + rv_in.y;
+        rv.z = s1 * xv.z * w1v.z + rv_in.z;
+        rv.w = s1 * xv.w * w1v.w + rv_in.w;
+        add4[idx] = rv;
+        sq2 = rv.x * rv.x + rv.y * rv.y + rv.z * rv.z + rv.w * rv.w;
+    }
+
+    __syncthreads();
+    const float cta_sum2 = block_reduce<block_reduce_method::SUM, 512>(sq2, s_sum);
+    if (tid == 0) {
+        atomicAdd(&sync->sum[1], cta_sum2);
+        __threadfence();
+        const unsigned int c = atomicAdd(&sync->count[1], 1u) + 1u;
+        if (c == n_cta) {
+            sync->sum[0]   = 0.0f;
+            sync->count[0] = 0u;
+            sync->ready[0] = 0u;
+            __threadfence();
+            atomicExch(&sync->ready[1], 1u);
+        } else {
+            unsigned int r = 0u;
+            do {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(r) : "l"(&sync->ready[1]) : "memory");
+#else
+                r = atomicAdd(&sync->ready[1], 0u);
+#endif
+            } while (r == 0u);
+        }
+        s_sum[0] = sync->sum[1];
+    }
+    __syncthreads();
+    const float s2 = rsqrtf(s_sum[0] / (float) ncols + eps2);
+
+    if (idx < nvec4) {
+        float4 out;
+        out.x = s2 * rv.x * w2v.x;
+        out.y = s2 * rv.y * w2v.y;
+        out.z = s2 * rv.z * w2v.z;
+        out.w = s2 * rv.w * w2v.w;
+        norm24[idx] = out;
+        if constexpr (write_q8) {
+            // nvec4 % 32 == 0 guarantees uniform 32-lane warps across all CTAs.
+            float amax = fmaxf(fmaxf(fabsf(out.x), fabsf(out.y)), fmaxf(fabsf(out.z), fabsf(out.w)));
+            float qsum = out.x + out.y + out.z + out.w;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off, 32));
+                qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off, 32);
+            }
+            const float d     = amax / 127.0f;
+            const float d_inv = amax == 0.0f ? 0.0f : (127.0f / amax);
+            char4 q4;
+            q4.x = (int8_t) roundf(out.x * d_inv);
+            q4.y = (int8_t) roundf(out.y * d_inv);
+            q4.z = (int8_t) roundf(out.z * d_inv);
+            q4.w = (int8_t) roundf(out.w * d_inv);
+            const int ib  = idx >> 3;
+            const int iq4 = idx & 7;
+            reinterpret_cast<char4 *>(q8_dst[ib].qs)[iq4] = q4;
+            if (iq4 == 0) {
+                q8_dst[ib].ds = make_half2(d, qsum);
+            }
+        }
+    }
+}
 #endif
 
 bool ggml_cuda_op_rms_norm_fused_add_rms_norm_mul(ggml_backend_cuda_context & ctx,
@@ -1839,6 +2020,35 @@ bool ggml_cuda_op_rms_norm_fused_add_rms_norm_mul(ggml_backend_cuda_context & ct
                 ctx, mul2->data, ggml_cuda_tensor_span_bytes(mul2),
                 GGML_TYPE_Q8_0, q8_bytes, ncols);
             q8_dst = reinterpret_cast<block_q8_1 *>(claimed);
+        }
+    }
+
+    // Multi-CTA fast path for T=1 decode (ncols >= 2048, ncols % 128 == 0): spreads 4-input preload across SMs.
+    static const bool dual_rms_mcta_en = [] {
+        const char * e = std::getenv("GGML_CUDA_DUAL_RMS_MCTA");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    const auto & dev_info = ggml_cuda_info().devices[ctx.device];
+    const int nvec4 = (int) (ncols >> 2);
+    const int n_cta = (nvec4 + 511) / 512;
+    if (dual_rms_mcta_en && nrows == 1 && ncols >= 2048 && ncols <= 8192 && (ncols % 128) == 0 &&
+            GGML_CUDA_CC_IS_NVIDIA(dev_info.cc) && dev_info.cc >= GGML_CUDA_CC_VOLTA && dev_info.warp_size == 32 &&
+            n_cta >= 2 && n_cta <= 16 && n_cta <= dev_info.nsm / 2) {
+        dual_rms_mcta_sync * sync = get_dual_rms_mcta_sync(ctx.device, stream);
+        if (sync != nullptr) {
+            const ggml_cuda_kernel_launch_params lp_mcta{dim3((unsigned) n_cta, 1, 1), dim3(512, 1, 1), 0, stream};
+            if (q8_dst != nullptr) {
+                ggml_cuda_kernel_launch(rms_norm_mul_add_rms_norm_mul_f32_vec4_mcta<true>, lp_mcta,
+                    (const float *) x->data, (const float *) w1->data, (const float *) resid->data, (const float *) w2->data,
+                    (float *) add_tensor->data, (float *) mul2->data, q8_dst, sync,
+                    (int) ncols, (unsigned) n_cta, eps1, eps2);
+            } else {
+                ggml_cuda_kernel_launch(rms_norm_mul_add_rms_norm_mul_f32_vec4_mcta<false>, lp_mcta,
+                    (const float *) x->data, (const float *) w1->data, (const float *) resid->data, (const float *) w2->data,
+                    (float *) add_tensor->data, (float *) mul2->data, (block_q8_1 *) nullptr, sync,
+                    (int) ncols, (unsigned) n_cta, eps1, eps2);
+            }
+            return true;
         }
     }
 

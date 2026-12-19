@@ -20041,6 +20041,32 @@ static int ggml_cuda_try_fuse(
     if (cgraph->nodes[i]->op == GGML_OP_ADD && ggml_cuda_fuse_residual_rms(*cuda_ctx, cgraph, i, fuse_end)) {
         return 2;
     }
+    if (cgraph->nodes[i]->op == GGML_OP_FLASH_ATTN_EXT && i + 2 < fuse_end &&
+            cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE && cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i] &&
+            cgraph->nodes[i + 2]->op == GGML_OP_MUL) {
+        ggml_tensor * fa  = cgraph->nodes[i];
+        ggml_tensor * rsh = cgraph->nodes[i + 1];
+        ggml_tensor * mul = cgraph->nodes[i + 2];
+        const ggml_tensor * gate = (mul->src[0] == rsh) ? mul->src[1] : ((mul->src[1] == rsh) ? mul->src[0] : nullptr);
+        static constexpr ggml_op ops3[3] = { GGML_OP_FLASH_ATTN_EXT, GGML_OP_RESHAPE, GGML_OP_MUL };
+        const int out3 = i + 2;
+        if (gate != nullptr && ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out3, 1)) {
+            bool mem_ok = (mul->data == gate->data || !ggml_cuda_tensors_overlap(mul, gate));
+            for (int s = 0; s < GGML_MAX_SRC && mem_ok; ++s) {
+                const ggml_tensor * src = fa->src[s];
+                if (src != nullptr && ggml_cuda_tensors_overlap(mul, src)) {
+                    // Exact element-wise Q aliasing (1 CTA/head reads Q[head] up front, writes mul[head] last) is safe.
+                    if (s == 0 && mul->data == src->data && src->nb[2] == 128 * sizeof(float)) {
+                        continue;
+                    }
+                    mem_ok = false;
+                }
+            }
+            if (mem_ok && ggml_cuda_flash_attn_ext_t1_d128_f16_gate_q8(*cuda_ctx, fa, mul, gate)) {
+                return 2;
+            }
+        }
+    }
     if (cgraph->nodes[i]->op == GGML_OP_GLU && ggml_cuda_fuse_swiglu_mmq(*cuda_ctx, cgraph, i, fuse_end)) {
         return 1;
     }
