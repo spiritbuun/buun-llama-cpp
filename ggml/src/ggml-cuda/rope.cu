@@ -1403,18 +1403,28 @@ bool ggml_cuda_op_qkv_norm_rope_set_rows_fused(
         ggml_tensor * q_norm, ggml_tensor * q_mul, ggml_tensor * q_rope,
         ggml_tensor * k_norm, ggml_tensor * k_mul, ggml_tensor * k_rope, ggml_tensor * k_set_rows,
         ggml_tensor * v_set_rows) {
+    const bool has_rope = (q_rope != nullptr || k_rope != nullptr);
+    if (has_rope && (q_rope == nullptr || k_rope == nullptr)) {
+        return false;
+    }
+
     const ggml_tensor * q_x = q_norm->src[0];
     const ggml_tensor * k_x = k_norm->src[0];
     const ggml_tensor * q_mul_src = (q_mul->src[0] == q_norm) ? q_mul->src[1] : q_mul->src[0];
     const ggml_tensor * k_mul_src = (k_mul->src[0] == k_norm) ? k_mul->src[1] : k_mul->src[0];
+    ggml_tensor       * q_out = has_rope ? q_rope : q_mul;
+    const ggml_tensor * k_out = has_rope ? k_rope : k_mul;
 
-    if (q_x->type != GGML_TYPE_F32 || q_mul_src->type != GGML_TYPE_F32 || q_rope->type != GGML_TYPE_F32 ||
-        k_x->type != GGML_TYPE_F32 || k_mul_src->type != GGML_TYPE_F32 || k_rope->type != GGML_TYPE_F32 ||
-        k_set_rows->type != GGML_TYPE_F16 || k_set_rows->src[1]->type != GGML_TYPE_I64 ||
-        q_rope->src[0] != q_mul || k_rope->src[0] != k_mul ||
-        q_rope->src[2] != nullptr || k_rope->src[2] != nullptr ||
-        q_rope->src[1]->data != k_rope->src[1]->data ||
-        memcmp(q_rope->op_params, k_rope->op_params, sizeof(q_rope->op_params)) != 0) {
+    if (q_x->type != GGML_TYPE_F32 || q_mul_src->type != GGML_TYPE_F32 || q_out->type != GGML_TYPE_F32 ||
+        k_x->type != GGML_TYPE_F32 || k_mul_src->type != GGML_TYPE_F32 || k_out->type != GGML_TYPE_F32 ||
+        k_set_rows->type != GGML_TYPE_F16 || k_set_rows->src[1]->type != GGML_TYPE_I64) {
+        return false;
+    }
+    if (has_rope &&
+        (q_rope->src[0] != q_mul || k_rope->src[0] != k_mul ||
+         q_rope->src[2] != nullptr || k_rope->src[2] != nullptr ||
+         q_rope->src[1]->data != k_rope->src[1]->data ||
+         memcmp(q_rope->op_params, k_rope->op_params, sizeof(q_rope->op_params)) != 0)) {
         return false;
     }
 
@@ -1429,10 +1439,17 @@ bool ggml_cuda_op_qkv_norm_rope_set_rows_fused(
     const int64_t q_nrows   = q_x->ne[1];
     const int64_t nchannels = q_x->ne[2];
     const int64_t k_nrows   = k_x->ne[1];
-    if (ncols <= 128 || ncols > 256 || (ncols & 1) != 0 ||
+    const ggml_tensor * k_view = k_set_rows->src[0];
+    if (ncols < 64 || ncols > 256 || (ncols & 1) != 0 ||
         k_x->ne[0] != ncols || k_x->ne[2] != nchannels ||
         q_x->ne[3] != 1 || k_x->ne[3] != 1 ||
         q_x->nb[0] != sizeof(float) || k_x->nb[0] != sizeof(float) ||
+        q_out->nb[0] != sizeof(float) || (q_out->nb[1] % sizeof(float)) != 0 || (q_out->nb[2] % sizeof(float)) != 0 ||
+        (q_out->data == q_x->data && (q_out->nb[1] != q_x->nb[1] || q_out->nb[2] != q_x->nb[2])) ||
+        k_out->nb[0] != sizeof(float) || (k_out->nb[1] % sizeof(float)) != 0 ||
+        !ggml_is_contiguous(k_out) ||
+        k_view == nullptr || k_view->view_offs != 0 || !ggml_is_contiguous(k_view) ||
+        k_view->ne[0] != ncols * k_nrows || k_view->ne[1] != nchannels || k_view->ne[2] != 1 || k_view->ne[3] != 1 ||
         q_mul_src->ne[0] != ncols || q_mul_src->ne[1] != 1 || q_mul_src->ne[2] != 1 || q_mul_src->ne[3] != 1 || !ggml_is_contiguous(q_mul_src) ||
         k_mul_src->ne[0] != ncols || k_mul_src->ne[1] != 1 || k_mul_src->ne[2] != 1 || k_mul_src->ne[3] != 1 || !ggml_is_contiguous(k_mul_src) ||
         k_set_rows->nb[0] != sizeof(half) || (k_set_rows->nb[1] % sizeof(half)) != 0 ||
@@ -1466,46 +1483,55 @@ bool ggml_cuda_op_qkv_norm_rope_set_rows_fused(
         v_s1      = (int64_t) (v_set_rows->nb[1] / sizeof(half));
     }
 
-    const int n_dims     = ((const int32_t *) q_rope->op_params)[1];
-    const int mode       = ((const int32_t *) q_rope->op_params)[2];
-    const int n_ctx_orig = ((const int32_t *) q_rope->op_params)[4];
-    float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
-    memcpy(&freq_base,   (const int32_t *) q_rope->op_params +  5, sizeof(float));
-    memcpy(&freq_scale,  (const int32_t *) q_rope->op_params +  6, sizeof(float));
-    memcpy(&ext_factor,  (const int32_t *) q_rope->op_params +  7, sizeof(float));
-    memcpy(&attn_factor, (const int32_t *) q_rope->op_params +  8, sizeof(float));
-    memcpy(&beta_fast,   (const int32_t *) q_rope->op_params +  9, sizeof(float));
-    memcpy(&beta_slow,   (const int32_t *) q_rope->op_params + 10, sizeof(float));
+    int n_dims = 0;
+    float freq_scale = 1.0f, ext_factor = 0.0f, attn_factor = 1.0f;
+    float theta_scale = 1.0f;
+    bool is_neox = false, is_mrope = false, is_imrope = false;
+    mrope_sections sections = {};
+    rope_corr_dims corr_dims = {};
+    const int32_t * pos_d = nullptr;
 
-    const bool is_neox   = mode & GGML_ROPE_TYPE_NEOX;
-    const bool is_mrope  = mode & GGML_ROPE_TYPE_MROPE;
-    const bool is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
-    mrope_sections sections;
-    memcpy(&sections.v, (const int32_t *) q_rope->op_params + 11, sizeof(int) * 4);
-    rope_corr_dims corr_dims;
-    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims.v);
-    const float theta_scale = powf(freq_base, -2.0f / n_dims);
+    if (has_rope) {
+        n_dims               = ((const int32_t *) q_rope->op_params)[1];
+        const int mode       = ((const int32_t *) q_rope->op_params)[2];
+        const int n_ctx_orig = ((const int32_t *) q_rope->op_params)[4];
+        float freq_base, beta_fast, beta_slow;
+        memcpy(&freq_base,   (const int32_t *) q_rope->op_params +  5, sizeof(float));
+        memcpy(&freq_scale,  (const int32_t *) q_rope->op_params +  6, sizeof(float));
+        memcpy(&ext_factor,  (const int32_t *) q_rope->op_params +  7, sizeof(float));
+        memcpy(&attn_factor, (const int32_t *) q_rope->op_params +  8, sizeof(float));
+        memcpy(&beta_fast,   (const int32_t *) q_rope->op_params +  9, sizeof(float));
+        memcpy(&beta_slow,   (const int32_t *) q_rope->op_params + 10, sizeof(float));
+
+        is_neox   = mode & GGML_ROPE_TYPE_NEOX;
+        is_mrope  = mode & GGML_ROPE_TYPE_MROPE;
+        is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
+        memcpy(&sections.v, (const int32_t *) q_rope->op_params + 11, sizeof(int) * 4);
+        ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims.v);
+        theta_scale = powf(freq_base, -2.0f / n_dims);
+        pos_d       = (const int32_t *) q_rope->src[1]->data;
+    }
 
     const int64_t q_s01 = (int64_t) (q_x->nb[1] / sizeof(float));
     const int64_t q_s02 = (int64_t) (q_x->nb[2] / sizeof(float));
-    const int64_t q_s1  = (int64_t) (q_rope->nb[1] / sizeof(float));
-    const int64_t q_s2  = (int64_t) (q_rope->nb[2] / sizeof(float));
+    const int64_t q_s1  = (int64_t) (q_out->nb[1] / sizeof(float));
+    const int64_t q_s2  = (int64_t) (q_out->nb[2] / sizeof(float));
     const int64_t k_s01 = (int64_t) (k_x->nb[1] / sizeof(float));
     const int64_t k_s02 = (int64_t) (k_x->nb[2] / sizeof(float));
-    const int64_t k_s1  = (int64_t) (k_rope->nb[1] / sizeof(float));
+    const int64_t k_s1  = (int64_t) (k_out->nb[1] / sizeof(float));
     const int     k_set_rows_stride = (int) (k_set_rows->nb[1] / sizeof(half));
 
     const int total_ctas = (int) ((q_nrows + k_nrows + v_nchunks) * nchannels);
     const ggml_cuda_kernel_launch_params params(dim3((unsigned) total_ctas, 1, 1), dim3(128, 1, 1), 0, ctx.stream());
     ggml_cuda_kernel_launch(qsa_qkv_norm_rope_set_rows_f32_kernel, params,
-        (const float *) q_x->data, (float *) q_rope->data, (const float *) q_mul_src->data,
+        (const float *) q_x->data, (float *) q_out->data, (const float *) q_mul_src->data,
         (int) q_nrows, q_s01, q_s02, q_s1, q_s2,
         (const float *) k_x->data, (half *) k_set_rows->data, (const float *) k_mul_src->data,
         (int) k_nrows, k_s01, k_s02, k_s1,
         (const int64_t *) k_set_rows->src[1]->data, k_set_rows_stride,
         v_src_d, v_dst_d, v_idx_d, v_nchunks, v_s01, v_s1,
         (int) ncols, (int) nchannels, q_eps,
-        n_dims, (const int32_t *) q_rope->src[1]->data,
+        n_dims, pos_d,
         freq_scale, ext_factor, attn_factor, corr_dims, theta_scale,
         is_neox, sections, is_mrope, is_imrope);
     return true;

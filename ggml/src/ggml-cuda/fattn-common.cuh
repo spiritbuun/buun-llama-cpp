@@ -1888,6 +1888,7 @@ void launch_fattn(
 
         const bool prefer_whole_tiles =
             (prefer_whole_tiles_hint && ntiles_dst >= nsm / 2) ||
+            (Q->ne[1] <= 8 && ntiles_KV <= 8 && !use_sparse) ||
             (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_DGX_SPARK &&
              async_kv_preload && scan_mask && tiles_efficiency_percent >= 75);
         const bool use_stream_k = !prefer_whole_tiles && (

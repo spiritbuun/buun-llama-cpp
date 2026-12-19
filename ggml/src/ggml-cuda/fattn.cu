@@ -526,6 +526,17 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
         }
     }
 
+    if constexpr (DKQ == 128 && DV == 128 && !V_is_K_view) {
+        static const bool fa_gqa16_en = [] {
+            const char * e = std::getenv("GGML_CUDA_FA_GQA16");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        if (fa_gqa16_en && use_gqa_opt && gqa_ratio % 16 == 0 && K->ne[1] >= 1024 && turing_mma_available(cc)) {
+            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 16, V_is_K_view>(ctx, dst);
+            return;
+        }
+    }
+
     if (use_gqa_opt && gqa_ratio > 4) {
         ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8, V_is_K_view>(ctx, dst);
         return;

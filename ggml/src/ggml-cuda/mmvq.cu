@@ -2000,6 +2000,16 @@ static __global__ void mul_mat_vec_q(
             for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    if constexpr (has_fusion && type == GGML_TYPE_Q4_K) {
+                        if (use_gate) {
+                            float d_up, d_gate;
+                            vec_dot_q4_K_q8_1_pair(
+                                vx, vgate, &y[j*stride_col_y + kby], kbx_offset[i] + kbx, kqs, d_up, d_gate);
+                            tmp[j][i]      += d_up;
+                            tmp_gate[j][i] += d_gate;
+                            continue;
+                        }
+                    }
                     if constexpr (type == GGML_TYPE_F8_E4M3) {
                         tmp[j][i] += vec_dot_f8_e4m3_q8_1_lut(
                             vx, &y[j*stride_col_y + kby], kbx_offset[i] + kbx, kqs, f8_lut);
@@ -11749,6 +11759,117 @@ static __global__ __launch_bounds__(8 * WARP_SIZE, 2) void mul_mat_vec_q8_0_mult
     NO_DEVICE_CODE;
 #endif
 }
+// Double-buffered 128-bit cp.async.cg.16 + dp4a multi-matrix Q8_0 GEMV for T=1.
+// 4 warps/CTA (1 row/warp, 4.35 KB SMEM -> 100% SM occupancy), zero MMA waste, optional sigmoid epilogue on last matrix.
+template <int n_mats>
+static __global__ __launch_bounds__(4 * WARP_SIZE, 8) void mul_mat_vec_q8_0_multi_t1_u4(
+        const mmvq_multi_args args, const int ncols_x) {
+    constexpr int U4_CHUNK = (16 * (int) sizeof(block_q8_0)) / 16; // 544 / 16 = 34 uint4s per 16 blocks
+    ggml_cuda_pdl_lc();
+
+    const int lane = threadIdx.x; // 0..31
+    const int warp = threadIdx.y; // 0..3
+    const int row  = (int) blockIdx.x * 4 + warp;
+
+    __shared__ __align__(16) uint4 s_w[4][2][U4_CHUNK]; // 4,352 B
+
+    ggml_cuda_pdl_sync();
+
+    if (row >= args.row_end[n_mats - 1]) {
+        return;
+    }
+
+    int local = row;
+    const void * vx     = args.w[0];
+    const void * vy_ptr = args.y[0];
+    int64_t srx         = args.stride_row_x[0];
+    float * dst         = args.dst[0];
+    bool is_last        = (n_mats == 1);
+#pragma unroll
+    for (int k = 1; k < n_mats; ++k) {
+        if (row >= args.row_end[k - 1]) {
+            local   = row - args.row_end[k - 1];
+            vx      = args.w[k];
+            vy_ptr  = args.y[k];
+            srx     = args.stride_row_x[k];
+            dst     = args.dst[k];
+            is_last = (k == n_mats - 1);
+        }
+    }
+
+    const uint4 * row_u4 = reinterpret_cast<const uint4 *>(
+        static_cast<const block_q8_0 *>(vx) + (int64_t) local * srx);
+    const block_q8_1 * vy = static_cast<const block_q8_1 *>(vy_ptr);
+    const int  n_chunks = ncols_x >> 9; // ncols_x / 512 (16 blocks/chunk)
+    const int  b_loc    = lane >> 1;    // 0..15
+    const int  half     = lane & 1;     // 0..1
+    const int  w0       = (b_loc * (int) sizeof(block_q8_0)) >> 2;
+    const bool odd_b    = (b_loc & 1) != 0;
+
+#ifdef CP_ASYNC_AVAILABLE
+    const uint32_t smem_0 = ggml_cuda_cvta_generic_to_shared(s_w[warp][0]);
+    const uint32_t smem_1 = ggml_cuda_cvta_generic_to_shared(s_w[warp][1]);
+    auto issue_chunk = [&](uint32_t smem_dst, int c) {
+        const uint4 * src = row_u4 + c * U4_CHUNK;
+        cp_async_cg_16<0>(smem_dst + (uint32_t) lane * 16u, src + lane);
+        if (lane < U4_CHUNK - 32) {
+            cp_async_cg_16<0>(smem_dst + (uint32_t) (lane + 32) * 16u, src + lane + 32);
+        }
+        mmvq_cp_async_commit();
+    };
+    issue_chunk(smem_0, 0);
+#endif
+
+    float sum = 0.0f;
+    for (int c = 0; c < n_chunks; ++c) {
+        const int cur = c & 1;
+#ifdef CP_ASYNC_AVAILABLE
+        if (c + 1 < n_chunks) {
+            issue_chunk(cur == 0 ? smem_1 : smem_0, c + 1);
+            mmvq_cp_async_wait_group<1>();
+        } else {
+            cp_async_wait_all();
+        }
+#else
+        const uint4 * src = row_u4 + c * U4_CHUNK;
+        s_w[warp][cur][lane] = __ldg(src + lane);
+        if (lane < U4_CHUNK - 32) {
+            s_w[warp][cur][lane + 32] = __ldg(src + lane + 32);
+        }
+#endif
+        __syncwarp();
+
+        const uint32_t * s4 = reinterpret_cast<const uint32_t *>(s_w[warp][cur]);
+        const uint32_t u0 = s4[w0];
+        const float    dw = __half2float(__ushort_as_half((uint16_t) (odd_b ? (u0 >> 16) : (u0 & 0xFFFFu))));
+        const int      off = w0 + half * 4;
+        const uint32_t a0 = (half == 0) ? u0 : s4[off + 0];
+        const uint32_t a1 = s4[off + 1];
+        const uint32_t a2 = s4[off + 2];
+        const uint32_t a3 = s4[off + 3];
+        const uint32_t a4 = s4[off + 4];
+        const uint32_t sel = odd_b ? 0x7654u : 0x5432u;
+        const int v0 = (int) __byte_perm(a0, a1, sel);
+        const int v1 = (int) __byte_perm(a1, a2, sel);
+        const int v2 = (int) __byte_perm(a2, a3, sel);
+        const int v3 = (int) __byte_perm(a3, a4, sel);
+        const block_q8_1 * yb = vy + c * 16 + b_loc;
+        const int q4 = half * 4;
+        int dp = ggml_cuda_dp4a(v0, get_int_b4(yb->qs, q4 + 0), 0);
+        dp     = ggml_cuda_dp4a(v1, get_int_b4(yb->qs, q4 + 1), dp);
+        dp     = ggml_cuda_dp4a(v2, get_int_b4(yb->qs, q4 + 2), dp);
+        dp     = ggml_cuda_dp4a(v3, get_int_b4(yb->qs, q4 + 3), dp);
+        sum = fmaf(dw * __low2float(yb->ds), (float) dp, sum);
+    }
+
+    sum = warp_reduce_sum<32>(sum);
+    if (lane == 0) {
+        dst[local] = sum;
+        if (is_last && args.sigmoid_dst) {
+            args.sigmoid_dst[local] = ggml_cuda_op_sigmoid_single(sum);
+        }
+    }
+}
 #endif
 
 template <ggml_type type, int n_mats>
@@ -11762,6 +11883,22 @@ static void mul_mat_vec_q_multi_launch_tokens(
             return e == nullptr || std::atoi(e) != 0;
         }();
         const int dev_cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (multi_q8_mma_en && n_tokens == 1 && warp_size == 32 &&
+                GGML_CUDA_CC_IS_NVIDIA(dev_cc) && dev_cc >= GGML_CUDA_CC_AMPERE && (ncols_x % 512) == 0) {
+            bool aligned_16 = true;
+            for (int k = 0; k < n_mats; ++k) {
+                if ((args.stride_row_x[k] % 8) != 0 || (((uintptr_t) args.w[k] & 15) != 0)) {
+                    aligned_16 = false;
+                    break;
+                }
+            }
+            if (aligned_16) {
+                const ggml_cuda_kernel_launch_params p_u4(
+                    dim3((unsigned) ((args.row_end[n_mats - 1] + 3) / 4)), dim3(32, 4), 0, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_q8_0_multi_t1_u4<n_mats>, p_u4, args, ncols_x);
+                return;
+            }
+        }
         if (multi_q8_mma_en && n_tokens >= 2 && n_tokens <= 16 && warp_size == 32 &&
                 ampere_mma_available(dev_cc) && (ncols_x % 256) == 0) {
             bool aligned_16 = true;

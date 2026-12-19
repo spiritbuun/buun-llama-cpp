@@ -24613,6 +24613,64 @@ static int ggml_cuda_try_fuse(
         }
     }
 
+    // NoPE variant: fuse consecutive Q (RMS_NORM+MUL) + K (RMS_NORM+MUL+VIEW+SET_ROWS)
+    // [+ optional V (SET_ROWS)] into a single concurrent kernel.
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+        int k_i = i + 2;
+        while (k_i < fuse_end && ggml_cuda_is_view_or_noop(cgraph->nodes[k_i])) {
+            ++k_i;
+        }
+        if (k_i + 3 < fuse_end &&
+                ggml_can_fuse_subgraph(cgraph, k_i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_SET_ROWS }, { k_i + 3 }) &&
+                ggml_check_edges(cgraph, k_i, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}})) {
+            ggml_tensor * q_norm = cgraph->nodes[i + 0];
+            ggml_tensor * q_mul  = cgraph->nodes[i + 1];
+            ggml_tensor * k_norm = cgraph->nodes[k_i + 0];
+            ggml_tensor * k_mul  = cgraph->nodes[k_i + 1];
+            ggml_tensor * k_set  = cgraph->nodes[k_i + 3];
+
+            int v_i = k_i + 4;
+            while (v_i < fuse_end && ggml_cuda_is_view_or_noop(cgraph->nodes[v_i])) {
+                ++v_i;
+            }
+            ggml_tensor * v_set = (v_i < fuse_end && cgraph->nodes[v_i]->op == GGML_OP_SET_ROWS)
+                ? cgraph->nodes[v_i] : nullptr;
+
+            const ggml_tensor * q_x  = q_norm->src[0];
+            const ggml_tensor * k_x  = k_norm->src[0];
+            const ggml_tensor * q_ms = (q_mul->src[0] == q_norm) ? q_mul->src[1] : q_mul->src[0];
+            const ggml_tensor * k_ms = (k_mul->src[0] == k_norm) ? k_mul->src[1] : k_mul->src[0];
+            const ggml_tensor * k_id = k_set->src[1];
+
+            auto no_cross_dep = [&](const ggml_tensor * dst_t, const ggml_tensor * in_t) {
+                return in_t == nullptr || !ggml_cuda_tensors_overlap(dst_t, in_t);
+            };
+            bool qk_mem_ok =
+                !ggml_cuda_tensors_overlap(q_mul, k_set) &&
+                no_cross_dep(q_mul, k_x) && no_cross_dep(q_mul, k_ms) && no_cross_dep(q_mul, k_id) &&
+                no_cross_dep(k_set, q_x) && no_cross_dep(k_set, q_ms) &&
+                no_cross_dep(k_set, k_x) && no_cross_dep(k_set, k_ms) && no_cross_dep(k_set, k_id);
+            if (v_set != nullptr) {
+                const ggml_tensor * v_x  = v_set->src[0];
+                const ggml_tensor * v_id = v_set->src[1];
+                bool v_ok =
+                    !ggml_cuda_tensors_overlap(v_set, q_mul) && !ggml_cuda_tensors_overlap(v_set, k_set) &&
+                    no_cross_dep(v_set, q_x) && no_cross_dep(v_set, q_ms) &&
+                    no_cross_dep(v_set, k_x) && no_cross_dep(v_set, k_ms) && no_cross_dep(v_set, k_id) &&
+                    no_cross_dep(v_set, v_x) && no_cross_dep(v_set, v_id) &&
+                    no_cross_dep(q_mul, v_x) && no_cross_dep(q_mul, v_id) &&
+                    no_cross_dep(k_set, v_x) && no_cross_dep(k_set, v_id);
+                if (!v_ok) {
+                    v_set = nullptr;
+                }
+            }
+            if (qk_mem_ok && ggml_cuda_op_qkv_norm_rope_set_rows_fused(
+                    *cuda_ctx, q_norm, q_mul, nullptr, k_norm, k_mul, nullptr, k_set, v_set)) {
+                return (v_set != nullptr ? v_i : k_i + 3) - i;
+            }
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
         ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 4]);
         return 4;

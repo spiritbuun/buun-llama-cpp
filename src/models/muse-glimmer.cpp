@@ -94,7 +94,7 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
         // self-attention: attention output gate around SDPA (afmoe.cpp:147-191)
         {
             ggml_tensor * attn_inp = cur;  // save input for gate computation
-            const bool defer_gate = (il == n_layer - 1 && inp_out_ids != nullptr);
+            const bool defer_gate = (il == n_layer - 1 && inp_out_ids != nullptr && n_tokens > 1);
 
             ggml_tensor * Qcur;
             ggml_tensor * Kcur;
@@ -171,6 +171,9 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
                 cur      = ggml_get_rows(ctx0, cur,      inp_out_ids);
                 attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);
                 inpSA    = ggml_get_rows(ctx0, inpSA,    inp_out_ids);
+                if (gate) {
+                    gate = ggml_get_rows(ctx0, gate, inp_out_ids);
+                }
             }
 
             // gate = sigmoid(wqkv_gate @ attn_inp) (already computed above when not deferred)

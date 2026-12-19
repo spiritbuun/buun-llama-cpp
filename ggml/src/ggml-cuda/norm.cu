@@ -1,5 +1,6 @@
 #include "norm.cuh"
 #include "gdn-norm.cuh"
+#include "mmvq.cuh"
 #include "unary.cuh"
 #include "fp8-channel-bf16.cuh"
 #include <cstdint>
@@ -1644,7 +1645,7 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
 //   add_dst[col]   = rsqrt(mean(x^2) + eps1) * x[col] * w1[col] + resid[col]
 //   norm2_dst[col] = rsqrt(mean(add_dst^2) + eps2) * add_dst[col] * w2[col]
 // Keeps x and add_dst in registers across both reductions so neither is re-read from VRAM.
-template <int block_size, int max_v4>
+template <int block_size, int max_v4, bool write_q8 = false>
 static __global__ void rms_norm_mul_add_rms_norm_mul_f32_vec4(
         const float * __restrict__ x,
         const float * __restrict__ w1,
@@ -1652,6 +1653,7 @@ static __global__ void rms_norm_mul_add_rms_norm_mul_f32_vec4(
         const float * __restrict__ w2,
         float *       __restrict__ add_dst,
         float *       __restrict__ norm2_dst,
+        block_q8_1 *  __restrict__ q8_dst,
         const int                  ncols,
         const int64_t              x_s01,
         const int64_t              r_s01,
@@ -1710,6 +1712,8 @@ static __global__ void rms_norm_mul_add_rms_norm_mul_f32_vec4(
     sum2 = block_reduce<block_reduce_method::SUM, block_size>(sum2, s_sum);
     const float s2 = rsqrtf(sum2 / (float) ncols + eps2);
 
+    block_q8_1 * y_row = write_q8 ? (q8_dst + (int64_t) row * (ncols / QK8_1)) : nullptr;
+
 #pragma unroll
     for (int k = 0; k < max_v4; ++k) {
         const int idx = tid + k * block_size;
@@ -1721,6 +1725,29 @@ static __global__ void rms_norm_mul_add_rms_norm_mul_f32_vec4(
             out.z = s2 * rv[k].z * g2.z;
             out.w = s2 * rv[k].w * g2.w;
             norm24[idx] = out;
+            if constexpr (write_q8) {
+                // 8 consecutive threads own 32 consecutive floats = 1 block_q8_1 (nvec4 % 32 == 0 guarantees uniform warp).
+                float amax = fmaxf(fmaxf(fabsf(out.x), fabsf(out.y)), fmaxf(fabsf(out.z), fabsf(out.w)));
+                float qsum = out.x + out.y + out.z + out.w;
+#pragma unroll
+                for (int off = 4; off > 0; off >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off, 32));
+                    qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off, 32);
+                }
+                const float d     = amax / 127.0f;
+                const float d_inv = amax == 0.0f ? 0.0f : (127.0f / amax);
+                char4 q4;
+                q4.x = (int8_t) roundf(out.x * d_inv);
+                q4.y = (int8_t) roundf(out.y * d_inv);
+                q4.z = (int8_t) roundf(out.z * d_inv);
+                q4.w = (int8_t) roundf(out.w * d_inv);
+                const int ib  = idx >> 3;
+                const int iq4 = idx & 7;
+                reinterpret_cast<char4 *>(y_row[ib].qs)[iq4] = q4;
+                if (iq4 == 0) {
+                    y_row[ib].ds = make_half2(d, qsum);
+                }
+            }
         }
     }
 }
@@ -1801,18 +1828,46 @@ bool ggml_cuda_op_rms_norm_fused_add_rms_norm_mul(ggml_backend_cuda_context & ct
     const dim3 grid((unsigned) nrows, 1, 1);
     const size_t nbytes_shared = 32 * sizeof(float);
     cudaStream_t stream = ctx.stream();
+
+    // Opportunistically publish pre-quantized Q8_1 into q8_cache for small-batch decode (T <= 16)
+    // when ncols is aligned to MATRIX_ROW_PADDING (no padding blocks needed, uniform 32-lane warps).
+    block_q8_1 * q8_dst = nullptr;
+    if (nrows <= 16 && (ncols % MATRIX_ROW_PADDING) == 0 && mul2->buffer != nullptr) {
+        const size_t q8_bytes = (size_t) nrows * (size_t) (ncols / QK8_1) * sizeof(block_q8_1);
+        if (ggml_cuda_q8_cacheable(ctx, q8_bytes)) {
+            char * claimed = ggml_cuda_q8_cache_claim_raw(
+                ctx, mul2->data, ggml_cuda_tensor_span_bytes(mul2),
+                GGML_TYPE_Q8_0, q8_bytes, ncols);
+            q8_dst = reinterpret_cast<block_q8_1 *>(claimed);
+        }
+    }
+
     if (ncols <= 4096) {
         const ggml_cuda_kernel_launch_params lp{grid, dim3(256, 1, 1), nbytes_shared, stream};
-        ggml_cuda_kernel_launch(rms_norm_mul_add_rms_norm_mul_f32_vec4<256, 4>, lp,
-            (const float *) x->data, (const float *) w1->data, (const float *) resid->data, (const float *) w2->data,
-            (float *) add_tensor->data, (float *) mul2->data,
-            (int) ncols, x_s01, r_s01, eps1, eps2);
+        if (q8_dst != nullptr) {
+            ggml_cuda_kernel_launch(rms_norm_mul_add_rms_norm_mul_f32_vec4<256, 4, true>, lp,
+                (const float *) x->data, (const float *) w1->data, (const float *) resid->data, (const float *) w2->data,
+                (float *) add_tensor->data, (float *) mul2->data, q8_dst,
+                (int) ncols, x_s01, r_s01, eps1, eps2);
+        } else {
+            ggml_cuda_kernel_launch(rms_norm_mul_add_rms_norm_mul_f32_vec4<256, 4, false>, lp,
+                (const float *) x->data, (const float *) w1->data, (const float *) resid->data, (const float *) w2->data,
+                (float *) add_tensor->data, (float *) mul2->data, (block_q8_1 *) nullptr,
+                (int) ncols, x_s01, r_s01, eps1, eps2);
+        }
     } else {
         const ggml_cuda_kernel_launch_params lp{grid, dim3(512, 1, 1), nbytes_shared, stream};
-        ggml_cuda_kernel_launch(rms_norm_mul_add_rms_norm_mul_f32_vec4<512, 4>, lp,
-            (const float *) x->data, (const float *) w1->data, (const float *) resid->data, (const float *) w2->data,
-            (float *) add_tensor->data, (float *) mul2->data,
-            (int) ncols, x_s01, r_s01, eps1, eps2);
+        if (q8_dst != nullptr) {
+            ggml_cuda_kernel_launch(rms_norm_mul_add_rms_norm_mul_f32_vec4<512, 4, true>, lp,
+                (const float *) x->data, (const float *) w1->data, (const float *) resid->data, (const float *) w2->data,
+                (float *) add_tensor->data, (float *) mul2->data, q8_dst,
+                (int) ncols, x_s01, r_s01, eps1, eps2);
+        } else {
+            ggml_cuda_kernel_launch(rms_norm_mul_add_rms_norm_mul_f32_vec4<512, 4, false>, lp,
+                (const float *) x->data, (const float *) w1->data, (const float *) resid->data, (const float *) w2->data,
+                (float *) add_tensor->data, (float *) mul2->data, (block_q8_1 *) nullptr,
+                (int) ncols, x_s01, r_s01, eps1, eps2);
+        }
     }
     return true;
 #else
