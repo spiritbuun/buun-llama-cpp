@@ -10,6 +10,7 @@
 #include "llama-safetensors-deepseek4.h"
 #include "llama-safetensors-glm5next.h"
 #include "llama-safetensors-inkling2.h"
+#include "llama-safetensors-muse-glimmer.h"
 #include "llama-model-source.h"
 #include "llama-repack-cache.h"
 #include "llama.h"
@@ -80,6 +81,13 @@ std::unique_ptr<llama_safetensors_importer> create_inkling2_importer(
     return std::make_unique<llama_safetensors_inkling2_importer>(model_dir, config, io_mode);
 }
 
+std::unique_ptr<llama_safetensors_importer> create_muse_glimmer_importer(
+        const std::filesystem::path & model_dir,
+        const llama_safetensors_json & config,
+        llama_safetensors_io_mode io_mode) {
+    return std::make_unique<llama_safetensors_muse_glimmer_importer>(model_dir, config, io_mode);
+}
+
 std::unique_ptr<llama_safetensors_importer> select_importer(
         const std::filesystem::path & model_dir,
         llama_safetensors_io_mode io_mode) {
@@ -98,13 +106,14 @@ std::unique_ptr<llama_safetensors_importer> select_importer(
         }
         throw std::runtime_error("FITQ checkpoint in '" + model_dir.string() + "' uses an unsupported architecture");
     }
-    static constexpr std::array<importer_registration, 6> importers = { {
+    static constexpr std::array<importer_registration, 7> importers = { {
         { "qwen3", llama_safetensors_qwen3_importer::probe, create_qwen3_importer },
         { "qwen3_5", llama_safetensors_qwen35_importer::probe, create_qwen35_importer },
         { "qwen4_exp", llama_safetensors_qwen4exp_importer::probe, create_qwen4exp_importer },
         { "deepseek_v4", llama_safetensors_deepseek4_importer::probe, create_deepseek4_importer },
         { "glm5_next", llama_safetensors_glm5next_importer::probe, create_glm5next_importer },
         { "inkling2", llama_safetensors_inkling2_importer::probe, create_inkling2_importer },
+        { "muse_glimmer", llama_safetensors_muse_glimmer_importer::probe, create_muse_glimmer_importer },
     } };
 
     const importer_registration * match = nullptr;

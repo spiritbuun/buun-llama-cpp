@@ -1777,9 +1777,13 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     cur = build_lora_mm(out_w, lm_in, out_s, out_in_s,
             dspark_rnn_ids_only ? GGML_PREC_F32 : GGML_PREC_DEFAULT);
 
-    // Drop padded vocabulary rows when target head is padded (e.g. Inkling-2: 201024 -> 200058)
+    // Drop padded vocabulary rows when target head is padded (e.g. Inkling-2: 201024 -> 200058,
+    // or EXL3-padded Muse-Glimmer: 202112 -> 202048).
     if (!use_dflash2_draft_head && model.dspark_real_vocab > 0 && model.dspark_real_vocab < cur->ne[0]) {
         cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.dspark_real_vocab, cur->ne[1], cur->nb[1], 0));
+    } else if (!use_dflash2_draft_head && !model.d2t && model.vocab.n_tokens() > 0 &&
+               cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
+        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
     }
 
     // reduced-draft-vocab exports: scatter the draft logits to the target vocabulary via d2t
@@ -2003,6 +2007,9 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
     }
 
     cur = build_lora_mm(output, cur, output_s, output_in_s);
+    if (model.vocab.n_tokens() > 0 && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
+        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 
@@ -2294,6 +2301,9 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llama_model & model, const ll
     }
 
     cur = build_lora_mm(output, cur, output_s, output_in_s);
+    if (model.vocab.n_tokens() > 0 && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
+        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 

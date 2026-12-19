@@ -8,6 +8,7 @@ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
 
     hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
     ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+    ml.get_key(std::string("muse-glimmer.rope.neox"), hparams.muse_glimmer_rope_neox, false);
 
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
     load_swa_pattern(ml, 4);
@@ -18,12 +19,20 @@ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     }
 }
 
-void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
+void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
-    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+    int64_t n_vocab_out = n_vocab;
+    {
+        ggml_type out_type = GGML_TYPE_COUNT;
+        std::array<int64_t, GGML_MAX_DIMS> out_ne{};
+        if (ml.get_tensor_info(tn(LLM_TENSOR_OUTPUT, "weight").str().c_str(), out_type, out_ne) && out_ne[1] >= n_vocab) {
+            n_vocab_out = out_ne[1];
+        }
+    }
+    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab_out}, 0);
 
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
@@ -119,7 +128,7 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
                 ggml_build_forward_expand(gf, Vcur);
 
                 if (!defer_gate) {
-                    gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                    gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp, model.layers[il].wqkv_gate_s, model.layers[il].wqkv_gate_in_s);
                     cb(gate, "attn_gate_proj", il);
                     gate = ggml_sigmoid(ctx0, gate);
                     cb(gate, "attn_gate_sig", il);
@@ -178,7 +187,7 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
 
             // gate = sigmoid(wqkv_gate @ attn_inp) (already computed above when not deferred)
             if (!gate) {
-                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp, model.layers[il].wqkv_gate_s, model.layers[il].wqkv_gate_in_s);
                 cb(gate, "attn_gate_proj", il);
                 gate = ggml_sigmoid(ctx0, gate);
                 cb(gate, "attn_gate_sig", il);
@@ -187,7 +196,7 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
             cur = ggml_mul(ctx0, cur, gate);
             cb(cur, "attn_gated", il);
 
-            cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+            cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s, model.layers[il].wo_in_s);
             cb(cur, "attn_o_proj", il);
         }
 
@@ -204,11 +213,14 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
 
         // SwiGLU dense FFN
         cur = build_ffn(cur,
-                model.layers[il].ffn_up,   NULL, NULL,
-                model.layers[il].ffn_gate, NULL, NULL,
-                model.layers[il].ffn_down, NULL, NULL,
+                model.layers[il].ffn_up,   NULL, model.layers[il].ffn_up_s,
+                model.layers[il].ffn_gate, NULL, model.layers[il].ffn_gate_s,
+                model.layers[il].ffn_down, NULL, model.layers[il].ffn_down_s,
                 NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
+                LLM_FFN_SILU, LLM_FFN_PAR, il,
+                model.layers[il].ffn_up_in_s,
+                model.layers[il].ffn_gate_in_s,
+                model.layers[il].ffn_down_in_s);
         cb(cur, "ffn_out", il);
 
         cur = ggml_rms_norm(ctx0, cur, post_norm_eps);
@@ -230,7 +242,12 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
     res->t_embd = cur;
 
     // lm_head, followed by output multiplier and optional tanh softcap (from gemma3.cpp).
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur, model.output_s, model.output_in_s);
+    if (cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
+        // Strictly exclude any padded vocab rows (e.g. EXL3 pad_to=128: 202112 -> 202048)
+        // BEFORE softcap, softmax, sampling, or draft selection.
+        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
+    }
     if (hparams.f_final_logit_softcapping) {
         cur = ggml_scale(ctx0, cur, hparams.f_logit_scale / hparams.f_final_logit_softcapping);
         cur = ggml_tanh(ctx0, cur);

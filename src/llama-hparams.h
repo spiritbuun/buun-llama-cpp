@@ -191,6 +191,9 @@ struct llama_hparams {
     // Per-layer RoPE enable flags (1 = use RoPE, 0 = NoPE)
     // by default, all layers use RoPE (controlled by rope_finetuned)
     std::array<uint32_t, LLAMA_MAX_LAYERS> rope_pattern;
+    // Native safetensors Muse-Glimmer checkpoints keep HF NEOX (rotate_half) Q/K layout
+    // while converted GGUFs unpermute Q/K to NORM (interleaved).
+    bool muse_glimmer_rope_neox = false;
 
     // Sliding Window Attention (SWA)
     llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
