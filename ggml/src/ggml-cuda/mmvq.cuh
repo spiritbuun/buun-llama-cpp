@@ -38,6 +38,10 @@ bool ggml_cuda_mmvq_moe_down_reduce_short_conv(ggml_backend_cuda_context & ctx,
 void ggml_cuda_mul_mat_vec_q_mul_in(ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src1_mul, ggml_tensor * dst);
 
+// Fused elementwise multiply (src1 * src1_mul) into q8_1 quantization + Q8_0 INT8 Tensor Core MMA (T=2..16).
+bool ggml_cuda_mul_mat_q8_0_mul_in_mma(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src1_mul, ggml_tensor * dst);
+
 // Fused elementwise multiply (src1 * src1_mul) -> q8_1 quant -> quantized GEMV
 // -> static short_conv(Ts=1, S=1, kw=1) [+ optional residual add]. Returns false if unsupported.
 bool ggml_cuda_mul_mat_vec_q_mul_in_sc_supported(ggml_type type);

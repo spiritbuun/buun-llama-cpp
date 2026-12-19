@@ -199,8 +199,8 @@ static void ggml_cuda_mul_mat_q_impl(
         char * src1_q8_1 = nullptr;
         bool quantize_src1 = true;
 #if !defined(GGML_USE_HIP)
-        auto reuse = src0->type == GGML_TYPE_Q8_0_G128 ? ctx.mmq_q8_reuse_requests.find(src1) :
-                                                         ctx.mmq_q8_reuse_requests.end();
+        auto reuse = (src0->type == GGML_TYPE_Q8_0_G128 || src0->type == GGML_TYPE_Q8_0) ?
+            ctx.mmq_q8_reuse_requests.find(src1) : ctx.mmq_q8_reuse_requests.end();
         if (reuse != ctx.mmq_q8_reuse_requests.end()) {
             auto & storage = ctx.mmq_q8_activations[ctx.curr_stream_no];
             if (storage.bytes < nbytes_src1_q8_1) {

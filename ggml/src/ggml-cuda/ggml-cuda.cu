@@ -11055,36 +11055,41 @@ static void ggml_cuda_prepare_q8_activation_reuse(
         ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int node_index) {
     const ggml_tensor * node = cgraph->nodes[node_index];
     if (node->op != GGML_OP_MUL_MAT || node->src[0] == nullptr || node->src[1] == nullptr ||
-            node->src[0]->type != GGML_TYPE_Q8_0_G128 || node->src[1]->type != GGML_TYPE_F32 ||
-            node->src[2] != nullptr) {
+            (node->src[0]->type != GGML_TYPE_Q8_0_G128 && node->src[0]->type != GGML_TYPE_Q8_0) ||
+            node->src[1]->type != GGML_TYPE_F32 ||
+            node->src[2] != nullptr || node->src[3] != nullptr) {
         return;
     }
 
+    const ggml_type w_type = node->src[0]->type;
     const ggml_tensor * activation = node->src[1];
     if (cuda_ctx->mmq_q8_reuse_requests.count(activation) != 0) {
         return;
     }
     const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
-    if (ggml_cuda_marlin_q8_g128_enabled() &&
+    if (w_type == GGML_TYPE_Q8_0_G128 && ggml_cuda_marlin_q8_g128_enabled() &&
             ggml_cuda_marlin_q8_g128_is_repacked(node->src[0]) &&
             ggml_cuda_marlin_q8_g128_supports_shape(
                 node->src[0]->ne[1], node->src[0]->ne[0], activation->ne[1], cc)) {
         return;
     }
-    if (!ggml_cuda_should_use_mmq(node->src[0]->type, cc, activation->ne[1], /*n_experts=*/0)) {
+    if (!ggml_cuda_should_use_mmq(w_type, cc, activation->ne[1], /*n_experts=*/0) ||
+            ggml_cuda_should_use_mmvq(w_type, cc, activation->ne[1])) {
         return;
     }
-    std::array<int, 3> consumers{};
+    std::array<int, 4> consumers{};
     int n_consumers = 0;
+    const int max_consumers = (w_type == GGML_TYPE_Q8_0) ? 4 : 3;
     for (int j = 0; j < cgraph->n_nodes; ++j) {
         const ggml_tensor * candidate = cgraph->nodes[j];
         bool uses_activation = false;
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             if (candidate->src[s] == activation) {
                 if (uses_activation || s != 1 || candidate->op != GGML_OP_MUL_MAT ||
-                        candidate->src[0] == nullptr || candidate->src[0]->type != GGML_TYPE_Q8_0_G128 ||
-                        candidate->src[2] != nullptr || candidate->type != GGML_TYPE_F32 ||
-                        candidate->src[0]->ne[0] != node->src[0]->ne[0] || n_consumers == 3) {
+                        candidate->src[0] == nullptr || candidate->src[0]->type != w_type ||
+                        candidate->src[2] != nullptr || candidate->src[3] != nullptr ||
+                        candidate->type != GGML_TYPE_F32 ||
+                        candidate->src[0]->ne[0] != node->src[0]->ne[0] || n_consumers == max_consumers) {
                     return;
                 }
                 uses_activation = true;
@@ -11093,11 +11098,20 @@ static void ggml_cuda_prepare_q8_activation_reuse(
         }
     }
 
-    if (n_consumers != 3 || consumers[0] != node_index) {
+    const bool count_ok = (w_type == GGML_TYPE_Q8_0) ? (n_consumers >= 3 && n_consumers <= 4) : (n_consumers == 3);
+    if (!count_ok || consumers[0] != node_index) {
         return;
     }
+    if (w_type == GGML_TYPE_Q8_0) {
+        // Require consecutive consumers so no intervening MMQ can overwrite the per-stream q8 activation buffer.
+        for (int k = 1; k < n_consumers; ++k) {
+            if (consumers[k] != consumers[k - 1] + 1) {
+                return;
+            }
+        }
+    }
     if (!ggml_cuda_check_fusion_memory_ranges(
-                cgraph, node_index, consumers[2] - node_index + 1, consumers.data(), n_consumers)) {
+                cgraph, node_index, consumers[n_consumers - 1] - node_index + 1, consumers.data(), n_consumers)) {
         return;
     }
     cuda_ctx->mmq_q8_reuse_requests.emplace(activation, n_consumers);
@@ -17213,6 +17227,10 @@ static int ggml_cuda_try_fuse_mul_mm(ggml_backend_cuda_context * cuda_ctx, ggml_
             if (ggml_cuda_mul_mat_vec_f_mul_in(*cuda_ctx, mm->src[0], a, b, mm)) {
                 return 1;
             }
+            if (mm->src[0]->type == GGML_TYPE_Q8_0 && mm->src[2] == nullptr && mm->src[3] == nullptr &&
+                    ggml_cuda_mul_mat_q8_0_mul_in_mma(*cuda_ctx, mm->src[0], a, b, mm)) {
+                return 1;
+            }
             if (mm->src[0]->type != GGML_TYPE_F8_E4M3 && ggml_cuda_should_fuse_mul_mat_vec_q(mm)) {
                 ggml_cuda_mul_mat_vec_q_mul_in(*cuda_ctx, mm->src[0], a, b, mm);
                 return 1;
@@ -19625,7 +19643,7 @@ static bool ggml_cuda_fuse_residual_rms(ggml_backend_cuda_context & ctx, ggml_cg
 static bool ggml_cuda_fuse_swiglu_mmq(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i, int end) {
     auto * glu = graph->nodes[i];
     if (ctx.has_concurrent_events || i + 1 >= end || graph->nodes[i + 1]->op != GGML_OP_MUL_MAT ||
-        glu->ne[1] < 128 || glu->ne[0] % MATRIX_ROW_PADDING || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
+        glu->ne[1] < 3 || glu->ne[0] % MATRIX_ROW_PADDING || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
         ggml_get_op_params_i32(glu, 1) || !glu->src[1]) {
         return false;
     }
@@ -19642,6 +19660,7 @@ static bool ggml_cuda_fuse_swiglu_mmq(ggml_backend_cuda_context & ctx, ggml_cgra
         return false;
     }
     switch (w->type) {
+        case GGML_TYPE_Q4_0:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
@@ -19659,7 +19678,8 @@ static bool ggml_cuda_fuse_swiglu_mmq(ggml_backend_cuda_context & ctx, ggml_cgra
             return false;
         }
     }
-    if (!ggml_cuda_should_use_mmq(w->type, cc, glu->ne[1], 0) ||
+    if (ggml_cuda_should_use_mmvq(w->type, cc, glu->ne[1]) ||
+        !ggml_cuda_should_use_mmq(w->type, cc, glu->ne[1], 0) ||
         !ggml_can_fuse_subgraph(graph, i, { GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 1 })) {
         return false;
     }
@@ -20535,21 +20555,31 @@ static int ggml_cuda_try_fuse(
 #endif
 
     if (i + 1 < cgraph->n_nodes && node->op == GGML_OP_MUL_MAT &&
-            node->src[1] != nullptr && node->src[1]->ne[1] > MMVQ_MAX_BATCH_SIZE) {
+            node->src[0] != nullptr && node->src[1] != nullptr && node->src[1]->ne[1] >= 2) {
         ggml_tensor * pair = cgraph->nodes[i + 1];
         const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
         const int pair_outputs[] = { i, i + 1 };
-        if (pair->op == GGML_OP_MUL_MAT && node->src[0] && node->src[1] &&
+        const ggml_type w_type = node->src[0]->type;
+        const bool pair_type_ok =
+            w_type == GGML_TYPE_Q8_0_G128 || w_type == GGML_TYPE_Q4_K ||
+            w_type == GGML_TYPE_Q4_0      || w_type == GGML_TYPE_Q8_0;
+        if (pair_type_ok && pair->op == GGML_OP_MUL_MAT &&
+                cuda_ctx->mmq_q8_reuse_requests.count(node->src[1]) == 0 &&
                 node->src[2] == nullptr && pair->src[2] == nullptr &&
-                node->src[0]->type == GGML_TYPE_Q8_0_G128 &&
-                pair->src[0]->type == node->src[0]->type &&
-                !ggml_cuda_marlin_q8_g128_is_repacked(node->src[0]) &&
-                !ggml_cuda_marlin_q8_g128_is_repacked(pair->src[0]) &&
+                node->src[3] == nullptr && pair->src[3] == nullptr &&
+                node->src[1]->type == GGML_TYPE_F32 &&
+                node->type == GGML_TYPE_F32 && pair->type == GGML_TYPE_F32 &&
+                pair->src[0] != nullptr && pair->src[0]->type == w_type &&
+                !ggml_cuda_marlin_owner_is_repacked(node->src[0]) &&
+                !ggml_cuda_marlin_owner_is_repacked(pair->src[0]) &&
+                ggml_cuda_quantized_layout_aligned(node->src[0]) &&
+                ggml_cuda_quantized_layout_aligned(pair->src[0]) &&
                 pair->src[1] == node->src[1] &&
                 ggml_are_same_shape(pair->src[0], node->src[0]) &&
                 ggml_are_same_stride(pair->src[0], node->src[0]) &&
                 ggml_are_same_shape(pair, node) && ggml_are_same_stride(pair, node) &&
-                ggml_cuda_should_use_mmq(node->src[0]->type, cc, node->src[1]->ne[1], /*n_experts=*/0) &&
+                !ggml_cuda_should_use_mmvq(w_type, cc, node->src[1]->ne[1]) &&
+                ggml_cuda_should_use_mmq(w_type, cc, node->src[1]->ne[1], /*n_experts=*/0) &&
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, pair_outputs, 2)) {
             ggml_cuda_mul_mat_q_pair(
                 *cuda_ctx, node->src[0], pair->src[0], node->src[1], nullptr, node, pair);
@@ -24799,6 +24829,20 @@ static int ggml_cuda_try_fuse(
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out_node, 1)) {
             ggml_cuda_op_norm(*cuda_ctx, node, mul->src[1], add->src[1], add);
             return 2;
+        }
+    }
+
+    if (i + 4 < fuse_end) {
+        static constexpr ggml_op dual_rms_ops[5] = {
+            GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL,
+        };
+        const int dual_rms_outs[2] = { i + 2, i + 4 };
+        if (ggml_can_fuse_subgraph(cgraph, i, 5, dual_rms_ops, dual_rms_outs, 2)) {
+            if (ggml_cuda_op_rms_norm_fused_add_rms_norm_mul(
+                    *cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2],
+                    cgraph->nodes[i + 3], cgraph->nodes[i + 4])) {
+                return 4;
+            }
         }
     }
 
