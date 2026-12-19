@@ -6328,6 +6328,98 @@ static __global__ __launch_bounds__(256, 4) void mul_mat_vec_q_iq4_xs_moe_groupe
 #endif
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Opt-in for power-limited RTX 3090s. Only the measured Glimmer decode shapes
+// use this policy; keep the usual launch sizes for other GPUs and workloads.
+static bool glimmer_low_power(int cc) {
+    static const bool enabled = [] {
+        const char * env = std::getenv("GGML_CUDA_GLIMMER_LOW_POWER");
+        return env != nullptr && std::atoi(env) == 1;
+    }();
+    return enabled && cc == 860;
+}
+
+// Four lanes share a Q4_K block. Each lane decodes both 32-value groups
+// packed into its 32 bytes and applies the corresponding Q8_1 sums once.
+template <int NW, bool paired>
+static __global__ __launch_bounds__(NW * 32, 12) void mul_mat_vec_q4_K_t1_vec(
+        const void * __restrict__ vx_up, const void * __restrict__ vx_gate,
+        const block_q8_1 * __restrict__ vy, float * __restrict__ dst, const int nblk) {
+    ggml_cuda_pdl_lc();
+    const int row = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid = warp * 32 + lane;
+    const int pair = lane & 3;
+    const int shift = (pair & 1) * 16;
+    float up = 0.0f, gate = 0.0f;
+    ggml_cuda_pdl_sync();
+#pragma unroll 1
+    for (int b = tid / 4; b < nblk; b += NW * 8) {
+        const block_q8_1 * y = vy + 8 * b + pair * 2;
+        const float2 d0 = __half22float2(y[0].ds);
+        const float2 d1 = __half22float2(y[1].ds);
+        int lo[8], hi[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            lo[i] = reinterpret_cast<const int *>(y[0].qs)[i];
+            hi[i] = reinterpret_cast<const int *>(y[1].qs)[i];
+        }
+        auto dot = [&](const void * weights) {
+            const block_q4_K * x = static_cast<const block_q4_K *>(weights) + (int64_t) row * nblk + b;
+            const uint4 h = *reinterpret_cast<const uint4 *>(x);
+            half2 dm;
+            memcpy(&dm, &h.x, sizeof(dm));
+            const float2 d = __half22float2(dm);
+            // Groups 4..7 borrow the top two bits of the first eight scale bytes.
+            const unsigned scales = pair < 2 ? h.y : ((h.y >> 2) & 0x30303030u) | (h.w & 0x0f0f0f0fu);
+            const unsigned mins   = pair < 2 ? h.z : ((h.z >> 2) & 0x30303030u) | ((h.w >> 4) & 0x0f0f0f0fu);
+            const unsigned sc = (scales >> shift) & 0x3f3f;
+            const unsigned mn = (mins >> shift) & 0x3f3f;
+            int l = 0, r = 0;
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                const uint4 v = reinterpret_cast<const uint4 *>(x->qs)[2 * pair + t];
+                const unsigned q[4] = { v.x, v.y, v.z, v.w };
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    l = ggml_cuda_dp4a(q[i] & 0x0f0f0f0f, lo[t * 4 + i], l);
+                    r = ggml_cuda_dp4a((q[i] >> 4) & 0x0f0f0f0f, hi[t * 4 + i], r);
+                }
+            }
+            const float sd = fmaf(d1.x, (float) (r * (int) (sc >> 8)), d0.x * (l * (int) (sc & 63)));
+            const float sm = fmaf(d1.y, (float) (mn >> 8), d0.y * (mn & 63));
+            return fmaf(d.x, sd, -d.y * sm);
+        };
+        up += dot(vx_up);
+        if constexpr (paired) {
+            gate += dot(vx_gate);
+        }
+    }
+#pragma unroll
+    for (int k = 16; k > 0; k >>= 1) {
+        up += __shfl_xor_sync(0xffffffffu, up, k);
+        if constexpr (paired) {
+            gate += __shfl_xor_sync(0xffffffffu, gate, k);
+        }
+    }
+    if constexpr (paired) {
+        static_assert(NW == 1, "one warp per SwiGLU row");
+        if (lane == 0) {
+            dst[row] = up * ggml_cuda_op_silu_single(gate);
+        }
+    } else {
+        static_assert(NW == 2, "two warps per down row");
+        __shared__ float sums[2];
+        if (lane == 0) {
+            sums[warp] = up;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            dst[row] = sums[0] + sums[1];
+        }
+    }
+}
+
 // High-occupancy dense Q4_K T=1 fused gate+up+SwiGLU GEMV (4 warps/CTA, 1 row/CTA, __launch_bounds__(128, 4)).
 static __global__ __launch_bounds__(128, 4) void mul_mat_vec_q4_K_swiglu_t1_fast(
         const void * __restrict__ vx_up, const void * __restrict__ vx_gate,
@@ -7021,6 +7113,17 @@ static void ggml_cuda_mul_mat_vec_q_impl(
                 (uint32_t) stride_col_y, (uint32_t) stride_channel_dst, (uint32_t) stride_col_dst);
             return;
         }
+        const bool glimmer_q4 = src0->type == GGML_TYPE_Q4_K && glimmer_low_power(dev_cc) &&
+                dev_warp == 32 && !ids && !situ_s && !conv_prefix && !fp8_marker &&
+                !post_silu && post_scale == 1.0f && !fwht_input && !src1_mul &&
+                ne11 == 1 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+                ggml_is_contiguous(src0) && ggml_is_contiguous(dst) && ((uintptr_t) vx_data & 15) == 0;
+        if (glimmer_q4 && !fusion && ne00 == 19968 && nrows_x == 6656) {
+            const ggml_cuda_kernel_launch_params p(dim3((unsigned) nrows_x), dim3(32, 2), 0, stream);
+            ggml_cuda_kernel_launch(mul_mat_vec_q4_K_t1_vec<2, false>, p, vx_data, (const void *) nullptr,
+                reinterpret_cast<const block_q8_1 *>(act_q8), dst_d, (int) (ne00 / QK_K));
+            return;
+        }
         // High-occupancy dense Q4_K T=1 fused gate+up+SwiGLU fast path (sm_80+, 4 warps/CTA, __launch_bounds__(128, 4)).
         static const bool dense_t1_fast_en = [] {
             const char * e = std::getenv("GGML_CUDA_DENSE_T1_FAST");
@@ -7038,6 +7141,13 @@ static void ggml_cuda_mul_mat_vec_q_impl(
                 nchannels_dst == 1 && ne3 == 1 &&
                 ne00 >= 2048 && (ne00 % QK_K) == 0 && (src0->nb[1] % ts_src0) == 0 &&
                 (fusion->gate->nb[1] % ts_src0) == 0 && ggml_is_contiguous(dst)) {
+            if (glimmer_q4 && ne00 == 6656 && (nrows_x == 19968 || nrows_x == 9984) &&
+                    ggml_is_contiguous(fusion->gate) && ((uintptr_t) fusion_local.gate & 15) == 0) {
+                const ggml_cuda_kernel_launch_params p(dim3((unsigned) nrows_x), dim3(32), 0, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_q4_K_t1_vec<1, true>, p, vx_data, fusion_local.gate,
+                    reinterpret_cast<const block_q8_1 *>(act_q8), dst_d, (int) (ne00 / QK_K));
+                return;
+            }
             const int n_blk = (int) (ne00 / QK_K);
             const int64_t s01_gate = (int64_t) (fusion->gate->nb[1] / ts_src0);
             const ggml_cuda_kernel_launch_params p(dim3((unsigned) nrows_x, 1, 1), dim3(32, 4, 1), 0, stream);
@@ -11873,16 +11983,16 @@ static __global__ __launch_bounds__(8 * WARP_SIZE, 2) void mul_mat_vec_q8_0_mult
     NO_DEVICE_CODE;
 #endif
 }
-// High-occupancy direct-load multi-matrix Q8_0 GEMV for T=1 (4 warps/CTA, 1 row/CTA, zero SMEM weight staging).
-// 4 lanes per block_q8_0 (32 blocks/iter = 1,088 B contiguous per row), optional sigmoid epilogue on last matrix.
-template <int n_mats>
-static __global__ __launch_bounds__(4 * WARP_SIZE, 4) void mul_mat_vec_q8_0_multi_t1_fast(
+// High-occupancy direct-load multi-matrix Q8_0 GEMV for T=1 (1 row/CTA, zero SMEM weight staging).
+// 4 lanes per block_q8_0 (8 blocks/warp), optional sigmoid epilogue on last matrix.
+template <int n_mats, int NW = 4>
+static __global__ __launch_bounds__(NW * WARP_SIZE, 16 / NW) void mul_mat_vec_q8_0_multi_t1_fast(
         const mmvq_multi_args args, const int ncols_x) {
     ggml_cuda_pdl_lc();
 
     const int row    = (int) blockIdx.x;
     const int lane   = threadIdx.x; // 0..31
-    const int warp   = threadIdx.y; // 0..3
+    const int warp   = threadIdx.y; // 0..NW-1
     const int b_in_w = lane >> 2;   // 0..7
     const int q_in_b = lane & 3;    // 0..3
 
@@ -11915,7 +12025,7 @@ static __global__ __launch_bounds__(4 * WARP_SIZE, 4) void mul_mat_vec_q8_0_mult
     const int n_blk = ncols_x >> 5;
 
     float sum = 0.0f;
-    for (int b0 = warp * 8 + b_in_w; b0 < n_blk; b0 += 32) {
+    for (int b0 = warp * 8 + b_in_w; b0 < n_blk; b0 += NW * 8) {
         const block_q8_1 * yb = vy + b0;
         const int * yq = reinterpret_cast<const int *>(yb->qs);
         const int u0 = __ldg(&yq[q_in_b]);
@@ -11932,14 +12042,17 @@ static __global__ __launch_bounds__(4 * WARP_SIZE, 4) void mul_mat_vec_q8_0_mult
         sum = fmaf(dx * dy, (float) dp, sum);
     }
 
-    __shared__ float sr[4];
+    __shared__ float sr[NW];
     const float ws = warp_reduce_sum<32>(sum);
     if (lane == 0) {
         sr[warp] = ws;
     }
     __syncthreads();
     if (warp == 0 && lane == 0) {
-        const float t = (sr[0] + sr[1]) + (sr[2] + sr[3]);
+        float t = sr[0];
+        if constexpr (NW == 4) {
+            t = (sr[0] + sr[1]) + (sr[2] + sr[3]);
+        }
         dst[local] = t;
         if (is_last && args.sigmoid_dst) {
             args.sigmoid_dst[local] = ggml_cuda_op_sigmoid_single(t);
@@ -11962,8 +12075,15 @@ static void mul_mat_vec_q_multi_launch_tokens(
         if (multi_q8_mma_en && n_tokens == 1 && warp_size == 32 &&
                 GGML_CUDA_CC_IS_NVIDIA(dev_cc) && dev_cc >= GGML_CUDA_CC_AMPERE &&
                 ncols_x >= 1024 && (ncols_x % QK8_0) == 0) {
-            const ggml_cuda_kernel_launch_params p_fast(
-                dim3((unsigned) args.row_end[n_mats - 1], 1, 1), dim3(32, 4, 1), 0, stream);
+            const dim3 grid((unsigned) args.row_end[n_mats - 1]);
+            if constexpr (n_mats == 4) {
+                if (ncols_x == 6656 && glimmer_low_power(dev_cc)) {
+                    const ggml_cuda_kernel_launch_params p(grid, dim3(32), 0, stream);
+                    ggml_cuda_kernel_launch(mul_mat_vec_q8_0_multi_t1_fast<4, 1>, p, args, ncols_x);
+                    return;
+                }
+            }
+            const ggml_cuda_kernel_launch_params p_fast(grid, dim3(32, 4), 0, stream);
             ggml_cuda_kernel_launch(mul_mat_vec_q8_0_multi_t1_fast<n_mats>, p_fast, args, ncols_x);
             return;
         }
