@@ -784,6 +784,9 @@ extern "C" {
     // Returns true if the model is hybrid (like Jamba, Granite, etc.)
     LLAMA_API bool llama_model_is_hybrid(const struct llama_model * model);
 
+    // Returns true if the model supports per-token recurrent-state rollback planes (n_rs_seq > 0)
+    LLAMA_API bool llama_model_supports_rs_rollback(const struct llama_model * model);
+
     // Returns true if the model is diffusion-based (like LLaDA, Dream, etc.)
     LLAMA_API bool llama_model_is_diffusion(const struct llama_model * model);
 

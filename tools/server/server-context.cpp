@@ -20050,6 +20050,12 @@ private:
             cache_control_authority->lifecycle_point();
         }
 
+        // A prompt-frontier capture holds a live slot, so we cannot rely on
+        // the idle callback to publish it and re-arm generation.
+        if (vbr_idle_exact_capture && vbr_idle_exact_capture->candidate.active_prompt_frontier) {
+            (void) finish_idle_exact_vbr_capture(true);
+        }
+
         // check if all slots are idle
         {
             bool all_idle = true;
@@ -20093,6 +20099,14 @@ private:
             const bool has_diff_gen = std::any_of(slots.begin(), slots.end(),
                 [](const server_slot & s) { return s.diff_self_spec && s.state == SLOT_STATE_GENERATING; });
             if (!has_diff_gen && !frontier_logits_sampled_cycle) {
+                // No other work can run. Wait for the bounded transfer and
+                // let the next scheduler pass resume the held source slot.
+                if (vbr_idle_exact_capture && vbr_idle_exact_capture->candidate.active_prompt_frontier &&
+                        vbr_idle_exact_capture->worker.joinable()) {
+                    vbr_idle_exact_capture->worker.join();
+                    n_empty_consecutive = 0;
+                    return;
+                }
                 SRV_WRN("%s", "no tokens to decode\n");
                 if (++n_empty_consecutive > 3) {
                     GGML_ABORT("fatal error - please provide logs and repro in %s\n", "https://github.com/ggml-org/llama.cpp/pull/20277");

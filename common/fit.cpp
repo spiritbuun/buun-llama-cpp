@@ -839,7 +839,7 @@ bool common_model_uses_recurrent_memory(
     if (model == nullptr) {
         throw std::runtime_error("failed to load model");
     }
-    return llama_model_is_recurrent(model.get()) || llama_model_is_hybrid(model.get());
+    return llama_model_supports_rs_rollback(model.get());
 }
 
 static void common_params_fit_impl(

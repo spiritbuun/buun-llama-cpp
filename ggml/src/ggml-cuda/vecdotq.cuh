@@ -1121,15 +1121,10 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
 
     int    v[2];
     int    u[2*QR4_K];
-    float d8[QR4_K];
+    float2 ds8[QR4_K];
 
     // iqs is in 0,2..30. bq8_offset = iqs/4 -> bq8_offset = 0, 2, 4, 6
     const int bq8_offset = QR4_K * ((iqs/2) / (QI8_1/2));
-
-    // iqs = 0....3 -> bq8_offset = 0, want q4_offset = 0, 4, 8, 12
-    // iqs = 4....7 -> bq8_offset = 2, want q4_offset = 32, 36, 40, 44
-    // iqs = 8...11 -> bq8_offset = 4, want q4_offset = 64, 68, 72, 76
-    // iqs = 12..15 -> bq8_offset = 6, want q4_offset = 96, 100, 104, 108
 
     const int * q4 = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * ((iqs/2)%4));
     v[0] = q4[0];
@@ -1152,16 +1147,87 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     const uint8_t * sc = (const uint8_t *)aux;
     const uint8_t * m  = sc + 2;
 
+#pragma unroll
     for (int i = 0; i < QR4_K; ++i) {
         const block_q8_1 * bq8i = bq8_1 + bq8_offset + i;
-        d8[i] = __low2float(bq8i->ds);
+        ds8[i] = __half22float2(bq8i->ds);
 
         const int * q8 = (const int *)bq8i->qs + ((iqs/2)%4);
         u[2*i+0] = q8[0];
         u[2*i+1] = q8[4];
     }
 
-    return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, bq4_K->dm, d8);
+    // All 4 lanes ((iqs/2)%4 = 0..3) share the same two q8_1 blocks and are summed together;
+    // use precomputed ds8[i].y (block sum) * 0.25f instead of 4 extra dp4a(0x01010101, u) ops.
+    float sumf_d = 0.0f;
+    float sumf_m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < QR4_K; ++i) {
+        const int v0i = (v[0] >> (4*i)) & 0x0F0F0F0F;
+        const int v1i = (v[1] >> (4*i)) & 0x0F0F0F0F;
+        const int dot1 = ggml_cuda_dp4a(v1i, u[2*i+1], ggml_cuda_dp4a(v0i, u[2*i+0], 0));
+        sumf_d = fmaf(ds8[i].x, (float) (dot1 * (int) sc[i]), sumf_d);
+        sumf_m = fmaf(ds8[i].y, (float) m[i], sumf_m);
+    }
+
+    const float2 dm4f = __half22float2(bq4_K->dm);
+    return fmaf(dm4f.x, sumf_d, (-0.25f * dm4f.y) * sumf_m);
+}
+
+// Paired Q4_K x Q8_1 dot product sharing a single q8_1 activation load across two weight rows (e.g. ffn_up + ffn_gate).
+static __device__ __forceinline__ void vec_dot_q4_K_q8_1_pair(
+    const void * __restrict__ vbq0, const void * __restrict__ vbq1,
+    const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs,
+    float & dot0, float & dot1) {
+
+    const int bq8_offset = QR4_K * ((iqs/2) / (QI8_1/2));
+    const int lane4 = (iqs/2) & 3;
+    const int j  = bq8_offset/2;
+    const int jm = j & 1;
+    const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
+
+    int    u[2*QR4_K];
+    float2 ds8[QR4_K];
+#pragma unroll
+    for (int i = 0; i < QR4_K; ++i) {
+        const block_q8_1 * bq8i = bq8_1 + bq8_offset + i;
+        ds8[i] = __half22float2(bq8i->ds);
+        const int * q8 = (const int *)bq8i->qs + lane4;
+        u[2*i+0] = q8[0];
+        u[2*i+1] = q8[4];
+    }
+
+    auto eval_one = [&](const void * __restrict__ vbq) -> float {
+        const block_q4_K * bq4_K = (const block_q4_K *) vbq + kbx;
+        const int * q4 = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * lane4);
+        const int v0 = q4[0];
+        const int v1 = q4[4];
+        const uint16_t * scales = (const uint16_t *)bq4_K->scales;
+        const uint32_t s0 = scales[jm + 0];
+        const uint32_t s2 = scales[jm + 2];
+        const uint32_t s4 = scales[jm + 4];
+        uint16_t aux[2];
+        aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+        aux[1] = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+        const uint8_t * sc = (const uint8_t *)aux;
+        const uint8_t * m  = sc + 2;
+
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < QR4_K; ++i) {
+            const int v0i = (v0 >> (4*i)) & 0x0F0F0F0F;
+            const int v1i = (v1 >> (4*i)) & 0x0F0F0F0F;
+            const int d_i = ggml_cuda_dp4a(v1i, u[2*i+1], ggml_cuda_dp4a(v0i, u[2*i+0], 0));
+            sumf_d = fmaf(ds8[i].x, (float) (d_i * (int) sc[i]), sumf_d);
+            sumf_m = fmaf(ds8[i].y, (float) m[i], sumf_m);
+        }
+        const float2 dm4f = __half22float2(bq4_K->dm);
+        return fmaf(dm4f.x, sumf_d, (-0.25f * dm4f.y) * sumf_m);
+    };
+
+    dot0 = eval_one(vbq0);
+    dot1 = eval_one(vbq1);
 }
 
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1(

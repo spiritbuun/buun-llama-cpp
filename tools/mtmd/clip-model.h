@@ -34,6 +34,9 @@ enum resize_algo {
     RESIZE_ALGO_BILINEAR,
     RESIZE_ALGO_BICUBIC,
     RESIZE_ALGO_LANCZOS,
+
+    RESIZE_ALGO_FLAG_TORCH  = 1 << 8,
+    RESIZE_ALGO_FLAG_OPENCV = 1 << 9,
 };
 
 // Padding style for img_tool::resize
@@ -66,6 +69,8 @@ struct clip_hparams {
     resize_algo image_resize_algo = RESIZE_ALGO_BICUBIC;
     pad_style image_resize_pad = PAD_CEIL; // padding style when resizing
     std::array<uint8_t, 3> image_pad_color = {0, 0, 0};
+    bool image_floor_before_align = false;
+    bool image_round_half_even    = false;
 
     // (preprocessor) for llava-uhd style models
     std::vector<clip_image_size> image_res_candidates;
@@ -116,10 +121,14 @@ struct clip_hparams {
     int32_t downsample_query_side;
     int32_t downsample_window_side;
 
-    // Muse Glimmer vision (per-block sparse-window pattern, learned pos-emb, patch-temporal)
+    // Muse Glimmer vision (per-block sparse-window pattern, learned pos-emb, patch-temporal, video compression)
     // NOTE: these perhaps shouldn't have the architecture prefix
     int32_t muse_glimmer_patch_temporal = 0;
     int32_t muse_glimmer_sparse_factor  = 0;
+
+    int32_t video_pool_factor      = 1;
+    int32_t video_max_frame_tokens = 0;
+    int32_t video_max_frames       = 0;
 
     // audio
     int32_t n_mel_bins = 0; // whisper preprocessor

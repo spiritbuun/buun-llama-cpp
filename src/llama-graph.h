@@ -1522,7 +1522,13 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * wo_in_s = nullptr,
-                   bool   kv_only = false) const;
+                   bool   kv_only = false,
+            ggml_tensor * mask = nullptr) const;
+
+    ggml_tensor * build_top_k_mask(
+            ggml_tensor * kq_mask,
+            ggml_tensor * top_k,
+                    int   il) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 

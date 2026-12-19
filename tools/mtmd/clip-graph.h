@@ -101,6 +101,9 @@ struct clip_graph {
 
     ggml_tensor * build_inp_raw(int channels = 3);
 
+    // exact pt=2 temporal Conv3d via (patch_embeddings_0, patch_embeddings_1)
+    ggml_tensor * build_inp_temporal_merge();
+
     ggml_tensor * build_norm(
             ggml_tensor * cur,
             ggml_tensor * mw,

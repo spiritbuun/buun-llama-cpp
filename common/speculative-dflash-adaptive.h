@@ -780,8 +780,9 @@ public:
     // A 64-row DFlash2 block includes the anchor and up to 63 proposals.
     static constexpr int k_max_tracked = 63;
 
-    explicit common_speculative_dflash_dinkelbach(int max_depth = 15)
-        : max_depth_(std::clamp(max_depth, 1, k_max_tracked)) {
+    explicit common_speculative_dflash_dinkelbach(int max_depth = 15, bool is_dense = false)
+        : max_depth_(std::clamp(max_depth, 1, k_max_tracked))
+        , is_dense_(is_dense) {
         reset_all();
     }
 
@@ -877,7 +878,10 @@ public:
         if (den < 1.5) {
             return false;
         }
-        const double lin_b = std::clamp(num / den, 0.015 * mean_y, 0.25 * mean_y);
+        // Dense target verify latency is nearly flat across small batch widths (weights
+        // are read once regardless of m), whereas MoE verify scales with activated experts.
+        const double min_slope_frac = is_dense_ ? 0.0 : 0.015;
+        const double lin_b = std::clamp(num / den, min_slope_frac * mean_y, 0.25 * mean_y);
         const double lin_a = mean_y - lin_b * mean_d;
 
         if (n_depths < 3) {
@@ -939,7 +943,7 @@ public:
         const double s_lo = b + c / (2.0 * std::sqrt(2.0));
         const double s_hi = b + c / (2.0 * std::sqrt((double) (max_depth_ + 1)));
         if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c) ||
-            s_lo < 0.015 * mean_y || s_hi < 0.015 * mean_y ||
+            s_lo < min_slope_frac * mean_y || s_hi < min_slope_frac * mean_y ||
             s_lo > 0.30 * mean_y  || s_hi > 0.30 * mean_y) {
             a_out = lin_a;
             b_out = lin_b;
@@ -1013,7 +1017,10 @@ public:
                 cost_term = rho * c_us;
             } else {
                 // Cold-start affine prior before 2 depths have steady timings.
-                cost_term = 0.22 * (double) m;
+                // Dense targets have near-zero marginal verify cost per extra draft token,
+                // so explore deep instead of getting trapped at tiny widths.
+                const double cold_slope = is_dense_ ? 0.03 : 0.22;
+                cost_term = cold_slope * (double) m;
             }
             const double score = cum_gain - cost_term;
             // Strict > favors shorter M on ties (HybridSpec Sec. 3.3).
@@ -1083,6 +1090,7 @@ public:
 
 private:
     int max_depth_ = 15;
+    bool is_dense_ = false;
     std::array<double, k_max_tracked + 1> depth_us_{};
     std::array<int,    k_max_tracked + 1> depth_count_{};
     std::array<int,    k_max_tracked + 1> depth_visits_{};

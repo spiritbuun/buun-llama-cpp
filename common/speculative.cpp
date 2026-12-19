@@ -1552,8 +1552,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         adpt.resize(n_seq);
         dspark_inj.resize(n_seq);
+        const bool target_is_dense = (this->params.ctx_tgt != nullptr &&
+                llama_model_n_expert(llama_get_model(this->params.ctx_tgt)) == 0);
         dflash2_timings.resize(n_seq);
-        dflash2_dinkelbach.assign(n_seq, common_speculative_dflash_dinkelbach(std::max(1, block_size - 1)));
+        dflash2_dinkelbach.assign(n_seq, common_speculative_dflash_dinkelbach(std::max(1, block_size - 1), target_is_dense));
         {
             const char * dk = getenv("GGML_DFLASH2_DINKELBACH");
             dflash2_dinkelbach_en = (dk == nullptr || atoi(dk) != 0);

@@ -94,13 +94,51 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
         // self-attention: attention output gate around SDPA (afmoe.cpp:147-191)
         {
             ggml_tensor * attn_inp = cur;  // save input for gate computation
+            const bool defer_gate = (il == n_layer - 1 && inp_out_ids != nullptr && n_tokens > 1);
 
-            auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
-                    n_embd_head, n_head, n_head_kv, il);
+            ggml_tensor * Qcur;
+            ggml_tensor * Kcur;
+            ggml_tensor * Vcur;
+            ggml_tensor * gate = nullptr;
 
-            // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
-            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
-            cb(gate, "attn_gate_proj", il);
+            if (!model.layers[il].wqkv &&
+                    !model.layers[il].wq_b && !model.layers[il].wk_b && !model.layers[il].wv_b &&
+                    hparams.f_clamp_kqv == 0.0f) {
+                // Emit Q, K, V, and attention gate (+ sigmoid) back-to-back in the graph
+                // so multi-GEMV / shared-input quantization fuses all four projections.
+                Qcur = build_lora_mm(model.layers[il].wq, attn_inp, model.layers[il].wq_s, model.layers[il].wq_in_s);
+                cb(Qcur, "Qcur", il);
+                ggml_build_forward_expand(gf, Qcur);
+
+                Kcur = build_lora_mm(model.layers[il].wk, attn_inp, model.layers[il].wk_s, model.layers[il].wk_in_s);
+                cb(Kcur, "Kcur", il);
+                ggml_build_forward_expand(gf, Kcur);
+
+                Vcur = build_lora_mm(model.layers[il].wv, attn_inp, model.layers[il].wv_s, model.layers[il].wv_in_s);
+                cb(Vcur, "Vcur", il);
+                ggml_build_forward_expand(gf, Vcur);
+
+                if (!defer_gate) {
+                    gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                    cb(gate, "attn_gate_proj", il);
+                    gate = ggml_sigmoid(ctx0, gate);
+                    cb(gate, "attn_gate_sig", il);
+                    ggml_build_forward_expand(gf, gate);
+                }
+
+                Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens);
+                Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+                Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+                cb(Qcur, "Qcur", il);
+                cb(Kcur, "Kcur", il);
+                cb(Vcur, "Vcur", il);
+            } else {
+                auto [q, k, v] = build_qkv(model.layers[il], cur,
+                        n_embd_head, n_head, n_head_kv, il);
+                Qcur = q;
+                Kcur = k;
+                Vcur = v;
+            }
 
             // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
             // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
@@ -129,8 +167,23 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(cur, "attn_out", il);
 
-            gate = ggml_sigmoid(ctx0, gate);
-            cb(gate, "attn_gate_sig", il);
+            if (il == n_layer - 1 && inp_out_ids) {
+                cur      = ggml_get_rows(ctx0, cur,      inp_out_ids);
+                attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);
+                inpSA    = ggml_get_rows(ctx0, inpSA,    inp_out_ids);
+                if (gate) {
+                    gate = ggml_get_rows(ctx0, gate, inp_out_ids);
+                }
+            }
+
+            // gate = sigmoid(wqkv_gate @ attn_inp) (already computed above when not deferred)
+            if (!gate) {
+                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                cb(gate, "attn_gate_proj", il);
+                gate = ggml_sigmoid(ctx0, gate);
+                cb(gate, "attn_gate_sig", il);
+            }
+
             cur = ggml_mul(ctx0, cur, gate);
             cb(cur, "attn_gated", il);
 
@@ -141,11 +194,6 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
         cur = ggml_rms_norm(ctx0, cur, post_norm_eps);
         cur = ggml_mul(ctx0, cur, model.layers[il].attn_post_norm);
         cb(cur, "attn_post_norm", il);
-
-        if (il == n_layer - 1 && inp_out_ids) {
-            cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
-            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
-        }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
         cb(ffn_inp, "ffn_inp", il);
@@ -181,15 +229,14 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    // lm_head, followed by output multiplier
+    // lm_head, followed by output multiplier and optional tanh softcap (from gemma3.cpp).
     cur = build_lora_mm(model.output, cur, model.output_s);
-    cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
-
-    // Final logit tanh softcap (from gemma3.cpp).
     if (hparams.f_final_logit_softcapping) {
-        cur = ggml_scale(ctx0, cur, 1.0f / hparams.f_final_logit_softcapping);
+        cur = ggml_scale(ctx0, cur, hparams.f_logit_scale / hparams.f_final_logit_softcapping);
         cur = ggml_tanh(ctx0, cur);
         cur = ggml_scale(ctx0, cur, hparams.f_final_logit_softcapping);
+    } else {
+        cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
     }
 
     cb(cur, "result_output", -1);

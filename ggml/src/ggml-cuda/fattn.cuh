@@ -28,3 +28,10 @@ bool ggml_cuda_a5_fa_sparse();
 int ggml_cuda_a5_fa_sparse_mode();
 int ggml_cuda_a5_fa_group(int64_t n_kv);
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2);
+
+// Fused short-context T=1 FlashAttention (D=128, F16 KV) + RESHAPE + MUL(gate) -> direct Q8_1 cache write.
+bool ggml_cuda_flash_attn_ext_t1_d128_f16_gate_q8(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * fa,
+        ggml_tensor * mul_dst,
+        const ggml_tensor * gate);
