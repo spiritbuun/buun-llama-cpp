@@ -1732,11 +1732,9 @@ static __global__ __launch_bounds__(block_size) void rms_norm_mul_add_rms_norm_m
             if constexpr (write_q8) {
                 // 8 consecutive threads own 32 consecutive floats = 1 block_q8_1 (nvec4 % 32 == 0 guarantees uniform warp).
                 float amax = fmaxf(fmaxf(fabsf(out.x), fabsf(out.y)), fmaxf(fabsf(out.z), fabsf(out.w)));
-                float qsum = out.x + out.y + out.z + out.w;
 #pragma unroll
                 for (int off = 4; off > 0; off >>= 1) {
                     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off, 32));
-                    qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off, 32);
                 }
                 const float d     = amax / 127.0f;
                 const float d_inv = amax == 0.0f ? 0.0f : (127.0f / amax);
@@ -1745,11 +1743,16 @@ static __global__ __launch_bounds__(block_size) void rms_norm_mul_add_rms_norm_m
                 q4.y = (int8_t) roundf(out.y * d_inv);
                 q4.z = (int8_t) roundf(out.z * d_inv);
                 q4.w = (int8_t) roundf(out.w * d_inv);
+                int qsum = int(q4.x) + int(q4.y) + int(q4.z) + int(q4.w);
+#pragma unroll
+                for (int off = 4; off > 0; off >>= 1) {
+                    qsum += __shfl_xor_sync(0xFFFFFFFFu, qsum, off, 32);
+                }
                 const int ib  = idx >> 3;
                 const int iq4 = idx & 7;
                 reinterpret_cast<char4 *>(y_row[ib].qs)[iq4] = q4;
                 if (iq4 == 0) {
-                    y_row[ib].ds = make_half2(d, qsum);
+                    y_row[ib].ds = make_half2(d, d * qsum);
                 }
             }
         }

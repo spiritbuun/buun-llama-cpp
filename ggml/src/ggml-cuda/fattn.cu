@@ -3733,11 +3733,12 @@ static __global__ __launch_bounds__(256, 2) void flash_attn_t1_d128_f16_gate_q8_
 
         if (q8_dst != nullptr) {
             const float amax = warp_reduce_max<32>(fabsf(val));
-            const float sum  = warp_reduce_sum<32>(val);
             const float sc   = amax / 127.0f;
             const float inv  = amax > 0.0f ? 127.0f / amax : 0.0f;
             block_q8_1 * qb  = q8_dst + head * 4 + w;
-            qb->qs[lane] = (int8_t) roundf(val * inv);
+            const int8_t q   = (int8_t) roundf(val * inv);
+            const float sum  = sc * warp_reduce_sum<32>(int(q));
+            qb->qs[lane] = q;
             if (lane == 0) {
                 qb->ds = make_half2(sc, sum);
             }

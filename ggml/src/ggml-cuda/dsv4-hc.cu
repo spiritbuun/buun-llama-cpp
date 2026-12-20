@@ -6275,11 +6275,12 @@ static __global__ void dsv4_hc_mix_up_q6_k_mma_16col(
             for (int t = warp; t < nt; t += 4) {
                 const float val   = __ldcg(mixed + (int64_t) t * n_embd + r32 + lane);
                 const float amax  = warp_reduce_max(fabsf(val));
-                const float sum_v = warp_reduce_sum(val);
                 const float dq    = amax / 127.0f;
                 const float inv   = amax > 0.0f ? 127.0f / amax : 0.0f;
                 block_q8_1 * qb   = mixed_q8 + (int64_t) t * n_blk_row + tile32;
-                qb->qs[lane] = (int8_t) __float2int_rn(val * inv);
+                const int8_t q    = (int8_t) __float2int_rn(val * inv);
+                const float sum_v = dq * warp_reduce_sum<32>(int(q));
+                qb->qs[lane] = q;
                 if (lane == 0) {
                     qb->ds = make_half2(__float2half(dq), __float2half(sum_v));
                 }

@@ -14703,6 +14703,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_q8_correction(GGML_TYPE_Q4_A32, batch));
         test_cases.emplace_back(new test_mul_mat_q8_correction(GGML_TYPE_Q4_0, batch));
     }
+    test_cases.emplace_back(new test_mul_mat_q8_correction(GGML_TYPE_Q4_K, 1));
     test_cases.emplace_back(new test_mul_mat_q8_correction(GGML_TYPE_Q4_K, 128));
 
     // Source-faithful packed integer formats: n <= 8 exercises native MMVQ,

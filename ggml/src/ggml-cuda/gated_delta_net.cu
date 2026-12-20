@@ -338,9 +338,9 @@ gated_delta_net_cuda(const float * q,
             rms_out[h_idx * 128 + tid] = out_v;
             if (rms_out_q8 != nullptr) {
                 const float amax = warp_reduce_max<32>(fabsf(out_v));
-                const float sum  = warp_reduce_sum<32>(out_v);
                 const float d    = amax / 127.0f;
                 const int8_t q   = amax == 0.0f ? 0 : (int8_t) roundf(out_v / d);
+                const float sum  = d * warp_reduce_sum<32>(int(q));
                 block_q8_1 * yb  = rms_out_q8 + (size_t) h_idx * 4 + threadIdx.y;
                 yb->qs[lane] = q;
                 if (lane == 0) {

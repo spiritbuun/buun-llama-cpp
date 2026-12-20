@@ -274,15 +274,10 @@ static __global__ void fwht_mul_sigmoid_cuda(
         const float out_v = reg[i] * (1.0f / (1.0f + expf(-g)));
         dst_row[i * WARP_SIZE + lane] = out_v;
         if constexpr (EMIT_Q8) {
-            float amax = fabsf(out_v);
-            float sum  = out_v;
-#pragma unroll
-            for (int off = 16; off >= 1; off >>= 1) {
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-                sum  += __shfl_xor_sync(0xffffffffu, sum,  off);
-            }
+            const float amax = warp_reduce_max<QK8_1>(fabsf(out_v));
             const float d  = amax / 127.0f;
             const int8_t q = (amax == 0.0f) ? 0 : (int8_t) roundf(out_v / d);
+            const float sum = d * warp_reduce_sum<QK8_1>(int(q));
             block_q8_1 * blk = dst_q8 + r * el_w + i;
             blk->qs[lane] = q;
             if (lane == 0) {
@@ -544,10 +539,11 @@ static __global__ void fwht_q8_1_cuda(const float * src, const float * signs,
     for (int j = 0; j < n / threads; ++j) {
         const float x = reg[j];
         const float amax = warp_reduce_max<QK8_1>(fabsf(x));
-        const float sum = warp_reduce_sum<QK8_1>(x);
         const float d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(x / d);
+        const float sum = d * warp_reduce_sum<QK8_1>(int(q));
         block_q8_1 & b = dst[(offset + j * threads + tid) / QK8_1];
-        b.qs[tid % QK8_1] = amax == 0.0f ? 0 : roundf(x / d);
+        b.qs[tid % QK8_1] = q;
         if (tid % QK8_1 == 0) {
             b.ds = make_half2(d, sum);
         }
