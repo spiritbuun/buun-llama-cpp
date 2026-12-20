@@ -1103,7 +1103,8 @@ bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const *
         return false;
     }
     const ggml_type ref_type = mms[0]->src[0]->type;
-    if (!ggml_cuda_is_exl3(ref_type) || ggml_cuda_exl3_codebook(ref_type) != 2) {
+    if (!ggml_cuda_is_exl3(ref_type) || ggml_cuda_exl3_codebook(ref_type) != 2 ||
+            (ggml_cuda_exl3_half_bits(ref_type) & 1) != 0) {
         return false;
     }
     const int ref_bits = ggml_cuda_exl3_bits(ref_type);
@@ -1113,7 +1114,9 @@ bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const *
     for (int p = 0; p < n_mats; ++p) {
         const ggml_tensor * mm = mms[p];
         if (!mm || mm->ne[1] != 1 || !ggml_cuda_is_exl3(mm->src[0]->type) ||
-                ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 || int(mm->src[0]->ne[0]) != k ||
+                ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 ||
+                (ggml_cuda_exl3_half_bits(mm->src[0]->type) & 1) != 0 ||
+                int(mm->src[0]->ne[0]) != k ||
                 !ggml_cuda_exl3_supports_mul_mat(mm) ||
                 !mm->src[2] || !mm->src[3] ||
                 mm->ne[0] > 32768 ||
@@ -1517,7 +1520,8 @@ void ggml_cuda_mul_mat_exl3(ggml_backend_cuda_context & ctx, const ggml_tensor *
     const int cb   = ggml_cuda_exl3_codebook(src0->type);
     const int k = int(src0->ne[0]), n = int(src0->ne[1]), planes = int(src0->ne[2]);
     // Unaligned views need the per-plane staging below; the head uses its own precision policy.
-    if (planes_one_launch && cb == 2 && src1->ne[1] == 1 && src0->ne[2] <= 65535 &&
+    if (planes_one_launch && cb == 2 && (ggml_cuda_exl3_half_bits(src0->type) & 1) == 0 &&
+            src1->ne[1] == 1 && src0->ne[2] <= 65535 &&
             exl3_ptr_aligned(src1, 16) && exl3_ptr_aligned(dst, 16) &&
             exl3_ptr_aligned(dst->src[2], 4) && exl3_ptr_aligned(dst->src[3], 4) &&
             strcmp(src0->name, "output.weight") != 0 &&
@@ -1780,7 +1784,9 @@ bool ggml_cuda_mul_mat_exl3_glu(ggml_backend_cuda_context & ctx, const ggml_tens
     const int n = int(src0->ne[1]);
     const int bits = ggml_cuda_exl3_bits(src0->type);
     // Single-row plain int8 only: the one executor the int8 path reaches for these shapes.
-    if (glu->ne[1] != 1 || ggml_cuda_exl3_codebook(src0->type) != 2 || strcmp(src0->name, "output.weight") == 0 ||
+    if (glu->ne[1] != 1 || ggml_cuda_exl3_codebook(src0->type) != 2 ||
+            (ggml_cuda_exl3_half_bits(src0->type) & 1) != 0 ||
+            strcmp(src0->name, "output.weight") == 0 ||
             !exl3_int8_applicable(bits, 1, k, n, ggml_cuda_info().devices[ctx.device].cc) || exl3_int8_resid(bits, false)) {
         return false;
     }
@@ -1821,7 +1827,9 @@ bool ggml_cuda_mul_mat_exl3_mul_in(ggml_backend_cuda_context & ctx,
     const int k = int(src0->ne[0]);
     const int n = int(src0->ne[1]);
     const int bits = ggml_cuda_exl3_bits(src0->type);
-    if (ggml_cuda_exl3_codebook(src0->type) != 2 || strcmp(src0->name, "output.weight") == 0 ||
+    if (ggml_cuda_exl3_codebook(src0->type) != 2 ||
+            (ggml_cuda_exl3_half_bits(src0->type) & 1) != 0 ||
+            strcmp(src0->name, "output.weight") == 0 ||
             !exl3_int8_applicable(bits, 1, k, n, ggml_cuda_info().devices[ctx.device].cc)) {
         return false;
     }
@@ -2484,7 +2492,8 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
                     return false;
                 }
             } else {
-                if (ggml_cuda_exl3_bits(mm->src[0]->type) != bs || exl3_int8_resid(bs, false)) {
+                if ((ggml_cuda_exl3_half_bits(mm->src[0]->type) & 1) != 0 ||
+                        ggml_cuda_exl3_bits(mm->src[0]->type) != bs || exl3_int8_resid(bs, false)) {
                     return false;
                 }
             }
@@ -2523,6 +2532,7 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
                 return false;
             }
         } else if (!ggml_cuda_is_exl3(mm->src[0]->type) || ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 ||
+                (ggml_cuda_exl3_half_bits(mm->src[0]->type) & 1) != 0 ||
                 !exl3_mul_mat_id_fast_shape(mm) || ggml_mmid_window_n_local(mm) != 0 ||
                 ggml_moe_cache_route_find(mm->src[0]->data, route) ||
                 exl3_int8_resid(ggml_cuda_exl3_bits(mm->src[0]->type), false)) {
