@@ -16,7 +16,7 @@ static __global__ void rms_norm_silu_f32(
     const int row = (blockIdx.z*gridDim.y + blockIdx.y)*gridDim.x + blockIdx.x;
     const float g_w = gamma[col];
     ggml_cuda_pdl_sync();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+#if defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
     asm("" : "+l"(x));
     asm("" : "+l"(gate));
 #endif

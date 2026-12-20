@@ -20027,6 +20027,16 @@ static int ggml_cuda_try_fuse_argmax_top1_prob(
 }
 #endif // !GGML_USE_HIP && !GGML_USE_MUSA
 
+static bool ggml_cuda_can_fork_aux(ggml_backend_cuda_context * ctx) {
+#if defined(GGML_USE_HIP)
+    GGML_UNUSED(ctx);
+    return false;
+#else
+    return ctx->curr_stream_no == 0 && !ctx->has_concurrent_events &&
+           !ctx->has_aux_pending() && ctx->aux_fork_ev != nullptr;
+#endif
+}
+
 static int ggml_cuda_try_fuse(
         ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,
         int fuse_end = -1, bool strict_bounded = false) {
@@ -20597,7 +20607,9 @@ static int ggml_cuda_try_fuse(
             w_type == GGML_TYPE_Q4_0      || w_type == GGML_TYPE_Q8_0;
         if (pair_type_ok && pair->op == GGML_OP_MUL_MAT &&
                 (pair->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+#if !defined(GGML_USE_HIP)
                 cuda_ctx->mmq_q8_reuse_requests.count(node->src[1]) == 0 &&
+#endif
                 node->src[2] == nullptr && pair->src[2] == nullptr &&
                 node->src[3] == nullptr && pair->src[3] == nullptr &&
                 node->src[1]->type == GGML_TYPE_F32 &&
@@ -20606,8 +20618,10 @@ static int ggml_cuda_try_fuse(
                 !ggml_cuda_mul_mat_bad_padding_clear(node->src[0]) &&
                 !ggml_cuda_mul_mat_bad_padding_clear(pair->src[0]) &&
                 node->src[1]->nb[0] == sizeof(float) &&
+#if !defined(GGML_USE_HIP)
                 !ggml_cuda_marlin_owner_is_repacked(node->src[0]) &&
                 !ggml_cuda_marlin_owner_is_repacked(pair->src[0]) &&
+#endif
                 ggml_cuda_quantized_layout_aligned(node->src[0]) &&
                 ggml_cuda_quantized_layout_aligned(pair->src[0]) &&
                 pair->src[1] == node->src[1] &&
@@ -21703,8 +21717,7 @@ static int ggml_cuda_try_fuse(
             node->type == GGML_TYPE_F32 && node->ne[0] == 128 && node->ne[1] == 1 &&
             node->ne[2] == 1 && node->ne[3] == 1 &&
             node->src[0] != nullptr && node->src[1] != nullptr && node->src[1]->ne[1] == 1 &&
-            cuda_ctx->curr_stream_no == 0 && !cuda_ctx->has_concurrent_events &&
-            !cuda_ctx->has_aux_pending() && cuda_ctx->aux_fork_ev != nullptr &&
+            ggml_cuda_can_fork_aux(cuda_ctx) &&
             ggml_cuda_single_use(cgraph, node) && i + 13 < fuse_end) {
         const int next_fill_i = ggml_cuda_next_non_view(cgraph, i + 1, fuse_end);
         if (next_fill_i < fuse_end && cgraph->nodes[next_fill_i]->op == GGML_OP_FILL) {
@@ -21848,9 +21861,7 @@ static int ggml_cuda_try_fuse(
                                     // concurrently with qkv + Q/K norm+rope + V set_rows on stream 0,
                                     // joining before FA/indexer.
                                     bool forked_kpool = false;
-                                    if (k_raw->ne[1] == 1 && cuda_ctx->curr_stream_no == 0 &&
-                                            !cuda_ctx->has_concurrent_events && !cuda_ctx->has_aux_pending() &&
-                                            cuda_ctx->aux_fork_ev != nullptr && set2_idx + 1 < fuse_end &&
+                                    if (k_raw->ne[1] == 1 && ggml_cuda_can_fork_aux(cuda_ctx) && set2_idx + 1 < fuse_end &&
                                             (qsa_kraw_prefix == nullptr ||
                                              (!ggml_cuda_tensors_overlap(qsa_kraw_prefix, qsa_kraw_prefix->src[1]) &&
                                               !ggml_cuda_tensors_overlap(set1, qsa_kraw_prefix->src[1])))) {
@@ -23231,8 +23242,7 @@ static int ggml_cuda_try_fuse(
                 // Fork T=1..16 FP8 shared-expert MLP (SwiGLU + down + optional prescale) onto aux
                 // stream 1 so it runs concurrently with router + top-k + MoE up on stream 0.
                 bool forked_shexp = false;
-                if (cuda_ctx->curr_stream_no == 0 && !cuda_ctx->has_concurrent_events &&
-                        !cuda_ctx->has_aux_pending() && cuda_ctx->aux_fork_ev != nullptr &&
+                if (ggml_cuda_can_fork_aux(cuda_ctx) &&
                         src1->ne[1] >= 1 && src1->ne[1] <= 16 && i + 4 < fuse_end) {
                     ggml_tensor * shexp_down = cgraph->nodes[i + 3];
                     const ggml_tensor * next_node = cgraph->nodes[i + 4];
@@ -23349,8 +23359,7 @@ static int ggml_cuda_try_fuse(
 
                 // Fork T=1..16 BF16 shared-expert MLP (+ optional prescale) onto aux stream 1.
                 bool forked_bf16_shexp = false;
-                if (op == GGML_OP_MUL_MAT && cuda_ctx->curr_stream_no == 0 && !cuda_ctx->has_concurrent_events &&
-                        !cuda_ctx->has_aux_pending() && cuda_ctx->aux_fork_ev != nullptr &&
+                if (op == GGML_OP_MUL_MAT && ggml_cuda_can_fork_aux(cuda_ctx) &&
                         src1->ne[1] >= 1 && src1->ne[1] <= 16 && i + 4 < fuse_end) {
                     ggml_tensor * shexp_down = cgraph->nodes[i + 3];
                     const ggml_tensor * next_node = cgraph->nodes[i + 4];
@@ -23492,8 +23501,7 @@ static int ggml_cuda_try_fuse(
                 // Fork T=1..8 quantized (e.g. Q8_0) shared-expert MLP (+ optional prescale) onto aux stream 1
                 // concurrently with router + top-k + MoE gate/up on stream 0.
                 bool forked_q_shexp = false;
-                if (op == GGML_OP_MUL_MAT && cuda_ctx->curr_stream_no == 0 && !cuda_ctx->has_concurrent_events &&
-                        !cuda_ctx->has_aux_pending() && cuda_ctx->aux_fork_ev != nullptr &&
+                if (op == GGML_OP_MUL_MAT && ggml_cuda_can_fork_aux(cuda_ctx) &&
                         src1->ne[1] >= 1 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE && i + 4 < fuse_end) {
                     ggml_tensor * shexp_down = cgraph->nodes[i + 3];
                     const ggml_tensor * next_node = cgraph->nodes[i + 4];

@@ -59,7 +59,7 @@ static __global__ void k_elem_chain_vec4(const float * src,
     const int64_t i4 = (int64_t) blockIdx.x * TQ_CHAIN_BLOCK + threadIdx.x;
     ggml_cuda_pdl_sync();
     ggml_cuda_pdl_lc();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+#if defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
     asm("" : "+l"(src));
 #endif
     if (i4 >= n4) {

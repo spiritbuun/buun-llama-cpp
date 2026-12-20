@@ -375,7 +375,7 @@ static __global__ __launch_bounds__(64, 8) void conv_state_concat_k4_t16(
         }
     }
     ggml_cuda_pdl_sync();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+#if defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
     asm("" : "+l"(body_ptr));
     asm("" : "+l"(prefix));
 #endif
