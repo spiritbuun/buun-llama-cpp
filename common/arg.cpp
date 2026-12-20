@@ -1155,9 +1155,8 @@ common_models_handler common_models_handler_init(const common_params & params, l
     common_download_hf_plan plan_spec;
     common_download_opts opts;
 
-    const bool spec_type_draft_mtp = std::find(params.speculative.types.begin(),
-                                        params.speculative.types.end(),
-                                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    const bool spec_type_draft_mtp = params.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP)
+                                  || params.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE);
 
     const bool spec_type_draft_dflash = std::find(params.speculative.types.begin(),
                                            params.speculative.types.end(),
@@ -1338,7 +1337,9 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
     // infer the speculative type from the sidecar shipped by the draft repo when none is requested
     if (spec_types_is_default(params)) {
         if (!plan_spec.mtp.local_path.empty()) {
-            params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+            params.speculative.types = { params.speculative.draft.n_max_set
+                ? COMMON_SPECULATIVE_TYPE_DRAFT_MTP
+                : COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE };
             plan_spec.dspark = {};
             plan_spec.dflash = {};
             plan_spec.eagle3 = {};
@@ -1358,9 +1359,16 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
     // infer the speculative type from draft model metadata when none is requested
     // note: reads only the first split - sharded drafts need an explicit --spec-type
     if (spec_types_is_default(params) && !params.speculative.draft.mparams.path.empty()) {
-        const auto types = common_speculative_types_from_model(params.speculative.draft.mparams.path);
+        auto types = common_speculative_types_from_model(params.speculative.draft.mparams.path);
         if (!types.empty()) {
-            params.speculative.types = types;
+            if (!params.speculative.draft.n_max_set) {
+                for (auto & t : types) {
+                    if (t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+                        t = COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+                    }
+                }
+            }
+            params.speculative.types = std::move(types);
         }
     }
 
@@ -2146,6 +2154,16 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
         if (ctx_arg.params.completion) {
             common_params_print_completion(ctx_arg);
             exit(0);
+        }
+        // Default --spec-type mtp (draft-mtp) to adaptive depth when the user
+        // did not explicitly pin --draft-max / --spec-draft-n-max.
+        if (!params.speculative.draft.n_max_set &&
+                !params.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE)) {
+            for (auto & t : params.speculative.types) {
+                if (t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+                    t = COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+                }
+            }
         }
         const bool adaptive_mtp = params.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE);
         if (adaptive_mtp && (params.speculative.draft.n_min_adaptive < 1 || params.speculative.draft.n_min_adaptive > params.speculative.draft.n_max)) {

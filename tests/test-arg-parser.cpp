@@ -559,6 +559,45 @@ static void test(void) {
         assert(default_params.speculative.draft.mtp_vocab_size == 0);
     }
 
+    // --spec-type mtp defaults to mtp-adaptive when no draft-max is passed;
+    // passing --draft-max / --spec-draft-n-max keeps fixed draft-mtp.
+    {
+        common_params mtp_default;
+        argv = {"binary_name", "--spec-type", "mtp"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), mtp_default, LLAMA_EXAMPLE_SERVER));
+        assert(mtp_default.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE));
+        assert(!mtp_default.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP));
+        assert(!mtp_default.speculative.draft.n_max_set);
+
+        common_params mtp_long_default;
+        argv = {"binary_name", "--spec-type", "draft-mtp"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), mtp_long_default, LLAMA_EXAMPLE_SERVER));
+        assert(mtp_long_default.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE));
+        assert(!mtp_long_default.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP));
+
+        common_params mtp_fixed_max;
+        argv = {"binary_name", "--spec-type", "mtp", "--draft-max", "3"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), mtp_fixed_max, LLAMA_EXAMPLE_SERVER));
+        assert(mtp_fixed_max.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP));
+        assert(!mtp_fixed_max.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE));
+        assert(mtp_fixed_max.speculative.draft.n_max == 3);
+        assert(mtp_fixed_max.speculative.draft.n_max_set);
+
+        common_params mtp_fixed_spec_max;
+        argv = {"binary_name", "--spec-type", "mtp", "--spec-draft-n-max", "4"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), mtp_fixed_spec_max, LLAMA_EXAMPLE_SERVER));
+        assert(mtp_fixed_spec_max.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP));
+        assert(!mtp_fixed_spec_max.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE));
+        assert(mtp_fixed_spec_max.speculative.draft.n_max == 4);
+
+        common_params mtp_explicit_adaptive;
+        argv = {"binary_name", "--spec-type", "mtp-adaptive", "--draft-max", "6"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), mtp_explicit_adaptive, LLAMA_EXAMPLE_SERVER));
+        assert(mtp_explicit_adaptive.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE));
+        assert(!mtp_explicit_adaptive.speculative.has_type(COMMON_SPECULATIVE_TYPE_DRAFT_MTP));
+        assert(mtp_explicit_adaptive.speculative.draft.n_max == 6);
+    }
+
     argv = {"binary_name", "--spec-mtp-vocab-size", "32768"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
     assert(params.speculative.draft.mtp_vocab_size == 32768);

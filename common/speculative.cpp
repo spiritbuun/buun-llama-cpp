@@ -7158,8 +7158,11 @@ common_speculative_init_result::common_speculative_init_result(
             if (ctx_mtp == nullptr) {
                 LOG_WRN("%s: target model has no native MTP layers, skipping draft-mtp\n", __func__);
                 params.speculative.types.erase(
-                        std::remove(params.speculative.types.begin(), params.speculative.types.end(),
-                                    COMMON_SPECULATIVE_TYPE_DRAFT_MTP),
+                        std::remove_if(params.speculative.types.begin(), params.speculative.types.end(),
+                                       [](common_speculative_type t) {
+                                           return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+                                                  t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
+                                       }),
                         params.speculative.types.end());
             } else {
                 pimpl->context_mtp.reset(ctx_mtp);
