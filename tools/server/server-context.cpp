@@ -22824,11 +22824,10 @@ private:
             is_shared_block_diffusion_type(spec_type) ||
             spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
             spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE;
-        // Enable GPU-side top-K/argmax shortcut for:
+        // Enable GPU-side top-K/argmax shortcut whenever a single active slot owns the entire batch:
         //  (1) speculative verify batches (including TP=N vocab-sharded logits via distributed raw-value top-K), and
         //  (2) single-slot plain greedy decode (eliminates full-vocab D2H memcpy + CPU argmax scan).
-        if (params_base.n_parallel == 1 &&
-            params_base.slot_save_path.empty() &&
+        if (params_base.slot_save_path.empty() &&
             (!params_base.vbr_prompt_cache || batch.size() <= (int32_t) llama_n_ubatch(ctx_tgt)) &&
             !params_base.speculative.has_type(COMMON_SPECULATIVE_TYPE_RECYCLE)) {
             if (spec_type_target_argmax) {
