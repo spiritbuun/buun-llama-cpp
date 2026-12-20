@@ -810,16 +810,13 @@ static __device__ __forceinline__ void quantize_q8_1_to_shared(
     }
 
     float amax = fabsf(vals[0]);
-    float sum  = vals[0];
 #pragma unroll
     for (int l = 1; l < int(sizeof(int)); ++l) {
         amax = fmaxf(amax, fabsf(vals[l]));
-        sum += vals[l];
     }
 #pragma unroll
     for (int mask = QI8_1/2; mask > 0; mask >>= 1) {
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFULL, amax, mask, 32));
-        sum +=             __shfl_xor_sync(0xFFFFFFFFULL, sum,  mask, 32);
     }
 
     const float d = amax / 127;
@@ -833,6 +830,13 @@ static __device__ __forceinline__ void quantize_q8_1_to_shared(
         }
     }
 
+    // The K zero-point correction must use the rounded query in the dot.
+    int qs = int(q8[0]) + int(q8[1]) + int(q8[2]) + int(q8[3]);
+#pragma unroll
+    for (int mask = QI8_1/2; mask > 0; mask >>= 1) {
+        qs += __shfl_xor_sync(0xFFFFFFFFULL, qs, mask, 32);
+    }
+    const float sum = d * qs;
     yq32[threadIdx.x] = q32;
     if (threadIdx.x % QI8_1 == 0 && (ni == WARP_SIZE || threadIdx.x < ni)) {
         if (std::is_same<Tds, half2>::value) {
