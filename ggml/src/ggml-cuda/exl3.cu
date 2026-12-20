@@ -367,9 +367,63 @@ void exl3_int8_geometry_hb(int k2, int nacc, int m, int k, int colblocks, int pa
     smem   = size_t(nrows) * 16 * (size_t(nacc) * 4 + size_t(m) * 2) + exl3_int8::stage_bytes_hb(k2);
 }
 
+#if !defined(GGML_USE_HIP)
+static int exl3_narrow128_target_mult(int nsm, int k2) {
+    static const int env_mult = [] {
+        const char * e = getenv("GGML_EXL3_128_TARGET");
+        return e ? std::max(1, atoi(e)) : 0;
+    }();
+    if (env_mult > 0) return env_mult;
+    // On high-SM GPUs (>=128 SMs, e.g. RTX PRO 6000), K>=5 weights have large per-slice
+    // footprints where 6*nsm over-splits and adds partial-reduction traffic; 4*nsm peaks K5/K6
+    // while K<=3.5 still benefits from 6*nsm.
+    return (nsm >= 128 && k2 >= 10) ? 4 : 6;
+}
+
+template <int K2>
+static bool exl3_narrow128_m1_launch(
+        ggml_backend_cuda_context & ctx, const uint8_t * B, const float * x,
+        const half * suh, const half * svh, float * y, int k, int n, cudaStream_t stream) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE ||
+            ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE ||
+            (n % 128) != 0 || (k % 128) != 0 || n / 128 > int(EXL3_INT8_COUNTERS)) {
+        return false;
+    }
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+    const int colblocks = n / 128;
+    const int kslices   = k / 16;
+    const int target    = exl3_narrow128_target_mult(nsm, K2) * nsm;
+    int ksplit = std::max(1, (target + colblocks - 1) / colblocks);
+    int nrows  = std::max(8, ((kslices + ksplit - 1) / ksplit + 7) / 8 * 8);
+    nrows = std::min(nrows, 256); // sh_gs[32] holds up to 32 groups = 256 slices
+    ksplit = (kslices + nrows - 1) / nrows;
+    constexpr int SD = 4;
+    const size_t smem = (size_t(4) * SD * 8 * K2 + size_t(nrows) * 16) * sizeof(uint32_t);
+    float * parts = nullptr;
+    ggml_cuda_pool_alloc<float> partials(ctx.pool());
+    if (ksplit > 1) {
+        partials.alloc(size_t(ksplit) * n);
+        parts = partials.get();
+    }
+    int * counters = exl3_int8_counters(ctx);
+    exl3_int8::gemv_int8_128_m1_kernel<K2, SD, false><<<dim3(colblocks, ksplit, 1), 128, smem, stream>>>(
+        B, x, suh, svh, y, parts, counters, k, n, nrows);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+#endif
+
 template <int K2, int M, bool RESID, bool GROUPED, bool MIXED = false>
 void exl3_gemv_int8_hb_launch(ggml_backend_cuda_context & ctx, const uint8_t * B, const float * x, const half * suh, const half * svh,
         float * y, int k, int n, int pairs, exl3_int8::grouped_args ga, cudaStream_t stream) {
+#if !defined(GGML_USE_HIP)
+    if constexpr (M == 1 && !RESID && !GROUPED && !MIXED && (K2 == 5 || K2 == 7)) {
+        if (pairs == 1 && exl3_narrow128_m1_launch<K2>(ctx, B, x, suh, svh, y, k, n, stream)) {
+            return;
+        }
+    }
+#endif
     const auto kernel = exl3_int8::gemv_int8_hb_kernel<K2, M, RESID, GROUPED, MIXED>;
     const size_t cap = exl3_int8_smem_cap(ctx.device);
     static std::once_flag attr_once[GGML_CUDA_MAX_DEVICES];
@@ -484,30 +538,8 @@ void exl3_gemv_int8_launch(ggml_backend_cuda_context & ctx, const uint8_t * B, c
         float * y, int k, int n, int pairs, exl3_int8::grouped_args ga, cudaStream_t stream, exl3_int8::glu_args glu = {},
         int geometry_pairs = 0) {
 #if !defined(GGML_USE_HIP)
-    if constexpr (cb == 2 && M == 1 && !RESID && !GROUPED && !GLU && (bits == 5 || bits == 6)) {
-        const int cc = ggml_cuda_info().devices[ctx.device].cc;
-        if (cc >= GGML_CUDA_CC_AMPERE && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE &&
-                pairs == 1 && n % 128 == 0 && k % 128 == 0 && n / 128 <= int(EXL3_INT8_COUNTERS)) {
-            const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
-            const int colblocks = n / 128;
-            const int kslices   = k / 16;
-            const int target    = 6 * nsm;
-            int ksplit = std::max(1, (target + colblocks - 1) / colblocks);
-            int nrows  = std::max(8, ((kslices + ksplit - 1) / ksplit + 7) / 8 * 8);
-            nrows = std::min(nrows, 256); // sh_gs[32] holds up to 32 groups = 256 slices
-            ksplit = (kslices + nrows - 1) / nrows;
-            constexpr int SD = 4;
-            const size_t smem = (size_t(4) * SD * 16 * bits + size_t(nrows) * 16) * sizeof(uint32_t);
-            float * parts = nullptr;
-            ggml_cuda_pool_alloc<float> partials(ctx.pool());
-            if (ksplit > 1) {
-                partials.alloc(size_t(ksplit) * n);
-                parts = partials.get();
-            }
-            int * counters = exl3_int8_counters(ctx);
-            exl3_int8::gemv_int8_128_m1_kernel<bits, SD, false><<<dim3(colblocks, ksplit, 1), 128, smem, stream>>>(
-                B, x, suh, svh, y, parts, counters, k, n, nrows);
-            CUDA_CHECK(cudaGetLastError());
+    if constexpr (cb == 2 && M == 1 && !RESID && !GROUPED && !GLU && (bits == 3 || bits == 5 || bits == 6)) {
+        if (pairs == 1 && exl3_narrow128_m1_launch<2 * bits>(ctx, B, x, suh, svh, y, k, n, stream)) {
             return;
         }
     }
@@ -704,8 +736,9 @@ bool exl3_int8_applicable(int bits, int m, int k, int n, int cc) {
         n % 128 == 0 && k % 128 == 0 && size_t(n) <= EXL3_INT8_MAX_N;
 }
 
-bool exl3_int8_applicable_hb(int k2, int m, int k, int n) {
-    return exl3_int8_mode() != 0 && (k2 == 5 || k2 == 7) && m >= 1 && m <= exl3_int8::MAX_M &&
+bool exl3_int8_applicable_hb(int k2, int m, int k, int n, int cc) {
+    const int max_m = exl3_sm86_available(cc) ? 16 : exl3_int8::MAX_M;
+    return exl3_int8_mode() != 0 && (k2 == 5 || k2 == 7) && m >= 1 && m <= max_m &&
         n % 128 == 0 && k % 128 == 0 && size_t(n) <= EXL3_INT8_MAX_N;
 }
 
@@ -783,7 +816,7 @@ static bool exl3_int8_multi_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     bool use_narrow128 = false;
 #if !defined(GGML_USE_HIP)
-    if constexpr (!RESID && (bits == 5 || bits == 6)) {
+    if constexpr (!RESID && (bits == 3 || bits == 5 || bits == 6)) {
         const int cc = ggml_cuda_info().devices[ctx.device].cc;
         if (cc >= GGML_CUDA_CC_AMPERE && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE && (k % 128) == 0) {
             use_narrow128 = true;
@@ -810,7 +843,7 @@ static bool exl3_int8_multi_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
             colblocks[p] = int(mms[p]->ne[0]) / 128;
             total_colblocks += size_t(colblocks[p]);
         }
-        const int target = 6 * nsm;
+        const int target = exl3_narrow128_target_mult(nsm, 2 * bits) * nsm;
         int ksplit_shared = std::max(1, (target + int(total_colblocks) - 1) / int(total_colblocks));
         int nrows_shared  = std::max(8, ((kslices + ksplit_shared - 1) / ksplit_shared + 7) / 8 * 8);
         nrows_shared = std::min(nrows_shared, 256);
@@ -939,8 +972,8 @@ static bool exl3_int8_multi_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
     }
     if (use_narrow128) {
 #if !defined(GGML_USE_HIP)
-        if constexpr (!RESID && (bits == 5 || bits == 6)) {
-            exl3_int8::gemv_int8_128_m1_kernel<bits, 4, true><<<unsigned(total_blocks), 128, max_smem, ctx.stream()>>>(
+        if constexpr (!RESID && (bits == 3 || bits == 5 || bits == 6)) {
+            exl3_int8::gemv_int8_128_m1_kernel<2 * bits, 4, true><<<unsigned(total_blocks), 128, max_smem, ctx.stream()>>>(
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, k, 0, 0, ma);
             CUDA_CHECK(cudaGetLastError());
             return true;
@@ -978,7 +1011,7 @@ static bool exl3_int8_multi_mix56_launch(ggml_backend_cuda_context & ctx, ggml_t
         total_colblocks += size_t(colblocks[p]);
     }
     const int kslices = k / 16;
-    const int target = 6 * nsm;
+    const int target = exl3_narrow128_target_mult(nsm, 10) * nsm;
     int ksplit_shared = std::max(1, (target + int(total_colblocks) - 1) / int(total_colblocks));
     int nrows_shared  = std::max(8, ((kslices + ksplit_shared - 1) / ksplit_shared + 7) / 8 * 8);
     nrows_shared = std::min(nrows_shared, 256);
@@ -1093,6 +1126,112 @@ static bool exl3_int8_multi_mix56_launch(ggml_backend_cuda_context & ctx, ggml_t
 }
 #endif
 
+#if !defined(GGML_USE_HIP)
+template <int K2>
+static bool exl3_int8_multi_hb_launch(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
+        ggml_tensor * sigmoid_dst) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const int k  = int(mms[0]->src[0]->ne[0]);
+    if (cc < GGML_CUDA_CC_AMPERE || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE || (k % 128) != 0) {
+        return false;
+    }
+    const size_t cap = std::min(exl3_int8_smem_cap(ctx.device),
+            size_t(ggml_cuda_info().devices[ctx.device].smpbo) - exl3_int8::COLS * sizeof(float) - 4096);
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+
+    int colblocks[exl3_int8::EXL3_MULTI_MAX];
+    size_t total_colblocks = 0;
+    for (int p = 0; p < n_mats; ++p) {
+        const int np = int(mms[p]->ne[0]);
+        if ((np % 128) != 0) return false;
+        colblocks[p] = np / 128;
+        total_colblocks += size_t(colblocks[p]);
+    }
+    const int kslices = k / 16;
+    const int target = exl3_narrow128_target_mult(nsm, K2) * nsm;
+    int ksplit_shared = std::max(1, (target + int(total_colblocks) - 1) / int(total_colblocks));
+    int nrows_shared  = std::max(8, ((kslices + ksplit_shared - 1) / ksplit_shared + 7) / 8 * 8);
+    nrows_shared = std::min(nrows_shared, 256);
+    ksplit_shared = (kslices + nrows_shared - 1) / nrows_shared;
+    constexpr int SD = 4;
+    const size_t max_smem = (size_t(4) * SD * 8 * K2 + size_t(nrows_shared) * 16) * sizeof(uint32_t);
+    size_t total_partials = 0;
+    int total_blocks = 0;
+    for (int p = 0; p < n_mats; ++p) {
+        if (ksplit_shared > 1) total_partials += size_t(ksplit_shared) * size_t(mms[p]->ne[0]);
+        total_blocks += colblocks[p] * ksplit_shared;
+    }
+    if (total_colblocks > EXL3_INT8_COUNTERS || max_smem > cap || total_blocks <= 0) return false;
+
+    auto ranges_overlap = [](const void * a, size_t na, const void * b, size_t nb) {
+        const char * pa = static_cast<const char *>(a);
+        const char * pb = static_cast<const char *>(b);
+        return pa < pb + nb && pb < pa + na;
+    };
+    const float * staged_srcs[exl3_int8::EXL3_MULTI_MAX] = {};
+    int slot_stage_idx[exl3_int8::EXL3_MULTI_MAX];
+    int n_stage = 0;
+    for (int p = 0; p < n_mats; ++p) {
+        slot_stage_idx[p] = -1;
+        const ggml_tensor * in_p = mms[p]->src[1];
+        const size_t in_bytes = ggml_nbytes(in_p);
+        bool aliased = false;
+        for (int q = 0; q < n_mats; ++q) {
+            const ggml_tensor * out_q = (q == n_mats - 1 && sigmoid_dst) ? sigmoid_dst : mms[q];
+            if (ranges_overlap(out_q->data, ggml_nbytes(out_q), in_p->data, in_bytes)) { aliased = true; break; }
+        }
+        if (aliased) {
+            if (((uintptr_t) in_p->data & 15) != 0 || (k % 4) != 0) return false;
+            const float * ptr = static_cast<const float *>(in_p->data);
+            int idx = -1;
+            for (int s = 0; s < n_stage; ++s) { if (staged_srcs[s] == ptr) { idx = s; break; } }
+            if (idx < 0) { idx = n_stage++; staged_srcs[idx] = ptr; }
+            slot_stage_idx[p] = idx;
+        }
+    }
+    ggml_cuda_pool_alloc<float> partials(ctx.pool(), total_partials + size_t(n_stage) * size_t(k));
+    float * stage_base = partials.get() + total_partials;
+    if (n_stage > 0) {
+        exl3_stage_x_args sa {};
+        sa.n4 = k / 4;
+        for (int s = 0; s < n_stage; ++s) { sa.src[s] = staged_srcs[s]; sa.dst[s] = stage_base + size_t(s) * size_t(k); }
+        ggml_cuda_kernel_launch(exl3_stage_x_f32_vec4, ggml_cuda_kernel_launch_params(dim3(n_stage), dim3(256), 0, ctx.stream()), sa);
+    }
+    int * counters = exl3_int8_counters(ctx);
+    exl3_int8::multi_args ma {};
+    ma.n_proj = n_mats; ma.sigmoid_last = sigmoid_dst != nullptr;
+    size_t part_off = 0, cnt_off = 0; int blk_acc = 0;
+    for (int p = 0; p < n_mats; ++p) {
+        const int np = int(mms[p]->ne[0]);
+        const bool is_last = (p == n_mats - 1);
+        ma.weights[p]  = static_cast<const uint8_t *>(mms[p]->src[0]->data);
+        ma.x[p]        = slot_stage_idx[p] >= 0 ? (stage_base + size_t(slot_stage_idx[p]) * size_t(k))
+                                                : static_cast<const float *>(mms[p]->src[1]->data);
+        ma.suh[p]      = static_cast<const half *>(mms[p]->src[3]->data);
+        ma.svh[p]      = static_cast<const half *>(mms[p]->src[2]->data);
+        ma.output[p]   = static_cast<float *>((is_last && sigmoid_dst) ? sigmoid_dst->data : mms[p]->data);
+        ma.partials[p] = partials.get() + part_off;
+        ma.counters[p] = counters + cnt_off;
+        ma.n[p]        = np;
+        ma.nrows[p]    = nrows_shared;
+        ma.ksplit[p]   = ksplit_shared;
+        blk_acc       += colblocks[p] * ksplit_shared;
+        ma.block_end[p] = blk_acc;
+        if (ksplit_shared > 1) part_off += size_t(ksplit_shared) * size_t(np);
+        cnt_off += size_t(colblocks[p]);
+    }
+    for (int p = n_mats; p < exl3_int8::EXL3_MULTI_MAX; ++p) ma.block_end[p] = blk_acc;
+    for (int p = 0; p < n_mats; ++p) {
+        const ggml_tensor * out_p = (p == n_mats - 1 && sigmoid_dst) ? sigmoid_dst : mms[p];
+        ggml_cuda_q8_cache_invalidate_range(ctx, out_p->data, ggml_cuda_tensor_span_bytes(out_p));
+    }
+    exl3_int8::gemv_int8_128_m1_kernel<K2, SD, true><<<unsigned(total_blocks), 128, max_smem, ctx.stream()>>>(
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, k, 0, 0, ma);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+#endif
+
 bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
         ggml_tensor * sigmoid_dst) {
     if (n_mats < 2 || n_mats > GGML_CUDA_EXL3_MULTI_MAX || exl3_int8_mode() == 0) {
@@ -1103,19 +1242,19 @@ bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const *
         return false;
     }
     const ggml_type ref_type = mms[0]->src[0]->type;
-    if (!ggml_cuda_is_exl3(ref_type) || ggml_cuda_exl3_codebook(ref_type) != 2 ||
-            (ggml_cuda_exl3_half_bits(ref_type) & 1) != 0) {
+    if (!ggml_cuda_is_exl3(ref_type) || ggml_cuda_exl3_codebook(ref_type) != 2) {
         return false;
     }
-    const int ref_bits = ggml_cuda_exl3_bits(ref_type);
+    const int ref_k2   = ggml_cuda_exl3_half_bits(ref_type);
+    const bool ref_hb  = (ref_k2 & 1) != 0;
+    const int ref_bits = ref_k2 / 2;
     const int k        = int(mms[0]->src[0]->ne[0]);
     bool uniform_type  = true;
-    bool all_56        = (ref_bits == 5 || ref_bits == 6);
+    bool all_56        = !ref_hb && (ref_bits == 5 || ref_bits == 6);
     for (int p = 0; p < n_mats; ++p) {
         const ggml_tensor * mm = mms[p];
         if (!mm || mm->ne[1] != 1 || !ggml_cuda_is_exl3(mm->src[0]->type) ||
                 ggml_cuda_exl3_codebook(mm->src[0]->type) != 2 ||
-                (ggml_cuda_exl3_half_bits(mm->src[0]->type) & 1) != 0 ||
                 int(mm->src[0]->ne[0]) != k ||
                 !ggml_cuda_exl3_supports_mul_mat(mm) ||
                 !mm->src[2] || !mm->src[3] ||
@@ -1124,14 +1263,17 @@ bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const *
                 strcmp(mm->src[0]->name, "output.weight") == 0) {
             return false;
         }
-        const int bp = ggml_cuda_exl3_bits(mm->src[0]->type);
+        const int k2p = ggml_cuda_exl3_half_bits(mm->src[0]->type);
+        const bool hbp = (k2p & 1) != 0;
+        const int bp = k2p / 2;
         if (mm->src[0]->type != ref_type) {
             uniform_type = false;
         }
-        if (bp != 5 && bp != 6) {
+        if (hbp || (bp != 5 && bp != 6)) {
             all_56 = false;
         }
-        if (!exl3_int8_applicable(bp, 1, k, int(mm->ne[0]), cc)) {
+        if (hbp ? !exl3_int8_applicable_hb(k2p, 1, k, int(mm->ne[0]), cc)
+                : !exl3_int8_applicable(bp, 1, k, int(mm->ne[0]), cc)) {
             return false;
         }
         const ggml_tensor * out_p = (p == n_mats - 1 && sigmoid_dst) ? sigmoid_dst : mm;
@@ -1147,6 +1289,15 @@ bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const *
                 ((uintptr_t) mm->src[2]->data & 3) != 0 || ((uintptr_t) mm->src[3]->data & 3) != 0) {
             return false;
         }
+    }
+    if (ref_hb) {
+#if !defined(GGML_USE_HIP)
+        if (uniform_type && !exl3_int8_resid(ref_bits, false)) {
+            if (ref_k2 == 5) return exl3_int8_multi_hb_launch<5>(ctx, mms, n_mats, sigmoid_dst);
+            if (ref_k2 == 7) return exl3_int8_multi_hb_launch<7>(ctx, mms, n_mats, sigmoid_dst);
+        }
+#endif
+        return false;
     }
     if (!uniform_type) {
 #if !defined(GGML_USE_HIP)
@@ -1248,10 +1399,10 @@ bool ggml_cuda_exl3_mul_mat_hc_post(ggml_backend_cuda_context & ctx, const ggml_
     const half    * suh = static_cast<const half *>(mm->src[3]->data);
     const half    * svh = static_cast<const half *>(mm->src[2]->data);
     if (bits == 5) {
-        exl3_int8::gemv_int8_128_m1_kernel<5, SD, false, true><<<dim3(colblocks, ksplit, 1), 128, smem, stream>>>(
+        exl3_int8::gemv_int8_128_m1_kernel<10, SD, false, true><<<dim3(colblocks, ksplit, 1), 128, smem, stream>>>(
             B, x, suh, svh, nullptr, parts, counters, k, n, nrows, {}, hp);
     } else {
-        exl3_int8::gemv_int8_128_m1_kernel<6, SD, false, true><<<dim3(colblocks, ksplit, 1), 128, smem, stream>>>(
+        exl3_int8::gemv_int8_128_m1_kernel<12, SD, false, true><<<dim3(colblocks, ksplit, 1), 128, smem, stream>>>(
             B, x, suh, svh, nullptr, parts, counters, k, n, nrows, {}, hp);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -1640,16 +1791,21 @@ static void exl3_mul_mat_plane(ggml_backend_cuda_context & ctx, const ggml_tenso
 #endif
 
     // the int8 path relies on the mul1 codebook being affine in the byte sum
-    if (half_int && cb == 2 && exl3_int8_applicable_hb(k2, m, k, n)) {
+    if (half_int && cb == 2 && exl3_int8_applicable_hb(k2, m, k, n, ggml_cuda_info().devices[ctx.device].cc)) {
         const uint8_t * B = static_cast<const uint8_t *>(src0->data);
         const float * x = static_cast<const float *>(src1->data);
         const bool resid = exl3_int8_resid(bits, strcmp(src0->name, "output.weight") == 0);
-        if (k2 == 5) {
-            resid ? exl3_int8_hb_run<5, true>(ctx, x, suh, B, svh, y, m, k, n, stream)
-                  : exl3_int8_hb_run<5, false>(ctx, x, suh, B, svh, y, m, k, n, stream);
-        } else {
-            resid ? exl3_int8_hb_run<7, true>(ctx, x, suh, B, svh, y, m, k, n, stream)
-                  : exl3_int8_hb_run<7, false>(ctx, x, suh, B, svh, y, m, k, n, stream);
+        for (int row = 0; row < m; row += exl3_int8::MAX_M) {
+            const int rows = std::min(exl3_int8::MAX_M, m - row);
+            const float * x_rows = x + size_t(row) * k;
+            float * y_rows = y + size_t(row) * n;
+            if (k2 == 5) {
+                resid ? exl3_int8_hb_run<5, true>(ctx, x_rows, suh, B, svh, y_rows, rows, k, n, stream)
+                      : exl3_int8_hb_run<5, false>(ctx, x_rows, suh, B, svh, y_rows, rows, k, n, stream);
+            } else {
+                resid ? exl3_int8_hb_run<7, true>(ctx, x_rows, suh, B, svh, y_rows, rows, k, n, stream)
+                      : exl3_int8_hb_run<7, false>(ctx, x_rows, suh, B, svh, y_rows, rows, k, n, stream);
+            }
         }
         return;
     }

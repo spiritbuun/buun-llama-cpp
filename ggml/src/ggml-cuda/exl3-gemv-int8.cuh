@@ -2389,10 +2389,10 @@ struct hc_post_args {
     float         scale;
 };
 
-// Narrow-CTA (128 threads, 4 warps x 2 tiles = 128 cols) M=1 dense GEMV body for K=5/6 (mul1, non-residual):
-// doubles colblocks (halving ksplit & partial-reduction traffic on N=2048..8192), overlaps initial weight
-// cp.async prefetch with 1-barrier per-group Hadamard+INT8 quantization, and skips partials/atomics when ksplit==1.
-template <int bits, int SD = 4, bool MULTI = false, bool HC_POST = false>
+// Narrow-CTA (128 threads, 4 warps x 2 tiles = 128 cols) M=1 dense GEMV body for half-bits K2 in {5,6,7,10,12}
+// (K=2.5, 3, 3.5, 5, 6; mul1, non-residual): doubles colblocks (halving ksplit & partial-reduction traffic on N=2048..19968),
+// overlaps initial weight cp.async prefetch with 1-barrier per-group Hadamard+INT8 quantization, and skips partials/atomics when ksplit==1.
+template <int K2, int SD = 4, bool MULTI = false, bool HC_POST = false>
 __device__ __forceinline__ void gemv_int8_128_m1_body(
         const uint8_t * __restrict__ B, const float * __restrict__ x,
         const half * __restrict__ suh, const half * __restrict__ svh,
@@ -2400,10 +2400,10 @@ __device__ __forceinline__ void gemv_int8_128_m1_body(
         int k, int n, int nrows, int col_block, int k_block, int k_blocks,
         bool apply_sigmoid, hc_post_args hp) {
 #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= 800
-    constexpr int TWORDS = 8 * bits;
+    constexpr int TWORDS = 4 * K2;
     constexpr int PAIRW  = 2 * TWORDS;
     constexpr int CHUNKS = PAIRW / 4;
-    static_assert(SD >= 2 && CHUNKS <= 32, "invalid narrow gemv stage config");
+    static_assert(SD >= 2 && (TWORDS % 4) == 0 && CHUNKS <= 32, "invalid narrow gemv stage config");
 
     extern __shared__ uint32_t smem[];
     uint32_t * sh_stage = smem;
@@ -2485,8 +2485,8 @@ __device__ __forceinline__ void gemv_int8_128_m1_body(
             stage_row(kb + SD - 1);
             const uint32_t * rowp = sb + (kb % SD) * PAIRW;
             uint32_t wA[8], wB[8];
-            ext8w<bits>(rowp, t0, wA[0], wA[1], wA[2], wA[3], wA[4], wA[5], wA[6], wA[7]);
-            ext8w<bits>(rowp + TWORDS, t0, wB[0], wB[1], wB[2], wB[3], wB[4], wB[5], wB[6], wB[7]);
+            ext8w_hb<K2>(rowp, t0, wA[0], wA[1], wA[2], wA[3], wA[4], wA[5], wA[6], wA[7]);
+            ext8w_hb<K2>(rowp + TWORDS, t0, wB[0], wB[1], wB[2], wB[3], wB[4], wB[5], wB[6], wB[7]);
 #pragma unroll
             for (int i = 0; i < 8; ++i) { wA[i] *= 0x83DCD12Du; wB[i] *= 0x83DCD12Du; }
             const uint32_t * as_kb = sh_as + (kb << 4);
@@ -2588,7 +2588,7 @@ __device__ __forceinline__ void gemv_int8_128_m1_body(
 #endif
 }
 
-template <int bits, int SD = 4, bool MULTI = false, bool HC_POST = false>
+template <int K2, int SD = 4, bool MULTI = false, bool HC_POST = false>
 __global__ void __launch_bounds__(128, 8) gemv_int8_128_m1_kernel(
         const uint8_t * __restrict__ B, const float * __restrict__ x,
         const half * __restrict__ suh, const half * __restrict__ svh,
@@ -2620,7 +2620,7 @@ __global__ void __launch_bounds__(128, 8) gemv_int8_128_m1_kernel(
         k_block   = int(blockIdx.y);
         k_blocks  = int(gridDim.y);
     }
-    gemv_int8_128_m1_body<bits, SD, MULTI, HC_POST>(
+    gemv_int8_128_m1_body<K2, SD, MULTI, HC_POST>(
         B, x, suh, svh, y, partials, counters, k, n, nrows, col_block, k_block, k_blocks, apply_sigmoid, hp);
 #else
     GGML_UNUSED_VARS(B, x, suh, svh, y, partials, counters, k, n, nrows, ma, hp);
