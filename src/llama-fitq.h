@@ -103,3 +103,45 @@ class llama_fitq_qwen4exp_importer final : public llama_safetensors_importer {
     uint32_t ple_layer_ = UINT32_MAX;
     uint32_t ple_shards_ = 0;
 };
+
+// Direct source adapter for Muse-Glimmer models stored in FITQ 1.0 format.
+class llama_fitq_muse_glimmer_importer final : public llama_safetensors_importer {
+  public:
+    llama_fitq_muse_glimmer_importer(
+        const std::filesystem::path & model_dir,
+        const std::filesystem::path & fitq_path,
+        llama_safetensors_json config);
+
+    gguf_context * build_metadata() const override;
+    bool describe(
+        const std::string & target_name,
+        ggml_type & type,
+        std::array<int64_t, GGML_MAX_DIMS> & ne) const override;
+    size_t tensor_capacity_hint() const override;
+    void bind(const std::string & target_name) const override;
+    bool load(const std::string & target_name, ggml_tensor * destination, bool check_tensor) const override;
+    std::vector<uint8_t> materialize(
+        const std::string & target_name, ggml_type target_type, size_t target_size) const override;
+    void validate_complete() const override;
+
+  private:
+    std::filesystem::path model_dir_;
+    llama_safetensors_json config_;
+    llama_safetensors_json text_config_;
+    llama_safetensors_json generation_;
+    llama_safetensors_tokenizer_json tokenizer_;
+    bool add_bos_token_ = false;
+    std::optional<std::string> padding_token_;
+    std::optional<std::string> chat_template_;
+    std::string source_prefix_;
+    llama_fitq_file fitq_;
+    uint32_t n_layer_ = 0;
+    uint32_t n_embd_ = 0;
+    uint32_t n_ff_ = 0;
+    uint32_t n_head_ = 0;
+    uint32_t n_head_kv_ = 0;
+    uint32_t head_dim_ = 0;
+    uint32_t n_vocab_ = 0;
+    uint32_t sliding_window_ = 0;
+    float qk_scale_factor_ = 1.0f;
+};

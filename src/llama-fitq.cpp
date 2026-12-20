@@ -242,7 +242,7 @@ std::vector<uint8_t> pack_fitq_blob(
     auto * descs = reinterpret_cast<ggml_fitq_slice_desc *>(blob.data() + sizeof(ggml_fitq_blob_header));
     size_t cursor = align64(sizeof(ggml_fitq_blob_header) + size_t(n_slices) * sizeof(ggml_fitq_slice_desc));
 
-    const auto hp = head_v_perm(geom);
+    const std::vector<size_t> hp = (has_qkv_rows || has_v_rows) ? head_v_perm(geom) : std::vector<size_t>{};
     const size_t v_hdim = geom.value_head_dim;
     const size_t qk_rows = 2u * geom.n_key_heads * geom.key_head_dim;
 
@@ -1159,3 +1159,367 @@ std::vector<uint8_t> llama_fitq_qwen4exp_importer::materialize(
 }
 
 void llama_fitq_qwen4exp_importer::validate_complete() const {}
+
+namespace {
+
+enum class glimmer_fitq_special {
+    NONE,
+    SYNTH_Q_NORM,
+    SYNTH_K_NORM,
+    NORM_ADD_ONE,
+};
+
+struct glimmer_fitq_target {
+    std::string source;
+    glimmer_fitq_special special = glimmer_fitq_special::NONE;
+};
+
+std::optional<glimmer_fitq_target> map_glimmer_fitq_target(
+        const std::string & source_prefix, uint32_t n_layer, const std::string & target) {
+    if (target == "token_embd.weight") {
+        return glimmer_fitq_target{ source_prefix + "embed_tokens.weight", glimmer_fitq_special::NONE };
+    }
+    if (target == "output_norm.weight") {
+        // Final norm does NOT add +1.0 (matches llama-safetensors-muse-glimmer.cpp)
+        return glimmer_fitq_target{ source_prefix + "norm.weight", glimmer_fitq_special::NONE };
+    }
+    if (target == "output.weight") {
+        return glimmer_fitq_target{ "lm_head.weight", glimmer_fitq_special::NONE };
+    }
+    if (ends_with(target, ".scale") || ends_with(target, ".input_scale")) {
+        return std::nullopt;
+    }
+
+    static const std::regex layer_re(R"(^blk\.([0-9]+)\.(.+)$)");
+    std::smatch m;
+    if (!std::regex_match(target, m, layer_re)) {
+        return std::nullopt;
+    }
+    const uint32_t layer = std::stoul(m[1].str());
+    if (layer >= n_layer) {
+        return std::nullopt;
+    }
+    const std::string prefix = source_prefix + "layers." + std::to_string(layer) + ".";
+    const std::string suffix = m[2].str();
+
+    if (suffix == "attn_q_norm.weight") {
+        return glimmer_fitq_target{ {}, glimmer_fitq_special::SYNTH_Q_NORM };
+    }
+    if (suffix == "attn_k_norm.weight") {
+        return glimmer_fitq_target{ {}, glimmer_fitq_special::SYNTH_K_NORM };
+    }
+    if (suffix == "attn_norm.weight") {
+        return glimmer_fitq_target{ prefix + "input_layernorm.weight", glimmer_fitq_special::NORM_ADD_ONE };
+    }
+    if (suffix == "post_attention_norm.weight") {
+        return glimmer_fitq_target{ prefix + "post_attention_layernorm.weight", glimmer_fitq_special::NORM_ADD_ONE };
+    }
+    if (suffix == "ffn_norm.weight") {
+        return glimmer_fitq_target{ prefix + "pre_feedforward_layernorm.weight", glimmer_fitq_special::NORM_ADD_ONE };
+    }
+    if (suffix == "post_ffw_norm.weight") {
+        return glimmer_fitq_target{ prefix + "post_feedforward_layernorm.weight", glimmer_fitq_special::NORM_ADD_ONE };
+    }
+
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 8> projections = {{
+        { "attn_q.weight",      "self_attn.q_proj.weight" },
+        { "attn_k.weight",      "self_attn.k_proj.weight" },
+        { "attn_v.weight",      "self_attn.v_proj.weight" },
+        { "attn_gate.weight",   "self_attn.gate_proj.weight" },
+        { "attn_output.weight", "self_attn.o_proj.weight" },
+        { "ffn_gate.weight",    "mlp.gate_proj.weight" },
+        { "ffn_up.weight",      "mlp.up_proj.weight" },
+        { "ffn_down.weight",    "mlp.down_proj.weight" },
+    }};
+    for (const auto & [canon, src] : projections) {
+        if (suffix == canon) {
+            return glimmer_fitq_target{ prefix + std::string(src), glimmer_fitq_special::NONE };
+        }
+    }
+    return std::nullopt;
+}
+
+std::vector<uint8_t> make_fitq_const_f32(uint32_t count, float value) {
+    std::vector<uint8_t> out(size_t(count) * sizeof(float));
+    for (uint32_t i = 0; i < count; ++i) {
+        std::memcpy(out.data() + size_t(i) * sizeof(float), &value, sizeof(value));
+    }
+    return out;
+}
+
+std::optional<uint32_t> find_fitq_token_id_by_content(
+        const llama_safetensors_tokenizer_json & tokenizer, std::string_view content) {
+    if (tokenizer.contains("added_tokens") && tokenizer.at("added_tokens").is_array()) {
+        for (const auto & item : tokenizer.at("added_tokens")) {
+            if (item.is_object() && item.value("content", std::string()) == content && item.contains("id")) {
+                return item.at("id").get<uint32_t>();
+            }
+        }
+    }
+    if (tokenizer.contains("model") && tokenizer.at("model").contains("vocab") &&
+        tokenizer.at("model").at("vocab").contains(std::string(content))) {
+        return tokenizer.at("model").at("vocab").at(std::string(content)).get<uint32_t>();
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+llama_fitq_muse_glimmer_importer::llama_fitq_muse_glimmer_importer(
+        const std::filesystem::path & model_dir,
+        const std::filesystem::path & fitq_path,
+        llama_safetensors_json config) :
+    model_dir_(model_dir),
+    config_(std::move(config)),
+    fitq_(llama_fitq_file::open(fitq_path)) {
+    text_config_     = text_config(config_);
+    n_layer_         = text_config_.at("num_hidden_layers").get<uint32_t>();
+    n_embd_          = text_config_.at("hidden_size").get<uint32_t>();
+    n_ff_            = text_config_.at("intermediate_size").get<uint32_t>();
+    n_head_          = text_config_.at("num_attention_heads").get<uint32_t>();
+    n_head_kv_       = text_config_.at("num_key_value_heads").get<uint32_t>();
+    head_dim_        = text_config_.value("head_dim", n_head_ == 0 ? 0U : n_embd_ / n_head_);
+    n_vocab_         = text_config_.at("vocab_size").get<uint32_t>();
+    sliding_window_  = text_config_.at("sliding_window").get<uint32_t>();
+    qk_scale_factor_ = text_config_.value("qk_scale_factor", 1.0f);
+
+    if (n_layer_ == 0 || n_embd_ == 0 || n_ff_ == 0 || n_head_ == 0 || n_head_kv_ == 0 ||
+        head_dim_ == 0 || n_vocab_ == 0 || n_head_ % n_head_kv_ != 0) {
+        throw std::runtime_error("FITQ Muse-Glimmer importer: unsupported model geometry");
+    }
+
+    source_prefix_ = (fitq_.find("model.language_model.embed_tokens.weight") ||
+                      fitq_.find("model.language_model.norm.weight"))
+        ? "model.language_model."
+        : "model.";
+
+    generation_ = std::filesystem::is_regular_file(model_dir_ / "generation_config.json") ?
+        llama_safetensors_read_json(model_dir_ / "generation_config.json") : llama_safetensors_json::object();
+    tokenizer_ = llama_safetensors_read_model_tokenizer_json(model_dir_);
+    const auto tok_cfg_path = model_dir_ / "tokenizer_config.json";
+    if (std::filesystem::is_regular_file(tok_cfg_path)) {
+        const llama_safetensors_json tok_cfg = llama_safetensors_read_json(tok_cfg_path);
+        add_bos_token_ = tok_cfg.value("add_bos_token", false);
+        if (tok_cfg.contains("pad_token") && tok_cfg.at("pad_token").is_string()) {
+            padding_token_ = tok_cfg.at("pad_token").get<std::string>();
+        }
+        if (tok_cfg.contains("chat_template") && tok_cfg.at("chat_template").is_string()) {
+            chat_template_ = tok_cfg.at("chat_template").get<std::string>();
+        }
+    }
+    if (!chat_template_) {
+        chat_template_ = llama_safetensors_read_optional_text(model_dir_ / "chat_template.jinja");
+    }
+}
+
+gguf_context * llama_fitq_muse_glimmer_importer::build_metadata() const {
+    llama_safetensors_metadata_sink sink;
+    const std::string prefix = "muse-glimmer.";
+
+    sink.set_string("general.architecture", "muse-glimmer");
+    sink.set_string("general.type", "model");
+    sink.set_string("general.name", model_dir_.filename().empty() ? "Muse-Glimmer FITQ" : model_dir_.filename().string());
+    sink.set_u32("general.file_type", 32 /* LLAMA_FTYPE_MOSTLY_BF16 */);
+    sink.set_u32("general.quantization_version", 2);
+
+    sink.set_u32(prefix + "vocab_size", n_vocab_);
+    sink.set_u32(prefix + "context_length", text_config_.value("max_position_embeddings", 1048576U));
+    sink.set_u32(prefix + "embedding_length", n_embd_);
+    sink.set_u32(prefix + "block_count", n_layer_);
+    sink.set_u32(prefix + "feed_forward_length", n_ff_);
+    sink.set_u32(prefix + "attention.head_count", n_head_);
+    sink.set_u32(prefix + "attention.head_count_kv", n_head_kv_);
+    sink.set_u32(prefix + "attention.key_length", head_dim_);
+    sink.set_u32(prefix + "attention.value_length", head_dim_);
+    sink.set_f32(prefix + "attention.layer_norm_rms_epsilon", text_config_.value("rms_norm_eps", 1e-5f));
+    sink.set_u32(prefix + "attention.sliding_window", sliding_window_);
+
+    const auto layer_types = text_config_.at("layer_types").get<std::vector<std::string>>();
+    if (layer_types.size() != n_layer_) {
+        throw std::runtime_error("FITQ Muse-Glimmer layer_types length does not match num_hidden_layers");
+    }
+    auto swa_pattern = std::make_unique<bool[]>(n_layer_);
+    for (uint32_t i = 0; i < n_layer_; ++i) {
+        if (layer_types[i] != "sliding_attention" && layer_types[i] != "full_attention") {
+            throw std::runtime_error("FITQ Muse-Glimmer unsupported layer type: " + layer_types[i]);
+        }
+        swa_pattern[i] = (layer_types[i] == "sliding_attention");
+    }
+    sink.set_bool_array(prefix + "attention.sliding_window_pattern", swa_pattern.get(), n_layer_);
+
+    float rope_theta = 500000.0f;
+    if (text_config_.contains("rope_parameters") && text_config_.at("rope_parameters").is_object()) {
+        rope_theta = text_config_.at("rope_parameters").value("rope_theta", rope_theta);
+    } else if (text_config_.contains("rope_theta")) {
+        rope_theta = text_config_.at("rope_theta").get<float>();
+    }
+    sink.set_u32(prefix + "rope.dimension_count", head_dim_);
+    sink.set_f32(prefix + "rope.freq_base", rope_theta);
+    sink.set_f32(prefix + "rope.freq_base_swa", rope_theta);
+    sink.set_bool(prefix + "rope.neox", true);
+
+    if (text_config_.contains("final_logit_softcapping") && !text_config_.at("final_logit_softcapping").is_null()) {
+        sink.set_f32(prefix + "final_logit_softcapping", text_config_.at("final_logit_softcapping").get<float>());
+    }
+    sink.set_f32(prefix + "logit_scale", text_config_.value("output_multiplier", 1.0f));
+
+    if (!generation_.empty()) {
+        llama_safetensors_emit_sampling_defaults(sink, generation_);
+    }
+
+    const uint32_t bos = text_config_.contains("bos_token_id")
+        ? llama_safetensors_first_token_id(text_config_.at("bos_token_id"), "bos_token_id")
+        : generation_.contains("bos_token_id")
+            ? llama_safetensors_first_token_id(generation_.at("bos_token_id"), "bos_token_id")
+            : 200000U;
+    const uint32_t eos = text_config_.contains("eos_token_id")
+        ? llama_safetensors_first_token_id(text_config_.at("eos_token_id"), "eos_token_id")
+        : generation_.contains("eos_token_id")
+            ? llama_safetensors_first_token_id(generation_.at("eos_token_id"), "eos_token_id")
+            : 200001U;
+
+    llama_safetensors_bpe_policy tokenizer_policy{
+        "gpt-4o",
+        n_vocab_,
+        bos,
+        eos,
+        padding_token_ ? padding_token_ : std::optional<std::string>("<|finetune_right_pad|>"),
+        true,
+        {},
+        add_bos_token_,
+    };
+    llama_safetensors_emit_bpe_tokenizer(sink, tokenizer_, tokenizer_policy, chat_template_);
+
+    if (auto eot_id = find_fitq_token_id_by_content(tokenizer_, "<|eot|>")) {
+        sink.set_u32("tokenizer.ggml.eot_token_id", *eot_id);
+    }
+
+    return sink.release();
+}
+
+bool llama_fitq_muse_glimmer_importer::describe(
+        const std::string & target, ggml_type & type,
+        std::array<int64_t, GGML_MAX_DIMS> & ne) const {
+    auto mapped = map_glimmer_fitq_target(source_prefix_, n_layer_, target);
+    if (!mapped) return false;
+
+    ne.fill(1);
+    if (mapped->special == glimmer_fitq_special::SYNTH_Q_NORM ||
+        mapped->special == glimmer_fitq_special::SYNTH_K_NORM) {
+        type  = GGML_TYPE_F32;
+        ne[0] = static_cast<int64_t>(head_dim_);
+        return true;
+    }
+
+    const auto * r = fitq_.find(mapped->source);
+    if (!r) return false;
+
+    if (r->kind == llama_fitq_kind::INT8ROW) {
+        type  = GGML_TYPE_FITQ_INT8ROW;
+        ne[0] = static_cast<int64_t>(r->shape[1]);
+        ne[1] = static_cast<int64_t>(r->shape[0]);
+        return true;
+    }
+    if (is_fitq_linear_kind(r->kind)) {
+        type  = GGML_TYPE_FITQ;
+        ne[0] = static_cast<int64_t>(compute_fitq_blob_size(fitq_, { r }, 0));
+        return true;
+    }
+
+    fitq_target_spec dummy;
+    if (mapped->special == glimmer_fitq_special::NORM_ADD_ONE) {
+        dummy.transforms.push_back(xform::OFFSET_NORM);
+    }
+    type = exact_ggml_type(*r, dummy, target);
+    auto shape = reverse_fitq_shape(r->shape);
+    for (size_t i = 0; i < shape.size() && i < GGML_MAX_DIMS; ++i) ne[i] = shape[i];
+    return true;
+}
+
+size_t llama_fitq_muse_glimmer_importer::tensor_capacity_hint() const {
+    return 1024;
+}
+
+void llama_fitq_muse_glimmer_importer::bind(const std::string &) const {}
+
+bool llama_fitq_muse_glimmer_importer::load(
+        const std::string &, ggml_tensor *, bool) const {
+    return false;
+}
+
+std::vector<uint8_t> llama_fitq_muse_glimmer_importer::materialize(
+        const std::string & target, ggml_type target_type, size_t target_size) const {
+    auto mapped = map_glimmer_fitq_target(source_prefix_, n_layer_, target);
+    if (!mapped) {
+        throw std::runtime_error("unsupported FITQ Muse-Glimmer target '" + target + "'");
+    }
+
+    if (mapped->special == glimmer_fitq_special::SYNTH_Q_NORM) {
+        auto out = make_fitq_const_f32(head_dim_, qk_scale_factor_);
+        if (out.size() != target_size) throw std::runtime_error("FITQ Muse-Glimmer attn_q_norm size mismatch");
+        return out;
+    }
+    if (mapped->special == glimmer_fitq_special::SYNTH_K_NORM) {
+        auto out = make_fitq_const_f32(head_dim_, 1.0f);
+        if (out.size() != target_size) throw std::runtime_error("FITQ Muse-Glimmer attn_k_norm size mismatch");
+        return out;
+    }
+
+    const auto * r = fitq_.find(mapped->source);
+    if (!r) {
+        throw std::runtime_error("missing FITQ record '" + mapped->source + "' for '" + target + "'");
+    }
+
+    if (r->kind == llama_fitq_kind::INT8ROW && target_type == GGML_TYPE_FITQ_INT8ROW) {
+        const size_t rows = static_cast<size_t>(r->shape[0]);
+        const size_t cols = static_cast<size_t>(r->shape[1]);
+        if (cols % 128 != 0) throw std::runtime_error("FITQ int8row cols must be multiple of 128");
+        const size_t nblk = cols / 128;
+        const size_t blk_bytes = sizeof(uint16_t) + 128;
+        const uint8_t * u8 = fitq_.part_data(*r, "u8");
+        const uint8_t * sc = fitq_.part_data(*r, "scale");
+        std::vector<uint8_t> out(rows * nblk * blk_bytes);
+        for (size_t row = 0; row < rows; ++row) {
+            const uint8_t * srow = sc + row * 2;
+            const uint8_t * urow = u8 + row * cols;
+            uint8_t * orow = out.data() + row * nblk * blk_bytes;
+            for (size_t b = 0; b < nblk; ++b) {
+                std::memcpy(orow + b * blk_bytes,     srow,            2);
+                std::memcpy(orow + b * blk_bytes + 2, urow + b * 128, 128);
+            }
+        }
+        if (out.size() != target_size) throw std::runtime_error("FITQ int8row size mismatch for '" + target + "'");
+        return out;
+    }
+
+    if (is_fitq_linear_kind(r->kind) && target_type == GGML_TYPE_FITQ) {
+        const q4_geom empty_geom{};
+        auto blob = pack_fitq_blob(fitq_, { r }, 0, 0, {}, empty_geom);
+        if (blob.size() != target_size) {
+            throw std::runtime_error("FITQ 2D blob size mismatch for '" + target + "'");
+        }
+        return blob;
+    }
+
+    uint64_t nb = 0;
+    const uint8_t * p = fitq_.part_data(*r, "data", &nb);
+    std::vector<uint8_t> out(p, p + static_cast<size_t>(nb));
+    auto cur_dtype = r->dtype;
+    if (mapped->special == glimmer_fitq_special::NORM_ADD_ONE) {
+        const q4_geom empty_geom{};
+        out = apply_exact_transform(xform::OFFSET_NORM, empty_geom, cur_dtype, r->shape, std::move(out));
+        cur_dtype = llama_safetensors_dtype::F32;
+    }
+    if (target_type == GGML_TYPE_F32 && cur_dtype == llama_safetensors_dtype::BF16) {
+        out = llama_safetensors_bf16_to_f32(out);
+    } else if (target_type == GGML_TYPE_F32 && cur_dtype == llama_safetensors_dtype::F16) {
+        out = llama_safetensors_f16_to_f32(out);
+    }
+    if (out.size() != target_size) {
+        throw std::runtime_error("FITQ exact tensor '" + target + "' produced " +
+                                 std::to_string(out.size()) + " bytes, expected " + std::to_string(target_size));
+    }
+    return out;
+}
+
+void llama_fitq_muse_glimmer_importer::validate_complete() const {}

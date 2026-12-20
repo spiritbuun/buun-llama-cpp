@@ -26,6 +26,7 @@ static bool fitq_use_int8_act() {
 
 constexpr int FITQ_GEMV_MAX_M     = 4;
 constexpr int FITQ_MOE_FAST_PAIRS = 64;
+constexpr int FITQ_ROT_TILE_CAP   = 8192;
 
 // ---- Device FITQ 1.0 step decoder (1 step t in 0..63 -> 4 packed uint8 values in uint32) ----
 
@@ -155,7 +156,7 @@ __device__ __forceinline__ void fitq_fwht_smem(float * sm, int K, int rot_in, in
 
 // ---- Input rotation (+ optional V_COLUMNS gather, sign_in, and INT8 quantization) ----
 
-// One CTA (256 threads) per input row m; dynamic smem = K * sizeof(float) (K <= 8192 -> <= 32 KiB).
+// One CTA (256 threads) per input row m; dynamic smem = min(K, FITQ_ROT_TILE_CAP) * sizeof(float) (<= 32 KiB).
 // Produces EITHER x_f16 (for cuBLAS prefill / W*A16) OR (xq_i8, xamax, xsum) for dp4a decode.
 template <bool QUANT_TO_I8, bool WRITE_F16>
 __global__ void __launch_bounds__(256) fitq_rot_in_kernel(
@@ -176,30 +177,97 @@ __global__ void __launch_bounds__(256) fitq_rot_in_kernel(
     const int wid  = tid >> 5;
     const int row  = blockIdx.x;
     const float * xr = x + size_t(row) * K;
-
-    for (int c = tid; c < K; c += 256) {
-        int src_c = c;
-        if (perm_n_kh > 0) {
-            const int h = c >> 7;
-            const int d = c & 127;
-            const int sh = (h % perm_ratio) * perm_n_kh + (h / perm_ratio);
-            src_c = (sh << 7) | d;
-        }
-        float v = xr[src_c];
-        if (sign_in && ((sign_in[c >> 5] >> (c & 31)) & 1u)) {
-            v = -v;
-        }
-        sm[c] = v;
-    }
-    __syncthreads();
-
-    fitq_fwht_smem(sm, K, rot_in, tid, wid, lane);
     const float rscale = (rot_in > 1) ? rsqrtf((float) rot_in) : 1.0f;
 
+    auto load_rot_tile = [&](int base, int tile) {
+        for (int c = tid; c < tile; c += 256) {
+            const int gc = base + c;
+            int src_c = gc;
+            if (perm_n_kh > 0) {
+                const int h = gc >> 7;
+                const int d = gc & 127;
+                const int sh = (h % perm_ratio) * perm_n_kh + (h / perm_ratio);
+                src_c = (sh << 7) | d;
+            }
+            float v = xr[src_c];
+            if (sign_in && ((sign_in[gc >> 5] >> (gc & 31)) & 1u)) {
+                v = -v;
+            }
+            sm[c] = v;
+        }
+        __syncthreads();
+        fitq_fwht_smem(sm, tile, rot_in, tid, wid, lane);
+    };
+
+    if (K <= FITQ_ROT_TILE_CAP) {
+        load_rot_tile(0, K);
+
+        if constexpr (QUANT_TO_I8) {
+            float m = 0.0f;
+            for (int c = tid; c < K; c += 256) {
+                m = fmaxf(m, fabsf(sm[c]));
+            }
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, mask));
+            if (lane == 0) warp_mx[wid] = m;
+            __syncthreads();
+            if (wid == 0) {
+                float bm = (lane < 8) ? warp_mx[lane] : 0.0f;
+#pragma unroll
+                for (int mask = 4; mask > 0; mask >>= 1) bm = fmaxf(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, mask));
+                if (lane == 0) row_amax = bm;
+            }
+            __syncthreads();
+
+            const float am_raw = row_amax;
+            const float am = am_raw * rscale;
+            const float inv_s = (am_raw > 0.0f) ? (127.0f / am_raw) : 0.0f;
+            const float fwd_s = am / 127.0f;
+            int32_t ssum = 0;
+            for (int c = tid; c < K; c += 256) {
+                int q = __float2int_rn(sm[c] * inv_s);
+                q = max(-127, min(127, q));
+                ssum += q;
+                if constexpr (WRITE_F16) {
+                    x_f16[size_t(row) * K + c] = __float2half_rn(float(q) * fwd_s);
+                } else {
+                    xq_i8[size_t(row) * K + c] = int8_t(q);
+                }
+            }
+            if constexpr (!WRITE_F16) {
+#pragma unroll
+                for (int mask = 16; mask > 0; mask >>= 1) ssum += __shfl_xor_sync(0xFFFFFFFFu, ssum, mask);
+                if (lane == 0) warp_sm[wid] = ssum;
+                __syncthreads();
+                if (wid == 0) {
+                    int32_t tot = (lane < 8) ? warp_sm[lane] : 0;
+#pragma unroll
+                    for (int mask = 4; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, mask);
+                    if (lane == 0) {
+                        xamax[row] = am;
+                        xsum[row]  = tot;
+                    }
+                }
+            }
+        } else {
+            half * dst = x_f16 + size_t(row) * K;
+            for (int c = tid; c < K; c += 256) {
+                dst[c] = __float2half_rn(sm[c] * rscale);
+            }
+        }
+        return;
+    }
+
+    // Chunked path for K > FITQ_ROT_TILE_CAP (requires rot_in <= FITQ_ROT_TILE_CAP and K % rot_in == 0).
     if constexpr (QUANT_TO_I8) {
         float m = 0.0f;
-        for (int c = tid; c < K; c += 256) {
-            m = fmaxf(m, fabsf(sm[c]));
+        for (int base = 0; base < K; base += FITQ_ROT_TILE_CAP) {
+            const int tile = min(FITQ_ROT_TILE_CAP, K - base);
+            load_rot_tile(base, tile);
+            for (int c = tid; c < tile; c += 256) {
+                m = fmaxf(m, fabsf(sm[c]));
+            }
+            __syncthreads();
         }
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, mask));
@@ -218,15 +286,20 @@ __global__ void __launch_bounds__(256) fitq_rot_in_kernel(
         const float inv_s = (am_raw > 0.0f) ? (127.0f / am_raw) : 0.0f;
         const float fwd_s = am / 127.0f;
         int32_t ssum = 0;
-        for (int c = tid; c < K; c += 256) {
-            int q = __float2int_rn(sm[c] * inv_s);
-            q = max(-127, min(127, q));
-            ssum += q;
-            if constexpr (WRITE_F16) {
-                x_f16[size_t(row) * K + c] = __float2half_rn(float(q) * fwd_s);
-            } else {
-                xq_i8[size_t(row) * K + c] = int8_t(q);
+        for (int base = 0; base < K; base += FITQ_ROT_TILE_CAP) {
+            const int tile = min(FITQ_ROT_TILE_CAP, K - base);
+            load_rot_tile(base, tile);
+            for (int c = tid; c < tile; c += 256) {
+                int q = __float2int_rn(sm[c] * inv_s);
+                q = max(-127, min(127, q));
+                ssum += q;
+                if constexpr (WRITE_F16) {
+                    x_f16[size_t(row) * K + base + c] = __float2half_rn(float(q) * fwd_s);
+                } else {
+                    xq_i8[size_t(row) * K + base + c] = int8_t(q);
+                }
             }
+            __syncthreads();
         }
         if constexpr (!WRITE_F16) {
 #pragma unroll
@@ -245,8 +318,13 @@ __global__ void __launch_bounds__(256) fitq_rot_in_kernel(
         }
     } else {
         half * dst = x_f16 + size_t(row) * K;
-        for (int c = tid; c < K; c += 256) {
-            dst[c] = __float2half_rn(sm[c] * rscale);
+        for (int base = 0; base < K; base += FITQ_ROT_TILE_CAP) {
+            const int tile = min(FITQ_ROT_TILE_CAP, K - base);
+            load_rot_tile(base, tile);
+            for (int c = tid; c < tile; c += 256) {
+                dst[base + c] = __float2half_rn(sm[c] * rscale);
+            }
+            __syncthreads();
         }
     }
 }
@@ -290,19 +368,32 @@ __global__ void __launch_bounds__(256) fitq_rot_quant_in_moe_kernel(
     const uint32_t * sign_in = desc.has_sign_in ? reinterpret_cast<const uint32_t *>(blob + desc.off_sign_in) : nullptr;
     const float * xr = x + size_t(tok) * ga.x_nb2 + size_t(slot % ga.ne11) * ga.x_nb1;
 
-    for (int c = tid; c < K; c += 256) {
-        float v = xr[c];
-        if (sign_in && ((sign_in[c >> 5] >> (c & 31)) & 1u)) v = -v;
-        sm[c] = v;
-    }
-    __syncthreads();
-
     const int rot_in = int(desc.rot_in);
-    fitq_fwht_smem(sm, K, rot_in, tid, wid, lane);
     const float rscale = (rot_in > 1) ? rsqrtf((float) rot_in) : 1.0f;
 
+    auto load_rot_tile = [&](int base, int tile) {
+        for (int c = tid; c < tile; c += 256) {
+            const int gc = base + c;
+            float v = xr[gc];
+            if (sign_in && ((sign_in[gc >> 5] >> (gc & 31)) & 1u)) v = -v;
+            sm[c] = v;
+        }
+        __syncthreads();
+        fitq_fwht_smem(sm, tile, rot_in, tid, wid, lane);
+    };
+
     float m = 0.0f;
-    for (int c = tid; c < K; c += 256) m = fmaxf(m, fabsf(sm[c]));
+    if (K <= FITQ_ROT_TILE_CAP) {
+        load_rot_tile(0, K);
+        for (int c = tid; c < K; c += 256) m = fmaxf(m, fabsf(sm[c]));
+    } else {
+        for (int base = 0; base < K; base += FITQ_ROT_TILE_CAP) {
+            const int tile = min(FITQ_ROT_TILE_CAP, K - base);
+            load_rot_tile(base, tile);
+            for (int c = tid; c < tile; c += 256) m = fmaxf(m, fabsf(sm[c]));
+            __syncthreads();
+        }
+    }
 #pragma unroll
     for (int mask = 16; mask > 0; mask >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, mask));
     if (lane == 0) warp_mx[wid] = m;
@@ -320,11 +411,25 @@ __global__ void __launch_bounds__(256) fitq_rot_quant_in_moe_kernel(
     const float inv_s = (am_raw > 0.0f) ? (127.0f / am_raw) : 0.0f;
     int32_t ssum = 0;
     int8_t * dst = xq_i8 + size_t(pair) * K;
-    for (int c = tid; c < K; c += 256) {
-        int q = __float2int_rn(sm[c] * inv_s);
-        q = max(-127, min(127, q));
-        ssum += q;
-        dst[c] = int8_t(q);
+    if (K <= FITQ_ROT_TILE_CAP) {
+        for (int c = tid; c < K; c += 256) {
+            int q = __float2int_rn(sm[c] * inv_s);
+            q = max(-127, min(127, q));
+            ssum += q;
+            dst[c] = int8_t(q);
+        }
+    } else {
+        for (int base = 0; base < K; base += FITQ_ROT_TILE_CAP) {
+            const int tile = min(FITQ_ROT_TILE_CAP, K - base);
+            load_rot_tile(base, tile);
+            for (int c = tid; c < tile; c += 256) {
+                int q = __float2int_rn(sm[c] * inv_s);
+                q = max(-127, min(127, q));
+                ssum += q;
+                dst[base + c] = int8_t(q);
+            }
+            __syncthreads();
+        }
     }
 #pragma unroll
     for (int mask = 16; mask > 0; mask >>= 1) ssum += __shfl_xor_sync(0xFFFFFFFFu, ssum, mask);
@@ -767,25 +872,38 @@ __global__ void __launch_bounds__(256) fitq_rot_quant_in_dense_dev_kernel(
     const int row  = blockIdx.x;
     const float * xr = x + size_t(row) * K;
 
-    for (int c = tid; c < K; c += 256) {
-        int src_c = c;
-        if (perm_n_kh > 0) {
-            const int h = c >> 7;
-            const int d = c & 127;
-            const int sh = (h % perm_ratio) * perm_n_kh + (h / perm_ratio);
-            src_c = (sh << 7) | d;
-        }
-        float v = xr[src_c];
-        if (sign_in && ((sign_in[c >> 5] >> (c & 31)) & 1u)) v = -v;
-        sm[c] = v;
-    }
-    __syncthreads();
-
-    fitq_fwht_smem(sm, K, rot_in, tid, wid, lane);
     const float rscale = (rot_in > 1) ? rsqrtf((float) rot_in) : 1.0f;
 
+    auto load_rot_tile = [&](int base, int tile) {
+        for (int c = tid; c < tile; c += 256) {
+            const int gc = base + c;
+            int src_c = gc;
+            if (perm_n_kh > 0) {
+                const int h = gc >> 7;
+                const int d = gc & 127;
+                const int sh = (h % perm_ratio) * perm_n_kh + (h / perm_ratio);
+                src_c = (sh << 7) | d;
+            }
+            float v = xr[src_c];
+            if (sign_in && ((sign_in[gc >> 5] >> (gc & 31)) & 1u)) v = -v;
+            sm[c] = v;
+        }
+        __syncthreads();
+        fitq_fwht_smem(sm, tile, rot_in, tid, wid, lane);
+    };
+
     float m = 0.0f;
-    for (int c = tid; c < K; c += 256) m = fmaxf(m, fabsf(sm[c]));
+    if (K <= FITQ_ROT_TILE_CAP) {
+        load_rot_tile(0, K);
+        for (int c = tid; c < K; c += 256) m = fmaxf(m, fabsf(sm[c]));
+    } else {
+        for (int base = 0; base < K; base += FITQ_ROT_TILE_CAP) {
+            const int tile = min(FITQ_ROT_TILE_CAP, K - base);
+            load_rot_tile(base, tile);
+            for (int c = tid; c < tile; c += 256) m = fmaxf(m, fabsf(sm[c]));
+            __syncthreads();
+        }
+    }
 #pragma unroll
     for (int mask = 16; mask > 0; mask >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, mask));
     if (lane == 0) warp_mx[wid] = m;
@@ -803,11 +921,25 @@ __global__ void __launch_bounds__(256) fitq_rot_quant_in_dense_dev_kernel(
     const float inv_s = (am_raw > 0.0f) ? (127.0f / am_raw) : 0.0f;
     int32_t ssum = 0;
     int8_t * dst = xq_i8 + size_t(row) * K;
-    for (int c = tid; c < K; c += 256) {
-        int q = __float2int_rn(sm[c] * inv_s);
-        q = max(-127, min(127, q));
-        ssum += q;
-        dst[c] = int8_t(q);
+    if (K <= FITQ_ROT_TILE_CAP) {
+        for (int c = tid; c < K; c += 256) {
+            int q = __float2int_rn(sm[c] * inv_s);
+            q = max(-127, min(127, q));
+            ssum += q;
+            dst[c] = int8_t(q);
+        }
+    } else {
+        for (int base = 0; base < K; base += FITQ_ROT_TILE_CAP) {
+            const int tile = min(FITQ_ROT_TILE_CAP, K - base);
+            load_rot_tile(base, tile);
+            for (int c = tid; c < tile; c += 256) {
+                int q = __float2int_rn(sm[c] * inv_s);
+                q = max(-127, min(127, q));
+                ssum += q;
+                dst[base + c] = int8_t(q);
+            }
+            __syncthreads();
+        }
     }
 #pragma unroll
     for (int mask = 16; mask > 0; mask >>= 1) ssum += __shfl_xor_sync(0xFFFFFFFFu, ssum, mask);
@@ -936,7 +1068,7 @@ static void fitq_mul_mat_slice(
     const half * s_row         = reinterpret_cast<const half *>(blob + desc.off_s_row);
     const uint32_t * sign_in   = desc.has_sign_in   ? reinterpret_cast<const uint32_t *>(blob + desc.off_sign_in)   : nullptr;
     const uint32_t * out_signs = desc.has_out_signs ? reinterpret_cast<const uint32_t *>(blob + desc.off_out_signs) : nullptr;
-    const size_t smem_in = size_t(K) * sizeof(float);
+    const size_t smem_in = size_t(std::min(K, FITQ_ROT_TILE_CAP)) * sizeof(float);
     const bool i8 = fitq_use_int8_act();
 
     if (i8 && M >= 1 && M <= FITQ_GEMV_MAX_M) {
@@ -1021,7 +1153,7 @@ bool ggml_cuda_fitq_supports_mul_mat(const ggml_tensor * dst) {
     if (!w || !x || w->type != GGML_TYPE_FITQ) return false;
     const int64_t k = w->op_params[0];
     const int64_t n = w->op_params[1];
-    return k > 0 && n > 0 && k % 16 == 0 && n % 16 == 0 && k <= 8192 &&
+    return k > 0 && n > 0 && k % 16 == 0 && n % 16 == 0 && k <= 65536 &&
            x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[0] == k &&
            dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst);
 }
@@ -1033,7 +1165,7 @@ bool ggml_cuda_fitq_supports_mul_mat_id(const ggml_tensor * dst) {
     if (!w || !x || !ids || w->type != GGML_TYPE_FITQ) return false;
     const int64_t k = w->op_params[0];
     const int64_t n = w->op_params[1];
-    return k > 0 && n > 0 && k % 16 == 0 && n % 16 == 0 && k <= 8192 &&
+    return k > 0 && n > 0 && k % 16 == 0 && n % 16 == 0 && k <= 65536 &&
            x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->ne[0] == k &&
            ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
            dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst);
@@ -1065,7 +1197,7 @@ void ggml_cuda_mul_mat_fitq(ggml_backend_cuda_context & ctx, const ggml_tensor *
         ggml_cuda_pool_alloc<int8_t>  xq(ctx.pool(), size_t(M) * K);
         ggml_cuda_pool_alloc<float>   xamax(ctx.pool(), size_t(M));
         ggml_cuda_pool_alloc<int32_t> xsum(ctx.pool(), size_t(M));
-        fitq_rot_quant_in_dense_dev_kernel<<<unsigned(M), 256, size_t(K) * sizeof(float), stream>>>(
+        fitq_rot_quant_in_dense_dev_kernel<<<unsigned(M), 256, size_t(std::min(K, FITQ_ROT_TILE_CAP)) * sizeof(float), stream>>>(
             blob, static_cast<const float *>(src1->data), xq.get(), xamax.get(), xsum.get(), K);
         const unsigned grid = unsigned(N / 16);
         switch (M) {
@@ -1112,7 +1244,7 @@ void ggml_cuda_mul_mat_id_fitq(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         ggml_cuda_pool_alloc<int8_t>  xq(ctx.pool(), size_t(pairs) * K);
         ggml_cuda_pool_alloc<float>   xamax(ctx.pool(), size_t(pairs));
         ggml_cuda_pool_alloc<int32_t> xsum(ctx.pool(), size_t(pairs));
-        fitq_rot_quant_in_moe_kernel<<<unsigned(pairs), 256, size_t(K) * sizeof(float), stream>>>(
+        fitq_rot_quant_in_moe_kernel<<<unsigned(pairs), 256, size_t(std::min(K, FITQ_ROT_TILE_CAP)) * sizeof(float), stream>>>(
             blob, static_cast<const float *>(x->data), xq.get(), xamax.get(), xsum.get(), K, ga);
 
         fitq_gemv_moe_kernel<<<dim3(unsigned(N / 16), unsigned(pairs)), 256, 0, stream>>>(

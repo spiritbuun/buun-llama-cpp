@@ -104,6 +104,9 @@ std::unique_ptr<llama_safetensors_importer> select_importer(
         if (llama_safetensors_qwen4exp_importer::probe(config)) {
             return std::make_unique<llama_fitq_qwen4exp_importer>(model_dir, *fitq_path, config);
         }
+        if (llama_safetensors_muse_glimmer_importer::probe(config)) {
+            return std::make_unique<llama_fitq_muse_glimmer_importer>(model_dir, *fitq_path, config);
+        }
         throw std::runtime_error("FITQ checkpoint in '" + model_dir.string() + "' uses an unsupported architecture");
     }
     static constexpr std::array<importer_registration, 7> importers = { {
