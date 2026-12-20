@@ -96,13 +96,11 @@ static __global__ void quantize_q8_1(
         }
     }
     float amax = fabsf(xi);
-    float sum = xi;
-
     amax = warp_reduce_max<QK8_1>(amax);
-    sum  = warp_reduce_sum<QK8_1>(sum);
 
     const float  d = amax / 127.0f;
     const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    const float sum = d * warp_reduce_sum<QK8_1>(int(q));
 
     if constexpr (swizzle_iq4) {
         y[ib].qs[2*(iqs % 16) + iqs/16] = q;
@@ -149,13 +147,11 @@ static __global__ void quantize_q8_1_multi(
     ggml_cuda_pdl_sync();
     const float xi = i0 < ne00 ? x[i1 * s01 + i0] : 0.0f;
     float amax = fabsf(xi);
-    float sum  = xi;
-
     amax = warp_reduce_max<QK8_1>(amax);
-    sum  = warp_reduce_sum<QK8_1>(sum);
 
     const float  d = amax / 127.0f;
     const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    const float sum = d * warp_reduce_sum<QK8_1>(int(q));
 
     y[ib].qs[iqs] = q;
     if (iqs == 0) {
@@ -209,9 +205,9 @@ static __global__ void quantize_fp8_q8_1(
         }
         // Keep the existing Q8_1 warp reduction and rounding order.
         const float amax = warp_reduce_max<QK8_1>(fabsf(xi));
-        const float sum = warp_reduce_sum<QK8_1>(xi);
         const float d = amax / 127.0f;
         const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+        const float sum = d * warp_reduce_sum<QK8_1>(int(q));
         y[col / QK8_1].qs[col % QK8_1] = q;
         if (col % QK8_1 == 0) {
             y[col / QK8_1].ds = make_half2(d, sum);
@@ -878,36 +874,22 @@ static __global__ void quantize_mmq_q8_1(
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFULL, amax, offset, WARP_SIZE));
     }
 
-    float sum;
-    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4 && !quantized_sum) {
-        sum = xi.x + xi.y + xi.z + xi.w;
-
-        // Calculate sums across vals_per_sum/4 threads.
-#pragma unroll
-        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
-            sum += __shfl_xor_sync(0xFFFFFFFFULL, sum, offset, WARP_SIZE);
-        }
-    }
-
-    const float d_inv = 127.0f / amax;
+    const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
     char4 q;
     q.x = roundf(xi.x*d_inv);
     q.y = roundf(xi.y*d_inv);
     q.z = roundf(xi.z*d_inv);
     q.w = roundf(xi.w*d_inv);
-    const float d = 1.0f / d_inv;
+    const float d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
 
-    if constexpr (quantized_sum) {
-        static_assert(ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4);
-        // MMVQ applies Q5's offset to the reconstructed Q8 activations, not to
-        // the original float sums. Preserve that correction when moving a head
-        // to MMQ; activation codes and their scales are unchanged.
+    float sum = 0.0f;
+    if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
         int qsum = int(q.x) + int(q.y) + int(q.z) + int(q.w);
 #pragma unroll
         for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
             qsum += __shfl_xor_sync(0xFFFFFFFFULL, qsum, offset, WARP_SIZE);
         }
-        sum = __half2float(__float2half(d)) * qsum;
+        sum = (quantized_sum ? __half2float(__float2half(d)) : d) * qsum;
     }
 
     // write the block once (normal) or to each of the token's compact rows (scatter)
@@ -1009,7 +991,6 @@ void quantize_mmq_swiglu_q8_1_cuda(const ggml_tensor * glu, void * vy, mmq_q8_1_
     const auto * gate = static_cast<const float *>(glu->src[0]->data);
     const auto * up   = static_cast<const float *>(glu->src[1]->data);
     if (layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-        // Q4_K needs the original activation sums for its minimum correction.
         quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4, false, false, true>
             <<<grid, CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 0, stream>>>(gate, nullptr, vy, cols, cols, 0, 0, cols, rows, 1, 0, up);
     } else {

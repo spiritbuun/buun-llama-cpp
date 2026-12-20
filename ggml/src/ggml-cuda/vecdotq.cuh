@@ -967,6 +967,11 @@ static __device__ __forceinline__ float vec_dot_q4_a32_q8_1(
     const block_q8_1 * bq8 = bq8_1 + iqs;
     // qs sits at byte 10 of a 74-byte block: 2-byte aligned, so 16-bit loads.
     const uint8_t * qs = bq4->qs + iqs*(QG4_A32/2);
+    // Center before the dot, as in MMQ. The independently rounded Q8_1
+    // scale and sum need not cancel exactly for codes at the zero point.
+    const uint8_t zp = bq4->z[iqs/2];
+    const int zero = iqs & 1 ? zp >> 4 : zp & 0x0F;
+    const int z4 = zero * 0x01010101;
 
     int sumi = 0;
 #pragma unroll
@@ -977,15 +982,12 @@ static __device__ __forceinline__ float vec_dot_q4_a32_q8_1(
         const int u_even = __byte_perm(u0, u1, 0x6420);
         const int u_odd  = __byte_perm(u0, u1, 0x7531);
 
-        sumi = ggml_cuda_dp4a(q & 0x0F0F0F0F, u_even, sumi);
-        sumi = ggml_cuda_dp4a((q >> 4) & 0x0F0F0F0F, u_odd, sumi);
+        sumi = ggml_cuda_dp4a(__vsub4(q & 0x0F0F0F0F, z4), u_even, sumi);
+        sumi = ggml_cuda_dp4a(__vsub4((q >> 4) & 0x0F0F0F0F, z4), u_odd, sumi);
     }
 
-    const uint8_t zp = bq4->z[iqs/2];
-    const int zero = iqs & 1 ? zp >> 4 : zp & 0x0F;
     const float d = __uint_as_float(uint32_t(bq4->d[iqs]) << 16);
-    const float2 ds8 = __half22float2(bq8->ds);
-    return d * (ds8.x*sumi - zero*ds8.y);
+    return d * (__low2float(bq8->ds) * sumi);
 }
 
 static __device__ __forceinline__ float vec_dot_q5_0_q8_1(

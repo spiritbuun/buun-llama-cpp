@@ -7713,6 +7713,68 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// Codes equal to the zero point must contribute zero even if quantization
+// changes the activation sum. On odd rows, keep a nonzero first weight in
+// each group so the reference has nonzero energy for NMSE.
+struct test_mul_mat_q8_correction : public test_mul_mat {
+    test_mul_mat_q8_correction(ggml_type type, int64_t batch) :
+        test_mul_mat(type, GGML_TYPE_F32, 16, batch, 256, {1, 1}, {1, 1}) {}
+
+    std::string vars() override { return test_mul_mat::vars() + ",zero_point=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_Q4_A32) {
+                std::vector<block_q4_a32> blocks(ggml_nelements(t) / QK4_A32);
+                for (size_t i = 0; i < blocks.size(); ++i) {
+                    auto & b = blocks[i];
+                    const bool odd = (i / (k / QK4_A32)) % 2;
+                    memset(b.z, 0xb3, sizeof(b.z));
+                    for (int g = 0; g < QK4_A32 / QG4_A32; ++g) {
+                        b.d[g] = ggml_fp32_to_bf16(1.0f / 16).bits;
+                        uint8_t * qs = b.qs + g*(QG4_A32/2);
+                        memset(qs, g % 2 ? 0xbb : 0x33, QG4_A32/2);
+                        qs[0] += odd;
+                    }
+                }
+                ggml_backend_tensor_set(t, blocks.data(), 0, ggml_nbytes(t));
+            } else if (t->type == GGML_TYPE_Q4_K) {
+                std::vector<block_q4_K> blocks(ggml_nelements(t) / QK_K);
+                for (size_t i = 0; i < blocks.size(); ++i) {
+                    auto & b = blocks[i];
+                    b.d = b.dmin = ggml_fp32_to_fp16(1.0f / 16);
+                    // Each group has scale 1 and minimum 8, so code 8 is zero.
+                    memset(b.scales, 1, 4);
+                    memset(b.scales + 4, 8, 4);
+                    memset(b.scales + 8, 0x81, 4);
+                    memset(b.qs, 0x88, sizeof(b.qs));
+                    for (int g = 0; g < 4; ++g) {
+                        b.qs[32*g] += i % 2 ? 0x11 : 0;
+                    }
+                }
+                ggml_backend_tensor_set(t, blocks.data(), 0, ggml_nbytes(t));
+            } else if (t->type == GGML_TYPE_Q4_0) {
+                std::vector<block_q4_0> blocks(ggml_nelements(t) / QK4_0);
+                for (size_t i = 0; i < blocks.size(); ++i) {
+                    auto & b = blocks[i];
+                    b.d = ggml_fp32_to_fp16(1.0f / 16);
+                    memset(b.qs, 0x88, sizeof(b.qs));
+                    b.qs[0] += (i / (k / QK4_0)) % 2;
+                }
+                ggml_backend_tensor_set(t, blocks.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "b") == 0) {
+                std::vector<float> x(ggml_nelements(t), 0.25f);
+                for (size_t i = 0; i < x.size(); i += QG4_A32) {
+                    x[i] = 127.0f; // Q8 step = 1, the other 31 values round to zero
+                }
+                ggml_backend_tensor_set(t, x.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // Real weight buffers are required for the SM86 hybrid prefill dispatch.
 struct test_mul_mat_q4_a32_prefill : public test_mul_mat {
     test_mul_mat_q4_a32_prefill(int64_t batch, int64_t width) :
@@ -14597,6 +14659,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_bnb4(GGML_TYPE_BNB_FP4));
     test_cases.emplace_back(new test_mul_mat_bnb4(GGML_TYPE_BNB_NF4, true));
     test_cases.emplace_back(new test_mul_mat_gptq_ao());
+
+    for (int64_t batch : { 1, 8 }) {
+        test_cases.emplace_back(new test_mul_mat_q8_correction(GGML_TYPE_Q4_A32, batch));
+        test_cases.emplace_back(new test_mul_mat_q8_correction(GGML_TYPE_Q4_0, batch));
+    }
+    test_cases.emplace_back(new test_mul_mat_q8_correction(GGML_TYPE_Q4_K, 128));
 
     // Source-faithful packed integer formats: n <= 8 exercises native MMVQ,
     // while n == 9 exercises the generic dequantize + cuBLAS fallback.
