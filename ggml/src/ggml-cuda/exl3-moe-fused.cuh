@@ -47,6 +47,8 @@ struct args {
     int * sync;                          // ticket, done, gu[pairs], c[pairs], d[k1/128]; zero at rest
     int k1, n1;
     int sh_k2;                           // shared expert half-bit width for moe_mix (0 = none)
+    int up_k2;                           // uniform routed up half-bit width (0 = EXL3_MIX)
+    int down_k2;                         // uniform routed down half-bit width (0 = EXL3_MIX)
     const void * sh_gate_w;              // optional [k1] scalar gate weight for shared expert
     bool sh_gate_bf16;
     bool sh_gate_round_x_bf16;
@@ -1001,7 +1003,6 @@ template <int SD>
 __device__ __noinline__ void prime_2tile_rare(int k2, uint32_t * sb, const uint8_t * B, int ntA, int kslices, int kt0, int nrows, int lane) {
     switch (k2) {
         case 2:  prime_2tile_hb<2,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
-        case 3:  prime_2tile_hb<3,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 14: prime_2tile_hb<14, SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 16: prime_2tile_hb<16, SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         default: break;
@@ -1013,7 +1014,6 @@ __device__ __noinline__ float4 dot_2tile_rare(int k2, uint32_t * sb, const uint8
         const uint32_t * sa, const float2 * sgs, int ng, int lane) {
     switch (k2) {
         case 2:  return dot_2tile_hb<2,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
-        case 3:  return dot_2tile_hb<3,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 14: return dot_2tile_hb<14, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 16: return dot_2tile_hb<16, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         default: return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1023,6 +1023,7 @@ __device__ __noinline__ float4 dot_2tile_rare(int k2, uint32_t * sb, const uint8
 template <int SD>
 __device__ __forceinline__ void prime_2tile_mix(int k2, uint32_t * sb, const uint8_t * B, int ntA, int kslices, int kt0, int nrows, int lane) {
     switch (k2) {
+        case 3:  prime_2tile_hb<3,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 4:  prime_2tile_hb<4,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 5:  prime_2tile_hb<5,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 6:  prime_2tile_hb<6,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
@@ -1038,6 +1039,7 @@ template <int SD>
 __device__ __forceinline__ float4 dot_2tile_mix(int k2, uint32_t * sb, const uint8_t * B, int ntA, int kslices, int kt0,
         const uint32_t * sa, const float2 * sgs, int ng, int lane) {
     switch (k2) {
+        case 3:  return dot_2tile_hb<3,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 4:  return dot_2tile_hb<4,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 5:  return dot_2tile_hb<5,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 6:  return dot_2tile_hb<6,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
@@ -1227,6 +1229,9 @@ __global__ void __launch_bounds__(128, 8) moe_mix_down_r_kernel(const args a) {
         if (shared) {
             B  = p.B;
             k2 = a.sh_k2;
+        } else if (a.down_k2 > 0) {
+            B  = p.B + size_t(expert) * p.s;
+            k2 = a.down_k2;
         } else {
             const uint64_t entry = reinterpret_cast<const uint64_t *>(p.B + sizeof(ggml_exl3_mix_header))[expert];
             B  = p.B + (entry >> 8);
@@ -1307,6 +1312,103 @@ __global__ void __launch_bounds__(128, 8) moe_mix_down_r_kernel(const args a) {
         }
     } else {
         a.out[col] = o;
+    }
+#else
+    GGML_UNUSED(a);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Non-persistent single-pass Stage 1 for n_tok == 1 non-gated EXL3/EXL3_MIX MoE (relu_clamp^2):
+// Grid (NB1, 1, P), 128 threads (4 warps x 2 tiles = 128 output cols).
+// Each CTA computes the full k1 dot product (k1 <= MAX_NG1 * 128) without partial buffers or atomics,
+// then applies had128 + svh + (relu(limit*tanh(x/limit)))^2 + down.suh + had128 + int8 quant directly into xq2/xs2.
+template <int SD = 3, int MAX_NG1 = 8>
+__global__ void __launch_bounds__(128, 8) moe_mix_up_relu_sqr_kernel(const args a) {
+#if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    __shared__ __align__(16) uint32_t sh_stage[4 * SD * 128];
+    __shared__ __align__(16) uint32_t sa[MAX_NG1 * 128];
+    __shared__ float2 sgs[MAX_NG1];
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nb1  = int(blockIdx.x);
+    const int pair = int(blockIdx.z);
+    const int expert = a.ids[pair];
+    if (expert < 0) return;
+
+    const int k1  = a.k1;
+    const int n1  = a.n1;
+    const int NB1 = n1 / 128;
+    const int ng1 = k1 / 128;
+
+    const proj & p = a.m[0][1];
+    const uint8_t * B;
+    int k2;
+    if (a.up_k2 > 0) {
+        B  = p.B + size_t(expert) * p.s;
+        k2 = a.up_k2;
+    } else {
+        const uint64_t entry = reinterpret_cast<const uint64_t *>(p.B + sizeof(ggml_exl3_mix_header))[expert];
+        B  = p.B + (entry >> 8);
+        k2 = int(entry & 0xFFu);
+    }
+
+    const int kslices = k1 / 16;
+    const int ntA = nb1 * 8 + warp * 2;
+    uint32_t * sb = sh_stage + warp * (SD * 128);
+
+    prime_2tile_mix<SD>(k2, sb, B, ntA, kslices, 0, ng1 * 8, lane);
+
+    for (int g = warp; g < ng1; g += 4) {
+        const int col = g * 128 + lane * 4;
+        const float4 xv = *reinterpret_cast<const float4 *>(a.x + col);
+        const float4 s  = ld_half4(p.suh + size_t(expert) * k1 + col);
+        float v0 = xv.x * s.x, v1 = xv.y * s.y, v2 = xv.z * s.z, v3 = xv.w * s.w;
+        exl3_had::had128(v0, v1, v2, v3, lane);
+        const float2 gs = quant_group_lin(v0, v1, v2, v3, lane, sa + g * 128);
+        if (lane == 0) sgs[g] = gs;
+    }
+    __syncthreads();
+
+    const float4 f = dot_2tile_mix<SD>(k2, sb, B, ntA, kslices, 0, sa, sgs, ng1, lane);
+    __syncthreads();
+
+    float * sh_out = reinterpret_cast<float *>(sh_stage);
+    if (!(lane & 3)) {
+        const int lc = warp * 32 + (lane >> 2);
+        sh_out[lc]      = f.x;
+        sh_out[lc + 8]  = f.y;
+        sh_out[lc + 16] = f.z;
+        sh_out[lc + 24] = f.w;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        const int c = nb1 * 128 + lane * 4;
+        float4 acc = *reinterpret_cast<const float4 *>(sh_out + lane * 4);
+        exl3_had::had128(acc.x, acc.y, acc.z, acc.w, lane);
+        const float4 sv = ld_half4(p.svh + size_t(expert) * n1 + c);
+        const float4 sd = ld_half4(a.m[0][2].suh + size_t(expert) * n1 + c);
+        const float h[4] = {
+            acc.x * exl3_had::SCALE * sv.x, acc.y * exl3_had::SCALE * sv.y,
+            acc.z * exl3_had::SCALE * sv.z, acc.w * exl3_had::SCALE * sv.w,
+        };
+        const float sdv[4] = { sd.x, sd.y, sd.z, sd.w };
+        const float inv_limit = a.limit > 0.0f ? (1.0f / a.limit) : 0.0f;
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float y = h[i];
+            if (a.limit > 0.0f) {
+                y = a.limit * tanhf(y * inv_limit);
+            }
+            y = y > 0.0f ? (y * y) : 0.0f;
+            v[i] = y * sdv[i];
+        }
+        exl3_had::had128(v[0], v[1], v[2], v[3], lane);
+        const float2 gs = quant_group_lin(v[0], v[1], v[2], v[3], lane, a.xq2 + (size_t(pair) * NB1 + nb1) * 128);
+        if (lane == 0) a.xs2[size_t(pair) * NB1 + nb1] = gs;
     }
 #else
     GGML_UNUSED(a);

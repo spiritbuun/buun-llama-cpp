@@ -107,6 +107,11 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     const ggml_tensor * sh_gate_w = nullptr, bool sh_gate_round_x_bf16 = false,
     const ggml_tensor * hc_res = nullptr, const ggml_tensor * hc_inj = nullptr, float hc_inj_scale = 0.0f);
 
+// Non-gated T == 1 mul1 EXL3/EXL3_MIX MoE layer in 2 launches: up MUL_MAT_ID -> [tanh clamp] -> relu -> sqr
+// -> down MUL_MAT_ID -> router-weighted expert sum into dst [k, 1].
+bool ggml_cuda_exl3_moe_fused_relu_sqr(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
+    const ggml_tensor * down, float limit, const ggml_tensor * weights, ggml_tensor * dst, bool dst_aliases_src);
+
 // CPU MoE-cache bridge: dot products of packed weights and pre-transformed
 // F16-rounded F32 activations. The caller owns both Hadamard transforms.
 void ggml_cuda_exl3_cache_mmv(const void * weights, ggml_type type,

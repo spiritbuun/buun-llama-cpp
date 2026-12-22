@@ -20401,6 +20401,63 @@ static int ggml_cuda_try_fuse(
         }
     }
 
+    // Non-gated EXL3 MoE layer at T == 1 decode: up MUL_MAT_ID -> [scale -> tanh -> scale ->] relu -> sqr
+    // -> down MUL_MAT_ID -> router-weighted expert reduction.
+    if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_is_exl3(node->src[0]->type) &&
+            node->src[2] != nullptr && node->src[2]->ne[1] == 1 &&
+            i + 4 < fuse_end && cuda_ctx->stream_context().concurrent_events.empty()) {
+        int off = 1;
+        float limit = 0.0f;
+        const ggml_tensor * act_in = node;
+        bool act_ok = true;
+        if (i + 7 < fuse_end &&
+                cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
+                cgraph->nodes[i + 2]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_TANH &&
+                cgraph->nodes[i + 3]->op == GGML_OP_SCALE) {
+            const ggml_tensor * sc1 = cgraph->nodes[i + 1];
+            const ggml_tensor * th  = cgraph->nodes[i + 2];
+            const ggml_tensor * sc2 = cgraph->nodes[i + 3];
+            const float s1 = ggml_get_op_params_f32(sc1, 0);
+            const float b1 = ggml_get_op_params_f32(sc1, 1);
+            const float s2 = ggml_get_op_params_f32(sc2, 0);
+            const float b2 = ggml_get_op_params_f32(sc2, 1);
+            if (sc1->src[0] == node && th->src[0] == sc1 && sc2->src[0] == th &&
+                    b1 == 0.0f && b2 == 0.0f && s2 > 0.0f && fabsf(s1 * s2 - 1.0f) < 1e-5f) {
+                limit  = s2;
+                act_in = sc2;
+                off    = 4;
+            } else {
+                act_ok = false;
+            }
+        }
+        if (act_ok && i + off + 3 < fuse_end) {
+            const ggml_tensor * rl   = cgraph->nodes[i + off + 0];
+            const ggml_tensor * sq   = cgraph->nodes[i + off + 1];
+            const ggml_tensor * down = cgraph->nodes[i + off + 2];
+            ggml_cuda_moe_weighted_reduction_match match;
+            if (rl->op == GGML_OP_UNARY && ggml_get_unary_op(rl) == GGML_UNARY_OP_RELU && rl->src[0] == act_in &&
+                    sq->op == GGML_OP_SQR && sq->src[0] == rl &&
+                    down->op == GGML_OP_MUL_MAT_ID && down->src[1] == sq &&
+                    ggml_cuda_match_moe_weighted_reduction(cgraph, i + off + 3, match) &&
+                    match.experts == down && match.expert_scale == nullptr &&
+                    i + off + 3 + match.node_count <= fuse_end) {
+                const int n = off + 3 + match.node_count;
+                const int out_idx = i + n - 1;
+                ggml_op ops[48];
+                if (n < 48) {
+                    for (int j = 0; j < n; ++j) {
+                        ops[j] = cgraph->nodes[i + j]->op;
+                    }
+                    const bool aliases = !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out_idx, 1);
+                    if (ggml_can_fuse_subgraph(cgraph, i, n, ops, &out_idx, 1) &&
+                            ggml_cuda_exl3_moe_fused_relu_sqr(*cuda_ctx, node, down, limit, match.weights, match.dst, aliases)) {
+                        return n - 1;
+                    }
+                }
+            }
+        }
+    }
+
     // CPU share for unfused routed EXL3 layers: up, gate, GLU and down, then (past any
     // hoisted shared-expert nodes) the weighted reduction that merges the host's rows
     if (node->op == GGML_OP_MUL_MAT_ID && ggml_cuda_is_exl3(node->src[0]->type) && i + 4 < cgraph->n_nodes &&

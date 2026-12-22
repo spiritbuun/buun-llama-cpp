@@ -2787,6 +2787,115 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
     return true;
 }
 
+bool ggml_cuda_exl3_moe_fused_relu_sqr(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
+        const ggml_tensor * down, float limit, const ggml_tensor * weights, ggml_tensor * dst, bool dst_aliases_src) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_EXL3_MOE_FUSED");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!enabled || GGML_CUDA_CC_IS_AMD(cc) || cc < GGML_CUDA_CC_AMPERE ||
+            ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE ||
+            exl3_int8_mode() == 0 || exl3_int8_mode() == 1) {
+        return false;
+    }
+    if (!up || !down || !weights || !dst ||
+            !up->src[0] || !up->src[1] || !up->src[2] || !up->src[3] || !up->src[4] ||
+            !down->src[0] || !down->src[2] || !down->src[3] || !down->src[4]) {
+        return false;
+    }
+    const ggml_tensor * wu = up->src[0];
+    const ggml_tensor * wd = down->src[0];
+    const ggml_tensor * x  = up->src[1];
+    const ggml_tensor * ids = up->src[2];
+    if (down->src[2] != ids || ids->ne[1] != 1 || x->ne[1] != 1 || x->ne[2] != 1 || x->ne[3] != 1) {
+        return false;
+    }
+    auto check_mm = [](const ggml_tensor * mm, int & out_k2) -> bool {
+        const ggml_tensor * w = mm->src[0];
+        ggml_moe_cache_route_table route;
+        if (!exl3_mul_mat_id_fast_shape(mm) || ggml_mmid_window_n_local(mm) != 0 ||
+                ggml_moe_cache_route_find(w->data, route) ||
+                mm->src[3]->type != GGML_TYPE_F16 || mm->src[4]->type != GGML_TYPE_F16 ||
+                !ggml_is_contiguous(mm->src[3]) || !ggml_is_contiguous(mm->src[4])) {
+            return false;
+        }
+        if (ggml_cuda_is_exl3_mixed(w->type)) {
+            out_k2 = 0;
+            return true;
+        }
+        if (ggml_cuda_is_exl3(w->type) && ggml_cuda_exl3_codebook(w->type) == 2) {
+            const int k2 = ggml_exl3_half_bits(w->type);
+            if (k2 >= 2 && k2 <= 16) {
+                out_k2 = k2;
+                return true;
+            }
+        }
+        return false;
+    };
+    int up_k2 = 0, down_k2 = 0;
+    if (!check_mm(up, up_k2) || !check_mm(down, down_k2)) {
+        return false;
+    }
+    const int k1 = int(up->src[4]->ne[0]);
+    const int n1 = int(up->src[3]->ne[0]);
+    const int n_used = int(ids->ne[0]);
+    if (k1 < 128 || k1 > 1024 || (k1 % 128) != 0 || n1 < 128 || (n1 % 128) != 0 ||
+            down->src[4]->ne[0] != n1 || down->src[3]->ne[0] != k1 ||
+            down->src[3]->ne[1] != up->src[3]->ne[1] ||
+            n_used < 1 || weights->nb[1] != sizeof(float) ||
+            dst->ne[0] != k1 || ggml_nrows(dst) != 1 || !ggml_is_contiguous(dst) ||
+            size_t(k1 / 128) > EXL3_INT8_COUNTERS) {
+        return false;
+    }
+    const int nb1 = n1 / 128;
+    const int nb2 = k1 / 128;
+    const int kw2 = (nb1 + 1) / 2; // NG_D = 2
+    ggml_cuda_pool_alloc<float>    part2(ctx.pool(), size_t(n_used) * kw2 * k1);
+    ggml_cuda_pool_alloc<uint32_t> xq2(ctx.pool(), size_t(n_used) * n1);
+    ggml_cuda_pool_alloc<float2>   xs2(ctx.pool(), size_t(n_used) * nb1 + 1);
+    ggml_cuda_pool_alloc<float>    out_tmp(ctx.pool());
+    if (dst_aliases_src) {
+        out_tmp.alloc(size_t(k1));
+    }
+
+    exl3_moe_fused::args a {};
+    a.m[0][1] = { static_cast<const uint8_t *>(wu->data), up_k2 ? wu->nb[2] : 0,
+                  static_cast<const half *>(up->src[4]->data), static_cast<const half *>(up->src[3]->data), nullptr };
+    a.m[0][2] = { static_cast<const uint8_t *>(wd->data), down_k2 ? wd->nb[2] : 0,
+                  static_cast<const half *>(down->src[4]->data), static_cast<const half *>(down->src[3]->data), nullptr };
+    a.x       = static_cast<const float *>(x->data);
+    a.x_nb1   = int(x->nb[2] / sizeof(float));
+    a.ids     = static_cast<const int32_t *>(ids->data);
+    a.ids_nb1 = int(ids->nb[1] / sizeof(int32_t));
+    a.w       = static_cast<const float *>(weights->data);
+    a.w_nb1   = int(weights->nb[2] / sizeof(float));
+    a.n_used  = n_used;
+    a.n_tok   = 1;
+    a.pairs   = n_used;
+    a.limit   = limit;
+    a.out     = dst_aliases_src ? out_tmp.get() : static_cast<float *>(dst->data);
+    a.part2   = part2.get();
+    a.xq2     = xq2.get();
+    a.xs2     = xs2.get();
+    a.sync    = exl3_int8_counters(ctx);
+    a.k1      = k1;
+    a.n1      = n1;
+    a.up_k2   = up_k2;
+    a.down_k2 = down_k2;
+
+    cudaStream_t stream = ctx.stream();
+    exl3_moe_fused::moe_mix_up_relu_sqr_kernel<3, 8><<<dim3(nb1, 1, n_used), 128, 0, stream>>>(a);
+    exl3_moe_fused::moe_mix_down_r_kernel<4, 2><<<dim3(nb2, kw2, n_used), 128, 0, stream>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+
+    if (dst_aliases_src) {
+        CUDA_CHECK(cudaMemcpyAsync(dst->data, a.out, size_t(k1) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    }
+    ggml_cuda_q8_cache_invalidate_range(ctx, dst->data, ggml_cuda_tensor_span_bytes(dst));
+    return true;
+}
+
 // The cache receives CPU-transformed activations and returns untransformed
 // dot products. It needs no NVIDIA MMA instructions; keep its accumulation
 // order and F16 codebook rounding identical to the CPU fallback on HIP too.
