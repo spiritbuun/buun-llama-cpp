@@ -8109,3 +8109,504 @@ bool ggml_cuda_op_nemochonk_hc_write(
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
+
+namespace {
+
+__global__ __launch_bounds__(256, 4) void nemochonk_gdp_conv3_silu_kernel(
+        const float * __restrict__ q_raw,
+        const float * __restrict__ k_raw,
+        const float * __restrict__ v_raw,
+        const float * state_in,
+        const float * __restrict__ conv_w,
+        float * state_out,
+        float * __restrict__ mixed_out,
+        int c_q,
+        int c_qk,
+        int channels) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) {
+        return;
+    }
+    float x_new;
+    if (c < c_q) {
+        x_new = q_raw[c];
+    } else if (c < c_qk) {
+        x_new = k_raw[c - c_q];
+    } else {
+        x_new = v_raw[c - c_qk];
+    }
+    const float * si = state_in + (size_t) c * 3;
+    const float s0 = si[0];
+    const float s1 = si[1];
+    const float s2 = si[2];
+
+    float * so = state_out + (size_t) c * 3;
+    so[0] = s1;
+    so[1] = s2;
+    so[2] = x_new;
+
+    const float4 w = reinterpret_cast<const float4 *>(conv_w)[c];
+    const float acc = fmaf(w.x, s0, fmaf(w.y, s1, fmaf(w.z, s2, w.w * x_new)));
+    mixed_out[c] = acc / (1.0f + expf(-acc));
+}
+
+__global__ __launch_bounds__(128, 8) void nemochonk_gdp_alpha_beta_bf16_kernel(
+        const nv_bfloat16 * __restrict__ w_beta,
+        const nv_bfloat16 * __restrict__ w_alpha,
+        const float * __restrict__ x,
+        const float * __restrict__ dt_b,
+        const float * __restrict__ ssm_a,
+        float * __restrict__ beta_out,
+        float * __restrict__ g_out,
+        int n_embd,
+        int n_beta,
+        int n_alpha,
+        bool has_clamp,
+        float clamp_min,
+        float clamp_max) {
+    const int bid = blockIdx.x;
+    const bool is_alpha = (bid < n_alpha);
+    const int row = is_alpha ? bid : (bid - n_alpha);
+    const nv_bfloat16 * w_row = (is_alpha ? w_alpha : w_beta) + (size_t) row * n_embd;
+
+    const int n_vec8 = n_embd >> 3;
+    const uint4  * w8 = reinterpret_cast<const uint4 *>(w_row);
+    const float4 * x4 = reinterpret_cast<const float4 *>(x);
+
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n_vec8; i += 128) {
+        const uint4  wv = w8[i];
+        const float4 xa = x4[i * 2 + 0];
+        const float4 xb = x4[i * 2 + 1];
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&wv.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&wv.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&wv.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&wv.w));
+        sum = fmaf(f0.x, xa.x, sum);
+        sum = fmaf(f0.y, xa.y, sum);
+        sum = fmaf(f1.x, xa.z, sum);
+        sum = fmaf(f1.y, xa.w, sum);
+        sum = fmaf(f2.x, xb.x, sum);
+        sum = fmaf(f2.y, xb.y, sum);
+        sum = fmaf(f3.x, xb.z, sum);
+        sum = fmaf(f3.y, xb.w, sum);
+    }
+
+    sum = warp_reduce_sum(sum);
+    __shared__ float smem[4];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) {
+        smem[warp] = sum;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 4) ? smem[lane] : 0.0f;
+        tot += __shfl_xor_sync(0xffffffffu, tot, 2);
+        tot += __shfl_xor_sync(0xffffffffu, tot, 1);
+        if (lane == 0) {
+            if (is_alpha) {
+                float v = tot + dt_b[row];
+                v = (v > 20.0f) ? v : log1pf(expf(v));
+                v *= ssm_a[row];
+                if (has_clamp) {
+                    v = fminf(clamp_max, fmaxf(clamp_min, v));
+                }
+                g_out[row] = v;
+            } else {
+                beta_out[row] = 1.0f / (1.0f + expf(-tot));
+            }
+        }
+    }
+}
+
+#if !defined(GGML_USE_HIP)
+struct nc_gdp_rms_scratch {
+    float        * head_sq  = nullptr;
+    unsigned int * head_cnt = nullptr;
+};
+
+static nc_gdp_rms_scratch nc_gdp_get_scratch(int device, int stream_no, cudaStream_t stream) {
+    static std::mutex mtx;
+    static nc_gdp_rms_scratch table[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
+    std::lock_guard<std::mutex> lock(mtx);
+    auto & e = table[device][stream_no];
+    if (e.head_sq == nullptr) {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone) {
+            return {};
+        }
+        ggml_cuda_set_device(device);
+        void * p = nullptr;
+        const size_t nbytes = 128 * sizeof(float) + 128 * sizeof(unsigned int);
+        CUDA_CHECK(cudaMalloc(&p, nbytes));
+        CUDA_CHECK(cudaMemset(p, 0, nbytes));
+        e.head_sq  = static_cast<float *>(p);
+        e.head_cnt = reinterpret_cast<unsigned int *>(e.head_sq + 128);
+    }
+    return e;
+}
+
+__global__ __launch_bounds__(128, 4) void nemochonk_gdp_rect128x64_r3_kernel(
+        const float * __restrict__ mixed,
+        const float * __restrict__ g_in,
+        const float * __restrict__ beta_in,
+        const float * __restrict__ g_raw,
+        const float * __restrict__ ssm_norm,
+        float * state,
+        float * __restrict__ dst,
+        float * head_sq,
+        unsigned int * head_cnt,
+        int H,
+        float eps_l2,
+        float eps_rms) {
+    // Grid: (H, 4), Block: (32, 4). Each warp owns 4 columns of v=64; 4 warps/CTA x 4 CTAs = 64 cols.
+    const int h    = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int col0 = blockIdx.y * 16 + warp * 4;
+
+    // State layout is [128, 128, H]: col c has 128 contiguous floats at head_state + c * 128.
+    // Columns [64..127] are permanently zero (v is zero-padded from 64 to 128), so only [0..63] are touched.
+    float * s_ptr = state + (size_t) h * (128 * 128) + (size_t) col0 * 128;
+
+    float s[4][4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            s[c][r] = s_ptr[c * 128 + r * 32 + lane];
+        }
+    }
+
+    auto load_l2_norm = [&](const float * src, float (&vec)[4]) {
+        float sq = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float val = src[r * 32 + lane];
+            vec[r] = val;
+            sq = fmaf(val, val, sq);
+        }
+        sq = warp_reduce_sum(sq);
+        const float inv = rsqrtf(sq + eps_l2);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            vec[r] *= inv;
+        }
+    };
+
+    const int hd = H * 128;
+    const int hv = H * 64;
+    const float * q_src  = mixed + (size_t) h * 128;
+    const float * k0_src = mixed + (size_t) hd + (size_t) h * 128;
+    const float * v0_src = mixed + (size_t) hd * 4 + (size_t) h * 64;
+
+    float k_reg[4];
+    const float decay0 = expf(g_in[h]);
+
+    // Step 0: apply decay0 and Householder update 0
+    {
+        load_l2_norm(k0_src, k_reg);
+        const float b0 = beta_in[h];
+        float kv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                kv[c] = fmaf(s[c][r], k_reg[r], kv[c]);
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                kv[c] += __shfl_xor_sync(0xffffffffu, kv[c], o);
+            }
+        }
+        float delta[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            delta[c] = (v0_src[col0 + c] - decay0 * kv[c]) * b0;
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                s[c][r] = fmaf(k_reg[r], delta[c], decay0 * s[c][r]);
+            }
+        }
+    }
+
+    // Step 1: Householder update 1 (decay = 1.0f)
+    {
+        load_l2_norm(k0_src + hd, k_reg);
+        const float b1 = beta_in[H + h];
+        const float * v1_src = v0_src + hv;
+        float kv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                kv[c] = fmaf(s[c][r], k_reg[r], kv[c]);
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                kv[c] += __shfl_xor_sync(0xffffffffu, kv[c], o);
+            }
+        }
+        float delta[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            delta[c] = (v1_src[col0 + c] - kv[c]) * b1;
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                s[c][r] = fmaf(k_reg[r], delta[c], s[c][r]);
+            }
+        }
+    }
+
+    // Step 2: Householder update 2 + query readout (scale = 1 / sqrt(128))
+    float out[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    {
+        load_l2_norm(k0_src + 2 * hd, k_reg);
+        float q_reg[4];
+        load_l2_norm(q_src, q_reg);
+        const float b2 = beta_in[2 * H + h];
+        const float * v2_src = v0_src + 2 * hv;
+        float kv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                kv[c] = fmaf(s[c][r], k_reg[r], kv[c]);
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                kv[c] += __shfl_xor_sync(0xffffffffu, kv[c], o);
+            }
+        }
+        float delta[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            delta[c] = (v2_src[col0 + c] - kv[c]) * b2;
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                s[c][r] = fmaf(k_reg[r], delta[c], s[c][r]);
+                out[c]  = fmaf(s[c][r], q_reg[r], out[c]);
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                out[c] += __shfl_xor_sync(0xffffffffu, out[c], o);
+            }
+        }
+    }
+
+    // Write back updated state [0..63] in place
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            s_ptr[c * 128 + r * 32 + lane] = s[c][r];
+        }
+    }
+
+    // Fused epilogue: out = rms_norm(out * scale * silu(g_raw)) * ssm_norm
+    __shared__ float sh_sq[4];
+    __shared__ bool  sh_is_last;
+
+    if (lane == 0) {
+        constexpr float scale = 0.08838834764831845f; // 1.0f / sqrtf(128.0f)
+        float w_sq = 0.0f;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int idx = h * 64 + col0 + c;
+            const float gv = g_raw[idx];
+            const float og = (out[c] * scale) * (gv / (1.0f + expf(-gv)));
+            dst[idx] = og;
+            w_sq = fmaf(og, og, w_sq);
+        }
+        sh_sq[warp] = w_sq;
+    }
+    __syncthreads();
+
+    if (warp == 0 && lane == 0) {
+        const float cta_sq = sh_sq[0] + sh_sq[1] + sh_sq[2] + sh_sq[3];
+        atomicAdd(head_sq + h, cta_sq);
+        __threadfence();
+        sh_is_last = (atomicInc(head_cnt + h, 3u) == 3u);
+    }
+    __syncthreads();
+
+    if (sh_is_last && warp == 0) {
+        const float tot_sq = __ldcg(head_sq + h);
+        if (lane == 0) {
+            head_sq[h] = 0.0f;
+        }
+        const float inv_rms = rsqrtf(tot_sq * (1.0f / 64.0f) + eps_rms);
+        const int base = h * 64;
+        const int c0 = lane;
+        const int c1 = lane + 32;
+        const float v0 = __ldcg(dst + base + c0);
+        const float v1 = __ldcg(dst + base + c1);
+        dst[base + c0] = v0 * inv_rms * ssm_norm[base + c0];
+        dst[base + c1] = v1 * inv_rms * ssm_norm[base + c1];
+    }
+}
+#endif
+
+} // namespace
+
+bool ggml_cuda_op_nemochonk_gdp_conv3_silu(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * q_raw,
+        const ggml_tensor * k_raw,
+        const ggml_tensor * v_raw,
+        const ggml_tensor * state_in,
+        const ggml_tensor * conv_w,
+        ggml_tensor * state_out,
+        ggml_tensor * mixed_out) {
+    if (!q_raw || !k_raw || !v_raw || !state_in || !conv_w || !state_out || !mixed_out ||
+            q_raw->type != GGML_TYPE_F32 || k_raw->type != GGML_TYPE_F32 || v_raw->type != GGML_TYPE_F32 ||
+            state_in->type != GGML_TYPE_F32 || conv_w->type != GGML_TYPE_F32 ||
+            state_out->type != GGML_TYPE_F32 || mixed_out->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(q_raw) || !ggml_is_contiguous(k_raw) || !ggml_is_contiguous(v_raw) ||
+            !ggml_is_contiguous(state_in) || !ggml_is_contiguous(conv_w) ||
+            !ggml_is_contiguous(state_out) || !ggml_is_contiguous(mixed_out) ||
+            !nc_hc_aligned16(conv_w->data)) {
+        return false;
+    }
+    const int64_t c_q = ggml_nelements(q_raw);
+    const int64_t c_k = ggml_nelements(k_raw);
+    const int64_t c_v = ggml_nelements(v_raw);
+    const int64_t channels = c_q + c_k + c_v;
+    if (conv_w->ne[0] != 4 || conv_w->ne[1] != channels ||
+            ggml_nelements(state_in) != 3 * channels || ggml_nelements(state_out) != 3 * channels ||
+            ggml_nelements(mixed_out) != channels || channels < 1) {
+        return false;
+    }
+    const int64_t blocks = (channels + 255) / 256;
+    nemochonk_gdp_conv3_silu_kernel<<<(unsigned) blocks, 256, 0, ctx.stream()>>>(
+        (const float *) q_raw->data,
+        (const float *) k_raw->data,
+        (const float *) v_raw->data,
+        (const float *) state_in->data,
+        (const float *) conv_w->data,
+        (float *) state_out->data,
+        (float *) mixed_out->data,
+        (int) c_q, (int) (c_q + c_k), (int) channels);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool ggml_cuda_op_nemochonk_gdp_alpha_beta_bf16(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_beta,
+        const ggml_tensor * w_alpha,
+        const ggml_tensor * x,
+        const ggml_tensor * dt_b,
+        const ggml_tensor * ssm_a,
+        ggml_tensor * beta_out,
+        ggml_tensor * g_out,
+        bool has_clamp,
+        float clamp_min,
+        float clamp_max) {
+    if (!w_beta || !w_alpha || !x || !dt_b || !ssm_a || !beta_out || !g_out ||
+            w_beta->type != GGML_TYPE_BF16 || w_alpha->type != GGML_TYPE_BF16 ||
+            x->type != GGML_TYPE_F32 || dt_b->type != GGML_TYPE_F32 || ssm_a->type != GGML_TYPE_F32 ||
+            beta_out->type != GGML_TYPE_F32 || g_out->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(w_beta) || !ggml_is_contiguous(w_alpha) || !ggml_is_contiguous(x) ||
+            !ggml_is_contiguous(dt_b) || !ggml_is_contiguous(ssm_a) ||
+            !ggml_is_contiguous(beta_out) || !ggml_is_contiguous(g_out)) {
+        return false;
+    }
+    const int64_t n_embd  = w_beta->ne[0];
+    const int64_t n_beta  = w_beta->ne[1];
+    const int64_t n_alpha = w_alpha->ne[1];
+    if (w_alpha->ne[0] != n_embd || (n_embd & 7) != 0 ||
+            ggml_nelements(x) != n_embd ||
+            ggml_nelements(dt_b) != n_alpha || ggml_nelements(ssm_a) != n_alpha ||
+            ggml_nelements(beta_out) != n_beta || ggml_nelements(g_out) != n_alpha ||
+            !nc_hc_aligned16(w_beta->data) || !nc_hc_aligned16(w_alpha->data) || !nc_hc_aligned16(x->data)) {
+        return false;
+    }
+    nemochonk_gdp_alpha_beta_bf16_kernel<<<(unsigned) (n_alpha + n_beta), 128, 0, ctx.stream()>>>(
+        (const nv_bfloat16 *) w_beta->data,
+        (const nv_bfloat16 *) w_alpha->data,
+        (const float *) x->data,
+        (const float *) dt_b->data,
+        (const float *) ssm_a->data,
+        (float *) beta_out->data,
+        (float *) g_out->data,
+        (int) n_embd, (int) n_beta, (int) n_alpha,
+        has_clamp, clamp_min, clamp_max);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool ggml_cuda_op_nemochonk_gdp_rect128x64_r3(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mixed,
+        const ggml_tensor * g,
+        const ggml_tensor * beta,
+        const ggml_tensor * g_raw,
+        const ggml_tensor * ssm_norm,
+        ggml_tensor * state_inplace,
+        ggml_tensor * dst,
+        int H,
+        float eps_l2,
+        float eps_rms) {
+#if defined(GGML_USE_HIP)
+    GGML_UNUSED_VARS(ctx, mixed, g, beta, g_raw, ssm_norm, state_inplace, dst, H, eps_l2, eps_rms);
+    return false;
+#else
+    if (!mixed || !g || !beta || !g_raw || !ssm_norm || !state_inplace || !dst ||
+            H < 1 || H > 128 ||
+            mixed->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || beta->type != GGML_TYPE_F32 ||
+            g_raw->type != GGML_TYPE_F32 || ssm_norm->type != GGML_TYPE_F32 ||
+            state_inplace->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(mixed) || !ggml_is_contiguous(g) || !ggml_is_contiguous(beta) ||
+            !ggml_is_contiguous(g_raw) || !ggml_is_contiguous(ssm_norm) ||
+            !ggml_is_contiguous(state_inplace) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const int64_t expected_mixed = (int64_t) H * (128 + 3 * (128 + 64));
+    if (ggml_nelements(mixed) != expected_mixed ||
+            ggml_nelements(g) != H || ggml_nelements(beta) != 3 * H ||
+            ggml_nelements(g_raw) != H * 64 || ggml_nelements(ssm_norm) != H * 64 ||
+            ggml_nelements(state_inplace) != (int64_t) H * 128 * 128 ||
+            ggml_nelements(dst) != H * 64) {
+        return false;
+    }
+    const nc_gdp_rms_scratch sc = nc_gdp_get_scratch(ctx.device, ctx.curr_stream_no, ctx.stream());
+    if (sc.head_sq == nullptr) {
+        return false;
+    }
+    nemochonk_gdp_rect128x64_r3_kernel<<<dim3((unsigned) H, 4), dim3(32, 4), 0, ctx.stream()>>>(
+        (const float *) mixed->data,
+        (const float *) g->data,
+        (const float *) beta->data,
+        (const float *) g_raw->data,
+        (const float *) ssm_norm->data,
+        (float *) state_inplace->data,
+        (float *) dst->data,
+        sc.head_sq, sc.head_cnt,
+        H, eps_l2, eps_rms);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#endif
+}

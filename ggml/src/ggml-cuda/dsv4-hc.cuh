@@ -103,3 +103,44 @@ bool ggml_cuda_op_ple_gate_norm(
         float scale,
         float clamp_min,
         float clamp_max);
+
+// Fused NemoChonk T == 1 GDP conv3 + state shift + SiLU (reads q_raw, k_raw, v_raw directly).
+bool ggml_cuda_op_nemochonk_gdp_conv3_silu(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * q_raw,
+        const ggml_tensor * k_raw,
+        const ggml_tensor * v_raw,
+        const ggml_tensor * state_in,
+        const ggml_tensor * conv_w,
+        ggml_tensor * state_out,
+        ggml_tensor * mixed_out);
+
+// Fused NemoChonk T == 1 GDP dual BF16 GEMV for ssm_beta (sigmoid) and ssm_alpha (+ dt_b -> softplus * a [-> clamp]).
+bool ggml_cuda_op_nemochonk_gdp_alpha_beta_bf16(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_beta,
+        const ggml_tensor * w_alpha,
+        const ggml_tensor * x,
+        const ggml_tensor * dt_b,
+        const ggml_tensor * ssm_a,
+        ggml_tensor * beta_out,
+        ggml_tensor * g_out,
+        bool has_clamp,
+        float clamp_min,
+        float clamp_max);
+
+// Fused NemoChonk T == 1 rectangular 128x64 r=3 Householder GDP recurrence:
+// reads q/k/v directly from mixed, L2-norms q/k in registers, updates only cols [0..64) of the
+// 128x128 state in place (halving state DRAM traffic), and applies silu(g_raw) -> RMSNorm(64) * ssm_norm.
+bool ggml_cuda_op_nemochonk_gdp_rect128x64_r3(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mixed,
+        const ggml_tensor * g,
+        const ggml_tensor * beta,
+        const ggml_tensor * g_raw,
+        const ggml_tensor * ssm_norm,
+        ggml_tensor * state_inplace,
+        ggml_tensor * dst,
+        int H,
+        float eps_l2,
+        float eps_rms);

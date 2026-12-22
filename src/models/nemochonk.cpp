@@ -425,6 +425,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
+    // Expand conv+silu and alpha/beta separately before the GDP recurrence so each fuses cleanly.
+    ggml_build_forward_expand(gf, mixed);
 
     auto part = [&](int64_t offset, int64_t width, int64_t steps) {
         return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
@@ -439,6 +441,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     if (hparams.ssm_decay_min < 0.0f) {
         g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
     }
+    ggml_build_forward_expand(gf, beta);
+    ggml_build_forward_expand(gf, g);
 
     // decay on the first update, read on the last one
     q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
@@ -447,7 +451,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     // the delta-net kernel expects a square state
     value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
     auto * states = inp->mctx->get_s_l(il);
-    auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
+    auto * state = ggml_reshape_4d(ctx0, build_rs_in(inp, states, hparams.n_embd_s(), s), d, d, h, s);
     auto * out = build_recurrent_attn(inp, states,
             ggml_reshape_4d(ctx0, q,     d, h, t*r, s),
             ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
@@ -459,5 +463,6 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, g_raw));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);
+    ggml_build_forward_expand(gf, out);
     return build_lora_mm(l.wo, out, l.wo_s, l.wo_in_s);
 }
