@@ -49,6 +49,10 @@ struct args {
     int sh_k2;                           // shared expert half-bit width for moe_mix (0 = none)
     int up_k2;                           // uniform routed up half-bit width (0 = EXL3_MIX)
     int down_k2;                         // uniform routed down half-bit width (0 = EXL3_MIX)
+    const float * routed_norm_w;         // optional trailing RMSNorm weight [k1] on routed sum
+    float routed_norm_eps;
+    float * rms_sq;                      // zero-at-rest single-float accumulator for trailing RMSNorm
+    unsigned int * rms_cnt;              // zero-at-rest single-uint barrier counter for trailing RMSNorm
     const void * sh_gate_w;              // optional [k1] scalar gate weight for shared expert
     bool sh_gate_bf16;
     bool sh_gate_round_x_bf16;
@@ -1404,6 +1408,31 @@ __global__ void __launch_bounds__(128, 8) moe_mix_down_r_kernel(const args a) {
         }
     } else {
         a.out[col] = o;
+        if (a.routed_norm_w != nullptr) {
+            float sq = warp_reduce_sum(o * o);
+            if (lane == 0) {
+                sh_red[warp] = sq;
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                const float blk_sq = sh_red[0] + sh_red[1] + sh_red[2] + sh_red[3];
+                atomicAdd(a.rms_sq, blk_sq);
+                __threadfence();
+                const unsigned int nb2_m1 = (unsigned int) (k1 / 128 - 1);
+                sh_last = (atomicInc(a.rms_cnt, nb2_m1) == nb2_m1);
+            }
+            __syncthreads();
+            if (sh_last) {
+                const float tot_sq = __ldcg(a.rms_sq);
+                if (threadIdx.x == 0) {
+                    *a.rms_sq = 0.0f;
+                }
+                const float inv_rms = rsqrtf(tot_sq / (float) k1 + a.routed_norm_eps);
+                for (int c_i = threadIdx.x; c_i < k1; c_i += 128) {
+                    a.out[c_i] = __ldcg(a.out + c_i) * inv_rms * a.routed_norm_w[c_i];
+                }
+            }
+        }
     }
 #else
     GGML_UNUSED(a);

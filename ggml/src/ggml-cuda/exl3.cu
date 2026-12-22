@@ -2788,7 +2788,8 @@ bool ggml_cuda_exl3_moe_fused(ggml_backend_cuda_context & ctx, const ggml_tensor
 }
 
 bool ggml_cuda_exl3_moe_fused_relu_sqr(ggml_backend_cuda_context & ctx, const ggml_tensor * up,
-        const ggml_tensor * down, float limit, const ggml_tensor * weights, ggml_tensor * dst, bool dst_aliases_src) {
+        const ggml_tensor * down, float limit, const ggml_tensor * weights, ggml_tensor * dst, bool dst_aliases_src,
+        const ggml_tensor * routed_norm_w, float routed_norm_eps) {
     static const bool enabled = [] {
         const char * e = getenv("GGML_EXL3_MOE_FUSED");
         return e == nullptr || atoi(e) != 0;
@@ -2802,6 +2803,10 @@ bool ggml_cuda_exl3_moe_fused_relu_sqr(ggml_backend_cuda_context & ctx, const gg
     if (!up || !down || !weights || !dst ||
             !up->src[0] || !up->src[1] || !up->src[2] || !up->src[3] || !up->src[4] ||
             !down->src[0] || !down->src[2] || !down->src[3] || !down->src[4]) {
+        return false;
+    }
+    if (routed_norm_w != nullptr &&
+            (routed_norm_w->type != GGML_TYPE_F32 || !ggml_is_contiguous(routed_norm_w))) {
         return false;
     }
     const ggml_tensor * wu = up->src[0];
@@ -2845,8 +2850,34 @@ bool ggml_cuda_exl3_moe_fused_relu_sqr(ggml_backend_cuda_context & ctx, const gg
             down->src[3]->ne[1] != up->src[3]->ne[1] ||
             n_used < 1 || weights->nb[1] != sizeof(float) ||
             dst->ne[0] != k1 || ggml_nrows(dst) != 1 || !ggml_is_contiguous(dst) ||
+            (routed_norm_w != nullptr && ggml_nelements(routed_norm_w) != k1) ||
             size_t(k1 / 128) > EXL3_INT8_COUNTERS) {
         return false;
+    }
+    float * rms_sq_ptr = nullptr;
+    unsigned int * rms_cnt_ptr = nullptr;
+    if (routed_norm_w != nullptr) {
+#if defined(GGML_USE_HIP)
+        return false;
+#else
+        struct exl3_moe_rms_scratch { float * sq = nullptr; unsigned int * cnt = nullptr; };
+        static exl3_moe_rms_scratch tbl[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
+        auto & sc = tbl[ctx.device][ctx.curr_stream_no];
+        if (sc.sq == nullptr) {
+            cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(ctx.stream(), &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+                return false;
+            }
+            ggml_cuda_set_device(ctx.device);
+            void * p = nullptr;
+            CUDA_CHECK(cudaMalloc(&p, 2 * sizeof(uint32_t)));
+            CUDA_CHECK(cudaMemset(p, 0, 2 * sizeof(uint32_t)));
+            sc.sq  = static_cast<float *>(p);
+            sc.cnt = reinterpret_cast<unsigned int *>(sc.sq + 1);
+        }
+        rms_sq_ptr  = sc.sq;
+        rms_cnt_ptr = sc.cnt;
+#endif
     }
     const int nb1 = n1 / 128;
     const int nb2 = k1 / 128;
@@ -2883,6 +2914,10 @@ bool ggml_cuda_exl3_moe_fused_relu_sqr(ggml_backend_cuda_context & ctx, const gg
     a.n1      = n1;
     a.up_k2   = up_k2;
     a.down_k2 = down_k2;
+    a.routed_norm_w   = routed_norm_w ? static_cast<const float *>(routed_norm_w->data) : nullptr;
+    a.routed_norm_eps = routed_norm_eps;
+    a.rms_sq          = rms_sq_ptr;
+    a.rms_cnt         = rms_cnt_ptr;
 
     static bool carveout_set[GGML_CUDA_MAX_DEVICES] = {};
     if (!carveout_set[ctx.device]) {

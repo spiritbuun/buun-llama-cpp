@@ -7650,6 +7650,29 @@ static __device__ __forceinline__ float nc_hc_block_reduce_sum(float val) {
     return smem[0];
 }
 
+template <int BLOCK>
+static __device__ __forceinline__ float2 nc_hc_block_reduce_sum2(float v0, float v1) {
+    v0 = warp_reduce_sum(v0);
+    v1 = warp_reduce_sum(v1);
+    __shared__ float2 smem[BLOCK / WARP_SIZE];
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    if (lane == 0) {
+        smem[warp] = make_float2(v0, v1);
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float2 wv = (lane < (BLOCK / WARP_SIZE)) ? smem[lane] : make_float2(0.0f, 0.0f);
+        wv.x = warp_reduce_sum(wv.x);
+        wv.y = warp_reduce_sum(wv.y);
+        if (lane == 0) {
+            smem[0] = wv;
+        }
+    }
+    __syncthreads();
+    return smem[0];
+}
+
 __global__ __launch_bounds__(NC_HC_BLOCK, 2) void nemochonk_hc3_read_rms_kernel(
         const float * __restrict__ w_read,
         const float * streams,
@@ -7876,18 +7899,23 @@ __global__ __launch_bounds__(NC_HC_BLOCK, 2) void nemochonk_hc3_write_read_rms_k
     }
 }
 
-template <bool WRITE_STREAMS>
-__global__ __launch_bounds__(NC_HC_V4_BLOCK, 4) void nemochonk_hc3_write_read_rms_vec4_kernel(
+template <bool WRITE_STREAMS, bool ADD_U2 = false, bool DUAL_READ = false, int MAX_ITERS = NC_HC_V4_MAX_ITERS>
+__global__ __launch_bounds__(NC_HC_V4_BLOCK, 2) void nemochonk_hc3_write_read_rms_vec4_kernel(
         const float * __restrict__ mix,
         const float * __restrict__ w_write,
         const float * streams_in,
         const float * update,
+        const float * update2,
         float * streams_out,
         const float * __restrict__ r_w,
         const float * __restrict__ norm_w,
         float * read_dst,
+        const float * __restrict__ r_w2,
+        const float * __restrict__ norm_w2,
+        float * read_dst2,
         int n_embd,
-        float eps) {
+        float eps,
+        float eps2) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int n_vec4 = n_embd >> 2;
@@ -7897,23 +7925,35 @@ __global__ __launch_bounds__(NC_HC_V4_BLOCK, 4) void nemochonk_hc3_write_read_rm
     const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
     const float w0  = w_write[0], w1 = w_write[1], w2 = w_write[2];
     const float r0  = r_w[0],     r1 = r_w[1],     r2 = r_w[2];
+    const float q0  = DUAL_READ ? r_w2[0] : 0.0f;
+    const float q1  = DUAL_READ ? r_w2[1] : 0.0f;
+    const float q2  = DUAL_READ ? r_w2[2] : 0.0f;
 
-    const float4 * si4 = reinterpret_cast<const float4 *>(streams_in + (size_t) t * n_embd * 3);
-    float4       * so4 = WRITE_STREAMS ? reinterpret_cast<float4 *>(streams_out + (size_t) t * n_embd * 3) : nullptr;
-    const float4 * u4  = reinterpret_cast<const float4 *>(update + (size_t) t * n_embd);
-    const float4 * nw4 = reinterpret_cast<const float4 *>(norm_w);
-    float4       * d4  = reinterpret_cast<float4 *>(read_dst + (size_t) t * n_embd);
+    const float4 * si4  = reinterpret_cast<const float4 *>(streams_in + (size_t) t * n_embd * 3);
+    float4       * so4  = WRITE_STREAMS ? reinterpret_cast<float4 *>(streams_out + (size_t) t * n_embd * 3) : nullptr;
+    const float4 * u4   = reinterpret_cast<const float4 *>(update + (size_t) t * n_embd);
+    const float4 * u24  = ADD_U2 ? reinterpret_cast<const float4 *>(update2 + (size_t) t * n_embd) : nullptr;
+    const float4 * nw4  = reinterpret_cast<const float4 *>(norm_w);
+    float4       * d4   = reinterpret_cast<float4 *>(read_dst + (size_t) t * n_embd);
+    const float4 * nw24 = DUAL_READ ? reinterpret_cast<const float4 *>(norm_w2) : nullptr;
+    float4       * d24  = DUAL_READ ? reinterpret_cast<float4 *>(read_dst2 + (size_t) t * n_embd) : nullptr;
 
-    float4 vals[NC_HC_V4_MAX_ITERS];
+    float4 vals[MAX_ITERS];
+    float4 vals2[DUAL_READ ? MAX_ITERS : 1];
     float sq = 0.0f;
+    float sq2 = 0.0f;
 #pragma unroll
-    for (int k = 0; k < NC_HC_V4_MAX_ITERS; ++k) {
+    for (int k = 0; k < MAX_ITERS; ++k) {
         const int vi = tid + k * NC_HC_V4_BLOCK;
         if (vi < n_vec4) {
             const float4 a = si4[vi * 3 + 0];
             const float4 b = si4[vi * 3 + 1];
             const float4 c = si4[vi * 3 + 2];
-            const float4 u = u4[vi];
+            float4 u = u4[vi];
+            if constexpr (ADD_U2) {
+                const float4 ub = u24[vi];
+                u.x += ub.x; u.y += ub.y; u.z += ub.z; u.w += ub.w;
+            }
 
             const float y00 = fmaf(m00, a.x, fmaf(m01, a.y, fmaf(m02, a.z, w0 * u.x)));
             const float y10 = fmaf(m10, a.x, fmaf(m11, a.y, fmaf(m12, a.z, w1 * u.x)));
@@ -7943,19 +7983,61 @@ __global__ __launch_bounds__(NC_HC_V4_BLOCK, 4) void nemochonk_hc3_write_read_rm
             const float v3 = fmaf(r0, y03, fmaf(r1, y13, r2 * y23));
             vals[k] = make_float4(v0, v1, v2, v3);
             sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3, sq))));
+
+            if constexpr (DUAL_READ) {
+                const float p0 = fmaf(q0, y00, fmaf(q1, y10, q2 * y20));
+                const float p1 = fmaf(q0, y01, fmaf(q1, y11, q2 * y21));
+                const float p2 = fmaf(q0, y02, fmaf(q1, y12, q2 * y22));
+                const float p3 = fmaf(q0, y03, fmaf(q1, y13, q2 * y23));
+                vals2[k] = make_float4(p0, p1, p2, p3);
+                sq2 = fmaf(p0, p0, fmaf(p1, p1, fmaf(p2, p2, fmaf(p3, p3, sq2))));
+            }
         }
     }
-    const float inv_rms = rsqrtf(nc_hc_block_reduce_sum<NC_HC_V4_BLOCK>(sq) / (float) n_embd + eps);
+    float inv_rms = 0.0f;
+    float inv_rms2 = 0.0f;
+    if constexpr (DUAL_READ) {
+        const float2 sqs = nc_hc_block_reduce_sum2<NC_HC_V4_BLOCK>(sq, sq2);
+        inv_rms  = rsqrtf(sqs.x / (float) n_embd + eps);
+        inv_rms2 = rsqrtf(sqs.y / (float) n_embd + eps2);
+    } else {
+        inv_rms = rsqrtf(nc_hc_block_reduce_sum<NC_HC_V4_BLOCK>(sq) / (float) n_embd + eps);
+    }
 #pragma unroll
-    for (int k = 0; k < NC_HC_V4_MAX_ITERS; ++k) {
+    for (int k = 0; k < MAX_ITERS; ++k) {
         const int vi = tid + k * NC_HC_V4_BLOCK;
         if (vi < n_vec4) {
             const float4 nw = nw4[vi];
             const float4 v  = vals[k];
             d4[vi] = make_float4(v.x * inv_rms * nw.x, v.y * inv_rms * nw.y,
                                  v.z * inv_rms * nw.z, v.w * inv_rms * nw.w);
+            if constexpr (DUAL_READ) {
+                const float4 nw2 = nw24[vi];
+                const float4 v2  = vals2[k];
+                d24[vi] = make_float4(v2.x * inv_rms2 * nw2.x, v2.y * inv_rms2 * nw2.y,
+                                      v2.z * inv_rms2 * nw2.z, v2.w * inv_rms2 * nw2.w);
+            }
         }
     }
+}
+
+__global__ __launch_bounds__(256, 4) void relu_clamp_sqr_f32_vec4_kernel(
+        const float4 * __restrict__ src,
+        float4 * __restrict__ dst,
+        int n_vec4,
+        float limit,
+        float inv_limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_vec4) {
+        return;
+    }
+    const float4 v = src[i];
+    auto fn = [limit, inv_limit](float x) {
+        if (x <= 0.0f) return 0.0f;
+        const float y = limit * tanhf(x * inv_limit);
+        return y * y;
+    };
+    dst[i] = make_float4(fn(v.x), fn(v.y), fn(v.z), fn(v.w));
 }
 
 static inline bool nc_hc_aligned16(const void * p) {
@@ -8017,10 +8099,16 @@ bool ggml_cuda_op_nemochonk_hc_write(
         const ggml_tensor * r_w,
         const ggml_tensor * norm_w,
         ggml_tensor * read_dst,
-        float eps) {
+        float eps,
+        const ggml_tensor * update2,
+        const ggml_tensor * r_w2,
+        const ggml_tensor * norm_w2,
+        ggml_tensor * read_dst2,
+        float eps2) {
     if (!mix || !w_write || !streams_in || !update || (streams_out == nullptr && read_dst == nullptr) ||
             mix->type != GGML_TYPE_F32 || w_write->type != GGML_TYPE_F32 ||
             streams_in->type != GGML_TYPE_F32 || update->type != GGML_TYPE_F32 ||
+            (update2 != nullptr && (update2->type != GGML_TYPE_F32 || !ggml_is_contiguous(update2))) ||
             (streams_out != nullptr && streams_out->type != GGML_TYPE_F32) ||
             !ggml_is_contiguous(mix) || !ggml_is_contiguous(w_write) ||
             !ggml_is_contiguous(streams_in) || !ggml_is_contiguous(update) ||
@@ -8033,7 +8121,8 @@ bool ggml_cuda_op_nemochonk_hc_write(
             streams_in->ne[0] != 3 || streams_in->ne[2] != 1 || streams_in->ne[3] != 1 ||
             (streams_out != nullptr && (streams_out->ne[0] != 3 || streams_out->ne[1] != total_cols ||
                 streams_out->ne[2] != 1 || streams_out->ne[3] != 1)) ||
-            ggml_nelements(update) != total_cols || total_cols < 1) {
+            ggml_nelements(update) != total_cols ||
+            (update2 != nullptr && ggml_nelements(update2) != total_cols) || total_cols < 1) {
         return false;
     }
     if (read_dst != nullptr) {
@@ -8049,17 +8138,58 @@ bool ggml_cuda_op_nemochonk_hc_write(
                 n_embd < 1 || n_embd > NC_HC_BLOCK * NC_HC_MAX_ITERS || n_tokens < 1 || n_tokens > 65535) {
             return false;
         }
+        const bool has_r2 = (read_dst2 != nullptr);
+        if (has_r2) {
+            if (!r_w2 || !norm_w2 ||
+                    r_w2->type != GGML_TYPE_F32 || norm_w2->type != GGML_TYPE_F32 || read_dst2->type != GGML_TYPE_F32 ||
+                    !ggml_is_contiguous(r_w2) || !ggml_is_contiguous(norm_w2) || !ggml_is_contiguous(read_dst2) ||
+                    ggml_nelements(r_w2) != 3 || read_dst2->ne[0] != n_embd || read_dst2->ne[1] != n_tokens ||
+                    read_dst2->ne[2] != 1 || read_dst2->ne[3] != 1 || ggml_nelements(norm_w2) != n_embd) {
+                return false;
+            }
+        }
         const bool use_vec4 = (n_embd & 3) == 0 && n_embd <= NC_HC_V4_BLOCK * NC_HC_V4_MAX_ITERS * 4 &&
             nc_hc_aligned16(streams_in->data) && nc_hc_aligned16(update->data) &&
+            (update2 == nullptr || nc_hc_aligned16(update2->data)) &&
             (streams_out == nullptr || nc_hc_aligned16(streams_out->data)) &&
-            nc_hc_aligned16(norm_w->data) && nc_hc_aligned16(read_dst->data);
+            nc_hc_aligned16(norm_w->data) && nc_hc_aligned16(read_dst->data) &&
+            (!has_r2 || (nc_hc_aligned16(norm_w2->data) && nc_hc_aligned16(read_dst2->data)));
+        if (!use_vec4 && (update2 != nullptr || has_r2)) {
+            return false;
+        }
+        const float * u2_p  = update2 ? (const float *) update2->data : nullptr;
+        const float * rw2_p = has_r2 ? (const float *) r_w2->data : nullptr;
+        const float * nw2_p = has_r2 ? (const float *) norm_w2->data : nullptr;
+        float       * d2_p  = has_r2 ? (float *) read_dst2->data : nullptr;
         if (streams_out != nullptr) {
             if (use_vec4) {
-                nemochonk_hc3_write_read_rms_vec4_kernel<true><<<(unsigned) n_tokens, NC_HC_V4_BLOCK, 0, ctx.stream()>>>(
-                    (const float *) mix->data, (const float *) w_write->data,
-                    (const float *) streams_in->data, (const float *) update->data,
-                    (float *) streams_out->data, (const float *) r_w->data,
-                    (const float *) norm_w->data, (float *) read_dst->data, (int) n_embd, eps);
+                const bool small_d = (n_embd <= 4096);
+                auto launch_wr = [&](auto add_tag, auto dual_tag) {
+                    constexpr bool AU = decltype(add_tag)::value;
+                    constexpr bool DR = decltype(dual_tag)::value;
+                    if (small_d) {
+                        nemochonk_hc3_write_read_rms_vec4_kernel<true, AU, DR, 4><<<(unsigned) n_tokens, NC_HC_V4_BLOCK, 0, ctx.stream()>>>(
+                            (const float *) mix->data, (const float *) w_write->data,
+                            (const float *) streams_in->data, (const float *) update->data, u2_p,
+                            (float *) streams_out->data, (const float *) r_w->data,
+                            (const float *) norm_w->data, (float *) read_dst->data,
+                            rw2_p, nw2_p, d2_p, (int) n_embd, eps, eps2);
+                    } else {
+                        nemochonk_hc3_write_read_rms_vec4_kernel<true, AU, DR, NC_HC_V4_MAX_ITERS><<<(unsigned) n_tokens, NC_HC_V4_BLOCK, 0, ctx.stream()>>>(
+                            (const float *) mix->data, (const float *) w_write->data,
+                            (const float *) streams_in->data, (const float *) update->data, u2_p,
+                            (float *) streams_out->data, (const float *) r_w->data,
+                            (const float *) norm_w->data, (float *) read_dst->data,
+                            rw2_p, nw2_p, d2_p, (int) n_embd, eps, eps2);
+                    }
+                };
+                if (update2 != nullptr) {
+                    if (has_r2) { launch_wr(std::true_type{}, std::true_type{}); }
+                    else        { launch_wr(std::true_type{}, std::false_type{}); }
+                } else {
+                    if (has_r2) { launch_wr(std::false_type{}, std::true_type{}); }
+                    else        { launch_wr(std::false_type{}, std::false_type{}); }
+                }
             } else {
                 nemochonk_hc3_write_read_rms_kernel<true><<<(unsigned) n_tokens, NC_HC_BLOCK, 0, ctx.stream()>>>(
                     (const float *) mix->data, (const float *) w_write->data,
@@ -8068,22 +8198,37 @@ bool ggml_cuda_op_nemochonk_hc_write(
                     (const float *) norm_w->data, (float *) read_dst->data, (int) n_embd, eps);
             }
         } else {
-            if (use_vec4) {
-                nemochonk_hc3_write_read_rms_vec4_kernel<false><<<(unsigned) n_tokens, NC_HC_V4_BLOCK, 0, ctx.stream()>>>(
-                    (const float *) mix->data, (const float *) w_write->data,
-                    (const float *) streams_in->data, (const float *) update->data,
-                    nullptr, (const float *) r_w->data,
-                    (const float *) norm_w->data, (float *) read_dst->data, (int) n_embd, eps);
-            } else {
+            if (use_vec4 && !has_r2) {
+                if (update2 != nullptr) {
+                    nemochonk_hc3_write_read_rms_vec4_kernel<false, true, false><<<(unsigned) n_tokens, NC_HC_V4_BLOCK, 0, ctx.stream()>>>(
+                        (const float *) mix->data, (const float *) w_write->data,
+                        (const float *) streams_in->data, (const float *) update->data, u2_p,
+                        nullptr, (const float *) r_w->data,
+                        (const float *) norm_w->data, (float *) read_dst->data,
+                        nullptr, nullptr, nullptr, (int) n_embd, eps, 0.0f);
+                } else {
+                    nemochonk_hc3_write_read_rms_vec4_kernel<false, false, false><<<(unsigned) n_tokens, NC_HC_V4_BLOCK, 0, ctx.stream()>>>(
+                        (const float *) mix->data, (const float *) w_write->data,
+                        (const float *) streams_in->data, (const float *) update->data, nullptr,
+                        nullptr, (const float *) r_w->data,
+                        (const float *) norm_w->data, (float *) read_dst->data,
+                        nullptr, nullptr, nullptr, (int) n_embd, eps, 0.0f);
+                }
+            } else if (!has_r2 && update2 == nullptr) {
                 nemochonk_hc3_write_read_rms_kernel<false><<<(unsigned) n_tokens, NC_HC_BLOCK, 0, ctx.stream()>>>(
                     (const float *) mix->data, (const float *) w_write->data,
                     (const float *) streams_in->data, (const float *) update->data,
                     nullptr, (const float *) r_w->data,
                     (const float *) norm_w->data, (float *) read_dst->data, (int) n_embd, eps);
+            } else {
+                return false;
             }
         }
         CUDA_CHECK(cudaGetLastError());
         return true;
+    }
+    if (update2 != nullptr || read_dst2 != nullptr) {
+        return false;
     }
     if ((total_cols & 3) == 0 &&
             nc_hc_aligned16(streams_in->data) && nc_hc_aligned16(update->data) && nc_hc_aligned16(streams_out->data)) {
@@ -8609,4 +8754,32 @@ bool ggml_cuda_op_nemochonk_gdp_rect128x64_r3(
     CUDA_CHECK(cudaGetLastError());
     return true;
 #endif
+}
+
+bool ggml_cuda_op_relu_clamp_sqr(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src,
+        ggml_tensor * dst,
+        float limit) {
+    if (!src || !dst || limit <= 0.0f ||
+            src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(src) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const int64_t ne = ggml_nelements(src);
+    if (ne != ggml_nelements(dst) || ne < 4 || (ne & 3) != 0 ||
+            !nc_hc_aligned16(src->data) || !nc_hc_aligned16(dst->data)) {
+        return false;
+    }
+    const int64_t n_vec4 = ne >> 2;
+    const int64_t blocks = (n_vec4 + 255) / 256;
+    if (blocks > 2147483647LL) {
+        return false;
+    }
+    relu_clamp_sqr_f32_vec4_kernel<<<(unsigned) blocks, 256, 0, ctx.stream()>>>(
+        (const float4 *) src->data,
+        (float4 *) dst->data,
+        (int) n_vec4, limit, 1.0f / limit);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }

@@ -358,6 +358,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             l.ffn_up_exps_s, nullptr, l.ffn_down_exps_s, nullptr,
             l.ffn_up_exps_in_s, nullptr, l.ffn_down_exps_in_s);
     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+    // Keep ffn_routed_norm immediately after build_moe_ffn so EXL3 MoE fuses the norm in-place.
+    ggml_build_forward_expand(gf, latent);
     ggml_tensor * shexp_act = shexp_up;
     if (hparams.relu_clamp > 0.0f) {
         shexp_act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, shexp_act, 1.0f / hparams.relu_clamp)), hparams.relu_clamp);

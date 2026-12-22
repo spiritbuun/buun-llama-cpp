@@ -84,7 +84,19 @@ bool ggml_cuda_op_nemochonk_hc_write(
         const ggml_tensor * r_w = nullptr,
         const ggml_tensor * norm_w = nullptr,
         ggml_tensor * read_dst = nullptr,
-        float eps = 0.0f);
+        float eps = 0.0f,
+        const ggml_tensor * update2 = nullptr,
+        const ggml_tensor * r_w2 = nullptr,
+        const ggml_tensor * norm_w2 = nullptr,
+        ggml_tensor * read_dst2 = nullptr,
+        float eps2 = 0.0f);
+
+// Fused 1-pass relu(limit * tanh(x / limit))^2 elementwise kernel (F32, float4-vectorized).
+bool ggml_cuda_op_relu_clamp_sqr(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src,
+        ggml_tensor * dst,
+        float limit);
 
 // Fused Qwen4 PLE key-norm + dot + signed-sqrt sigmoid gate + value broadcast-mul + conv-norm:
 // Collapses 15 PLE post-GEMV ops into a single 1-pass CTA-per-(stream, token) kernel producing

@@ -925,6 +925,165 @@ static __global__ void router_gemv_t1_topk_bf16_rn(const nv_bfloat16 * __restric
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// High-occupancy T == 1 BF16 router GEMV + cooperative 4-warp top-k for 512 experts with sigmoid + bias:
+// 128 threads (4 warps), RPB = 2 (256 CTAs), STEP = 1024 (3 full passes for k = 3072, zero idle threads).
+// Stores logits/selection scores in shared memory inside the last-block tail only, keeping registers ~36
+// instead of ~142 so GEMV runs at full SM occupancy.
+__launch_bounds__(128, 8)
+static __global__ void router_gemv_t1_topk512_bf16_sigmoid_bias(
+        const nv_bfloat16 * __restrict__ w,
+        const float * __restrict__ x,
+        float * __restrict__ logits,
+        float * __restrict__ weights,
+        int32_t * __restrict__ ids,
+        const float * __restrict__ bias,
+        unsigned int * ticket_counter,
+        const int k,
+        const int64_t s_w,
+        const int n_expert_used,
+        const float clamp_val,
+        const float scale_val,
+        const float norm_bias) {
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid  = warp * WARP_SIZE + lane; // 0..127
+    const int row0 = blockIdx.x * 2;
+
+    constexpr int STEP = 128 * 8; // 1024 elements per pass
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    const nv_bfloat16 * w0_p = w + int64_t(row0 + 0) * s_w;
+    const nv_bfloat16 * w1_p = w + int64_t(row0 + 1) * s_w;
+
+    ggml_cuda_pdl_sync();
+    for (int c = tid * 8; c < k; c += STEP) {
+        const float4 x0 = *reinterpret_cast<const float4 *>(x + c);
+        const float4 x1 = *reinterpret_cast<const float4 *>(x + c + 4);
+        const int4 r0 = router_load_bf16_cs(w0_p + c);
+        const int4 r1 = router_load_bf16_cs(w1_p + c);
+        const nv_bfloat162 * h0 = reinterpret_cast<const nv_bfloat162 *>(&r0);
+        const nv_bfloat162 * h1 = reinterpret_cast<const nv_bfloat162 *>(&r1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const float2 a0 = __bfloat1622float2(h0[0]), a1 = __bfloat1622float2(h0[1]);
+        const float2 a2 = __bfloat1622float2(h0[2]), a3 = __bfloat1622float2(h0[3]);
+        const float2 b0 = __bfloat1622float2(h1[0]), b1 = __bfloat1622float2(h1[1]);
+        const float2 b2 = __bfloat1622float2(h1[2]), b3 = __bfloat1622float2(h1[3]);
+#else
+        const float2 a0 = make_float2(__bfloat162float(h0[0].x), __bfloat162float(h0[0].y));
+        const float2 a1 = make_float2(__bfloat162float(h0[1].x), __bfloat162float(h0[1].y));
+        const float2 a2 = make_float2(__bfloat162float(h0[2].x), __bfloat162float(h0[2].y));
+        const float2 a3 = make_float2(__bfloat162float(h0[3].x), __bfloat162float(h0[3].y));
+        const float2 b0 = make_float2(__bfloat162float(h1[0].x), __bfloat162float(h1[0].y));
+        const float2 b1 = make_float2(__bfloat162float(h1[1].x), __bfloat162float(h1[1].y));
+        const float2 b2 = make_float2(__bfloat162float(h1[2].x), __bfloat162float(h1[2].y));
+        const float2 b3 = make_float2(__bfloat162float(h1[3].x), __bfloat162float(h1[3].y));
+#endif
+        acc0 += a0.x * x0.x + a0.y * x0.y + a1.x * x0.z + a1.y * x0.w +
+                a2.x * x1.x + a2.y * x1.y + a3.x * x1.z + a3.y * x1.w;
+        acc1 += b0.x * x0.x + b0.y * x0.y + b1.x * x0.z + b1.y * x0.w +
+                b2.x * x1.x + b2.y * x1.y + b3.x * x1.z + b3.y * x1.w;
+    }
+
+    __shared__ float sh_part[2][4];
+    const float s0 = warp_reduce_sum(acc0);
+    const float s1 = warp_reduce_sum(acc1);
+    if (lane == 0) {
+        sh_part[0][warp] = s0;
+        sh_part[1][warp] = s1;
+    }
+    __syncthreads();
+    if (warp < 2) {
+        float tot = lane < 4 ? sh_part[warp][lane] : 0.0f;
+        tot += __shfl_xor_sync(0xffffffffu, tot, 2, 4);
+        tot += __shfl_xor_sync(0xffffffffu, tot, 1, 4);
+        if (lane == 0) {
+            logits[row0 + warp] = tot;
+        }
+    }
+
+    if (ggml_cuda_block_ticket(ticket_counter) != gridDim.x - 1) {
+        return;
+    }
+
+    ggml_cuda_pdl_lc();
+
+    // Cooperative 4-warp (128-thread) top-k over 512 experts (4 experts per thread).
+    __shared__ float sh_wt[512];
+    __shared__ float sh_best_s[4];
+    __shared__ int   sh_best_e[4];
+    __shared__ float sh_out_w[32];
+
+    float my_sel[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int e = tid + j * 128;
+        float v = 1.0f / (1.0f + expf(-__ldcg(logits + e)));
+        if (__isnanf(v)) {
+            v = -FLT_MAX;
+        }
+        sh_wt[e] = v;
+        my_sel[j] = v + bias[e];
+    }
+    __syncthreads();
+
+    for (int ki = 0; ki < n_expert_used; ++ki) {
+        float best_s = my_sel[0];
+        int   best_e = tid;
+#pragma unroll
+        for (int j = 1; j < 4; ++j) {
+            const int e = tid + j * 128;
+            if (my_sel[j] > best_s) {
+                best_s = my_sel[j];
+                best_e = e;
+            }
+        }
+#pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            const float os = __shfl_xor_sync(0xffffffffu, best_s, mask);
+            const int   oe = __shfl_xor_sync(0xffffffffu, best_e, mask);
+            if (os > best_s || (os == best_s && oe < best_e)) {
+                best_s = os;
+                best_e = oe;
+            }
+        }
+        if (lane == 0) {
+            sh_best_s[warp] = best_s;
+            sh_best_e[warp] = best_e;
+        }
+        __syncthreads();
+
+        float win_s = sh_best_s[0];
+        int   win_e = sh_best_e[0];
+#pragma unroll
+        for (int w_i = 1; w_i < 4; ++w_i) {
+            const float ws = sh_best_s[w_i];
+            const int   we = sh_best_e[w_i];
+            if (ws > win_s || (ws == win_s && we < win_e)) {
+                win_s = ws;
+                win_e = we;
+            }
+        }
+        if ((win_e & 127) == tid) {
+            my_sel[win_e >> 7] = -INFINITY;
+        }
+        if (tid == 0) {
+            ids[ki]      = win_e;
+            sh_out_w[ki] = sh_wt[win_e];
+        }
+    }
+    __syncthreads();
+    if (tid < n_expert_used) {
+        float s = 0.0f;
+        for (int ki = 0; ki < n_expert_used; ++ki) {
+            s += sh_out_w[ki];
+        }
+        const float inv_sum = 1.0f / (fmaxf(s, clamp_val) + norm_bias);
+        weights[tid] = sh_out_w[tid] * inv_sum * scale_val;
+    }
+}
+#endif
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // Single-wave Ampere-tuned BF16 router GEMV + fused top-k for speculative verify (T = 2..4, 64 CTAs on 82 SMs):
 // Loads 4 BF16 expert rows ONCE across all nt tokens, piggybacks swizzled IQ4_XS q8_1 quantization onto idle
 // warps 4..4+nt-1, runs parallel per-token top-k in warps 0..nt-1 on the last block, and fuses 32-lane bitonic
@@ -2326,6 +2485,19 @@ static void launch_router_topk_moe_cuda(ggml_backend_cuda_context & ctx, const g
                 const int router_cfg = router_cfg_env >= 0 ? router_cfg_env
                     : (cc >= GGML_CUDA_CC_AMPERE && cc < GGML_CUDA_CC_BLACKWELL ? 1 : 0);
                 if (router_cfg == 1 && (n_experts % 4) == 0) {
+                    if constexpr (n_experts == 512) {
+                        if (bias != nullptr && config.use_sigmoid && config.with_norm &&
+                                !config.use_sqrt_softplus && !config.delayed_softmax &&
+                                n_expert_used >= 1 && n_expert_used <= 32) {
+                            const dim3 grid(n_experts / 2, 1, 1);
+                            const dim3 block(WARP_SIZE, 4, 1);
+                            const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
+                            ggml_cuda_kernel_launch(router_gemv_t1_topk512_bf16_sigmoid_bias, params,
+                                w_data, (const float *) x->data, (float *) mm->data, weights, ids, bias, ticket_counter,
+                                (int) w->ne[0], s_w, n_expert_used, clamp_val, scale_val, config.norm_bias);
+                            return;
+                        }
+                    }
                     block_q8_1 * out_q8_swiz = nullptr;
                     if constexpr (n_experts == 256) {
                         const int64_t ne10_pad = GGML_PAD(x->ne[0], MATRIX_ROW_PADDING);
