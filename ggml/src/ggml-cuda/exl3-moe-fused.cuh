@@ -1377,11 +1377,15 @@ __global__ void __launch_bounds__(128, 8) moe_mix_down_r_kernel(const args a) {
 
     const int k1 = a.k1, n1 = a.n1, P = a.pairs;
     const int NB1 = n1 / 128;
+    const int NB2 = k1 / 128;
     const int KW2 = (NB1 + NG_D - 1) / NG_D;
     const int ng  = min(NG_D, NB1 - wk * NG_D);
     const int n_sh = a.sh_k2 ? 1 : 0;
-    const bool shared = (pair < n_sh);
-    const int expert = shared ? 0 : a.ids[pair - n_sh];
+    const bool multi_tok = (a.n_tok > 1);
+    const int tok  = multi_tok ? (pair / a.n_used) : 0;
+    const int slot = multi_tok ? (pair - tok * a.n_used) : (pair - n_sh);
+    const bool shared = !multi_tok && (pair < n_sh);
+    const int expert = shared ? 0 : a.ids[size_t(tok) * a.ids_nb1 + slot];
 
     if (expert >= 0) {
         const proj & p = a.m[shared ? 1 : 0][2];
@@ -1423,15 +1427,19 @@ __global__ void __launch_bounds__(128, 8) moe_mix_down_r_kernel(const args a) {
         }
     }
 
+    const int P_tok     = multi_tok ? a.n_used : P;
+    const int pair_base = multi_tok ? (tok * a.n_used) : 0;
+    const int sync_idx  = multi_tok ? (tok * NB2 + nb2) : nb2;
+
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) {
-        sh_last = atomicAdd(a.sync + nb2, 1) == P * KW2 - 1;
+        sh_last = atomicAdd(a.sync + sync_idx, 1) == P_tok * KW2 - 1;
     }
     __syncthreads();
     if (!sh_last) return;
     __threadfence();
-    if (threadIdx.x == 0) a.sync[nb2] = 0;
+    if (threadIdx.x == 0) a.sync[sync_idx] = 0;
 
     float * sh_red = reinterpret_cast<float *>(sh_stage);
 
@@ -1444,10 +1452,11 @@ __global__ void __launch_bounds__(128, 8) moe_mix_down_r_kernel(const args a) {
     const float sh_g = (n_sh && a.sh_gate_w) ? a.xs2[size_t(P) * NB1].x : 1.0f;
     const int c = nb2 * 128 + lane * 4;
     float4 wo = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int pr = warp; pr < P; pr += 4) {
-        const bool is_sh = (pr < n_sh);
-        const int ex = is_sh ? 0 : a.ids[pr - n_sh];
+    for (int sl = warp; sl < P_tok; sl += 4) {
+        const bool is_sh = !multi_tok && (sl < n_sh);
+        const int ex = is_sh ? 0 : a.ids[size_t(tok) * a.ids_nb1 + (sl - n_sh)];
         if (ex < 0) continue;
+        const int pr = pair_base + sl;
         const float * pp = a.part2 + size_t(pr) * KW2 * k1 + c;
         float4 acc = __ldcg(reinterpret_cast<const float4 *>(pp));
 #pragma unroll 4
@@ -1457,7 +1466,7 @@ __global__ void __launch_bounds__(128, 8) moe_mix_down_r_kernel(const args a) {
         }
         exl3_had::had128(acc.x, acc.y, acc.z, acc.w, lane);
         const float4 sv = ld_half4(a.m[is_sh ? 1 : 0][2].svh + size_t(ex) * k1 + c);
-        const float wt = (is_sh ? sh_g : a.w[pr - n_sh]) * exl3_had::SCALE;
+        const float wt = (is_sh ? sh_g : a.w[size_t(tok) * a.w_nb1 + (sl - n_sh)]) * exl3_had::SCALE;
         wo.x += acc.x * sv.x * wt; wo.y += acc.y * sv.y * wt;
         wo.z += acc.z * sv.z * wt; wo.w += acc.w * sv.w * wt;
     }
@@ -1473,7 +1482,8 @@ __global__ void __launch_bounds__(128, 8) moe_mix_down_r_kernel(const args a) {
             a.out[idx] = __fadd_rn(__fmul_rn(o, s_pv[h]), a.hc_res[idx]);
         }
     } else {
-        a.out[col] = o;
+        float * tok_out = a.out + size_t(tok) * k1;
+        tok_out[col] = o;
         if (a.routed_norm_w != nullptr) {
             float sq = warp_reduce_sum(o * o);
             if (lane == 0) {
@@ -1482,13 +1492,13 @@ __global__ void __launch_bounds__(128, 8) moe_mix_down_r_kernel(const args a) {
             __syncthreads();
             if (threadIdx.x == 0) {
                 const float blk_sq = (sh_sq[0] + sh_sq[1]) + (sh_sq[2] + sh_sq[3]);
-                atomicAdd(a.rms_sq, blk_sq);
+                atomicAdd(a.rms_sq + tok, blk_sq);
                 __threadfence();
-                const unsigned int nb2_m1 = (unsigned int) (k1 / 128 - 1);
-                sh_last = (atomicInc(a.rms_cnt, nb2_m1) == nb2_m1);
+                const unsigned int nb2_m1 = (unsigned int) (NB2 - 1);
+                sh_last = (atomicInc(a.rms_cnt + tok, nb2_m1) == nb2_m1);
                 if (sh_last) {
-                    const float tot_sq = __ldcg(a.rms_sq);
-                    *a.rms_sq = 0.0f;
+                    const float tot_sq = __ldcg(a.rms_sq + tok);
+                    a.rms_sq[tok] = 0.0f;
                     sh_inv_rms = rsqrtf(tot_sq / (float) k1 + a.routed_norm_eps);
                 }
             }
@@ -1496,7 +1506,7 @@ __global__ void __launch_bounds__(128, 8) moe_mix_down_r_kernel(const args a) {
             if (sh_last) {
                 const float inv_rms = sh_inv_rms;
                 const int n_vec4 = k1 >> 2;
-                float4 * out4 = reinterpret_cast<float4 *>(a.out);
+                float4 * out4 = reinterpret_cast<float4 *>(tok_out);
                 const float4 * nw4 = reinterpret_cast<const float4 *>(a.routed_norm_w);
                 for (int vi = threadIdx.x; vi < n_vec4; vi += 128) {
                     const float4 v  = __ldcg(out4 + vi);
@@ -1526,10 +1536,13 @@ __global__ void __launch_bounds__(128, 8) moe_mix_up_relu_sqr_kernel(const args 
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    // Grid (P, NB1, 1): interleave all P experts across wave 1 so high-bpw experts never straggle in the last wave.
+    // Grid (P, NB1, 1): interleave all P (token, expert) pairs across wave 1 so high-bpw experts never straggle.
     const int pair = int(blockIdx.x);
     const int nb1  = int(blockIdx.y);
-    const int expert = a.ids[pair];
+    const bool multi_tok = (a.n_tok > 1);
+    const int tok  = multi_tok ? (pair / a.n_used) : 0;
+    const int slot = multi_tok ? (pair - tok * a.n_used) : pair;
+    const int expert = a.ids[size_t(tok) * a.ids_nb1 + slot];
     if (expert < 0) return;
 
     const int k1  = a.k1;
@@ -1555,9 +1568,10 @@ __global__ void __launch_bounds__(128, 8) moe_mix_up_relu_sqr_kernel(const args 
 
     prime_2tile_mix<SD, true>(k2, sb, B, ntA, kslices, 0, ng1 * 8, lane);
 
+    const float * x_tok = a.x + size_t(tok) * a.x_nb1;
     for (int g = warp; g < ng1; g += 4) {
         const int col = g * 128 + lane * 4;
-        const float4 xv = *reinterpret_cast<const float4 *>(a.x + col);
+        const float4 xv = *reinterpret_cast<const float4 *>(x_tok + col);
         const float4 s  = ld_half4(p.suh + size_t(expert) * k1 + col);
         float v0 = xv.x * s.x, v1 = xv.y * s.y, v2 = xv.z * s.z, v3 = xv.w * s.w;
         exl3_had::had128(v0, v1, v2, v3, lane);

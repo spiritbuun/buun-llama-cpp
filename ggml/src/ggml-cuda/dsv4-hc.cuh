@@ -116,7 +116,8 @@ bool ggml_cuda_op_ple_gate_norm(
         float clamp_min,
         float clamp_max);
 
-// Fused NemoChonk T == 1 GDP conv3 + state shift + SiLU (reads q_raw, k_raw, v_raw directly).
+// Fused NemoChonk T = 1..8 GDP conv3 + K-slot state shift + SiLU (reads q_raw, k_raw, v_raw directly;
+// optionally gathers conv state inline from cache_base[cache_rows[0] * cache_row_stride]).
 bool ggml_cuda_op_nemochonk_gdp_conv3_silu(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * q_raw,
@@ -124,10 +125,15 @@ bool ggml_cuda_op_nemochonk_gdp_conv3_silu(
         const ggml_tensor * v_raw,
         const ggml_tensor * state_in,
         const ggml_tensor * conv_w,
-        ggml_tensor * state_out,
-        ggml_tensor * mixed_out);
+        ggml_tensor * const * state_outs,
+        const int * state_s_idx,
+        int n_state_slots,
+        ggml_tensor * mixed_out,
+        const float * state_cache_base = nullptr,
+        const int32_t * state_cache_rows = nullptr,
+        int64_t state_cache_row_stride = 0);
 
-// Fused NemoChonk T == 1 GDP dual BF16 GEMV for ssm_beta (sigmoid) and ssm_alpha (+ dt_b -> softplus * a [-> clamp]).
+// Fused NemoChonk T = 1..8 GDP dual BF16 GEMV for ssm_beta (sigmoid) and ssm_alpha (+ dt_b -> softplus * a [-> clamp]).
 bool ggml_cuda_op_nemochonk_gdp_alpha_beta_bf16(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * w_beta,
@@ -141,9 +147,10 @@ bool ggml_cuda_op_nemochonk_gdp_alpha_beta_bf16(
         float clamp_min,
         float clamp_max);
 
-// Fused NemoChonk T == 1 rectangular 128x64 r=3 Householder GDP recurrence:
+// Fused NemoChonk T = 1..8 rectangular 128x64 r=3 Householder GDP recurrence with K-slot rollback snapshots:
 // reads q/k/v directly from mixed, L2-norms q/k in registers, updates only cols [0..64) of the
-// 128x128 state in place (halving state DRAM traffic), and applies silu(g_raw) -> RMSNorm(64) * ssm_norm.
+// 128x128 state (halving state DRAM traffic), writes up to n_written snapshot slots, and applies
+// silu(g_raw) -> RMSNorm(64) * ssm_norm. Optionally gathers initial state inline from cache_base[cache_rows[0]].
 bool ggml_cuda_op_nemochonk_gdp_rect128x64_r3(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * mixed,
@@ -151,8 +158,14 @@ bool ggml_cuda_op_nemochonk_gdp_rect128x64_r3(
         const ggml_tensor * beta,
         const ggml_tensor * g_raw,
         const ggml_tensor * ssm_norm,
-        ggml_tensor * state_inplace,
+        const ggml_tensor * state_in,
+        ggml_tensor * state_dst,
         ggml_tensor * dst,
         int H,
+        int T,
+        int n_written,
         float eps_l2,
-        float eps_rms);
+        float eps_rms,
+        const float * state_cache_base = nullptr,
+        const int32_t * state_cache_rows = nullptr,
+        int64_t state_cache_row_stride = 0);

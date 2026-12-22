@@ -8257,13 +8257,26 @@ bool ggml_cuda_op_nemochonk_hc_write(
 
 namespace {
 
+static constexpr int NC_GDP_MAX_T = 8;
+static constexpr int NC_GDP_MAX_K = 8;
+
+struct nc_conv3_slots_arg {
+    float * dst[NC_GDP_MAX_K];
+    int     s_idx[NC_GDP_MAX_K];
+    int     n_slots;
+};
+
+template <int T>
 __global__ __launch_bounds__(256, 4) void nemochonk_gdp_conv3_silu_kernel(
         const float * __restrict__ q_raw,
         const float * __restrict__ k_raw,
         const float * __restrict__ v_raw,
         const float * state_in,
+        const float * cache_base,
+        const int32_t * __restrict__ cache_rows,
+        int64_t cache_row_stride,
         const float * __restrict__ conv_w,
-        float * state_out,
+        nc_conv3_slots_arg slots,
         float * __restrict__ mixed_out,
         int c_q,
         int c_qk,
@@ -8272,29 +8285,54 @@ __global__ __launch_bounds__(256, 4) void nemochonk_gdp_conv3_silu_kernel(
     if (c >= channels) {
         return;
     }
-    float x_new;
-    if (c < c_q) {
-        x_new = q_raw[c];
-    } else if (c < c_qk) {
-        x_new = k_raw[c - c_q];
-    } else {
-        x_new = v_raw[c - c_qk];
-    }
-    const float * si = state_in + (size_t) c * 3;
-    const float s0 = si[0];
-    const float s1 = si[1];
-    const float s2 = si[2];
 
-    float * so = state_out + (size_t) c * 3;
-    so[0] = s1;
-    so[1] = s2;
-    so[2] = x_new;
+    const float * si = (cache_rows != nullptr)
+        ? (cache_base + (int64_t) cache_rows[0] * cache_row_stride + (size_t) c * 3)
+        : (state_in + (size_t) c * 3);
+
+    float buf[3 + T];
+    buf[0] = si[0];
+    buf[1] = si[1];
+    buf[2] = si[2];
+
+    if (c < c_q) {
+#pragma unroll
+        for (int ti = 0; ti < T; ++ti) {
+            buf[3 + ti] = q_raw[(size_t) ti * c_q + c];
+        }
+    } else if (c < c_qk) {
+        const int ck  = c - c_q;
+        const int n_k = c_qk - c_q;
+#pragma unroll
+        for (int ti = 0; ti < T; ++ti) {
+            buf[3 + ti] = k_raw[(size_t) ti * n_k + ck];
+        }
+    } else {
+        const int cv  = c - c_qk;
+        const int n_v = channels - c_qk;
+#pragma unroll
+        for (int ti = 0; ti < T; ++ti) {
+            buf[3 + ti] = v_raw[(size_t) ti * n_v + cv];
+        }
+    }
+
+    for (int m = 0; m < slots.n_slots; ++m) {
+        float * so = slots.dst[m] + (size_t) c * 3;
+        const int s = slots.s_idx[m];
+        so[0] = buf[s + 0];
+        so[1] = buf[s + 1];
+        so[2] = buf[s + 2];
+    }
 
     const float4 w = reinterpret_cast<const float4 *>(conv_w)[c];
-    const float acc = fmaf(w.x, s0, fmaf(w.y, s1, fmaf(w.z, s2, w.w * x_new)));
-    mixed_out[c] = acc / (1.0f + expf(-acc));
+#pragma unroll
+    for (int ti = 0; ti < T; ++ti) {
+        const float acc = fmaf(w.x, buf[ti + 0], fmaf(w.y, buf[ti + 1], fmaf(w.z, buf[ti + 2], w.w * buf[ti + 3])));
+        mixed_out[(size_t) ti * channels + c] = acc / (1.0f + expf(-acc));
+    }
 }
 
+template <int T>
 __global__ __launch_bounds__(128, 8) void nemochonk_gdp_alpha_beta_bf16_kernel(
         const nv_bfloat16 * __restrict__ w_beta,
         const nv_bfloat16 * __restrict__ w_alpha,
@@ -8315,51 +8353,70 @@ __global__ __launch_bounds__(128, 8) void nemochonk_gdp_alpha_beta_bf16_kernel(
     const nv_bfloat16 * w_row = (is_alpha ? w_alpha : w_beta) + (size_t) row * n_embd;
 
     const int n_vec8 = n_embd >> 3;
+    const int n_vec4 = n_embd >> 2;
     const uint4  * w8 = reinterpret_cast<const uint4 *>(w_row);
     const float4 * x4 = reinterpret_cast<const float4 *>(x);
 
-    float sum = 0.0f;
+    float sum[T];
+#pragma unroll
+    for (int ti = 0; ti < T; ++ti) {
+        sum[ti] = 0.0f;
+    }
+
     for (int i = threadIdx.x; i < n_vec8; i += 128) {
         const uint4  wv = w8[i];
-        const float4 xa = x4[i * 2 + 0];
-        const float4 xb = x4[i * 2 + 1];
         const float2 f0 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&wv.x));
         const float2 f1 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&wv.y));
         const float2 f2 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&wv.z));
         const float2 f3 = __bfloat1622float2(*reinterpret_cast<const nv_bfloat162 *>(&wv.w));
-        sum = fmaf(f0.x, xa.x, sum);
-        sum = fmaf(f0.y, xa.y, sum);
-        sum = fmaf(f1.x, xa.z, sum);
-        sum = fmaf(f1.y, xa.w, sum);
-        sum = fmaf(f2.x, xb.x, sum);
-        sum = fmaf(f2.y, xb.y, sum);
-        sum = fmaf(f3.x, xb.z, sum);
-        sum = fmaf(f3.y, xb.w, sum);
+#pragma unroll
+        for (int ti = 0; ti < T; ++ti) {
+            const float4 xa = x4[(size_t) ti * n_vec4 + i * 2 + 0];
+            const float4 xb = x4[(size_t) ti * n_vec4 + i * 2 + 1];
+            float s = sum[ti];
+            s = fmaf(f0.x, xa.x, s);
+            s = fmaf(f0.y, xa.y, s);
+            s = fmaf(f1.x, xa.z, s);
+            s = fmaf(f1.y, xa.w, s);
+            s = fmaf(f2.x, xb.x, s);
+            s = fmaf(f2.y, xb.y, s);
+            s = fmaf(f3.x, xb.z, s);
+            s = fmaf(f3.y, xb.w, s);
+            sum[ti] = s;
+        }
     }
 
-    sum = warp_reduce_sum(sum);
-    __shared__ float smem[4];
+    __shared__ float smem[4 * T];
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    if (lane == 0) {
-        smem[warp] = sum;
+#pragma unroll
+    for (int ti = 0; ti < T; ++ti) {
+        sum[ti] = warp_reduce_sum(sum[ti]);
+        if (lane == 0) {
+            smem[ti * 4 + warp] = sum[ti];
+        }
     }
     __syncthreads();
     if (warp == 0) {
-        float tot = (lane < 4) ? smem[lane] : 0.0f;
-        tot += __shfl_xor_sync(0xffffffffu, tot, 2);
-        tot += __shfl_xor_sync(0xffffffffu, tot, 1);
-        if (lane == 0) {
-            if (is_alpha) {
-                float v = tot + dt_b[row];
-                v = (v > 20.0f) ? v : log1pf(expf(v));
-                v *= ssm_a[row];
-                if (has_clamp) {
-                    v = fminf(clamp_max, fmaxf(clamp_min, v));
+        const float dt_val = (is_alpha && lane == 0) ? dt_b[row]  : 0.0f;
+        const float a_val  = (is_alpha && lane == 0) ? ssm_a[row] : 0.0f;
+#pragma unroll
+        for (int ti = 0; ti < T; ++ti) {
+            float tot = (lane < 4) ? smem[ti * 4 + lane] : 0.0f;
+            tot += __shfl_xor_sync(0xffffffffu, tot, 2);
+            tot += __shfl_xor_sync(0xffffffffu, tot, 1);
+            if (lane == 0) {
+                if (is_alpha) {
+                    float v = tot + dt_val;
+                    v = (v > 20.0f) ? v : log1pf(expf(v));
+                    v *= a_val;
+                    if (has_clamp) {
+                        v = fminf(clamp_max, fmaxf(clamp_min, v));
+                    }
+                    g_out[(size_t) ti * n_alpha + row] = v;
+                } else {
+                    beta_out[(size_t) ti * n_beta + row] = 1.0f / (1.0f + expf(-tot));
                 }
-                g_out[row] = v;
-            } else {
-                beta_out[row] = 1.0f / (1.0f + expf(-tot));
             }
         }
     }
@@ -8383,22 +8440,31 @@ static nc_gdp_rms_scratch nc_gdp_get_scratch(int device, int stream_no, cudaStre
         }
         ggml_cuda_set_device(device);
         void * p = nullptr;
-        const size_t nbytes = 128 * sizeof(float) + 128 * sizeof(unsigned int);
+        constexpr size_t n_sq  = 128 * NC_GDP_MAX_T;
+        constexpr size_t n_cnt = 128;
+        const size_t nbytes = n_sq * sizeof(float) + n_cnt * sizeof(unsigned int);
         CUDA_CHECK(cudaMalloc(&p, nbytes));
         CUDA_CHECK(cudaMemset(p, 0, nbytes));
         e.head_sq  = static_cast<float *>(p);
-        e.head_cnt = reinterpret_cast<unsigned int *>(e.head_sq + 128);
+        e.head_cnt = reinterpret_cast<unsigned int *>(e.head_sq + n_sq);
     }
     return e;
 }
 
+template <int T>
 __global__ __launch_bounds__(128, 4) void nemochonk_gdp_rect128x64_r3_kernel(
         const float * __restrict__ mixed,
         const float * __restrict__ g_in,
         const float * __restrict__ beta_in,
         const float * __restrict__ g_raw,
         const float * __restrict__ ssm_norm,
-        float * state,
+        const float * state_in,
+        const float * cache_base,
+        const int32_t * __restrict__ cache_rows,
+        int64_t cache_row_stride,
+        float * state_out_base,
+        int64_t state_slot_stride,
+        int n_written,
         float * __restrict__ dst,
         float * head_sq,
         unsigned int * head_cnt,
@@ -8411,16 +8477,19 @@ __global__ __launch_bounds__(128, 4) void nemochonk_gdp_rect128x64_r3_kernel(
     const int warp = threadIdx.y;
     const int col0 = blockIdx.y * 16 + warp * 4;
 
+    const size_t head_col_offs = (size_t) h * (128 * 128) + (size_t) col0 * 128;
+    const float * s_in_ptr = (cache_rows != nullptr)
+        ? (cache_base + (int64_t) cache_rows[0] * cache_row_stride + head_col_offs)
+        : (state_in + head_col_offs);
+
     // State layout is [128, 128, H]: col c has 128 contiguous floats at head_state + c * 128.
     // Columns [64..127] are permanently zero (v is zero-padded from 64 to 128), so only [0..63] are touched.
-    float * s_ptr = state + (size_t) h * (128 * 128) + (size_t) col0 * 128;
-
     float s[4][4];
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
-            s[c][r] = s_ptr[c * 128 + r * 32 + lane];
+            s[c][r] = s_in_ptr[c * 128 + r * 32 + lane];
         }
     }
 
@@ -8440,176 +8509,205 @@ __global__ __launch_bounds__(128, 4) void nemochonk_gdp_rect128x64_r3_kernel(
         }
     };
 
-    const int hd = H * 128;
-    const int hv = H * 64;
-    const float * q_src  = mixed + (size_t) h * 128;
-    const float * k0_src = mixed + (size_t) hd + (size_t) h * 128;
-    const float * v0_src = mixed + (size_t) hd * 4 + (size_t) h * 64;
+    const int hd        = H * 128;
+    const int hv        = H * 64;
+    const int mixed_tok = H * 704;
+    const int beta_tok  = 3 * H;
+    constexpr float scale = 0.08838834764831845f; // 1.0f / sqrtf(128.0f)
 
-    float k_reg[4];
-    const float decay0 = expf(g_in[h]);
+    float w_sq[T];
+    for (int ti = 0; ti < T; ++ti) {
+        const float * mixed_t = mixed + (size_t) ti * mixed_tok;
+        const float * q_src   = mixed_t + (size_t) h * 128;
+        const float * k0_src  = mixed_t + (size_t) hd + (size_t) h * 128;
+        const float * v0_src  = mixed_t + (size_t) hd * 4 + (size_t) h * 64;
+        const float * beta_t  = beta_in + (size_t) ti * beta_tok;
 
-    // Step 0: apply decay0 and Householder update 0
-    {
-        load_l2_norm(k0_src, k_reg);
-        const float b0 = beta_in[h];
-        float kv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        float k_reg[4];
+        const float decay0 = expf(g_in[(size_t) ti * H + h]);
+
+        // Step 0: apply decay0 and Householder update 0
+        {
+            load_l2_norm(k0_src, k_reg);
+            const float b0 = beta_t[h];
+            float kv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < 4; ++r) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    kv[c] = fmaf(s[c][r], k_reg[r], kv[c]);
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    kv[c] += __shfl_xor_sync(0xffffffffu, kv[c], o);
+                }
+            }
+            float delta[4];
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
-                kv[c] = fmaf(s[c][r], k_reg[r], kv[c]);
+                delta[c] = (v0_src[col0 + c] - decay0 * kv[c]) * b0;
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    s[c][r] = fmaf(k_reg[r], delta[c], decay0 * s[c][r]);
+                }
             }
         }
+
+        // Step 1: Householder update 1 (decay = 1.0f)
+        {
+            load_l2_norm(k0_src + hd, k_reg);
+            const float b1 = beta_t[H + h];
+            const float * v1_src = v0_src + hv;
+            float kv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
+            for (int r = 0; r < 4; ++r) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    kv[c] = fmaf(s[c][r], k_reg[r], kv[c]);
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    kv[c] += __shfl_xor_sync(0xffffffffu, kv[c], o);
+                }
+            }
+            float delta[4];
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
-                kv[c] += __shfl_xor_sync(0xffffffffu, kv[c], o);
+                delta[c] = (v1_src[col0 + c] - kv[c]) * b1;
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    s[c][r] = fmaf(k_reg[r], delta[c], s[c][r]);
+                }
             }
         }
-        float delta[4];
+
+        // Step 2: Householder update 2 + query readout (scale = 1 / sqrt(128))
+        float out[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        {
+            load_l2_norm(k0_src + 2 * hd, k_reg);
+            float q_reg[4];
+            load_l2_norm(q_src, q_reg);
+            const float b2 = beta_t[2 * H + h];
+            const float * v2_src = v0_src + 2 * hv;
+            float kv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            delta[c] = (v0_src[col0 + c] - decay0 * kv[c]) * b0;
-        }
+            for (int r = 0; r < 4; ++r) {
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
+                for (int c = 0; c < 4; ++c) {
+                    kv[c] = fmaf(s[c][r], k_reg[r], kv[c]);
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    kv[c] += __shfl_xor_sync(0xffffffffu, kv[c], o);
+                }
+            }
+            float delta[4];
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
-                s[c][r] = fmaf(k_reg[r], delta[c], decay0 * s[c][r]);
+                delta[c] = (v2_src[col0 + c] - kv[c]) * b2;
             }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    s[c][r] = fmaf(k_reg[r], delta[c], s[c][r]);
+                    out[c]  = fmaf(s[c][r], q_reg[r], out[c]);
+                }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    out[c] += __shfl_xor_sync(0xffffffffu, out[c], o);
+                }
+            }
+        }
+
+        // Write snapshot slot for this logical token boundary if within last n_written tokens
+        const int target_slot = T - 1 - ti;
+        if (target_slot < n_written) {
+            float * s_out_ptr = state_out_base + (int64_t) target_slot * state_slot_stride + head_col_offs;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    s_out_ptr[c * 128 + r * 32 + lane] = s[c][r];
+                }
+            }
+        }
+
+        if (lane == 0) {
+            float sq_t = 0.0f;
+            const size_t tok_base = (size_t) ti * hv + (size_t) h * 64 + col0;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const size_t idx = tok_base + c;
+                const float gv = g_raw[idx];
+                const float og = (out[c] * scale) * (gv / (1.0f + expf(-gv)));
+                dst[idx] = og;
+                sq_t = fmaf(og, og, sq_t);
+            }
+            w_sq[ti] = sq_t;
         }
     }
 
-    // Step 1: Householder update 1 (decay = 1.0f)
-    {
-        load_l2_norm(k0_src + hd, k_reg);
-        const float b1 = beta_in[H + h];
-        const float * v1_src = v0_src + hv;
-        float kv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                kv[c] = fmaf(s[c][r], k_reg[r], kv[c]);
-            }
-        }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                kv[c] += __shfl_xor_sync(0xffffffffu, kv[c], o);
-            }
-        }
-        float delta[4];
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            delta[c] = (v1_src[col0 + c] - kv[c]) * b1;
-        }
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                s[c][r] = fmaf(k_reg[r], delta[c], s[c][r]);
-            }
-        }
-    }
-
-    // Step 2: Householder update 2 + query readout (scale = 1 / sqrt(128))
-    float out[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    {
-        load_l2_norm(k0_src + 2 * hd, k_reg);
-        float q_reg[4];
-        load_l2_norm(q_src, q_reg);
-        const float b2 = beta_in[2 * H + h];
-        const float * v2_src = v0_src + 2 * hv;
-        float kv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                kv[c] = fmaf(s[c][r], k_reg[r], kv[c]);
-            }
-        }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                kv[c] += __shfl_xor_sync(0xffffffffu, kv[c], o);
-            }
-        }
-        float delta[4];
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            delta[c] = (v2_src[col0 + c] - kv[c]) * b2;
-        }
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                s[c][r] = fmaf(k_reg[r], delta[c], s[c][r]);
-                out[c]  = fmaf(s[c][r], q_reg[r], out[c]);
-            }
-        }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                out[c] += __shfl_xor_sync(0xffffffffu, out[c], o);
-            }
-        }
-    }
-
-    // Write back updated state [0..63] in place
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            s_ptr[c * 128 + r * 32 + lane] = s[c][r];
-        }
-    }
-
-    // Fused epilogue: out = rms_norm(out * scale * silu(g_raw)) * ssm_norm
-    __shared__ float sh_sq[4];
+    // Fused epilogue across all T tokens: out = rms_norm(out * scale * silu(g_raw)) * ssm_norm
+    __shared__ float sh_sq[4 * T];
     __shared__ bool  sh_is_last;
 
     if (lane == 0) {
-        constexpr float scale = 0.08838834764831845f; // 1.0f / sqrtf(128.0f)
-        float w_sq = 0.0f;
 #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            const int idx = h * 64 + col0 + c;
-            const float gv = g_raw[idx];
-            const float og = (out[c] * scale) * (gv / (1.0f + expf(-gv)));
-            dst[idx] = og;
-            w_sq = fmaf(og, og, w_sq);
+        for (int ti = 0; ti < T; ++ti) {
+            sh_sq[ti * 4 + warp] = w_sq[ti];
         }
-        sh_sq[warp] = w_sq;
     }
     __syncthreads();
 
     if (warp == 0 && lane == 0) {
-        const float cta_sq = sh_sq[0] + sh_sq[1] + sh_sq[2] + sh_sq[3];
-        atomicAdd(head_sq + h, cta_sq);
+#pragma unroll
+        for (int ti = 0; ti < T; ++ti) {
+            const float cta_sq = sh_sq[ti * 4 + 0] + sh_sq[ti * 4 + 1] + sh_sq[ti * 4 + 2] + sh_sq[ti * 4 + 3];
+            atomicAdd(head_sq + ti * H + h, cta_sq);
+        }
         __threadfence();
         sh_is_last = (atomicInc(head_cnt + h, 3u) == 3u);
     }
     __syncthreads();
 
     if (sh_is_last && warp == 0) {
-        const float tot_sq = __ldcg(head_sq + h);
-        if (lane == 0) {
-            head_sq[h] = 0.0f;
-        }
-        const float inv_rms = rsqrtf(tot_sq * (1.0f / 64.0f) + eps_rms);
-        const int base = h * 64;
+        const int h_base = h * 64;
         const int c0 = lane;
         const int c1 = lane + 32;
-        const float v0 = __ldcg(dst + base + c0);
-        const float v1 = __ldcg(dst + base + c1);
-        dst[base + c0] = v0 * inv_rms * ssm_norm[base + c0];
-        dst[base + c1] = v1 * inv_rms * ssm_norm[base + c1];
+        const float sn0 = ssm_norm[h_base + c0];
+        const float sn1 = ssm_norm[h_base + c1];
+#pragma unroll
+        for (int ti = 0; ti < T; ++ti) {
+            const float tot_sq = __ldcg(head_sq + ti * H + h);
+            if (lane == 0) {
+                head_sq[ti * H + h] = 0.0f;
+            }
+            const float inv_rms = rsqrtf(tot_sq * (1.0f / 64.0f) + eps_rms);
+            const size_t base = (size_t) ti * hv + (size_t) h_base;
+            const float v0 = __ldcg(dst + base + c0);
+            const float v1 = __ldcg(dst + base + c1);
+            dst[base + c0] = v0 * inv_rms * sn0;
+            dst[base + c1] = v1 * inv_rms * sn1;
+        }
     }
 }
 #endif
@@ -8623,37 +8721,77 @@ bool ggml_cuda_op_nemochonk_gdp_conv3_silu(
         const ggml_tensor * v_raw,
         const ggml_tensor * state_in,
         const ggml_tensor * conv_w,
-        ggml_tensor * state_out,
-        ggml_tensor * mixed_out) {
-    if (!q_raw || !k_raw || !v_raw || !state_in || !conv_w || !state_out || !mixed_out ||
+        ggml_tensor * const * state_outs,
+        const int * state_s_idx,
+        int n_state_slots,
+        ggml_tensor * mixed_out,
+        const float * state_cache_base,
+        const int32_t * state_cache_rows,
+        int64_t state_cache_row_stride) {
+    if (!q_raw || !k_raw || !v_raw || !state_in || !conv_w || !state_outs || !state_s_idx || !mixed_out ||
+            n_state_slots < 1 || n_state_slots > NC_GDP_MAX_K ||
             q_raw->type != GGML_TYPE_F32 || k_raw->type != GGML_TYPE_F32 || v_raw->type != GGML_TYPE_F32 ||
-            state_in->type != GGML_TYPE_F32 || conv_w->type != GGML_TYPE_F32 ||
-            state_out->type != GGML_TYPE_F32 || mixed_out->type != GGML_TYPE_F32 ||
+            state_in->type != GGML_TYPE_F32 || conv_w->type != GGML_TYPE_F32 || mixed_out->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(q_raw) || !ggml_is_contiguous(k_raw) || !ggml_is_contiguous(v_raw) ||
-            !ggml_is_contiguous(state_in) || !ggml_is_contiguous(conv_w) ||
-            !ggml_is_contiguous(state_out) || !ggml_is_contiguous(mixed_out) ||
+            !ggml_is_contiguous(state_in) || !ggml_is_contiguous(conv_w) || !ggml_is_contiguous(mixed_out) ||
             !nc_hc_aligned16(conv_w->data)) {
         return false;
     }
-    const int64_t c_q = ggml_nelements(q_raw);
-    const int64_t c_k = ggml_nelements(k_raw);
-    const int64_t c_v = ggml_nelements(v_raw);
-    const int64_t channels = c_q + c_k + c_v;
-    if (conv_w->ne[0] != 4 || conv_w->ne[1] != channels ||
-            ggml_nelements(state_in) != 3 * channels || ggml_nelements(state_out) != 3 * channels ||
-            ggml_nelements(mixed_out) != channels || channels < 1) {
+    const int64_t T = q_raw->ne[1];
+    if (T < 1 || T > NC_GDP_MAX_T ||
+            k_raw->ne[1] != T || v_raw->ne[1] != T ||
+            q_raw->ne[2] != 1 || q_raw->ne[3] != 1 ||
+            k_raw->ne[2] != 1 || k_raw->ne[3] != 1 ||
+            v_raw->ne[2] != 1 || v_raw->ne[3] != 1) {
         return false;
     }
+    const int64_t c_q = q_raw->ne[0];
+    const int64_t c_k = k_raw->ne[0];
+    const int64_t c_v = v_raw->ne[0];
+    const int64_t channels = c_q + c_k + c_v;
+    if (conv_w->ne[0] != 4 || conv_w->ne[1] != channels ||
+            ggml_nelements(state_in) != 3 * channels ||
+            mixed_out->ne[0] != channels || mixed_out->ne[1] != T ||
+            ggml_nelements(mixed_out) != channels * T || channels < 1) {
+        return false;
+    }
+    nc_conv3_slots_arg slots {};
+    slots.n_slots = n_state_slots;
+    for (int m = 0; m < n_state_slots; ++m) {
+        if (!state_outs[m] || state_outs[m]->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(state_outs[m]) ||
+                ggml_nelements(state_outs[m]) != 3 * channels ||
+                state_s_idx[m] < 0 || state_s_idx[m] > (int) T) {
+            return false;
+        }
+        slots.dst[m]   = (float *) state_outs[m]->data;
+        slots.s_idx[m] = state_s_idx[m];
+    }
     const int64_t blocks = (channels + 255) / 256;
-    nemochonk_gdp_conv3_silu_kernel<<<(unsigned) blocks, 256, 0, ctx.stream()>>>(
-        (const float *) q_raw->data,
-        (const float *) k_raw->data,
-        (const float *) v_raw->data,
-        (const float *) state_in->data,
-        (const float *) conv_w->data,
-        (float *) state_out->data,
-        (float *) mixed_out->data,
-        (int) c_q, (int) (c_q + c_k), (int) channels);
+    auto launch = [&](auto tag) {
+        constexpr int TT = decltype(tag)::value;
+        nemochonk_gdp_conv3_silu_kernel<TT><<<(unsigned) blocks, 256, 0, ctx.stream()>>>(
+            (const float *) q_raw->data,
+            (const float *) k_raw->data,
+            (const float *) v_raw->data,
+            (const float *) state_in->data,
+            state_cache_base, state_cache_rows, state_cache_row_stride,
+            (const float *) conv_w->data,
+            slots,
+            (float *) mixed_out->data,
+            (int) c_q, (int) (c_q + c_k), (int) channels);
+    };
+    switch ((int) T) {
+        case 1: launch(std::integral_constant<int, 1>{}); break;
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 5: launch(std::integral_constant<int, 5>{}); break;
+        case 6: launch(std::integral_constant<int, 6>{}); break;
+        case 7: launch(std::integral_constant<int, 7>{}); break;
+        case 8: launch(std::integral_constant<int, 8>{}); break;
+        default: return false;
+    }
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -8682,23 +8820,39 @@ bool ggml_cuda_op_nemochonk_gdp_alpha_beta_bf16(
     const int64_t n_embd  = w_beta->ne[0];
     const int64_t n_beta  = w_beta->ne[1];
     const int64_t n_alpha = w_alpha->ne[1];
-    if (w_alpha->ne[0] != n_embd || (n_embd & 7) != 0 ||
-            ggml_nelements(x) != n_embd ||
+    const int64_t T       = x->ne[1];
+    if (T < 1 || T > NC_GDP_MAX_T || x->ne[0] != n_embd || x->ne[2] != 1 || x->ne[3] != 1 ||
+            w_alpha->ne[0] != n_embd || (n_embd & 7) != 0 ||
             ggml_nelements(dt_b) != n_alpha || ggml_nelements(ssm_a) != n_alpha ||
-            ggml_nelements(beta_out) != n_beta || ggml_nelements(g_out) != n_alpha ||
+            beta_out->ne[0] != n_beta || beta_out->ne[1] != T || ggml_nelements(beta_out) != n_beta * T ||
+            g_out->ne[0] != n_alpha || g_out->ne[1] != T || ggml_nelements(g_out) != n_alpha * T ||
             !nc_hc_aligned16(w_beta->data) || !nc_hc_aligned16(w_alpha->data) || !nc_hc_aligned16(x->data)) {
         return false;
     }
-    nemochonk_gdp_alpha_beta_bf16_kernel<<<(unsigned) (n_alpha + n_beta), 128, 0, ctx.stream()>>>(
-        (const nv_bfloat16 *) w_beta->data,
-        (const nv_bfloat16 *) w_alpha->data,
-        (const float *) x->data,
-        (const float *) dt_b->data,
-        (const float *) ssm_a->data,
-        (float *) beta_out->data,
-        (float *) g_out->data,
-        (int) n_embd, (int) n_beta, (int) n_alpha,
-        has_clamp, clamp_min, clamp_max);
+    auto launch = [&](auto tag) {
+        constexpr int TT = decltype(tag)::value;
+        nemochonk_gdp_alpha_beta_bf16_kernel<TT><<<(unsigned) (n_alpha + n_beta), 128, 0, ctx.stream()>>>(
+            (const nv_bfloat16 *) w_beta->data,
+            (const nv_bfloat16 *) w_alpha->data,
+            (const float *) x->data,
+            (const float *) dt_b->data,
+            (const float *) ssm_a->data,
+            (float *) beta_out->data,
+            (float *) g_out->data,
+            (int) n_embd, (int) n_beta, (int) n_alpha,
+            has_clamp, clamp_min, clamp_max);
+    };
+    switch ((int) T) {
+        case 1: launch(std::integral_constant<int, 1>{}); break;
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 5: launch(std::integral_constant<int, 5>{}); break;
+        case 6: launch(std::integral_constant<int, 6>{}); break;
+        case 7: launch(std::integral_constant<int, 7>{}); break;
+        case 8: launch(std::integral_constant<int, 8>{}); break;
+        default: return false;
+    }
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -8710,47 +8864,86 @@ bool ggml_cuda_op_nemochonk_gdp_rect128x64_r3(
         const ggml_tensor * beta,
         const ggml_tensor * g_raw,
         const ggml_tensor * ssm_norm,
-        ggml_tensor * state_inplace,
+        const ggml_tensor * state_in,
+        ggml_tensor * state_dst,
         ggml_tensor * dst,
         int H,
+        int T,
+        int n_written,
         float eps_l2,
-        float eps_rms) {
+        float eps_rms,
+        const float * state_cache_base,
+        const int32_t * state_cache_rows,
+        int64_t state_cache_row_stride) {
 #if defined(GGML_USE_HIP)
-    GGML_UNUSED_VARS(ctx, mixed, g, beta, g_raw, ssm_norm, state_inplace, dst, H, eps_l2, eps_rms);
+    GGML_UNUSED_VARS(ctx, mixed, g, beta, g_raw, ssm_norm, state_in, state_dst, dst, H, T, n_written, eps_l2, eps_rms,
+                     state_cache_base, state_cache_rows, state_cache_row_stride);
     return false;
 #else
-    if (!mixed || !g || !beta || !g_raw || !ssm_norm || !state_inplace || !dst ||
-            H < 1 || H > 128 ||
+    if (!mixed || !g || !beta || !g_raw || !ssm_norm || !state_in || !state_dst || !dst ||
+            H < 1 || H > 128 || T < 1 || T > NC_GDP_MAX_T || n_written < 1 || n_written > T ||
             mixed->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || beta->type != GGML_TYPE_F32 ||
             g_raw->type != GGML_TYPE_F32 || ssm_norm->type != GGML_TYPE_F32 ||
-            state_inplace->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            state_in->type != GGML_TYPE_F32 || state_dst->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(mixed) || !ggml_is_contiguous(g) || !ggml_is_contiguous(beta) ||
             !ggml_is_contiguous(g_raw) || !ggml_is_contiguous(ssm_norm) ||
-            !ggml_is_contiguous(state_inplace) || !ggml_is_contiguous(dst)) {
+            !ggml_is_contiguous(state_in) || !ggml_is_contiguous(dst)) {
         return false;
     }
-    const int64_t expected_mixed = (int64_t) H * (128 + 3 * (128 + 64));
+    const int64_t state_elems = (int64_t) H * 128 * 128;
+    const int64_t expected_mixed = (int64_t) H * (128 + 3 * (128 + 64)) * T;
     if (ggml_nelements(mixed) != expected_mixed ||
-            ggml_nelements(g) != H || ggml_nelements(beta) != 3 * H ||
-            ggml_nelements(g_raw) != H * 64 || ggml_nelements(ssm_norm) != H * 64 ||
-            ggml_nelements(state_inplace) != (int64_t) H * 128 * 128 ||
-            ggml_nelements(dst) != H * 64) {
+            ggml_nelements(g) != (int64_t) H * T || ggml_nelements(beta) != (int64_t) 3 * H * T ||
+            ggml_nelements(g_raw) != (int64_t) H * 64 * T || ggml_nelements(ssm_norm) != (int64_t) H * 64 ||
+            ggml_nelements(state_in) != state_elems ||
+            ggml_nelements(dst) != (int64_t) H * 64 * T) {
         return false;
     }
+    if (n_written == 1) {
+        if (!ggml_is_contiguous(state_dst) || ggml_nelements(state_dst) != state_elems) {
+            return false;
+        }
+    } else {
+        if (state_dst->ne[0] != state_elems || state_dst->ne[1] != 1 || state_dst->ne[2] != n_written ||
+                state_dst->ne[3] != 1 || state_dst->nb[0] != sizeof(float) ||
+                state_dst->nb[2] % sizeof(float) != 0 ||
+                state_dst->nb[2] < (size_t) state_elems * sizeof(float)) {
+            return false;
+        }
+    }
+    const int64_t state_slot_stride = (n_written > 1) ? (int64_t) (state_dst->nb[2] / sizeof(float)) : 0;
     const nc_gdp_rms_scratch sc = nc_gdp_get_scratch(ctx.device, ctx.curr_stream_no, ctx.stream());
     if (sc.head_sq == nullptr) {
         return false;
     }
-    nemochonk_gdp_rect128x64_r3_kernel<<<dim3((unsigned) H, 4), dim3(32, 4), 0, ctx.stream()>>>(
-        (const float *) mixed->data,
-        (const float *) g->data,
-        (const float *) beta->data,
-        (const float *) g_raw->data,
-        (const float *) ssm_norm->data,
-        (float *) state_inplace->data,
-        (float *) dst->data,
-        sc.head_sq, sc.head_cnt,
-        H, eps_l2, eps_rms);
+    auto launch = [&](auto tag) {
+        constexpr int TT = decltype(tag)::value;
+        nemochonk_gdp_rect128x64_r3_kernel<TT><<<dim3((unsigned) H, 4), dim3(32, 4), 0, ctx.stream()>>>(
+            (const float *) mixed->data,
+            (const float *) g->data,
+            (const float *) beta->data,
+            (const float *) g_raw->data,
+            (const float *) ssm_norm->data,
+            (const float *) state_in->data,
+            state_cache_base, state_cache_rows, state_cache_row_stride,
+            (float *) state_dst->data,
+            state_slot_stride,
+            n_written,
+            (float *) dst->data,
+            sc.head_sq, sc.head_cnt,
+            H, eps_l2, eps_rms);
+    };
+    switch (T) {
+        case 1: launch(std::integral_constant<int, 1>{}); break;
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 5: launch(std::integral_constant<int, 5>{}); break;
+        case 6: launch(std::integral_constant<int, 6>{}); break;
+        case 7: launch(std::integral_constant<int, 7>{}); break;
+        case 8: launch(std::integral_constant<int, 8>{}); break;
+        default: return false;
+    }
     CUDA_CHECK(cudaGetLastError());
     return true;
 #endif
