@@ -1610,47 +1610,84 @@ ggml_tensor * llama_model_loader::borrow_shared_tensor(
         get_key(LLM_KV_NEXTN_SHARED_TARGET_TENSORS, shared, false);
         shared_target_tensors = shared ? 1 : 0;
     }
-    if (shared_target_tensors == 0) {
-        return nullptr;
-    }
 
     const std::string name = tn.str();
-    if (get_weight(name.c_str()) != nullptr) {
-        return nullptr;
-    }
-    if (model_shared == nullptr) {
-        throw std::runtime_error(format(
-                "%s: MTP sidecar shares tensor '%s'; load it as a draft of its target model",
-                __func__, name.c_str()));
+    const llama_tensor_weight * existing = get_weight(name.c_str());
+
+    // External MTP sidecars (model_shared != nullptr) often bundle duplicate
+    // full-vocab token_embd/output tensors as conversion aids. Unless the
+    // sidecar carries a vocab-trimmed d2t map, borrow the target's already-
+    // resident tensor so we avoid duplicating ~600+ MiB of VRAM and keep exact
+    // LM-head/embedding parity with native built-in MTP.
+    const bool borrow_bundled =
+            model_shared != nullptr &&
+            existing != nullptr &&
+            get_weight("d2t") == nullptr;
+
+    if (!borrow_bundled) {
+        if (shared_target_tensors == 0) {
+            return nullptr;
+        }
+        if (existing != nullptr) {
+            return nullptr;
+        }
+        if (model_shared == nullptr) {
+            throw std::runtime_error(format(
+                    "%s: MTP sidecar shares tensor '%s'; load it as a draft of its target model",
+                    __func__, name.c_str()));
+        }
     }
 
     ggml_tensor * source = llama_internal_get_shared_tensor(model_shared, tn.tensor);
     if (source == nullptr) {
+        if (borrow_bundled) {
+            return nullptr;
+        }
         throw std::runtime_error(format(
                 "%s: MTP sidecar needs target tensor '%s', but the target does not provide it",
                 __func__, name.c_str()));
     }
 
+    bool shape_match = true;
     size_t dim = 0;
     for (const int64_t expected : ne) {
         if (dim >= GGML_MAX_DIMS || source->ne[dim] != expected) {
-            throw std::runtime_error(format(
-                    "%s: MTP sidecar and target disagree on '%s': target has %s, draft expects %s",
-                    __func__, name.c_str(), llama_format_tensor_shape(source).c_str(),
-                    llama_format_tensor_shape(ne).c_str()));
+            shape_match = false;
+            break;
         }
         ++dim;
     }
-    for (; dim < GGML_MAX_DIMS; ++dim) {
-        if (source->ne[dim] != 1) {
-            throw std::runtime_error(format(
-                    "%s: MTP sidecar and target disagree on '%s': target has %s, draft expects %s",
-                    __func__, name.c_str(), llama_format_tensor_shape(source).c_str(),
-                    llama_format_tensor_shape(ne).c_str()));
+    if (shape_match) {
+        for (; dim < GGML_MAX_DIMS; ++dim) {
+            if (source->ne[dim] != 1) {
+                shape_match = false;
+                break;
+            }
         }
     }
+    if (!shape_match) {
+        if (borrow_bundled) {
+            return nullptr;
+        }
+        throw std::runtime_error(format(
+                "%s: MTP sidecar and target disagree on '%s': target has %s, draft expects %s",
+                __func__, name.c_str(), llama_format_tensor_shape(source).c_str(),
+                llama_format_tensor_shape(ne).c_str()));
+    }
 
-    LLAMA_LOG_INFO("%s: borrowing tensor %s from the target model\n", __func__, name.c_str());
+    if (borrow_bundled) {
+        const size_t nbytes = ggml_nbytes(existing->tensor);
+        if (!files.empty()) {
+            size_data -= nbytes;
+        }
+        n_created++;
+        created_tensors.insert(name);
+        skipped_tensors.insert(name);
+        LLAMA_LOG_INFO("%s: borrowing target tensor %s instead of duplicate sidecar copy (%.1f MiB saved)\n",
+                __func__, name.c_str(), (double) nbytes / (1024.0 * 1024.0));
+    } else {
+        LLAMA_LOG_INFO("%s: borrowing tensor %s from the target model\n", __func__, name.c_str());
+    }
     return source;
 }
 

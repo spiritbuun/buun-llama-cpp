@@ -2673,8 +2673,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (!fc_in_s) fc_in_s = create_input_scale(tn(LLM_TENSOR_FC, "input_scale"), fc);
             validate_weight_scale(fc, fc_s);
         }
-        // output scales
-        if (output && (output->type == GGML_TYPE_NVFP4 || output->type == GGML_TYPE_F8_E4M3 ||
+        // output scales (when output is borrowed from model_shared, inherit its scales directly
+        // instead of probing the sidecar file; llama_model_share_tensors later attaches transforms)
+        if (ml.model_shared && output != nullptr && output == ml.model_shared->output) {
+            output_s    = ml.model_shared->output_s;
+            output_in_s = ml.model_shared->output_in_s;
+        } else if (output && (output->type == GGML_TYPE_NVFP4 || output->type == GGML_TYPE_F8_E4M3 ||
                        output->type == GGML_TYPE_I8 ||
                        ggml_type_is_exl3(output->type))) {
             // weight scale
@@ -3625,7 +3629,7 @@ bool llama_model::supports_classic_vbr() const {
 }
 
 bool llama_model::supports_mtp_draft_chain() const {
-    return (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT) &&
+    return (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_NEMOCHONK) &&
             split_mode() != LLAMA_SPLIT_MODE_TENSOR && hparams.n_layer_nextn == 1;
 }
 

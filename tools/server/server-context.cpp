@@ -20600,6 +20600,9 @@ private:
                             if (expansion_action == server_recurrent_speculation_action::backup_ready) {
                                 const llama_seq_id seq_backup = slot.id + n_parallel_user;
                                 auto * mem = llama_get_memory(ctx_tgt);
+                                // Wait for any in-flight async target decode (e.g. non-logits batch_reeval)
+                                // before copy_cell() reads recurrent state on its separate backend stream.
+                                llama_synchronize(ctx_tgt);
                                 const bool backup_cleared = server_cache_transient_seq_rm_impl(
                                     mem, seq_backup, -1, -1);
                                 // Arm rollback only after both cleanup and copy succeed. Non-RS
@@ -23909,6 +23912,7 @@ private:
                         // Non-RS recurrent state cannot trim a rejected suffix in place.
                         // Free the known destination first so restoring a known-good
                         // backup does not require a third cell in a full live+backup pool.
+                        llama_synchronize(ctx_tgt);
                         const bool live_removed = server_cache_transient_seq_rm_impl(
                             mem, slot.id, -1, -1);
                         if (!live_removed ||

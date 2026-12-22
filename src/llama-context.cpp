@@ -2703,7 +2703,7 @@ bool llama_context::mtp_h_stage_init(llama_context * ctx_dft) {
         return false;
     }
     if (ctx_dft->cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP ||
-            ctx_dft->model.arch != LLM_ARCH_QWEN4EXP) {
+            (ctx_dft->model.arch != LLM_ARCH_QWEN4EXP && ctx_dft->model.arch != LLM_ARCH_NEMOCHONK)) {
         return false;
     }
     const uint32_t n_embd_out = model.hparams.n_embd_out();
@@ -2805,7 +2805,7 @@ bool llama_context::set_mtp_h_feed(llama_context * src_ctx, const llama_mtp_h_ov
 
     const uint32_t n_embd_out = model.hparams.n_embd_out();
     if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP ||
-            model.arch != LLM_ARCH_QWEN4EXP ||
+            (model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_NEMOCHONK) ||
             src_ctx == this ||
             n_embd_out == 0 ||
             src_ctx->model.hparams.n_embd_out() != n_embd_out ||
@@ -2853,7 +2853,8 @@ bool llama_context::mtp_preload_h_feed(
         return false;
     }
     const int64_t n_embd_out = (int64_t) model.hparams.n_embd_out();
-    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || model.arch != LLM_ARCH_QWEN4EXP ||
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP ||
+            (model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_NEMOCHONK) ||
             mtp_h_feed_buf == nullptr || mtp_carry_buf == nullptr || mtp_h_feed_backend == nullptr ||
             src_ctx->mtp_h_stage == nullptr || src_ctx->mtp_h_stage_backend == nullptr ||
             n_embd_out <= 0 ||
