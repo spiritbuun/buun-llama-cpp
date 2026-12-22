@@ -209,20 +209,35 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
     if (draft ? !hparams.n_layer_nextn || !model.layers[n_layer].nextn.eh_proj : !model.output_norm) {
         throw std::runtime_error("missing NemoChonk weights for the requested context");
     }
+    const bool chain_out = draft && cparams.mtp_chain_tok != nullptr && n_outputs == 1;
+    const bool chain_in  = chain_out && n_tokens == 1;
+
     auto * inp = build_inp_mem_hybrid();
-    auto * ids = build_inp_out_ids();
-    auto * x = draft ? build_mtp(inp) : build_trunk(inp);
-    if (crop_before_nextn(ids)) {
+    auto * ids = chain_in ? nullptr : build_inp_out_ids();
+    bool sliced_early = false;
+    auto * x = draft ? build_mtp(inp, ids, chain_in, chain_out, sliced_early) : build_trunk(inp);
+    if (!sliced_early && crop_before_nextn(ids)) {
         x = ggml_get_rows(ctx0, x, ids);
     }
-    res->t_h_nextn = x;
-    if (crop_after_nextn(ids)) {
+    if (!chain_out) {
+        res->t_h_nextn = x;
+    }
+    if (!sliced_early && crop_after_nextn(ids)) {
         x = ggml_get_rows(ctx0, x, ids);
     }
     cb(x, "result_norm", -1);
-    res->t_embd = x;
-    res->t_logits = build_lora_mm(model.output, x, model.output_s, model.output_in_s);
-    cb(res->t_logits, "result_output", -1);
+    if (!chain_out) {
+        res->t_embd = x;
+    }
+    auto * logits = build_lora_mm(model.output, x, model.output_s, model.output_in_s);
+    cb(logits, "result_output", -1);
+    if (chain_out) {
+        GGML_ASSERT(x->ne[1] == 1);
+        auto * tok = ggml_argmax(ctx0, logits);
+        build_mtp_chain_out(gf, logits, tok, x);
+        return;
+    }
+    res->t_logits = logits;
     ggml_build_forward_expand(gf, res->t_logits);
 }
 
@@ -278,46 +293,70 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     return read(model.hc_head_read, model.output_norm, -1);
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid * inp) {
+ggml_tensor * llama_model_nemochonk::graph::build_mtp(
+        llm_graph_input_mem_hybrid * inp,
+        ggml_tensor * inp_out_ids,
+        bool chain_in,
+        bool chain_out,
+        bool & sliced_early) {
     const int il = hparams.n_layer();
     const auto & l = model.layers[il];
     ggml_build_forward_expand(gf, inp->get_recr()->s_copy);
 
-    ASSERT_EMBD_OR_TOKEN(ubatch);
-    auto input = std::make_unique<llm_graph_input_embd_h>(n_embd);
-    input->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
-    input->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
-    ggml_set_input(input->tokens);
-    ggml_set_input(input->embd);
-
+    ggml_tensor * e = nullptr;
     ggml_tensor * h = nullptr;
-    if (cparams.mtp_h_dev_input != nullptr && ubatch.embd == nullptr) {
-        GGML_ASSERT(cparams.mtp_h_dev_input->type == GGML_TYPE_F32);
-        GGML_ASSERT(cparams.mtp_h_dev_input->ne[0] == n_embd);
-        GGML_ASSERT(cparams.mtp_h_dev_input->ne[1] >= n_tokens);
-        h = ggml_view_2d(ctx0, cparams.mtp_h_dev_input, n_embd, n_tokens, cparams.mtp_h_dev_input->nb[1], 0);
-        input->dev_h_input = cparams.mtp_h_dev_input;
+    if (chain_in) {
+        e = cparams.mtp_chain_e
+                ? ggml_reshape_2d(ctx0, cparams.mtp_chain_e, n_embd, 1)
+                : ggml_get_rows(ctx0, model.tok_embd, cparams.mtp_chain_tok);
+        h = ggml_reshape_2d(ctx0, cparams.mtp_chain_h, n_embd, 1);
     } else {
-        input->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
-        ggml_set_input(input->h);
-        ggml_set_name(input->h, "mtp_h_input");
-        h = input->h;
+        ASSERT_EMBD_OR_TOKEN(ubatch);
+        auto input = std::make_unique<llm_graph_input_embd_h>(n_embd);
+        input->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        input->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_input(input->tokens);
+        ggml_set_input(input->embd);
+
+        if (cparams.mtp_h_dev_input != nullptr && ubatch.embd == nullptr) {
+            GGML_ASSERT(cparams.mtp_h_dev_input->type == GGML_TYPE_F32);
+            GGML_ASSERT(cparams.mtp_h_dev_input->ne[0] == n_embd);
+            GGML_ASSERT(cparams.mtp_h_dev_input->ne[1] >= n_tokens);
+            h = ggml_view_2d(ctx0, cparams.mtp_h_dev_input, n_embd, n_tokens, cparams.mtp_h_dev_input->nb[1], 0);
+            input->dev_h_input = cparams.mtp_h_dev_input;
+        } else {
+            input->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_input(input->h);
+            ggml_set_name(input->h, "mtp_h_input");
+            h = input->h;
+        }
+        e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, input->tokens) : input->embd;
+        res->add_input(std::move(input));
     }
-    auto * e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, input->tokens) : input->embd;
-    res->add_input(std::move(input));
 
     e = build_norm(e, l.nextn.enorm, nullptr, LLM_NORM_RMS, il);
     h = build_norm(h, l.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     auto * x = build_lora_mm(l.nextn.eh_proj, ggml_concat(ctx0, e, h, 0), l.nextn.eh_proj_s, l.nextn.eh_proj_in_s);
     auto * cur = build_norm(x, l.attn_norm, nullptr, LLM_NORM_RMS, il);
-    auto * residual = ggml_add(ctx0, x, build_mqa(inp, cur, il));
+    // Fused catch-up + draft-0 (and any single-output masked MTP decode): KV and
+    // indexer K caches for all n_tokens rows are populated inside build_mqa, so slice
+    // to the requested output row(s) before running wo, the 512-expert MoE, and LM head.
+    const bool slice_early = inp_out_ids != nullptr && (crop_before_nextn(inp_out_ids) || (chain_out && !chain_in));
+    auto * attn_out = build_mqa(inp, cur, il, !slice_early);
+    if (slice_early) {
+        attn_out     = ggml_get_rows(ctx0, attn_out, inp_out_ids);
+        attn_out     = build_lora_mm(l.wo, attn_out, l.wo_s, l.wo_in_s);
+        x            = ggml_get_rows(ctx0, x,        inp_out_ids);
+        sliced_early = true;
+    }
+    auto * residual = ggml_add(ctx0, x, attn_out);
     cur = build_norm(residual, l.ffn_norm, nullptr, LLM_NORM_RMS, il);
     auto * routed = l.ffn_pre_exp_norm ? build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il) : cur;
     cur = ggml_add(ctx0, residual, build_moe(cur, routed, il));
     return build_norm(cur, l.nextn.shared_head_norm, nullptr, LLM_NORM_RMS, il);
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
+ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, bool apply_wo) {
     const auto & l = model.layers[il];
     auto * q_raw = build_lora_mm(l.wq, x, l.wq_s, l.wq_in_s);
     auto * k_raw = build_lora_mm(l.wk, x, l.wk_s, l.wk_in_s);
@@ -329,8 +368,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     auto * k = ggml_reshape_3d(ctx0, k_raw, n_embd_head_k, hparams.n_head_kv(il), n_tokens);
     auto * v = ggml_reshape_3d(ctx0, v_raw, n_embd_head_v, hparams.n_head_kv(il), n_tokens);
     auto * mask = build_indexer_mask(inp, x, il);
-    return build_attn(inp->get_attn(), l.wo, nullptr, l.wo_s, q, k, v, nullptr, nullptr, nullptr,
-            1.0f/sqrtf(n_embd_head_k), il, l.wo_in_s, false, mask);
+    return build_attn(inp->get_attn(), apply_wo ? l.wo : nullptr, nullptr, apply_wo ? l.wo_s : nullptr, q, k, v, nullptr, nullptr, nullptr,
+            1.0f/sqrtf(n_embd_head_k), il, apply_wo ? l.wo_in_s : nullptr, false, mask);
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
@@ -455,13 +494,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     // the delta-net kernel expects a square state
     value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
     auto * states = inp->mctx->get_s_l(il);
-    auto * state = ggml_reshape_4d(ctx0, build_rs_in(inp, states, hparams.n_embd_s(), s), d, d, h, s);
+    auto * state = ggml_reshape_4d(ctx0, build_rs_in(inp, states, hparams.n_embd_s(), s, /*multi_token_view=*/true), d, d, h, s);
     auto * out = build_recurrent_attn(inp, states,
             ggml_reshape_4d(ctx0, q,     d, h, t*r, s),
             ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
             ggml_reshape_4d(ctx0, value, d, h, t*r, s),
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
-            ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
+            ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il, r);
     out = ggml_view_4d(ctx0, out, v, h, t, s, out->nb[1], r*out->nb[2], out->nb[3], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, g_raw));

@@ -114,7 +114,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        g,
             ggml_tensor *        b,
             ggml_tensor *        s,
-            int                  il);
+            int                  il,
+            int64_t              snap_stride = 1);
 };
 
 struct llm_build_rwkv6_base : public llm_graph_context {
@@ -1556,8 +1557,8 @@ struct llama_model_nemochonk : public llama_model_base {
 
         graph(const llama_model & model, const llm_graph_params & params);
         ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
-        ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp);
-        ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp, ggml_tensor * inp_out_ids, bool chain_in, bool chain_out, bool & sliced_early);
+        ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, bool apply_wo = true);
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
         ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);

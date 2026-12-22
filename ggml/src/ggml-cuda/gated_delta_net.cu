@@ -57,6 +57,7 @@ gated_delta_net_cuda(const float * q,
                                      float         scale,
                                      int64_t       state_slot_stride,
                                      int           K,
+                                     int           snap_stride,
                                      ggml_cuda_gdn_norm l2_norm, const int32_t * input_rows, int64_t state_row_stride,
                                      const float * rms_w = nullptr, const float * rms_gate = nullptr,
                                      float * rms_out = nullptr, float rms_eps = 0.0f, bool rms_gate_sigmoid = false,
@@ -284,17 +285,20 @@ gated_delta_net_cuda(const float * q,
         attn_data += S_v * H;
 
         if constexpr (keep_rs_t) {
-            // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
-            // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
-            const int target_slot = (int) n_tokens - 1 - t;
-            if (target_slot >= 0 && target_slot < K) {
-                float * curr_state = state + target_slot * state_slot_stride;
+            // snapshot slot mapping: slot 0 = most recent logical token, slot s = s logical tokens back.
+            // snap_stride > 1 aligns snapshots to multi-substep token boundaries (e.g. r=3 Householder GDP).
+            const int back = (int) n_tokens - 1 - t;
+            if (back >= 0 && (back % snap_stride) == 0) {
+                const int target_slot = back / snap_stride;
+                if (target_slot < K) {
+                    float * curr_state = state + target_slot * state_slot_stride;
 #pragma unroll
-                for (int c = 0; c < cols_per_warp; ++c) {
+                    for (int c = 0; c < cols_per_warp; ++c) {
 #pragma unroll
-                    for (int r = 0; r < rows_per_lane; r++) {
-                        const int i = r * warp_size + lane;
-                        curr_state[(col + c) * S_v + i] = s_shards[c][r];
+                        for (int r = 0; r < rows_per_lane; r++) {
+                            const int i = r * warp_size + lane;
+                            curr_state[(col + c) * S_v + i] = s_shards[c][r];
+                        }
                     }
                 }
             }
@@ -400,7 +404,7 @@ static void launch_gated_delta_net(
         int64_t sv1,   int64_t sv2, int64_t sv3,
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
-        float scale, int64_t state_slot_stride, int K, ggml_cuda_gdn_norm l2_norm, cudaStream_t stream,
+        float scale, int64_t state_slot_stride, int K, int snap_stride, ggml_cuda_gdn_norm l2_norm, cudaStream_t stream,
         const int32_t * input_rows = nullptr, int64_t state_row_stride = 0,
         ggml_backend_cuda_context * ctx = nullptr, const ggml_cuda_gated_delta_net_fused_cache * cache = nullptr) {
     //TODO: Add chunked kernel for even faster pre-fill
@@ -424,13 +428,13 @@ static void launch_gated_delta_net(
                 ggml_cuda_kernel_launch(gated_delta_net_cuda<SV_, KDA, keep_rs_t, sum_eps_t, true>, launch_params, \
                     q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, \
                     n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
-                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, l2_norm, input_rows, state_row_stride, \
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, snap_stride, l2_norm, input_rows, state_row_stride, \
                     (const float *) nullptr, (const float *) nullptr, (float *) nullptr, 0.0f, false, (float *) nullptr, (unsigned int *) nullptr, (block_q8_1 *) nullptr); \
             } else { \
                 ggml_cuda_kernel_launch(gated_delta_net_cuda<SV_, KDA, keep_rs_t, sum_eps_t, false>, launch_params, \
                     q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, \
                     n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
-                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, l2_norm, input_rows, state_row_stride, \
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, snap_stride, l2_norm, input_rows, state_row_stride, \
                     (const float *) nullptr, (const float *) nullptr, (float *) nullptr, 0.0f, false, (float *) nullptr, (unsigned int *) nullptr, (block_q8_1 *) nullptr); \
             } \
         } while (0)
@@ -467,7 +471,7 @@ static void launch_gated_delta_net(
                         ggml_cuda_kernel_launch((gated_delta_net_cuda<128, false, false, sum_eps_t, false, 4, true>), paired_launch,
                             q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                             n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, l2_norm, input_rows, state_row_stride,
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, snap_stride, l2_norm, input_rows, state_row_stride,
                             cache->rms_weight, cache->rms_gate, cache->rms_output, cache->rms_eps, cache->rms_gate_sigmoid,
                             sc.head_sq, sc.head_cnt, rms_out_q8);
                         break;
@@ -479,7 +483,7 @@ static void launch_gated_delta_net(
                     ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, sum_eps_t, false, 4>, paired_launch,
                         q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                         n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, l2_norm, input_rows, state_row_stride,
+                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, snap_stride, l2_norm, input_rows, state_row_stride,
                         (const float *) nullptr, (const float *) nullptr, (float *) nullptr, 0.0f, false, (float *) nullptr, (unsigned int *) nullptr, (block_q8_1 *) nullptr);
                     break;
                 }
@@ -533,6 +537,7 @@ gated_delta_net_cuda_ilp(const float * q,
                          float         scale,
                          int64_t       state_slot_stride,
                          int           K,
+                         int           snap_stride,
                          ggml_cuda_gdn_norm l2_norm,
                          const int32_t * input_rows, int64_t state_row_stride) {
     const uint32_t h_idx    = blockIdx.x;
@@ -686,14 +691,17 @@ gated_delta_net_cuda_ilp(const float * q,
         attn_data += S_v * H;
 
         if constexpr (keep_rs_t) {
-            const int target_slot = (int) n_tokens - 1 - t;
-            if (target_slot >= 0 && target_slot < K) {
-                float * snap = state + (int64_t) target_slot * state_slot_stride;
+            const int back = (int) n_tokens - 1 - t;
+            if (back >= 0 && (back % snap_stride) == 0) {
+                const int target_slot = back / snap_stride;
+                if (target_slot < K) {
+                    float * snap = state + (int64_t) target_slot * state_slot_stride;
 #pragma unroll
-                for (int c = 0; c < NC; c++) {
+                    for (int c = 0; c < NC; c++) {
 #pragma unroll
-                    for (int r = 0; r < rows_per_lane; r++) {
-                        snap[(col0 + c) * S_v + r * warp_size + lane] = s_shard[c][r];
+                        for (int r = 0; r < rows_per_lane; r++) {
+                            snap[(col0 + c) * S_v + r * warp_size + lane] = s_shard[c][r];
+                        }
                     }
                 }
             }
@@ -755,7 +763,7 @@ static void launch_gated_delta_net_ilp_inst(
         int64_t sv1,   int64_t sv2, int64_t sv3,
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
-        float scale, int64_t state_slot_stride, int K, ggml_cuda_gdn_norm l2_norm,
+        float scale, int64_t state_slot_stride, int K, int snap_stride, ggml_cuda_gdn_norm l2_norm,
         const int32_t * input_rows, int64_t state_row_stride, cudaStream_t stream) {
     constexpr int S_v = 128;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
@@ -771,7 +779,7 @@ static void launch_gated_delta_net_ilp_inst(
     ggml_cuda_kernel_launch(gated_delta_net_cuda_ilp<S_v, keep_rs_t, NC, PREFETCH, sum_eps_t>, launch_params,
         q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
         n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, l2_norm, input_rows, state_row_stride);
+        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, snap_stride, l2_norm, input_rows, state_row_stride);
 }
 
 // returns false when this path does not apply; caller falls back to the serial kernel
@@ -785,7 +793,7 @@ static bool launch_gated_delta_net_ilp(
         int64_t sv1,   int64_t sv2, int64_t sv3,
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
-        float scale, int64_t state_slot_stride, int K, ggml_cuda_gdn_norm l2_norm,
+        float scale, int64_t state_slot_stride, int K, int snap_stride, ggml_cuda_gdn_norm l2_norm,
         const int32_t * input_rows, int64_t state_row_stride, cudaStream_t stream) {
     const int  nc       = ggml_cuda_sm86_gdn_cols();
     const bool prefetch = ggml_cuda_sm86_gdn_prefetch();
@@ -796,7 +804,7 @@ static bool launch_gated_delta_net_ilp(
         constexpr bool sum_eps_t = decltype(sum_eps_tag)::value;
 #define GDN_ILP_LAUNCH(NC_, PF_) \
         launch_gated_delta_net_ilp_inst<keep_rs_t, NC_, PF_, sum_eps_t>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \
-            H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, input_rows, state_row_stride, stream)
+            H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, snap_stride, l2_norm, input_rows, state_row_stride, stream)
         if (nc == 8) {
             if (prefetch) { GDN_ILP_LAUNCH(8, true); } else { GDN_ILP_LAUNCH(8, false); }
         } else if (nc == 4) {
@@ -2478,8 +2486,9 @@ static void ggml_cuda_op_gated_delta_net_impl(
 
     cudaStream_t stream = ctx.stream();
 
-    // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
+    // K (snapshot slot count) is op_params[0]; snap_stride (substeps per logical token, default 1) is op_params[1].
     const int K = ggml_get_op_params_i32(dst, 0);
+    const int snap_stride = std::max(1, ggml_get_op_params_i32(dst, 1));
     const bool keep_rs = K > 1;
 
     // recurrent state -> gdn_out tail (after attention scores), or the cache when fusing
@@ -2550,7 +2559,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     const size_t s_in_span_bytes = s_in_backing_span > 0
         ? s_in_backing_span
         : std::max(state_span_bytes, single_slot_bytes);
-    if (try_launch_gated_delta_net_deferred(ctx, cc, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+    if (snap_stride == 1 && try_launch_gated_delta_net_deferred(ctx, cc, q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
             S_v, H, n_tokens, n_seqs, sq1, sq2, sv1, sv2, sb1, sb2, neqk1, scale,
             state_slot_stride, state_row_stride, K, kda, keep_rs, has_deferred_conv,
             l2_norm, input_rows, s_in_span_bytes, state_span_bytes, cache, stream)) {
@@ -2633,7 +2642,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     // then step the short tail [n_prefix .. n_tokens - 1] through the ILP kernel.
     if (!input_rows && (cache == nullptr || cache->rms_output == nullptr)) {
         const int64_t n_prefix = ggml_cuda_gdn_fla_prefill_prefix_len(
-            cc, kda, keep_rs ? K : 1, S_v, H, neqk1, n_tokens, n_seqs);
+            cc, kda, keep_rs ? K * snap_stride : 1, S_v, H, neqk1, n_tokens, n_seqs);
         if (n_prefix > 0 && n_prefix < n_tokens) {
             // Acquire split-FLA scratch fallibly: if the pool cannot fit the ~200 MiB
             // workspace (e.g. tight VRAM or capture planning), all partial pool allocations
@@ -2657,21 +2666,21 @@ static void ggml_cuda_op_gated_delta_net_impl(
                 if (keep_rs) {
                     if (launch_gated_delta_net_ilp<true>(q_tail, k_tail, v_tail, g_tail, b_tail, s_mid.get(), dst_tail, state_d,
                             S_v, H, n_tail, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                            sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, nullptr, state_row_stride, stream)) {
+                            sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, snap_stride, l2_norm, nullptr, state_row_stride, stream)) {
                         return;
                     }
                     launch_gated_delta_net<false, true>(q_tail, k_tail, v_tail, g_tail, b_tail, s_mid.get(), dst_tail, state_d,
                         S_v, H, n_tail, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, stream, nullptr, state_row_stride);
+                        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, snap_stride, l2_norm, stream, nullptr, state_row_stride);
                 } else {
                     if (launch_gated_delta_net_ilp<false>(q_tail, k_tail, v_tail, g_tail, b_tail, s_mid.get(), dst_tail, state_d,
                             S_v, H, n_tail, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                            sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, nullptr, state_row_stride, stream)) {
+                            sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, snap_stride, l2_norm, nullptr, state_row_stride, stream)) {
                         return;
                     }
                     launch_gated_delta_net<false, false>(q_tail, k_tail, v_tail, g_tail, b_tail, s_mid.get(), dst_tail, state_d,
                         S_v, H, n_tail, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, stream, nullptr, state_row_stride);
+                        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, snap_stride, l2_norm, stream, nullptr, state_row_stride);
                 }
                 return;
             } catch (const ggml_cuda_pool_alloc_failure &) {
@@ -2689,31 +2698,31 @@ static void ggml_cuda_op_gated_delta_net_impl(
         if (keep_rs) {
             launch_gated_delta_net<true, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, stream, input_rows, state_row_stride);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, snap_stride, l2_norm, stream, input_rows, state_row_stride);
         } else {
             launch_gated_delta_net<true, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, stream, input_rows, state_row_stride);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, snap_stride, l2_norm, stream, input_rows, state_row_stride);
         }
     } else {
         if (keep_rs) {
             if (launch_gated_delta_net_ilp<true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                     S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, input_rows, state_row_stride, stream)) {
+                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, snap_stride, l2_norm, input_rows, state_row_stride, stream)) {
                 return;
             }
             launch_gated_delta_net<false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, stream, input_rows, state_row_stride);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, snap_stride, l2_norm, stream, input_rows, state_row_stride);
         } else {
             if (launch_gated_delta_net_ilp<false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                     S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, input_rows, state_row_stride, stream)) {
+                    sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, snap_stride, l2_norm, input_rows, state_row_stride, stream)) {
                 return;
             }
             launch_gated_delta_net<false, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, l2_norm, stream, input_rows, state_row_stride,
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, snap_stride, l2_norm, stream, input_rows, state_row_stride,
                 &ctx, cache);
         }
     }
