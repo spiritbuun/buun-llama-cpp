@@ -413,6 +413,17 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     const int64_t channels = h*(d + r*(d + v));
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
 
+    // Expand alpha/beta right before wq+wk+wv+wg so CUDA can fork alpha/beta onto the aux stream
+    // concurrently with the 4-projection EXL3 GEMV and conv3+silu.
+    auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
+    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
+    g = ggml_mul(ctx0, g, l.ssm_a);
+    if (hparams.ssm_decay_min < 0.0f) {
+        g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
+    }
+    ggml_build_forward_expand(gf, beta);
+    ggml_build_forward_expand(gf, g);
+
     auto * q_raw = build_lora_mm(l.wq, x, l.wq_s, l.wq_in_s);
     auto * k_raw = build_lora_mm(l.wk, x, l.wk_s, l.wk_in_s);
     auto * v_raw = build_lora_mm(l.wv, x, l.wv_s, l.wv_in_s);
@@ -427,7 +438,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
-    // Expand conv+silu and alpha/beta separately before the GDP recurrence so each fuses cleanly.
+    // Expand conv+silu before the GDP recurrence so it fuses cleanly.
     ggml_build_forward_expand(gf, mixed);
 
     auto part = [&](int64_t offset, int64_t width, int64_t steps) {
@@ -437,14 +448,6 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
     auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
     auto * value = part(h*d*(1 + r), v, r);
-    auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
-    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
-    g = ggml_mul(ctx0, g, l.ssm_a);
-    if (hparams.ssm_decay_min < 0.0f) {
-        g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
-    }
-    ggml_build_forward_expand(gf, beta);
-    ggml_build_forward_expand(gf, g);
 
     // decay on the first update, read on the last one
     q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);

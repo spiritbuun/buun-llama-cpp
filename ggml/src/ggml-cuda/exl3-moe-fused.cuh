@@ -1107,43 +1107,102 @@ __device__ __forceinline__ float4 dot_group_2tile_hb(uint32_t * sb, const uint8_
 }
 
 template <int SD>
-__device__ __forceinline__ void prime_2tile_mix(int k2, uint32_t * sb, const uint8_t * B, int ntA, int kslices, int kt0, int nrows, int lane) {
+__device__ __noinline__ void prime_2tile_rare_low(int k2, uint32_t * sb, const uint8_t * B, int ntA, int kslices, int kt0, int nrows, int lane) {
     switch (k2) {
-        case 3:
-            if constexpr (SD >= 3) prime_group_2tile_hb<3>(sb, B, ntA, kslices, kt0, nrows >> 3, lane);
-            else                   prime_2tile_hb<3, SD>(sb, B, ntA, kslices, kt0, nrows, lane);
-            break;
-        case 4:
-            if constexpr (SD >= 4) prime_group_2tile_hb<4>(sb, B, ntA, kslices, kt0, nrows >> 3, lane);
-            else                   prime_2tile_hb<4, SD>(sb, B, ntA, kslices, kt0, nrows, lane);
-            break;
+        case 2:  prime_2tile_hb<2,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 5:  prime_2tile_hb<5,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 6:  prime_2tile_hb<6,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 7:  prime_2tile_hb<7,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 8:  prime_2tile_hb<8,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 10: prime_2tile_hb<10, SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 12: prime_2tile_hb<12, SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
-        default: prime_2tile_rare<SD>(k2, sb, B, ntA, kslices, kt0, nrows, lane); break;
+        case 14: prime_2tile_hb<14, SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
+        case 16: prime_2tile_hb<16, SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
+        default: break;
     }
 }
 
 template <int SD>
-__device__ __forceinline__ float4 dot_2tile_mix(int k2, uint32_t * sb, const uint8_t * B, int ntA, int kslices, int kt0,
+__device__ __noinline__ float4 dot_2tile_rare_low(int k2, uint32_t * sb, const uint8_t * B, int ntA, int kslices, int kt0,
         const uint32_t * sa, const float2 * sgs, int ng, int lane) {
     switch (k2) {
-        case 3:
-            if constexpr (SD >= 3) return dot_group_2tile_hb<3>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
-            else                   return dot_2tile_hb<3, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
-        case 4:
-            if constexpr (SD >= 4) return dot_group_2tile_hb<4>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
-            else                   return dot_2tile_hb<4, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+        case 2:  return dot_2tile_hb<2,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 5:  return dot_2tile_hb<5,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 6:  return dot_2tile_hb<6,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 7:  return dot_2tile_hb<7,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 8:  return dot_2tile_hb<8,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 10: return dot_2tile_hb<10, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 12: return dot_2tile_hb<12, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
-        default: return dot_2tile_rare<SD>(k2, sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+        case 14: return dot_2tile_hb<14, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+        case 16: return dot_2tile_hb<16, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+        default: return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+}
+
+template <int SD, bool LOW_K2 = false>
+__device__ __forceinline__ void prime_2tile_mix(int k2, uint32_t * sb, const uint8_t * B, int ntA, int kslices, int kt0, int nrows, int lane) {
+    if constexpr (LOW_K2) {
+        switch (k2) {
+            case 3:
+                if constexpr (SD >= 3) prime_group_2tile_hb<3>(sb, B, ntA, kslices, kt0, nrows >> 3, lane);
+                else                   prime_2tile_hb<3, SD>(sb, B, ntA, kslices, kt0, nrows, lane);
+                break;
+            case 4:
+                if constexpr (SD >= 4) prime_group_2tile_hb<4>(sb, B, ntA, kslices, kt0, nrows >> 3, lane);
+                else                   prime_2tile_hb<4, SD>(sb, B, ntA, kslices, kt0, nrows, lane);
+                break;
+            default: prime_2tile_rare_low<SD>(k2, sb, B, ntA, kslices, kt0, nrows, lane); break;
+        }
+    } else {
+        switch (k2) {
+            case 3:
+                if constexpr (SD >= 3) prime_group_2tile_hb<3>(sb, B, ntA, kslices, kt0, nrows >> 3, lane);
+                else                   prime_2tile_hb<3, SD>(sb, B, ntA, kslices, kt0, nrows, lane);
+                break;
+            case 4:
+                if constexpr (SD >= 4) prime_group_2tile_hb<4>(sb, B, ntA, kslices, kt0, nrows >> 3, lane);
+                else                   prime_2tile_hb<4, SD>(sb, B, ntA, kslices, kt0, nrows, lane);
+                break;
+            case 5:  prime_2tile_hb<5,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
+            case 6:  prime_2tile_hb<6,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
+            case 7:  prime_2tile_hb<7,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
+            case 8:  prime_2tile_hb<8,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
+            case 10: prime_2tile_hb<10, SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
+            case 12: prime_2tile_hb<12, SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
+            default: prime_2tile_rare<SD>(k2, sb, B, ntA, kslices, kt0, nrows, lane); break;
+        }
+    }
+}
+
+template <int SD, bool LOW_K2 = false>
+__device__ __forceinline__ float4 dot_2tile_mix(int k2, uint32_t * sb, const uint8_t * B, int ntA, int kslices, int kt0,
+        const uint32_t * sa, const float2 * sgs, int ng, int lane) {
+    if constexpr (LOW_K2) {
+        switch (k2) {
+            case 3:
+                if constexpr (SD >= 3) return dot_group_2tile_hb<3>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+                else                   return dot_2tile_hb<3, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+            case 4:
+                if constexpr (SD >= 4) return dot_group_2tile_hb<4>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+                else                   return dot_2tile_hb<4, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+            default: return dot_2tile_rare_low<SD>(k2, sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+        }
+    } else {
+        switch (k2) {
+            case 3:
+                if constexpr (SD >= 3) return dot_group_2tile_hb<3>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+                else                   return dot_2tile_hb<3, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+            case 4:
+                if constexpr (SD >= 4) return dot_group_2tile_hb<4>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+                else                   return dot_2tile_hb<4, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+            case 5:  return dot_2tile_hb<5,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+            case 6:  return dot_2tile_hb<6,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+            case 7:  return dot_2tile_hb<7,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+            case 8:  return dot_2tile_hb<8,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+            case 10: return dot_2tile_hb<10, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+            case 12: return dot_2tile_hb<12, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+            default: return dot_2tile_rare<SD>(k2, sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+        }
     }
 }
 #endif
@@ -1295,13 +1354,15 @@ __global__ void __launch_bounds__(128, 8) moe_mix_gu_c_kernel(const args a) {
 
 // Non-persistent Stage 2 for n_tok == 1 EXL3_MIX (+ optional gated shared expert + DSV4_HC_POST):
 // Grid (NB2, KW2_2S, P), 128 threads (4 warps x 2 tiles = 128 cols).
-template <int SD = 3, int NG_D = 2>
+template <int SD = 3, int NG_D = 2, bool LOW_K2 = false>
 __global__ void __launch_bounds__(128, 8) moe_mix_down_r_kernel(const args a) {
 #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     __shared__ __align__(16) uint32_t sh_stage[4 * SD * 128];
     __shared__ __align__(16) uint32_t sa[NG_D * 128];
     __shared__ float2 sgs[NG_D];
     __shared__ float  s_pv[4];
+    __shared__ float  sh_sq[4];
+    __shared__ float  sh_inv_rms;
     __shared__ bool   sh_last;
 
     const int warp = threadIdx.x >> 5;
@@ -1338,7 +1399,7 @@ __global__ void __launch_bounds__(128, 8) moe_mix_down_r_kernel(const args a) {
         const int kt0 = wk * NG_D * 8;
         uint32_t * sb = sh_stage + warp * (SD * 128);
 
-        prime_2tile_mix<SD>(k2, sb, B, ntA, kslices, kt0, ng * 8, lane);
+        prime_2tile_mix<SD, LOW_K2>(k2, sb, B, ntA, kslices, kt0, ng * 8, lane);
 
         const uint32_t * xsrc = a.xq2 + (size_t(pair) * NB1 + wk * NG_D) * 128;
         for (int i = threadIdx.x * 4; i < ng * 128; i += 4 * 128) {
@@ -1349,7 +1410,7 @@ __global__ void __launch_bounds__(128, 8) moe_mix_down_r_kernel(const args a) {
         }
         __syncthreads();
 
-        const float4 f = dot_2tile_mix<SD>(k2, sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+        const float4 f = dot_2tile_mix<SD, LOW_K2>(k2, sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         if (!(lane & 3)) {
             const int cA = ntA * 16 + (lane >> 2);
             float * dst = a.part2 + (size_t(pair) * KW2 + wk) * k1;
@@ -1411,23 +1472,24 @@ __global__ void __launch_bounds__(128, 8) moe_mix_down_r_kernel(const args a) {
         if (a.routed_norm_w != nullptr) {
             float sq = warp_reduce_sum(o * o);
             if (lane == 0) {
-                sh_red[warp] = sq;
+                sh_sq[warp] = sq;
             }
             __syncthreads();
             if (threadIdx.x == 0) {
-                const float blk_sq = sh_red[0] + sh_red[1] + sh_red[2] + sh_red[3];
+                const float blk_sq = (sh_sq[0] + sh_sq[1]) + (sh_sq[2] + sh_sq[3]);
                 atomicAdd(a.rms_sq, blk_sq);
                 __threadfence();
                 const unsigned int nb2_m1 = (unsigned int) (k1 / 128 - 1);
                 sh_last = (atomicInc(a.rms_cnt, nb2_m1) == nb2_m1);
+                if (sh_last) {
+                    const float tot_sq = __ldcg(a.rms_sq);
+                    *a.rms_sq = 0.0f;
+                    sh_inv_rms = rsqrtf(tot_sq / (float) k1 + a.routed_norm_eps);
+                }
             }
             __syncthreads();
             if (sh_last) {
-                const float tot_sq = __ldcg(a.rms_sq);
-                if (threadIdx.x == 0) {
-                    *a.rms_sq = 0.0f;
-                }
-                const float inv_rms = rsqrtf(tot_sq / (float) k1 + a.routed_norm_eps);
+                const float inv_rms = sh_inv_rms;
                 for (int c_i = threadIdx.x; c_i < k1; c_i += 128) {
                     a.out[c_i] = __ldcg(a.out + c_i) * inv_rms * a.routed_norm_w[c_i];
                 }
@@ -1444,7 +1506,7 @@ __global__ void __launch_bounds__(128, 8) moe_mix_down_r_kernel(const args a) {
 // Grid (NB1, 1, P), 128 threads (4 warps x 2 tiles = 128 output cols).
 // Each CTA computes the full k1 dot product (k1 <= MAX_NG1 * 128) without partial buffers or atomics,
 // then applies had128 + svh + (relu(limit*tanh(x/limit)))^2 + down.suh + had128 + int8 quant directly into xq2/xs2.
-template <int SD = 3, int MAX_NG1 = 8>
+template <int SD = 4, int MAX_NG1 = 8>
 __global__ void __launch_bounds__(128, 8) moe_mix_up_relu_sqr_kernel(const args a) {
 #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     __shared__ __align__(16) uint32_t sh_stage[4 * SD * 128];
@@ -1479,7 +1541,7 @@ __global__ void __launch_bounds__(128, 8) moe_mix_up_relu_sqr_kernel(const args 
     const int ntA = nb1 * 8 + warp * 2;
     uint32_t * sb = sh_stage + warp * (SD * 128);
 
-    prime_2tile_mix<SD>(k2, sb, B, ntA, kslices, 0, ng1 * 8, lane);
+    prime_2tile_mix<SD, true>(k2, sb, B, ntA, kslices, 0, ng1 * 8, lane);
 
     for (int g = warp; g < ng1; g += 4) {
         const int col = g * 128 + lane * 4;
@@ -1492,7 +1554,7 @@ __global__ void __launch_bounds__(128, 8) moe_mix_up_relu_sqr_kernel(const args 
     }
     __syncthreads();
 
-    const float4 f = dot_2tile_mix<SD>(k2, sb, B, ntA, kslices, 0, sa, sgs, ng1, lane);
+    const float4 f = dot_2tile_mix<SD, true>(k2, sb, B, ntA, kslices, 0, sa, sgs, ng1, lane);
     __syncthreads();
 
     float * sh_out = reinterpret_cast<float *>(sh_stage);

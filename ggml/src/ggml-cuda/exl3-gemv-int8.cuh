@@ -247,14 +247,15 @@ __device__ __forceinline__ void ext8w_hb(const uint32_t * ptr, int t0, uint32_t 
         const uint32_t a = ptr[i0 >= 12 ? i0 - 12 : i0];
         const uint32_t b = ptr[i2 >= 12 ? i2 - 12 : i2];
         const uint32_t p = __funnelshift_r(b, a, s2);
-        w7 = __byte_perm(p, 0, 0x4410);
+        const uint32_t q3 = p >> 3;
+        w7 = __byte_perm(p,  0, 0x4410);
         EXL3_BFE16_IMM(w6, p, 2);
-        EXL3_BFE16_IMM(w5, p, 3);
+        w5 = __byte_perm(q3, 0, 0x4410);
         EXL3_BFE16_IMM(w4, p, 5);
         EXL3_BFE16_IMM(w3, p, 6);
-        w2 = __byte_perm(p, 0, 0x4421);
+        w2 = __byte_perm(p,  0, 0x4421);
         EXL3_BFE16_IMM(w1, p, 9);
-        EXL3_BFE16_IMM(w0, p, 11);
+        w0 = __byte_perm(q3, 0, 0x4421);
     } else {
         ext4w_half<K2>(ptr, t0,     w0, w1, w2, w3);
         ext4w_half<K2>(ptr, t0 + 4, w4, w5, w6, w7);
@@ -710,10 +711,12 @@ struct multi_args {
     float         * output[EXL3_MULTI_MAX];
     float         * partials[EXL3_MULTI_MAX];
     int           * counters[EXL3_MULTI_MAX];
+    int             k[EXL3_MULTI_MAX];
     int             n[EXL3_MULTI_MAX];
     int             nrows[EXL3_MULTI_MAX];
     int             ksplit[EXL3_MULTI_MAX];
     int             block_end[EXL3_MULTI_MAX];
+    float           relu_clamp[EXL3_MULTI_MAX];
     uint8_t         bits[EXL3_MULTI_MAX];
     int             n_proj;
     bool            sigmoid_last;
@@ -2424,11 +2427,13 @@ __device__ __forceinline__ void gemv_int8_128_m1_body(
     constexpr int TWORDS = 4 * K2;
     constexpr int PAIRW  = 2 * TWORDS;
     constexpr int CHUNKS = PAIRW / 4;
+    constexpr bool REG_K4 = (K2 == 8); // 4 bpw: zero-smem __ldcs reg ring (RING=2 for MULTI keeps 48 regs / 10 blk/SM; RING=4 for single-proj GDP wo)
+    constexpr int  K4_RING = MULTI ? 2 : 4;
     static_assert(SD >= 2 && (TWORDS % 4) == 0 && CHUNKS <= 32, "invalid narrow gemv stage config");
 
     extern __shared__ uint32_t smem[];
     uint32_t * sh_stage = smem;
-    uint32_t * sh_as    = smem + 4 * SD * PAIRW;
+    uint32_t * sh_as    = REG_K4 ? smem : (smem + 4 * SD * PAIRW);
     __shared__ float2 sh_gs[32];
     __shared__ float  sh_y[128];
     __shared__ bool   sh_last;
@@ -2446,16 +2451,27 @@ __device__ __forceinline__ void gemv_int8_128_m1_body(
     const uint32_t * bpB = B32 + (size_t(ntA + 1) * kslices + kb0) * TWORDS;
     uint32_t * sb = sh_stage + warp * (SD * PAIRW);
 
+    [[maybe_unused]] uint32_t pa[K4_RING], pb[K4_RING];
     auto stage_row = [&](int kb) {
-        if (kb < nrows_eff && lane < CHUNKS) {
-            const uint32_t * src = lane < TWORDS / 4 ? bpA + size_t(kb) * TWORDS + 4 * lane
-                                                     : bpB + size_t(kb) * TWORDS + 4 * (lane - TWORDS / 4);
-            cp_async16(sb + (kb % SD) * PAIRW + 4 * lane, src);
+        if constexpr (!REG_K4) {
+            if (kb < nrows_eff && lane < CHUNKS) {
+                const uint32_t * src = lane < TWORDS / 4 ? bpA + size_t(kb) * TWORDS + 4 * lane
+                                                         : bpB + size_t(kb) * TWORDS + 4 * (lane - TWORDS / 4);
+                cp_async16(sb + (kb % SD) * PAIRW + 4 * lane, src);
+            }
+            cp_async_commit();
         }
-        cp_async_commit();
     };
+    if constexpr (REG_K4) {
 #pragma unroll
-    for (int r = 0; r < SD - 1; ++r) stage_row(r);
+        for (int d = 0; d < K4_RING; ++d) {
+            pa[d] = d < nrows_eff ? exl3::load_streaming(bpA + size_t(d) * 32 + lane) : 0u;
+            pb[d] = d < nrows_eff ? exl3::load_streaming(bpB + size_t(d) * 32 + lane) : 0u;
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < SD - 1; ++r) stage_row(r);
+    }
 
     const float k_inv = __half2float(__ushort_as_half(0x1eee));
     const float bias  = __half2float(__ushort_as_half(0xc931));
@@ -2494,33 +2510,66 @@ __device__ __forceinline__ void gemv_int8_128_m1_body(
 
     const int c2 = 2 * (lane & 3);
     const int t0 = lane << 3;
+    const int prev_lane = (lane + 31) & 31;
     float fa0 = 0.0f, fa1 = 0.0f, fb0 = 0.0f, fb1 = 0.0f;
     float bsum = 0.0f;
     for (int g = 0; g < ng; ++g) {
         int ia0 = 0, ia1 = 0, ib0 = 0, ib1 = 0;
-#pragma unroll 2
-        for (int j = 0; j < 8; ++j) {
-            const int kb = g * 8 + j;
-            cp_async_wait<SD - 2>();
-            __syncwarp();
-            stage_row(kb + SD - 1);
-            const uint32_t * rowp = sb + (kb % SD) * PAIRW;
-            uint32_t wA[8], wB[8];
-            ext8w_hb<K2>(rowp, t0, wA[0], wA[1], wA[2], wA[3], wA[4], wA[5], wA[6], wA[7]);
-            ext8w_hb<K2>(rowp + TWORDS, t0, wB[0], wB[1], wB[2], wB[3], wB[4], wB[5], wB[6], wB[7]);
+        if constexpr (REG_K4) {
+#pragma unroll K4_RING
+            for (int j = 0; j < 8; ++j) {
+                const int kb = (g << 3) + j;
+                const int sl = j & (K4_RING - 1);
+                const uint32_t ra = pa[sl];
+                const uint32_t rb = pb[sl];
+                if (kb + K4_RING < nrows_eff) {
+                    pa[sl] = exl3::load_streaming(bpA + size_t(kb + K4_RING) * 32 + lane);
+                    pb[sl] = exl3::load_streaming(bpB + size_t(kb + K4_RING) * 32 + lane);
+                }
+                const uint32_t prevA = __shfl_sync(0xffffffffu, ra, prev_lane);
+                const uint32_t prevB = __shfl_sync(0xffffffffu, rb, prev_lane);
+                uint32_t wA[8], wB[8];
+                extract8_4bits(prevA, ra, wA[0], wA[1], wA[2], wA[3], wA[4], wA[5], wA[6], wA[7]);
+                extract8_4bits(prevB, rb, wB[0], wB[1], wB[2], wB[3], wB[4], wB[5], wB[6], wB[7]);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) { wA[i] *= 0x83DCD12Du; wB[i] *= 0x83DCD12Du; }
-            const uint32_t * as_kb = sh_as + (kb << 4);
-            const uint2 as01 = *reinterpret_cast<const uint2 *>(as_kb + c2);
-            const uint2 as89 = *reinterpret_cast<const uint2 *>(as_kb + c2 + 8);
-            ia0 = dp4a_us(wA[0], as01.x, ia0); ia0 = dp4a_us(wA[1], as01.y, ia0);
-            ia0 = dp4a_us(wA[2], as89.x, ia0); ia0 = dp4a_us(wA[3], as89.y, ia0);
-            ia1 = dp4a_us(wA[4], as01.x, ia1); ia1 = dp4a_us(wA[5], as01.y, ia1);
-            ia1 = dp4a_us(wA[6], as89.x, ia1); ia1 = dp4a_us(wA[7], as89.y, ia1);
-            ib0 = dp4a_us(wB[0], as01.x, ib0); ib0 = dp4a_us(wB[1], as01.y, ib0);
-            ib0 = dp4a_us(wB[2], as89.x, ib0); ib0 = dp4a_us(wB[3], as89.y, ib0);
-            ib1 = dp4a_us(wB[4], as01.x, ib1); ib1 = dp4a_us(wB[5], as01.y, ib1);
-            ib1 = dp4a_us(wB[6], as89.x, ib1); ib1 = dp4a_us(wB[7], as89.y, ib1);
+                for (int i = 0; i < 8; ++i) { wA[i] *= 0x83DCD12Du; wB[i] *= 0x83DCD12Du; }
+                const uint32_t * as_kb = sh_as + (kb << 4);
+                const uint2 as01 = *reinterpret_cast<const uint2 *>(as_kb + c2);
+                const uint2 as89 = *reinterpret_cast<const uint2 *>(as_kb + c2 + 8);
+                ia0 = dp4a_us(wA[0], as01.x, ia0); ia0 = dp4a_us(wA[1], as01.y, ia0);
+                ia0 = dp4a_us(wA[2], as89.x, ia0); ia0 = dp4a_us(wA[3], as89.y, ia0);
+                ia1 = dp4a_us(wA[4], as01.x, ia1); ia1 = dp4a_us(wA[5], as01.y, ia1);
+                ia1 = dp4a_us(wA[6], as89.x, ia1); ia1 = dp4a_us(wA[7], as89.y, ia1);
+                ib0 = dp4a_us(wB[0], as01.x, ib0); ib0 = dp4a_us(wB[1], as01.y, ib0);
+                ib0 = dp4a_us(wB[2], as89.x, ib0); ib0 = dp4a_us(wB[3], as89.y, ib0);
+                ib1 = dp4a_us(wB[4], as01.x, ib1); ib1 = dp4a_us(wB[5], as01.y, ib1);
+                ib1 = dp4a_us(wB[6], as89.x, ib1); ib1 = dp4a_us(wB[7], as89.y, ib1);
+            }
+        } else {
+#pragma unroll 2
+            for (int j = 0; j < 8; ++j) {
+                const int kb = g * 8 + j;
+                cp_async_wait<SD - 2>();
+                __syncwarp();
+                stage_row(kb + SD - 1);
+                const uint32_t * rowp = sb + (kb % SD) * PAIRW;
+                uint32_t wA[8], wB[8];
+                ext8w_hb<K2>(rowp, t0, wA[0], wA[1], wA[2], wA[3], wA[4], wA[5], wA[6], wA[7]);
+                ext8w_hb<K2>(rowp + TWORDS, t0, wB[0], wB[1], wB[2], wB[3], wB[4], wB[5], wB[6], wB[7]);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) { wA[i] *= 0x83DCD12Du; wB[i] *= 0x83DCD12Du; }
+                const uint32_t * as_kb = sh_as + (kb << 4);
+                const uint2 as01 = *reinterpret_cast<const uint2 *>(as_kb + c2);
+                const uint2 as89 = *reinterpret_cast<const uint2 *>(as_kb + c2 + 8);
+                ia0 = dp4a_us(wA[0], as01.x, ia0); ia0 = dp4a_us(wA[1], as01.y, ia0);
+                ia0 = dp4a_us(wA[2], as89.x, ia0); ia0 = dp4a_us(wA[3], as89.y, ia0);
+                ia1 = dp4a_us(wA[4], as01.x, ia1); ia1 = dp4a_us(wA[5], as01.y, ia1);
+                ia1 = dp4a_us(wA[6], as89.x, ia1); ia1 = dp4a_us(wA[7], as89.y, ia1);
+                ib0 = dp4a_us(wB[0], as01.x, ib0); ib0 = dp4a_us(wB[1], as01.y, ib0);
+                ib0 = dp4a_us(wB[2], as89.x, ib0); ib0 = dp4a_us(wB[3], as89.y, ib0);
+                ib1 = dp4a_us(wB[4], as01.x, ib1); ib1 = dp4a_us(wB[5], as01.y, ib1);
+                ib1 = dp4a_us(wB[6], as89.x, ib1); ib1 = dp4a_us(wB[7], as89.y, ib1);
+            }
         }
         const float2 gs = sh_gs[g];
         fa0 += gs.x * float(ia0); fa1 += gs.x * float(ia1);
@@ -2673,9 +2722,11 @@ __global__ void __launch_bounds__(128, 8) gemv_int8_128_m1_mix56_kernel(
     float         * y        = ma.output[p];
     float         * partials = ma.partials[p];
     int           * counters = ma.counters[p];
+    const int       kp       = ma.k[p];
     const int       n        = ma.n[p];
     const int       nrows    = ma.nrows[p];
     const int       k_blocks = ma.ksplit[p];
+    const float     rc_lim   = ma.relu_clamp[p];
     const bool      is5      = (ma.bits[p] == 5);
     const int       col_block = local / k_blocks;
     const int       k_block   = local - col_block * k_blocks;
@@ -2689,7 +2740,7 @@ __global__ void __launch_bounds__(128, 8) gemv_int8_128_m1_mix56_kernel(
     uint32_t * sh_stage = smem;
     uint32_t * sh_as    = smem + 4 * SD * 96; // sized for max PAIRW=96 (bits=6)
 
-    const int kslices   = k / 16;
+    const int kslices   = kp / 16;
     const int kb0       = k_block * nrows;
     const int nrows_eff = min(nrows, kslices - kb0);
     const int ng        = nrows_eff >> 3;
@@ -2714,9 +2765,20 @@ __global__ void __launch_bounds__(128, 8) gemv_int8_128_m1_mix56_kernel(
     const float k_inv = __half2float(__ushort_as_half(0x1eee));
     const float bias  = __half2float(__ushort_as_half(0xc931));
     const float cbias = 1024.0f * k_inv + bias;
+    const float inv_rc = rc_lim > 0.0f ? (1.0f / rc_lim) : 0.0f;
     for (int g = warp; g < ng; g += 4) {
         const int col = (kb0 + g * 8) * 16 + lane * 4;
-        const float4 xv = *reinterpret_cast<const float4 *>(x + col);
+        float4 xv = *reinterpret_cast<const float4 *>(x + col);
+        if (rc_lim > 0.0f) {
+            auto rcs = [&](float v) {
+                float y = rc_lim * tanhf(v * inv_rc);
+                return y > 0.0f ? (y * y) : 0.0f;
+            };
+            xv.x = rcs(xv.x);
+            xv.y = rcs(xv.y);
+            xv.z = rcs(xv.z);
+            xv.w = rcs(xv.w);
+        }
         const half2 s01 = *reinterpret_cast<const half2 *>(suh + col);
         const half2 s23 = *reinterpret_cast<const half2 *>(suh + col + 2);
         float v0 = xv.x * __low2float(s01);
