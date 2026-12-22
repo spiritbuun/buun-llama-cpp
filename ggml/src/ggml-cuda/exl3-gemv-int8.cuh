@@ -235,6 +235,26 @@ __device__ __forceinline__ void ext8w_hb(const uint32_t * ptr, int t0, uint32_t 
         uint32_t & w4, uint32_t & w5, uint32_t & w6, uint32_t & w7) {
     if constexpr ((K2 & 1) == 0) {
         ext8w<K2 / 2>(ptr, t0, w0, w1, w2, w3, w4, w5, w6, w7);
+    } else if constexpr (K2 == 3) {
+        // K = 1.5 (KA = 1, KB = 2, NW = 12 words = 384 bits): 8 consecutive 16-bit windows span 27 bits <= 32,
+        // so all 8 extract from a single funnel shift of 2 words instead of two ext4w_half calls.
+        const int base = 384 + (t0 >> 1) * 3;
+        const int b0 = base - 15;
+        const int b2 = base + 12;
+        const int i0 = b0 >> 5;
+        const int i2 = (b2 - 1) >> 5;
+        const int s2 = ((i2 + 1) << 5) - b2;
+        const uint32_t a = ptr[i0 >= 12 ? i0 - 12 : i0];
+        const uint32_t b = ptr[i2 >= 12 ? i2 - 12 : i2];
+        const uint32_t p = __funnelshift_r(b, a, s2);
+        w7 = __byte_perm(p, 0, 0x4410);
+        EXL3_BFE16_IMM(w6, p, 2);
+        EXL3_BFE16_IMM(w5, p, 3);
+        EXL3_BFE16_IMM(w4, p, 5);
+        EXL3_BFE16_IMM(w3, p, 6);
+        w2 = __byte_perm(p, 0, 0x4421);
+        EXL3_BFE16_IMM(w1, p, 9);
+        EXL3_BFE16_IMM(w0, p, 11);
     } else {
         ext4w_half<K2>(ptr, t0,     w0, w1, w2, w3);
         ext4w_half<K2>(ptr, t0 + 4, w4, w5, w6, w7);

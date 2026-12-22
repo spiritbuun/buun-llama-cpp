@@ -2850,7 +2850,7 @@ bool ggml_cuda_exl3_moe_fused_relu_sqr(ggml_backend_cuda_context & ctx, const gg
     }
     const int nb1 = n1 / 128;
     const int nb2 = k1 / 128;
-    const int kw2 = (nb1 + 1) / 2; // NG_D = 2
+    const int kw2 = (nb1 + 3) / 4; // NG_D = 4
     ggml_cuda_pool_alloc<float>    part2(ctx.pool(), size_t(n_used) * kw2 * k1);
     ggml_cuda_pool_alloc<uint32_t> xq2(ctx.pool(), size_t(n_used) * n1);
     ggml_cuda_pool_alloc<float2>   xs2(ctx.pool(), size_t(n_used) * nb1 + 1);
@@ -2884,9 +2884,18 @@ bool ggml_cuda_exl3_moe_fused_relu_sqr(ggml_backend_cuda_context & ctx, const gg
     a.up_k2   = up_k2;
     a.down_k2 = down_k2;
 
+    static bool carveout_set[GGML_CUDA_MAX_DEVICES] = {};
+    if (!carveout_set[ctx.device]) {
+        carveout_set[ctx.device] = true;
+        cudaFuncSetAttribute(exl3_moe_fused::moe_mix_up_relu_sqr_kernel<4, 8>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(exl3_moe_fused::moe_mix_down_r_kernel<4, 4>,
+            cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    }
+
     cudaStream_t stream = ctx.stream();
-    exl3_moe_fused::moe_mix_up_relu_sqr_kernel<3, 8><<<dim3(nb1, 1, n_used), 128, 0, stream>>>(a);
-    exl3_moe_fused::moe_mix_down_r_kernel<4, 2><<<dim3(nb2, kw2, n_used), 128, 0, stream>>>(a);
+    exl3_moe_fused::moe_mix_up_relu_sqr_kernel<4, 8><<<dim3(nb1, 1, n_used), 128, 0, stream>>>(a);
+    exl3_moe_fused::moe_mix_down_r_kernel<4, 4><<<dim3(nb2, kw2, n_used), 128, 0, stream>>>(a);
     CUDA_CHECK(cudaGetLastError());
 
     if (dst_aliases_src) {

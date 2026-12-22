@@ -1020,11 +1020,99 @@ __device__ __noinline__ float4 dot_2tile_rare(int k2, uint32_t * sb, const uint8
     }
 }
 
+template <int K2>
+__device__ __forceinline__ void stage_group_2tile_hb(uint32_t * slot, const uint32_t * bpA, const uint32_t * bpB, int g, int ng, int lane) {
+    constexpr int GW = 32 * K2; // words per tile per 128-group
+    constexpr int GC = 8 * K2;  // 16B chunks per tile per 128-group
+    if (g < ng) {
+        const uint32_t * srcA = bpA + size_t(g) * GW;
+        const uint32_t * srcB = bpB + size_t(g) * GW;
+#pragma unroll
+        for (int c = lane; c < 2 * GC; c += 32) {
+            const uint32_t * src = (c < GC) ? (srcA + c * 4) : (srcB + (c - GC) * 4);
+            exl3_int8::cp_async16(slot + c * 4, src);
+        }
+    }
+    exl3_int8::cp_async_commit();
+}
+
+template <int K2>
+__device__ __forceinline__ void prime_group_2tile_hb(uint32_t * sb, const uint8_t * B, int ntA, int kslices, int kt0, int ng, int lane) {
+    const uint32_t * bpA = strip_hb<K2>(B, ntA,     kslices, kt0);
+    const uint32_t * bpB = strip_hb<K2>(B, ntA + 1, kslices, kt0);
+    stage_group_2tile_hb<K2>(sb, bpA, bpB, 0, ng, lane);
+}
+
+template <int K2>
+__device__ __forceinline__ float4 dot_group_2tile_hb(uint32_t * sb, const uint8_t * B, int ntA, int kslices, int kt0,
+        const uint32_t * sa, const float2 * sgs, int ng, int lane) {
+    constexpr int TW    = 4 * K2;
+    constexpr int GW    = 32 * K2;
+    constexpr int SLOTW = 64 * K2;
+    const uint32_t * bpA = strip_hb<K2>(B, ntA,     kslices, kt0);
+    const uint32_t * bpB = strip_hb<K2>(B, ntA + 1, kslices, kt0);
+    const int c2 = 2 * (lane & 3);
+    const int t0 = lane << 3;
+    float fa0 = 0.0f, fa1 = 0.0f, fb0 = 0.0f, fb1 = 0.0f;
+    float bsum = 0.0f;
+#pragma unroll 1
+    for (int g = 0; g < ng; ++g) {
+        exl3_int8::cp_async_wait<0>();
+        __syncwarp();
+        if (g + 1 < ng) {
+            stage_group_2tile_hb<K2>(sb + ((g + 1) & 1) * SLOTW, bpA, bpB, g + 1, ng, lane);
+        }
+        const uint32_t * grpA = sb + (g & 1) * SLOTW;
+        const uint32_t * grpB = grpA + GW;
+        int ia0 = 0, ia1 = 0, ib0 = 0, ib1 = 0;
+#pragma unroll 2
+        for (int j = 0; j < 8; ++j) {
+            const int kb = (g << 3) + j;
+            uint32_t wA[8], wB[8];
+            if constexpr (K2 == 4) {
+                ext8w_2(grpA + j * TW, t0, wA);
+                ext8w_2(grpB + j * TW, t0, wB);
+            } else {
+                exl3_int8::ext8w_hb<K2>(grpA + j * TW, t0, wA[0], wA[1], wA[2], wA[3], wA[4], wA[5], wA[6], wA[7]);
+                exl3_int8::ext8w_hb<K2>(grpB + j * TW, t0, wB[0], wB[1], wB[2], wB[3], wB[4], wB[5], wB[6], wB[7]);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { wA[i] *= 0x83DCD12Du; wB[i] *= 0x83DCD12Du; }
+            const uint32_t * as_kb = sa + (kb << 4);
+            const uint2 as01 = *reinterpret_cast<const uint2 *>(as_kb + c2);
+            const uint2 as89 = *reinterpret_cast<const uint2 *>(as_kb + c2 + 8);
+            ia0 = exl3_int8::dp4a_us(wA[0], as01.x, ia0); ia0 = exl3_int8::dp4a_us(wA[1], as01.y, ia0);
+            ia0 = exl3_int8::dp4a_us(wA[2], as89.x, ia0); ia0 = exl3_int8::dp4a_us(wA[3], as89.y, ia0);
+            ia1 = exl3_int8::dp4a_us(wA[4], as01.x, ia1); ia1 = exl3_int8::dp4a_us(wA[5], as01.y, ia1);
+            ia1 = exl3_int8::dp4a_us(wA[6], as89.x, ia1); ia1 = exl3_int8::dp4a_us(wA[7], as89.y, ia1);
+            ib0 = exl3_int8::dp4a_us(wB[0], as01.x, ib0); ib0 = exl3_int8::dp4a_us(wB[1], as01.y, ib0);
+            ib0 = exl3_int8::dp4a_us(wB[2], as89.x, ib0); ib0 = exl3_int8::dp4a_us(wB[3], as89.y, ib0);
+            ib1 = exl3_int8::dp4a_us(wB[4], as01.x, ib1); ib1 = exl3_int8::dp4a_us(wB[5], as01.y, ib1);
+            ib1 = exl3_int8::dp4a_us(wB[6], as89.x, ib1); ib1 = exl3_int8::dp4a_us(wB[7], as89.y, ib1);
+        }
+        const float2 gs = sgs[g];
+        fa0 += gs.x * float(ia0); fa1 += gs.x * float(ia1);
+        fb0 += gs.x * float(ib0); fb1 += gs.x * float(ib1);
+        bsum += gs.y;
+    }
+    fa0 += __shfl_xor_sync(0xffffffffu, fa0, 1); fa0 += __shfl_xor_sync(0xffffffffu, fa0, 2);
+    fa1 += __shfl_xor_sync(0xffffffffu, fa1, 1); fa1 += __shfl_xor_sync(0xffffffffu, fa1, 2);
+    fb0 += __shfl_xor_sync(0xffffffffu, fb0, 1); fb0 += __shfl_xor_sync(0xffffffffu, fb0, 2);
+    fb1 += __shfl_xor_sync(0xffffffffu, fb1, 1); fb1 += __shfl_xor_sync(0xffffffffu, fb1, 2);
+    return make_float4(fa0 + bsum, fa1 + bsum, fb0 + bsum, fb1 + bsum);
+}
+
 template <int SD>
 __device__ __forceinline__ void prime_2tile_mix(int k2, uint32_t * sb, const uint8_t * B, int ntA, int kslices, int kt0, int nrows, int lane) {
     switch (k2) {
-        case 3:  prime_2tile_hb<3,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
-        case 4:  prime_2tile_hb<4,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
+        case 3:
+            if constexpr (SD >= 3) prime_group_2tile_hb<3>(sb, B, ntA, kslices, kt0, nrows >> 3, lane);
+            else                   prime_2tile_hb<3, SD>(sb, B, ntA, kslices, kt0, nrows, lane);
+            break;
+        case 4:
+            if constexpr (SD >= 4) prime_group_2tile_hb<4>(sb, B, ntA, kslices, kt0, nrows >> 3, lane);
+            else                   prime_2tile_hb<4, SD>(sb, B, ntA, kslices, kt0, nrows, lane);
+            break;
         case 5:  prime_2tile_hb<5,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 6:  prime_2tile_hb<6,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 7:  prime_2tile_hb<7,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
@@ -1039,8 +1127,12 @@ template <int SD>
 __device__ __forceinline__ float4 dot_2tile_mix(int k2, uint32_t * sb, const uint8_t * B, int ntA, int kslices, int kt0,
         const uint32_t * sa, const float2 * sgs, int ng, int lane) {
     switch (k2) {
-        case 3:  return dot_2tile_hb<3,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
-        case 4:  return dot_2tile_hb<4,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+        case 3:
+            if constexpr (SD >= 3) return dot_group_2tile_hb<3>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+            else                   return dot_2tile_hb<3, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+        case 4:
+            if constexpr (SD >= 4) return dot_group_2tile_hb<4>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+            else                   return dot_2tile_hb<4, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 5:  return dot_2tile_hb<5,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 6:  return dot_2tile_hb<6,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 7:  return dot_2tile_hb<7,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
