@@ -529,6 +529,7 @@ template <int NG, int WW>
 __device__ __noinline__ void load_weights_mix_rare(int k2, uint32_t * sw, const uint8_t * B, int nt, int kslices, int kt0, int lane, int ng) {
     switch (k2) {
         case 2:  load_weights_hb<2,  NG, (WW / 64  < NG ? WW / 64  : NG)>(sw, strip_hb<2> (B, nt, kslices, kt0), lane, ng); break;
+        case 3:  load_weights_hb<3,  NG, (WW / 96  < NG ? WW / 96  : NG)>(sw, strip_hb<3> (B, nt, kslices, kt0), lane, ng); break;
         case 12: load_weights_hb<12, NG, (WW / 384 < NG ? WW / 384 : NG)>(sw, strip_hb<12>(B, nt, kslices, kt0), lane, ng); break;
         case 14: load_weights_hb<14, NG, (WW / 448 < NG ? WW / 448 : NG)>(sw, strip_hb<14>(B, nt, kslices, kt0), lane, ng); break;
         case 16: load_weights_hb<16, NG, (WW / 512 < NG ? WW / 512 : NG)>(sw, strip_hb<16>(B, nt, kslices, kt0), lane, ng); break;
@@ -540,6 +541,7 @@ template <int NG, int WW>
 __device__ __noinline__ float2 dot_tile_mix_rare(int k2, uint32_t * sw, const uint8_t * B, int nt, int kslices, int kt0, const uint32_t * sa, float2 gs, int lane, int ng) {
     switch (k2) {
         case 2:  return dot_tile_hb_compact<2,  NG, (WW / 64  < NG ? WW / 64  : NG)>(sw, strip_hb<2> (B, nt, kslices, kt0), sa, gs, lane, ng);
+        case 3:  return dot_tile_hb_compact<3,  NG, (WW / 96  < NG ? WW / 96  : NG)>(sw, strip_hb<3> (B, nt, kslices, kt0), sa, gs, lane, ng);
         case 12: return dot_tile_hb_compact<12, NG, (WW / 384 < NG ? WW / 384 : NG)>(sw, strip_hb<12>(B, nt, kslices, kt0), sa, gs, lane, ng);
         case 14: return dot_tile_hb_compact<14, NG, (WW / 448 < NG ? WW / 448 : NG)>(sw, strip_hb<14>(B, nt, kslices, kt0), sa, gs, lane, ng);
         case 16: return dot_tile_hb_compact<16, NG, (WW / 512 < NG ? WW / 512 : NG)>(sw, strip_hb<16>(B, nt, kslices, kt0), sa, gs, lane, ng);
@@ -999,6 +1001,7 @@ template <int SD>
 __device__ __noinline__ void prime_2tile_rare(int k2, uint32_t * sb, const uint8_t * B, int ntA, int kslices, int kt0, int nrows, int lane) {
     switch (k2) {
         case 2:  prime_2tile_hb<2,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
+        case 3:  prime_2tile_hb<3,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 14: prime_2tile_hb<14, SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 16: prime_2tile_hb<16, SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         default: break;
@@ -1010,6 +1013,7 @@ __device__ __noinline__ float4 dot_2tile_rare(int k2, uint32_t * sb, const uint8
         const uint32_t * sa, const float2 * sgs, int ng, int lane) {
     switch (k2) {
         case 2:  return dot_2tile_hb<2,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+        case 3:  return dot_2tile_hb<3,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 14: return dot_2tile_hb<14, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 16: return dot_2tile_hb<16, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         default: return make_float4(0.0f, 0.0f, 0.0f, 0.0f);

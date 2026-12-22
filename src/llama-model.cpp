@@ -2412,6 +2412,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (!layer.wqkv_gate_s && layer.wqkv_gate) {
                 layer.wqkv_gate_s = load_weight_scale(tn(LLM_TENSOR_ATTN_GATE, "scale", i), layer.wqkv_gate);
             }
+            if (!layer.wg_s && layer.wg) {
+                layer.wg_s = load_weight_scale(tn(LLM_TENSOR_ATTN_GATE, "scale", i), layer.wg);
+            }
 
             // MLA low-rank projections (EXL3; DeepSeek-V4 presets wq_a_s/wq_b_s
             // via its own block-FP8 path, so the guard leaves those untouched)
@@ -2449,6 +2452,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (!layer.ffn_up_shexp_s && layer.ffn_up_shexp) {
                 layer.ffn_up_shexp_s = load_weight_scale(
                     tn(LLM_TENSOR_FFN_UP_SHEXP, "scale", i), layer.ffn_up_shexp);
+            }
+            if (!layer.ffn_latent_down_s && layer.ffn_latent_down) {
+                layer.ffn_latent_down_s = load_weight_scale(
+                    tn(LLM_TENSOR_FFN_LATENT_DOWN, "scale", i), layer.ffn_latent_down);
+            }
+            if (!layer.ffn_latent_up_s && layer.ffn_latent_up) {
+                layer.ffn_latent_up_s = load_weight_scale(
+                    tn(LLM_TENSOR_FFN_LATENT_UP, "scale", i), layer.ffn_latent_up);
             }
 
             // MoE expert weight scales (per-expert, shape {n_expert})
@@ -2530,6 +2541,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             validate_weight_scale(layer.wo, layer.wo_s);
             validate_weight_scale(layer.wqkv, layer.wqkv_s);
             validate_weight_scale(layer.wqkv_gate, layer.wqkv_gate_s);
+            validate_weight_scale(layer.wg, layer.wg_s);
+            validate_weight_scale(layer.ffn_latent_down, layer.ffn_latent_down_s);
+            validate_weight_scale(layer.ffn_latent_up, layer.ffn_latent_up_s);
             validate_weight_scale(layer.ffn_gate, layer.ffn_gate_s);
             validate_weight_scale(layer.ffn_down, layer.ffn_down_s);
             validate_weight_scale(layer.ffn_up, layer.ffn_up_s);
@@ -2569,6 +2583,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             if (!layer.wqkv_gate_in_s && layer.wqkv_gate) {
                 layer.wqkv_gate_in_s = create_input_scale(tn(LLM_TENSOR_ATTN_GATE, "input_scale", i), layer.wqkv_gate);
+            }
+            if (!layer.wg_in_s && layer.wg) {
+                layer.wg_in_s = create_input_scale(tn(LLM_TENSOR_ATTN_GATE, "input_scale", i), layer.wg);
+            }
+            if (!layer.ffn_latent_down_in_s && layer.ffn_latent_down) {
+                layer.ffn_latent_down_in_s = create_input_scale(tn(LLM_TENSOR_FFN_LATENT_DOWN, "input_scale", i), layer.ffn_latent_down);
+            }
+            if (!layer.ffn_latent_up_in_s && layer.ffn_latent_up) {
+                layer.ffn_latent_up_in_s = create_input_scale(tn(LLM_TENSOR_FFN_LATENT_UP, "input_scale", i), layer.ffn_latent_up);
             }
             if (!layer.wq_a_in_s && layer.wq_a) {
                 layer.wq_a_in_s = create_input_scale(tn(LLM_TENSOR_ATTN_Q_A, "input_scale", i), layer.wq_a);

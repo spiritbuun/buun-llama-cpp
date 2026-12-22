@@ -678,7 +678,7 @@ std::optional<llama_safetensors_quant_binding> llama_safetensors_quant_adapters:
                               registry_.find(module + ".mcg")  != nullptr ? 1 : 0;
         const int half_bits = int(trellis.shape[2] / 8);
         const bool half_int = (half_bits & 1) != 0;
-        if (half_int && (codebook != 2 || (half_bits != 5 && half_bits != 7))) {
+        if (half_int && (codebook != 2 || (half_bits != 3 && half_bits != 5 && half_bits != 7))) {
             throw std::runtime_error("unsupported EXL3 half-integer bitrate for '" + module + "'");
         }
         const int64_t k = int64_t(trellis.shape[0]) * 16;
@@ -1156,8 +1156,10 @@ void llama_safetensors_quant_adapters::validate() {
             const auto * signs = registry_.find(embed_mod + ".signs");
             const bool is_canonical_embed =
                 embed_mod == "model.embed" ||
+                embed_mod == "model.embed_tokens" ||
                 embed_mod == "model.llm.embed" ||
-                embed_mod == "model.language_model.embed";
+                embed_mod == "model.language_model.embed" ||
+                embed_mod == "model.language_model.embed_tokens";
             bool valid_row_trellis = false;
             if (is_canonical_embed &&
                     tensor.dtype == llama_safetensors_dtype::I16 &&
@@ -1840,7 +1842,7 @@ void llama_safetensors_quant_adapters::validate() {
                 dependencies_[tensor.name] = { suh_name, svh_name };
                 if (tensor.dtype != llama_safetensors_dtype::I16 || tensor.shape.size() != 3 ||
                     tensor.shape[2] % 8 != 0 || tensor.shape[2] < 16 || tensor.shape[2] > 128 ||
-                    ((tensor.shape[2] % 16 != 0) && (tensor.shape[2] != 40 && tensor.shape[2] != 56)) ||
+                    ((tensor.shape[2] % 16 != 0) && (tensor.shape[2] != 24 && tensor.shape[2] != 40 && tensor.shape[2] != 56)) ||
                     suh.dtype != llama_safetensors_dtype::F16 || svh.dtype != llama_safetensors_dtype::F16 ||
                     suh.shape != std::vector<uint64_t>({ tensor.shape[0] * 16 }) ||
                     svh.shape != std::vector<uint64_t>({ tensor.shape[1] * 16 })) {

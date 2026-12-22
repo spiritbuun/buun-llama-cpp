@@ -77,6 +77,7 @@ set(LLAMA_CORE_SOURCES
             llama-safetensors-glm5next.cpp
             llama-safetensors-inkling2.cpp
             llama-safetensors-muse-glimmer.cpp
+            llama-safetensors-nemochonk.cpp
             llama-vocab.cpp
             llama-cache-accounting.cpp
             llama-cache-budget.cpp

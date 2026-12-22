@@ -227,6 +227,7 @@ void exl3_reconstruct_launch(const uint8_t * data, half * dst, int k, int n0, in
 #define EXL3_DISPATCH_HB_MUL1(fn, k2, ...)                    \
     switch (k2) {                                             \
         case 2:  fn<2,  2>(__VA_ARGS__); break;               \
+        case 3:  fn<3,  2>(__VA_ARGS__); break;               \
         case 4:  fn<4,  2>(__VA_ARGS__); break;               \
         case 5:  fn<5,  2>(__VA_ARGS__); break;               \
         case 6:  fn<6,  2>(__VA_ARGS__); break;               \
@@ -418,7 +419,7 @@ template <int K2, int M, bool RESID, bool GROUPED, bool MIXED = false>
 void exl3_gemv_int8_hb_launch(ggml_backend_cuda_context & ctx, const uint8_t * B, const float * x, const half * suh, const half * svh,
         float * y, int k, int n, int pairs, exl3_int8::grouped_args ga, cudaStream_t stream) {
 #if !defined(GGML_USE_HIP)
-    if constexpr (M == 1 && !RESID && !GROUPED && !MIXED && (K2 == 5 || K2 == 7)) {
+    if constexpr (M == 1 && !RESID && !GROUPED && !MIXED && (K2 == 3 || K2 == 5 || K2 == 7)) {
         if (pairs == 1 && exl3_narrow128_m1_launch<K2>(ctx, B, x, suh, svh, y, k, n, stream)) {
             return;
         }
@@ -738,7 +739,7 @@ bool exl3_int8_applicable(int bits, int m, int k, int n, int cc) {
 
 bool exl3_int8_applicable_hb(int k2, int m, int k, int n, int cc) {
     const int max_m = exl3_sm86_available(cc) ? 16 : exl3_int8::MAX_M;
-    return exl3_int8_mode() != 0 && (k2 == 5 || k2 == 7) && m >= 1 && m <= max_m &&
+    return exl3_int8_mode() != 0 && (k2 == 3 || k2 == 5 || k2 == 7) && m >= 1 && m <= max_m &&
         n % 128 == 0 && k % 128 == 0 && size_t(n) <= EXL3_INT8_MAX_N;
 }
 
@@ -1293,6 +1294,7 @@ bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const *
     if (ref_hb) {
 #if !defined(GGML_USE_HIP)
         if (uniform_type && !exl3_int8_resid(ref_bits, false)) {
+            if (ref_k2 == 3) return exl3_int8_multi_hb_launch<3>(ctx, mms, n_mats, sigmoid_dst);
             if (ref_k2 == 5) return exl3_int8_multi_hb_launch<5>(ctx, mms, n_mats, sigmoid_dst);
             if (ref_k2 == 7) return exl3_int8_multi_hb_launch<7>(ctx, mms, n_mats, sigmoid_dst);
         }
@@ -1799,7 +1801,10 @@ static void exl3_mul_mat_plane(ggml_backend_cuda_context & ctx, const ggml_tenso
             const int rows = std::min(exl3_int8::MAX_M, m - row);
             const float * x_rows = x + size_t(row) * k;
             float * y_rows = y + size_t(row) * n;
-            if (k2 == 5) {
+            if (k2 == 3) {
+                resid ? exl3_int8_hb_run<3, true>(ctx, x_rows, suh, B, svh, y_rows, rows, k, n, stream)
+                      : exl3_int8_hb_run<3, false>(ctx, x_rows, suh, B, svh, y_rows, rows, k, n, stream);
+            } else if (k2 == 5) {
                 resid ? exl3_int8_hb_run<5, true>(ctx, x_rows, suh, B, svh, y_rows, rows, k, n, stream)
                       : exl3_int8_hb_run<5, false>(ctx, x_rows, suh, B, svh, y_rows, rows, k, n, stream);
             } else {
@@ -2057,7 +2062,10 @@ void ggml_cuda_mul_mat_id_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int k2 = ggml_cuda_exl3_half_bits(w->type);
     const int cb = ggml_cuda_exl3_codebook(w->type);
     if ((k2 & 1) != 0) {
-        if (k2 == 5) {
+        if (k2 == 3) {
+            exl3_moe_hb_run<3>(ctx, static_cast<const float *>(x->data), static_cast<const half *>(suh_data),
+                static_cast<const uint8_t *>(w->data), static_cast<const half *>(svh_data), static_cast<float *>(dst->data), k, n, pairs, ga, stream);
+        } else if (k2 == 5) {
             exl3_moe_hb_run<5>(ctx, static_cast<const float *>(x->data), static_cast<const half *>(suh_data),
                 static_cast<const uint8_t *>(w->data), static_cast<const half *>(svh_data), static_cast<float *>(dst->data), k, n, pairs, ga, stream);
         } else {

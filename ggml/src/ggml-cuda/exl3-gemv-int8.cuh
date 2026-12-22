@@ -1807,6 +1807,7 @@ __global__ void __launch_bounds__(THREADS) gemv_int8_hb_kernel(const uint8_t * _
     if constexpr (MIXED) {
         switch (dyn_k2) {
             case 2:  gemv_int8_accum<2,  2, M, RESID>(B, sh_as, sh_xh, sh_stage, sh_q, sh_s, partials, n, kslices, kb0, nrows, nrows_max, warp, lane, lq, k_inv, cbias); break;
+            case 3:  gemv_int8_accum<3,  2, M, RESID>(B, sh_as, sh_xh, sh_stage, sh_q, sh_s, partials, n, kslices, kb0, nrows, nrows_max, warp, lane, lq, k_inv, cbias); break;
             case 4:  gemv_int8_accum<4,  2, M, RESID>(B, sh_as, sh_xh, sh_stage, sh_q, sh_s, partials, n, kslices, kb0, nrows, nrows_max, warp, lane, lq, k_inv, cbias); break;
             case 5:  gemv_int8_accum<5,  2, M, RESID>(B, sh_as, sh_xh, sh_stage, sh_q, sh_s, partials, n, kslices, kb0, nrows, nrows_max, warp, lane, lq, k_inv, cbias); break;
             case 6:  gemv_int8_accum<6,  2, M, RESID>(B, sh_as, sh_xh, sh_stage, sh_q, sh_s, partials, n, kslices, kb0, nrows, nrows_max, warp, lane, lq, k_inv, cbias); break;

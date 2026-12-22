@@ -258,6 +258,7 @@ exl3_gemm_grouped_mix_kernel(
         }
         exl3_int8::cp_async_commit();
         switch (k2) {
+            case 3:  exl3_mix_decode_tiles<3,  BN, BK, STRIDE>(weights, a, n0, k, k0, warp, lane); break;
             case 4:  exl3_mix_decode_tiles<4,  BN, BK, STRIDE>(weights, a, n0, k, k0, warp, lane); break;
             case 5:  exl3_mix_decode_tiles<5,  BN, BK, STRIDE>(weights, a, n0, k, k0, warp, lane); break;
             case 6:  exl3_mix_decode_tiles<6,  BN, BK, STRIDE>(weights, a, n0, k, k0, warp, lane); break;

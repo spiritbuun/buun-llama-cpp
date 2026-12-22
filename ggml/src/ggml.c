@@ -947,6 +947,13 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .is_quantized             = true,
         .to_float                 = (ggml_to_float_t) dequantize_row_exl3n_8,
     },
+    [GGML_TYPE_EXL3_1_5] = {
+        .type_name                = "exl3_1_5",
+        .blck_size                = QK_EXL3,
+        .type_size                = GGML_EXL3_TILE_BYTES_HB(3),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_exl3,
+    },
     [GGML_TYPE_EXL3_2_5] = {
         .type_name                = "exl3_2_5",
         .blck_size                = QK_EXL3,

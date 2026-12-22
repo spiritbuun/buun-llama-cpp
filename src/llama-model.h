@@ -306,6 +306,8 @@ struct llama_layer {
     struct ggml_tensor * wo        = nullptr;
     struct ggml_tensor * wqkv      = nullptr;
     struct ggml_tensor * wg        = nullptr;
+    struct ggml_tensor * wg_s      = nullptr;
+    struct ggml_tensor * wg_in_s   = nullptr;
     struct ggml_tensor * wq_a      = nullptr;
     struct ggml_tensor * wq_b      = nullptr;
     struct ggml_tensor * wkv_a_mqa = nullptr;
@@ -374,8 +376,12 @@ struct llama_layer {
     struct ggml_tensor * ffn_up_exps_s     = nullptr;
 
     // ff MoE latent proj
-    struct ggml_tensor * ffn_latent_down = nullptr;
-    struct ggml_tensor * ffn_latent_up   = nullptr;
+    struct ggml_tensor * ffn_latent_down      = nullptr;
+    struct ggml_tensor * ffn_latent_down_s    = nullptr;
+    struct ggml_tensor * ffn_latent_down_in_s = nullptr;
+    struct ggml_tensor * ffn_latent_up        = nullptr;
+    struct ggml_tensor * ffn_latent_up_s      = nullptr;
+    struct ggml_tensor * ffn_latent_up_in_s   = nullptr;
 
     // ff shared expert (shexp)
     struct ggml_tensor * ffn_gate_inp_shexp = nullptr;

@@ -199,6 +199,76 @@ llama_safetensors_tokenizer_json llama_safetensors_read_model_tokenizer_json(con
     if (std::filesystem::is_regular_file(model_dir / "tokenizer-compat" / "tokenizer.json")) {
         return llama_safetensors_read_tokenizer_json(model_dir / "tokenizer-compat" / "tokenizer.json");
     }
+    const auto tekken_path = model_dir / "tekken.json";
+    if (std::filesystem::is_regular_file(tekken_path)) {
+        const auto tk = llama_safetensors_read_tokenizer_json(tekken_path);
+        const auto & tk_cfg = tk.at("config");
+        const uint32_t n_special = tk_cfg.value("default_num_special_tokens", 1000U);
+        const uint32_t vocab_size = tk_cfg.value("default_vocab_size", 262144U);
+        const uint32_t n_inner = vocab_size > n_special ? vocab_size - n_special : 0U;
+
+        std::vector<std::pair<std::string, uint32_t>> raw_entries;
+        std::unordered_map<std::string, uint32_t> rank_map;
+        raw_entries.reserve(n_inner);
+        rank_map.reserve(size_t(n_inner) * 2);
+
+        for (const auto & item : tk.at("vocab")) {
+            const uint32_t rank = item.at("rank").get<uint32_t>();
+            if (rank >= n_inner) continue;
+            std::string raw = tiktoken_b64_decode(item.at("token_bytes").get<std::string>());
+            rank_map.emplace(raw, rank);
+            raw_entries.emplace_back(std::move(raw), rank);
+        }
+        std::sort(raw_entries.begin(), raw_entries.end(),
+                  [](const auto & a, const auto & b) { return a.second < b.second; });
+
+        llama_safetensors_tokenizer_json vocab = llama_safetensors_tokenizer_json::object();
+        llama_safetensors_tokenizer_json merges = llama_safetensors_tokenizer_json::array();
+        for (const auto & [raw, rank] : raw_entries) {
+            vocab[tiktoken_raw_to_gpt2(raw)] = rank + n_special;
+            if (raw.size() <= 1) continue;
+            std::vector<std::pair<size_t, size_t>> parts;
+            parts.reserve(raw.size());
+            for (size_t i = 0; i < raw.size(); ++i) parts.emplace_back(i, 1);
+            while (parts.size() > 2) {
+                uint32_t best_r = rank;
+                size_t best_i = parts.size();
+                for (size_t i = 0; i + 1 < parts.size(); ++i) {
+                    std::string cand(raw.data() + parts[i].first, parts[i].second + parts[i + 1].second);
+                    auto it = rank_map.find(cand);
+                    if (it != rank_map.end() && it->second < best_r) {
+                        best_r = it->second;
+                        best_i = i;
+                    }
+                }
+                if (best_i >= parts.size()) break;
+                parts[best_i].second += parts[best_i + 1].second;
+                parts.erase(parts.begin() + static_cast<ptrdiff_t>(best_i + 1));
+            }
+            if (parts.size() == 2) {
+                std::string a(raw.data() + parts[0].first, parts[0].second);
+                std::string b(raw.data() + parts[1].first, parts[1].second);
+                merges.push_back(tiktoken_raw_to_gpt2(a) + " " + tiktoken_raw_to_gpt2(b));
+            }
+        }
+
+        llama_safetensors_tokenizer_json added = llama_safetensors_tokenizer_json::array();
+        if (tk.contains("special_tokens") && tk.at("special_tokens").is_array()) {
+            for (const auto & sp : tk.at("special_tokens")) {
+                const uint32_t rank = sp.at("rank").get<uint32_t>();
+                if (rank >= n_special) continue;
+                added.push_back({
+                    { "id",      rank },
+                    { "content", sp.at("token_str").get<std::string>() },
+                    { "special", true },
+                });
+            }
+        }
+        return llama_safetensors_tokenizer_json{
+            { "model", { { "vocab", std::move(vocab) }, { "merges", std::move(merges) } } },
+            { "added_tokens", std::move(added) },
+        };
+    }
     const auto tik_path = model_dir / "tiktoken.model";
     if (!std::filesystem::is_regular_file(tik_path)) {
         throw std::runtime_error("failed to find tokenizer.json or tiktoken.model in '" + model_dir.string() + "'");

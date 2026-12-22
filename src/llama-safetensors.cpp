@@ -1724,7 +1724,9 @@ llama_safetensors_registry llama_safetensors_registry::load(
         base_dir = model_dir.parent_path();
         shard_names.insert(model_dir.filename().string());
     } else {
-        const auto index_path = model_dir / "model.safetensors.index.json";
+        const auto index_path = std::filesystem::is_regular_file(model_dir / "model.safetensors.index.json")
+            ? (model_dir / "model.safetensors.index.json")
+            : (model_dir / "consolidated.safetensors.index.json");
         if (std::filesystem::is_regular_file(index_path)) {
             expected_shards = read_weight_map(index_path);
             for (const auto & [tensor_name, shard_name] : expected_shards) {

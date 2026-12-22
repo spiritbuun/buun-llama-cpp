@@ -513,7 +513,9 @@ extern "C" {
         GGML_TYPE_FITQ       = 105,
         // FITQ 1.0 row-scaled unsigned INT8 lookup table (128-wide blocks: fp16 scale + 128 x u8)
         GGML_TYPE_FITQ_INT8ROW = 106,
-        GGML_TYPE_COUNT      = 107,
+        // mul1 half-integer EXL3 rate (MASK=0xAAAA): 1.5 bpw (48 B/tile)
+        GGML_TYPE_EXL3_1_5   = 107,
+        GGML_TYPE_COUNT      = 108,
     };
 
     #define GGML_FITQ_BLOB_MAGIC 0x51544946u // "FITQ"
@@ -604,10 +606,11 @@ extern "C" {
     }
     static inline bool ggml_type_is_exl3(enum ggml_type type) {
         return (type >= GGML_TYPE_EXL3_1 && type <= GGML_TYPE_EXL3T_8) ||
-               type == GGML_TYPE_EXL3_2_5 || type == GGML_TYPE_EXL3_3_5 ||
-               type == GGML_TYPE_EXL3_MIX;
+               type == GGML_TYPE_EXL3_1_5 || type == GGML_TYPE_EXL3_2_5 ||
+               type == GGML_TYPE_EXL3_3_5 || type == GGML_TYPE_EXL3_MIX;
     }
     static inline int ggml_exl3_half_bits(enum ggml_type type) {
+        if (type == GGML_TYPE_EXL3_1_5) return 3;
         if (type == GGML_TYPE_EXL3_2_5) return 5;
         if (type == GGML_TYPE_EXL3_3_5) return 7;
         return (((int) type - (int) GGML_TYPE_EXL3_1) % 8 + 1) * 2;
@@ -620,7 +623,8 @@ extern "C" {
         return ggml_exl3_half_bits(type) / 2;
     }
     static inline int ggml_exl3_codebook(enum ggml_type type) {
-        if (type == GGML_TYPE_EXL3_2_5 || type == GGML_TYPE_EXL3_3_5 || type == GGML_TYPE_EXL3_MIX) {
+        if (type == GGML_TYPE_EXL3_1_5 || type == GGML_TYPE_EXL3_2_5 ||
+                type == GGML_TYPE_EXL3_3_5 || type == GGML_TYPE_EXL3_MIX) {
             return 2;
         }
         const int family = ((int) type - (int) GGML_TYPE_EXL3_1) / 8;
@@ -641,6 +645,7 @@ extern "C" {
         return (enum ggml_type) ((int) GGML_TYPE_EXL3_1 + family * 8 + bits - 1);
     }
     static inline enum ggml_type ggml_exl3_type_half_bits(int half_bits, int codebook) {
+        if (half_bits == 3) return GGML_TYPE_EXL3_1_5;
         if (half_bits == 5) return GGML_TYPE_EXL3_2_5;
         if (half_bits == 7) return GGML_TYPE_EXL3_3_5;
         return ggml_exl3_type(half_bits / 2, codebook);
