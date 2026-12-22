@@ -539,7 +539,7 @@ void exl3_gemv_int8_launch(ggml_backend_cuda_context & ctx, const uint8_t * B, c
         float * y, int k, int n, int pairs, exl3_int8::grouped_args ga, cudaStream_t stream, exl3_int8::glu_args glu = {},
         int geometry_pairs = 0) {
 #if !defined(GGML_USE_HIP)
-    if constexpr (cb == 2 && M == 1 && !RESID && !GROUPED && !GLU && (bits == 3 || bits == 5 || bits == 6)) {
+    if constexpr (cb == 2 && M == 1 && !RESID && !GROUPED && !GLU && (bits == 3 || bits == 4 || bits == 5 || bits == 6)) {
         if (pairs == 1 && exl3_narrow128_m1_launch<2 * bits>(ctx, B, x, suh, svh, y, k, n, stream)) {
             return;
         }
@@ -817,7 +817,7 @@ static bool exl3_int8_multi_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     bool use_narrow128 = false;
 #if !defined(GGML_USE_HIP)
-    if constexpr (!RESID && (bits == 3 || bits == 5 || bits == 6)) {
+    if constexpr (!RESID && (bits == 3 || bits == 4 || bits == 5 || bits == 6)) {
         const int cc = ggml_cuda_info().devices[ctx.device].cc;
         if (cc >= GGML_CUDA_CC_AMPERE && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE && (k % 128) == 0) {
             use_narrow128 = true;
@@ -973,7 +973,7 @@ static bool exl3_int8_multi_launch(ggml_backend_cuda_context & ctx, ggml_tensor 
     }
     if (use_narrow128) {
 #if !defined(GGML_USE_HIP)
-        if constexpr (!RESID && (bits == 3 || bits == 5 || bits == 6)) {
+        if constexpr (!RESID && (bits == 3 || bits == 4 || bits == 5 || bits == 6)) {
             exl3_int8::gemv_int8_128_m1_kernel<2 * bits, 4, true><<<unsigned(total_blocks), 128, max_smem, ctx.stream()>>>(
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, k, 0, 0, ma);
             CUDA_CHECK(cudaGetLastError());

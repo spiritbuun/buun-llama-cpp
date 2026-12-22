@@ -58,6 +58,34 @@ bool ggml_cuda_op_ple_conv1d_dw_silu(
         const ggml_tensor * add0 = nullptr,
         const ggml_tensor * add1 = nullptr);
 
+// Fused 3-stream hyper-connection read + RMSNorm + gain multiply:
+//   sum[c, t] = dot(w_read[0..2], streams[0..2, c + t*D])
+//   dst[c, t] = rsqrt(mean_c(sum^2) + eps) * sum[c, t] * norm_w[c]
+bool ggml_cuda_op_nemochonk_hc_read_rms(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * w_read,
+        const ggml_tensor * streams,
+        const ggml_tensor * norm_w,
+        ggml_tensor * dst,
+        float eps);
+
+// Fused 3-stream hyper-connection write (+ optional fused next read + RMSNorm + gain):
+//   streams_out[s, col] = sum_k mix[k, s] * streams_in[k, col] + w_write[s] * update[col]
+//   if read_dst != nullptr:
+//     v[c, t] = dot(r_w[0..2], streams_out[0..2, c + t*D])
+//     read_dst[c, t] = rsqrt(mean_c(v^2) + eps) * v[c, t] * norm_w[c]
+bool ggml_cuda_op_nemochonk_hc_write(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mix,
+        const ggml_tensor * w_write,
+        const ggml_tensor * streams_in,
+        const ggml_tensor * update,
+        ggml_tensor * streams_out,
+        const ggml_tensor * r_w = nullptr,
+        const ggml_tensor * norm_w = nullptr,
+        ggml_tensor * read_dst = nullptr,
+        float eps = 0.0f);
+
 // Fused Qwen4 PLE key-norm + dot + signed-sqrt sigmoid gate + value broadcast-mul + conv-norm:
 // Collapses 15 PLE post-GEMV ops into a single 1-pass CTA-per-(stream, token) kernel producing
 // both `dst_gated` ([n_embd, hc, T]) and `dst_norm` ([n_embd, hc, T]).

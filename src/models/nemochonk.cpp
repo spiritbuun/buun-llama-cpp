@@ -236,6 +236,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
     };
     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
+        // Expand update first so mm_mix, reshapes, mm_wu, and add land consecutively for HC fusion.
+        ggml_build_forward_expand(gf, update);
         auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
@@ -247,6 +249,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
+        if (shortcut) {
+            ggml_build_forward_expand(gf, shortcut);
+        }
         if (hparams.is_recr(il)) {
             cur = build_gdp(inp->get_recr(), cur, il);
         } else {
@@ -314,9 +319,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
 
 ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
     const auto & l = model.layers[il];
-    auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x, l.wq_s, l.wq_in_s), n_embd_head_k, n_head, n_tokens);
-    auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x, l.wk_s, l.wk_in_s), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
-    auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x, l.wv_s, l.wv_in_s), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
+    auto * q_raw = build_lora_mm(l.wq, x, l.wq_s, l.wq_in_s);
+    auto * k_raw = build_lora_mm(l.wk, x, l.wk_s, l.wk_in_s);
+    auto * v_raw = build_lora_mm(l.wv, x, l.wv_s, l.wv_in_s);
+    ggml_build_forward_expand(gf, q_raw);
+    ggml_build_forward_expand(gf, k_raw);
+    ggml_build_forward_expand(gf, v_raw);
+    auto * q = ggml_reshape_3d(ctx0, q_raw, n_embd_head_k, n_head, n_tokens);
+    auto * k = ggml_reshape_3d(ctx0, k_raw, n_embd_head_k, hparams.n_head_kv(il), n_tokens);
+    auto * v = ggml_reshape_3d(ctx0, v_raw, n_embd_head_v, hparams.n_head_kv(il), n_tokens);
     auto * mask = build_indexer_mask(inp, x, il);
     return build_attn(inp->get_attn(), l.wo, nullptr, l.wo_s, q, k, v, nullptr, nullptr, nullptr,
             1.0f/sqrtf(n_embd_head_k), il, l.wo_in_s, false, mask);
@@ -324,8 +335,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
 
 ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
     const auto & l = model.layers[il];
-    auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
-    auto * latent = build_lora_mm(l.ffn_latent_down, routed, l.ffn_latent_down_s, l.ffn_latent_down_in_s);
+    auto * logits   = build_lora_mm(l.ffn_gate_inp, routed);
+    auto * latent   = build_lora_mm(l.ffn_latent_down, routed, l.ffn_latent_down_s, l.ffn_latent_down_in_s);
+    auto * shexp_up = build_lora_mm(l.ffn_up_shexp, x, l.ffn_up_shexp_s, l.ffn_up_shexp_in_s);
+    // Expand x (write+read) and routed (shortcut read) first so HC write+read fuses and
+    // latent_down (6 bpw) + shexp_up (5 bpw) land consecutively for EXL3 multi-bundle fusion.
+    ggml_build_forward_expand(gf, x);
+    ggml_build_forward_expand(gf, routed);
+    ggml_build_forward_expand(gf, latent);
+    ggml_build_forward_expand(gf, shexp_up);
     latent = build_moe_ffn(latent,
             l.ffn_gate_inp,
             l.ffn_up_exps,
@@ -340,13 +358,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             l.ffn_up_exps_s, nullptr, l.ffn_down_exps_s, nullptr,
             l.ffn_up_exps_in_s, nullptr, l.ffn_down_exps_in_s);
     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
-    auto * shared = build_ffn(x,
-            l.ffn_up_shexp,   nullptr, l.ffn_up_shexp_s,
-            nullptr,          nullptr, nullptr,
-            l.ffn_down_shexp, nullptr, l.ffn_down_shexp_s,
-            nullptr,
-            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il,
-            l.ffn_up_shexp_in_s, nullptr, l.ffn_down_shexp_in_s);
+    ggml_tensor * shexp_act = shexp_up;
+    if (hparams.relu_clamp > 0.0f) {
+        shexp_act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, shexp_act, 1.0f / hparams.relu_clamp)), hparams.relu_clamp);
+    }
+    shexp_act = ggml_sqr(ctx0, ggml_relu(ctx0, shexp_act));
+    auto * shared = build_lora_mm(l.ffn_down_shexp, shexp_act, l.ffn_down_shexp_s, l.ffn_down_shexp_in_s);
     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent, l.ffn_latent_up_s, l.ffn_latent_up_in_s));
 }
 
@@ -394,8 +411,17 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     const int64_t channels = h*(d + r*(d + v));
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
 
-    auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x, l.wq_s, l.wq_in_s), build_lora_mm(l.wk, x, l.wk_s, l.wk_in_s), 0);
-    qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x, l.wv_s, l.wv_in_s), 0);
+    auto * q_raw = build_lora_mm(l.wq, x, l.wq_s, l.wq_in_s);
+    auto * k_raw = build_lora_mm(l.wk, x, l.wk_s, l.wk_in_s);
+    auto * v_raw = build_lora_mm(l.wv, x, l.wv_s, l.wv_in_s);
+    auto * g_raw = build_lora_mm(l.wg, x, l.wg_s, l.wg_in_s);
+    // Keep all 4 projections sharing x consecutive so EXL3 multi-bundle fuses them in one launch.
+    ggml_build_forward_expand(gf, q_raw);
+    ggml_build_forward_expand(gf, k_raw);
+    ggml_build_forward_expand(gf, v_raw);
+    ggml_build_forward_expand(gf, g_raw);
+    auto * qkv = ggml_concat(ctx0, q_raw, k_raw, 0);
+    qkv = ggml_concat(ctx0, qkv, v_raw, 0);
     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
@@ -430,7 +456,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
     out = ggml_view_4d(ctx0, out, v, h, t, s, out->nb[1], r*out->nb[2], out->nb[3], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
-    out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x, l.wg_s, l.wg_in_s)));
+    out = ggml_mul(ctx0, out, ggml_silu(ctx0, g_raw));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);
     return build_lora_mm(l.wo, out, l.wo_s, l.wo_in_s);

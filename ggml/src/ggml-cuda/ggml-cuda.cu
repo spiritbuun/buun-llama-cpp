@@ -8192,7 +8192,15 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, int device, 
                 node->src[0] != nullptr && node->src[0]->op == GGML_OP_SOFT_MAX &&
                 node->src[1] != nullptr && node->src[1]->op == GGML_OP_CONT &&
                 node->src[1]->src[0] != nullptr && node->src[1]->src[0]->op == GGML_OP_TRANSPOSE;
-            *n_tokens = std::max(*n_tokens, is_depth_mix_mm ? node->ne[2] : node->ne[1]);
+            // Small F32 stream-mixing matmuls (e.g. NemoChonk 3-stream hyper-connections) have
+            // ne[1] == n_embd * n_tokens rather than n_tokens; skip them so T=1 decode stays capturable.
+            const bool is_small_stream_mm =
+                node->src[0] != nullptr && node->src[0]->type == GGML_TYPE_F32 &&
+                node->src[0]->ne[0] <= 8 && node->src[0]->ne[1] <= 8 &&
+                node->ne[2] == 1 && node->ne[3] == 1;
+            if (!is_small_stream_mm) {
+                *n_tokens = std::max(*n_tokens, is_depth_mix_mm ? node->ne[2] : node->ne[1]);
+            }
         }
 
         if (node->op == GGML_OP_MUL_MAT_ID) {
@@ -20430,6 +20438,132 @@ static int ggml_cuda_try_fuse(
             return n;
         }
         return ggml_cuda_try_fuse_exl3_hc_post(cuda_ctx, cgraph, i, fuse_end);
+    }
+
+    // Fused NemoChonk 3-stream hyper-connection write (+ optional read + RMS) and standalone read + RMS.
+    if (node->op == GGML_OP_MUL_MAT && node->src[0] != nullptr && node->src[1] != nullptr &&
+            node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 &&
+            node->src[0]->ne[0] == 3 && node->src[1]->ne[0] == 3 &&
+            node->ne[2] == 1 && node->ne[3] == 1) {
+        if (node->src[0]->ne[1] == 3 && i + 4 < fuse_end) {
+            ggml_tensor * mm_mix  = cgraph->nodes[i + 0];
+            ggml_tensor * rsh_w   = cgraph->nodes[i + 1];
+            ggml_tensor * rsh_u   = cgraph->nodes[i + 2];
+            ggml_tensor * mm_wu   = cgraph->nodes[i + 3];
+            ggml_tensor * add_out = cgraph->nodes[i + 4];
+            // Check ops/uses directly instead of ggml_can_fuse_subgraph because rsh_u is a
+            // RESHAPE view of an external non-constant activation (update), which ggml_can_fuse_subgraph rejects.
+            const bool hc_w_ok =
+                mm_mix->op == GGML_OP_MUL_MAT && rsh_w->op == GGML_OP_RESHAPE &&
+                rsh_u->op == GGML_OP_RESHAPE && mm_wu->op == GGML_OP_MUL_MAT && add_out->op == GGML_OP_ADD &&
+                (mm_mix->flags  & GGML_TENSOR_FLAG_COMPUTE) && !(mm_mix->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                (rsh_w->flags   & GGML_TENSOR_FLAG_COMPUTE) && !(rsh_w->flags  & GGML_TENSOR_FLAG_OUTPUT) &&
+                (rsh_u->flags   & GGML_TENSOR_FLAG_COMPUTE) && !(rsh_u->flags  & GGML_TENSOR_FLAG_OUTPUT) &&
+                (mm_wu->flags   & GGML_TENSOR_FLAG_COMPUTE) && !(mm_wu->flags  & GGML_TENSOR_FLAG_OUTPUT) &&
+                (add_out->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                ggml_node_get_use_count(cgraph, i + 0) == 1 &&
+                ggml_node_get_use_count(cgraph, i + 1) == 1 &&
+                ggml_node_get_use_count(cgraph, i + 2) == 1 &&
+                ggml_node_get_use_count(cgraph, i + 3) == 1 &&
+                rsh_w->view_offs == 0 && rsh_u->view_offs == 0 &&
+                mm_wu->src[0] == rsh_w && mm_wu->src[1] == rsh_u &&
+                ((add_out->src[0] == mm_mix && add_out->src[1] == mm_wu) ||
+                 (add_out->src[0] == mm_wu  && add_out->src[1] == mm_mix)) &&
+                rsh_w->ne[0] == 1 && rsh_w->ne[1] == 3 &&
+                rsh_u->ne[0] == 1 && rsh_u->ne[1] == mm_mix->ne[1];
+            if (hc_w_ok) {
+                const ggml_tensor * mix     = mm_mix->src[0];
+                const ggml_tensor * streams = mm_mix->src[1];
+                const ggml_tensor * w_write = rsh_w->src[0];
+                const ggml_tensor * update  = rsh_u->src[0];
+                const bool w_mem_ok =
+                    (add_out->data == streams->data || !ggml_cuda_tensors_overlap(add_out, streams)) &&
+                    !ggml_cuda_tensors_overlap(add_out, mix) &&
+                    !ggml_cuda_tensors_overlap(add_out, w_write) &&
+                    !ggml_cuda_tensors_overlap(add_out, update);
+                // Check if immediately followed by read + RMS on add_out (9-node fusion).
+                if (i + 8 < fuse_end) {
+                    ggml_tensor * r_mm  = cgraph->nodes[i + 5];
+                    ggml_tensor * r_rsh = cgraph->nodes[i + 6];
+                    ggml_tensor * r_rms = cgraph->nodes[i + 7];
+                    ggml_tensor * r_mul = cgraph->nodes[i + 8];
+                    const bool hc_r_ok =
+                        r_mm->op == GGML_OP_MUL_MAT && r_rsh->op == GGML_OP_RESHAPE &&
+                        r_rms->op == GGML_OP_RMS_NORM && r_mul->op == GGML_OP_MUL &&
+                        (r_mm->flags  & GGML_TENSOR_FLAG_COMPUTE) && !(r_mm->flags  & GGML_TENSOR_FLAG_OUTPUT) &&
+                        (r_rsh->flags & GGML_TENSOR_FLAG_COMPUTE) && !(r_rsh->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                        (r_rms->flags & GGML_TENSOR_FLAG_COMPUTE) && !(r_rms->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                        (r_mul->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                        ggml_node_get_use_count(cgraph, i + 5) == 1 &&
+                        ggml_node_get_use_count(cgraph, i + 6) == 1 &&
+                        ggml_node_get_use_count(cgraph, i + 7) == 1 &&
+                        r_rsh->view_offs == 0 &&
+                        r_mm->src[1] == add_out && r_rsh->src[0] == r_mm && r_rms->src[0] == r_rsh;
+                    if (hc_r_ok) {
+                        const bool streams_dead = !(add_out->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                                                  ggml_node_get_use_count(cgraph, i + 4) == 1;
+                        const ggml_tensor * r_w    = r_mm->src[0];
+                        const ggml_tensor * norm_w = (r_mul->src[0] == r_rms) ? r_mul->src[1]
+                                                   : ((r_mul->src[1] == r_rms) ? r_mul->src[0] : nullptr);
+                        // For n_tokens == 1, the single CTA finishes reading streams/update into
+                        // registers before __syncthreads() and only writes r_mul afterward.
+                        const bool t1 = (r_mul->ne[1] == 1);
+                        const bool r_edges_ok =
+                            (streams_dead || w_mem_ok) &&
+                            norm_w != nullptr && r_w != nullptr &&
+                            (streams_dead || !ggml_cuda_tensors_overlap(r_mul, add_out)) &&
+                            (t1 || !ggml_cuda_tensors_overlap(r_mul, streams)) &&
+                            !ggml_cuda_tensors_overlap(r_mul, mix) &&
+                            !ggml_cuda_tensors_overlap(r_mul, w_write) &&
+                            (t1 || !ggml_cuda_tensors_overlap(r_mul, update)) &&
+                            !ggml_cuda_tensors_overlap(r_mul, r_w) &&
+                            !ggml_cuda_tensors_overlap(r_mul, norm_w) &&
+                            (streams_dead || (!ggml_cuda_tensors_overlap(add_out, r_w) &&
+                                              !ggml_cuda_tensors_overlap(add_out, norm_w)));
+                        if (r_edges_ok) {
+                            float eps = 0.0f;
+                            memcpy(&eps, r_rms->op_params, sizeof(float));
+                            if (ggml_cuda_op_nemochonk_hc_write(*cuda_ctx, mix, w_write, streams, update,
+                                    streams_dead ? nullptr : add_out, r_w, norm_w, r_mul, eps)) {
+                                return 8;
+                            }
+                        }
+                    }
+                }
+                if (w_mem_ok && ggml_cuda_op_nemochonk_hc_write(*cuda_ctx, mix, w_write, streams, update, add_out)) {
+                    return 4;
+                }
+            }
+        }
+        if (node->src[0]->ne[1] == 1 && i + 3 < fuse_end) {
+            static constexpr ggml_op hc_r_ops[4] = {
+                GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL,
+            };
+            const int hc_r_out[1] = { i + 3 };
+            if (ggml_can_fuse_subgraph(cgraph, i, 4, hc_r_ops, hc_r_out, 1)) {
+                ggml_tensor * r_mm  = cgraph->nodes[i + 0];
+                ggml_tensor * r_rsh = cgraph->nodes[i + 1];
+                ggml_tensor * r_rms = cgraph->nodes[i + 2];
+                ggml_tensor * r_mul = cgraph->nodes[i + 3];
+                const ggml_tensor * r_w     = r_mm->src[0];
+                const ggml_tensor * streams = r_mm->src[1];
+                const ggml_tensor * norm_w  = (r_mul->src[0] == r_rms) ? r_mul->src[1]
+                                            : ((r_mul->src[1] == r_rms) ? r_mul->src[0] : nullptr);
+                // For n_tokens == 1, the single CTA finishes reading streams into registers before
+                // __syncthreads() and only writes r_mul afterward.
+                const bool t1 = (r_mul->ne[1] == 1);
+                if (r_rsh->src[0] == r_mm && r_rms->src[0] == r_rsh && norm_w != nullptr &&
+                        (t1 || !ggml_cuda_tensors_overlap(r_mul, streams)) &&
+                        !ggml_cuda_tensors_overlap(r_mul, r_w) &&
+                        !ggml_cuda_tensors_overlap(r_mul, norm_w)) {
+                    float eps = 0.0f;
+                    memcpy(&eps, r_rms->op_params, sizeof(float));
+                    if (ggml_cuda_op_nemochonk_hc_read_rms(*cuda_ctx, r_w, streams, norm_w, r_mul, eps)) {
+                        return 3;
+                    }
+                }
+            }
+        }
     }
 #if !defined(GGML_USE_HIP)
     // No matcher below may read a private Marlin layout as canonical blocks;
