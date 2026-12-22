@@ -413,8 +413,17 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     const int64_t channels = h*(d + r*(d + v));
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
 
-    // Expand alpha/beta right before wq+wk+wv+wg so CUDA can fork alpha/beta onto the aux stream
-    // concurrently with the 4-projection EXL3 GEMV and conv3+silu.
+    auto * q_raw = build_lora_mm(l.wq, x, l.wq_s, l.wq_in_s);
+    auto * k_raw = build_lora_mm(l.wk, x, l.wk_s, l.wk_in_s);
+    auto * v_raw = build_lora_mm(l.wv, x, l.wv_s, l.wv_in_s);
+    auto * g_raw = build_lora_mm(l.wg, x, l.wg_s, l.wg_in_s);
+    // Keep all 4 projections sharing x consecutive so EXL3 multi-bundle fuses them in one launch,
+    // followed immediately by alpha/beta so CUDA launches wq+wk+wv+wg FIRST on s0 and forks
+    // alpha/beta onto aux stream 1 SECOND (zero head-of-line delay).
+    ggml_build_forward_expand(gf, q_raw);
+    ggml_build_forward_expand(gf, k_raw);
+    ggml_build_forward_expand(gf, v_raw);
+    ggml_build_forward_expand(gf, g_raw);
     auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
     auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
     g = ggml_mul(ctx0, g, l.ssm_a);
@@ -423,16 +432,6 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     }
     ggml_build_forward_expand(gf, beta);
     ggml_build_forward_expand(gf, g);
-
-    auto * q_raw = build_lora_mm(l.wq, x, l.wq_s, l.wq_in_s);
-    auto * k_raw = build_lora_mm(l.wk, x, l.wk_s, l.wk_in_s);
-    auto * v_raw = build_lora_mm(l.wv, x, l.wv_s, l.wv_in_s);
-    auto * g_raw = build_lora_mm(l.wg, x, l.wg_s, l.wg_in_s);
-    // Keep all 4 projections sharing x consecutive so EXL3 multi-bundle fuses them in one launch.
-    ggml_build_forward_expand(gf, q_raw);
-    ggml_build_forward_expand(gf, k_raw);
-    ggml_build_forward_expand(gf, v_raw);
-    ggml_build_forward_expand(gf, g_raw);
     auto * qkv = ggml_concat(ctx0, q_raw, k_raw, 0);
     qkv = ggml_concat(ctx0, qkv, v_raw, 0);
     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);

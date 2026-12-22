@@ -7899,8 +7899,8 @@ __global__ __launch_bounds__(NC_HC_BLOCK, 2) void nemochonk_hc3_write_read_rms_k
     }
 }
 
-template <bool WRITE_STREAMS, bool ADD_U2 = false, bool DUAL_READ = false, int MAX_ITERS = NC_HC_V4_MAX_ITERS>
-__global__ __launch_bounds__(NC_HC_V4_BLOCK, 2) void nemochonk_hc3_write_read_rms_vec4_kernel(
+template <bool WRITE_STREAMS, bool ADD_U2 = false, bool DUAL_READ = false, int MAX_ITERS = NC_HC_V4_MAX_ITERS, int BLOCK = NC_HC_V4_BLOCK>
+__global__ __launch_bounds__(BLOCK, BLOCK <= 256 ? 2 : 1) void nemochonk_hc3_write_read_rms_vec4_kernel(
         const float * __restrict__ mix,
         const float * __restrict__ w_write,
         const float * streams_in,
@@ -7944,7 +7944,7 @@ __global__ __launch_bounds__(NC_HC_V4_BLOCK, 2) void nemochonk_hc3_write_read_rm
     float sq2 = 0.0f;
 #pragma unroll
     for (int k = 0; k < MAX_ITERS; ++k) {
-        const int vi = tid + k * NC_HC_V4_BLOCK;
+        const int vi = tid + k * BLOCK;
         if (vi < n_vec4) {
             const float4 a = si4[vi * 3 + 0];
             const float4 b = si4[vi * 3 + 1];
@@ -7997,15 +7997,15 @@ __global__ __launch_bounds__(NC_HC_V4_BLOCK, 2) void nemochonk_hc3_write_read_rm
     float inv_rms = 0.0f;
     float inv_rms2 = 0.0f;
     if constexpr (DUAL_READ) {
-        const float2 sqs = nc_hc_block_reduce_sum2<NC_HC_V4_BLOCK>(sq, sq2);
+        const float2 sqs = nc_hc_block_reduce_sum2<BLOCK>(sq, sq2);
         inv_rms  = rsqrtf(sqs.x / (float) n_embd + eps);
         inv_rms2 = rsqrtf(sqs.y / (float) n_embd + eps2);
     } else {
-        inv_rms = rsqrtf(nc_hc_block_reduce_sum<NC_HC_V4_BLOCK>(sq) / (float) n_embd + eps);
+        inv_rms = rsqrtf(nc_hc_block_reduce_sum<BLOCK>(sq) / (float) n_embd + eps);
     }
 #pragma unroll
     for (int k = 0; k < MAX_ITERS; ++k) {
-        const int vi = tid + k * NC_HC_V4_BLOCK;
+        const int vi = tid + k * BLOCK;
         if (vi < n_vec4) {
             const float4 nw = nw4[vi];
             const float4 v  = vals[k];

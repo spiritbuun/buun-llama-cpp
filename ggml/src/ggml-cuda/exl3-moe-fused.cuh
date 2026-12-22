@@ -1446,6 +1446,7 @@ __global__ void __launch_bounds__(128, 8) moe_mix_down_r_kernel(const args a) {
         if (ex < 0) continue;
         const float * pp = a.part2 + size_t(pr) * KW2 * k1 + c;
         float4 acc = __ldcg(reinterpret_cast<const float4 *>(pp));
+#pragma unroll 4
         for (int w = 1; w < KW2; ++w) {
             const float4 q = __ldcg(reinterpret_cast<const float4 *>(pp + size_t(w) * k1));
             acc.x += q.x; acc.y += q.y; acc.z += q.z; acc.w += q.w;
@@ -1490,8 +1491,14 @@ __global__ void __launch_bounds__(128, 8) moe_mix_down_r_kernel(const args a) {
             __syncthreads();
             if (sh_last) {
                 const float inv_rms = sh_inv_rms;
-                for (int c_i = threadIdx.x; c_i < k1; c_i += 128) {
-                    a.out[c_i] = __ldcg(a.out + c_i) * inv_rms * a.routed_norm_w[c_i];
+                const int n_vec4 = k1 >> 2;
+                float4 * out4 = reinterpret_cast<float4 *>(a.out);
+                const float4 * nw4 = reinterpret_cast<const float4 *>(a.routed_norm_w);
+                for (int vi = threadIdx.x; vi < n_vec4; vi += 128) {
+                    const float4 v  = __ldcg(out4 + vi);
+                    const float4 nw = nw4[vi];
+                    out4[vi] = make_float4(v.x * inv_rms * nw.x, v.y * inv_rms * nw.y,
+                                           v.z * inv_rms * nw.z, v.w * inv_rms * nw.w);
                 }
             }
         }

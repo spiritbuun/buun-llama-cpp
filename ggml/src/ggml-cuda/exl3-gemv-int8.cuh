@@ -2413,16 +2413,176 @@ struct hc_post_args {
     float         scale;
 };
 
+struct nc_hc3_args {
+    const float  * mix;
+    const float  * w_write;
+    const float  * streams_in;
+    float        * streams_out; // nullptr if streams dead after read
+    const float  * r_w;
+    const float  * norm_w;
+    float        * read_dst;
+    const float  * r_w2;        // nullptr if single read
+    const float  * norm_w2;
+    float        * read_dst2;
+    float        * rms_sq;      // 2 floats, zero at rest
+    unsigned int * done_cnt;    // 1 uint, zero at rest
+    int          * add_cnt;     // n/128 ints, zero at rest (for add_two)
+    float          eps;
+    float          eps2;
+    bool           add_two;
+};
+
+#if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void nc_hc3_epilogue(
+        float o0, float o1, float o2, float o3,
+        int warp, int lane, int col_block, int n,
+        const nc_hc3_args & hc, float * y_self, const float * y_other) {
+    __shared__ float sh_inv[2];
+    __shared__ bool  sh_go;
+    __shared__ bool  sh_hc_last;
+
+    const int gc = col_block * 128 + lane * 4;
+    if (hc.add_two) {
+        if (warp == 0) {
+            *reinterpret_cast<float4 *>(y_self + gc) = make_float4(o0, o1, o2, o3);
+            __threadfence();
+            __syncwarp();
+            if (lane == 0) {
+                const bool sec = (atomicAdd(hc.add_cnt + col_block, 1) == 1);
+                if (sec) {
+                    hc.add_cnt[col_block] = 0;
+                }
+                sh_go = sec;
+            }
+        }
+        __syncthreads();
+        if (!sh_go) {
+            return;
+        }
+        if (warp == 0) {
+            const float4 ov = __ldcg(reinterpret_cast<const float4 *>(y_other + gc));
+            o0 += ov.x; o1 += ov.y; o2 += ov.z; o3 += ov.w;
+        }
+    }
+
+    if (warp == 0) {
+        const float m00 = hc.mix[0], m01 = hc.mix[1], m02 = hc.mix[2];
+        const float m10 = hc.mix[3], m11 = hc.mix[4], m12 = hc.mix[5];
+        const float m20 = hc.mix[6], m21 = hc.mix[7], m22 = hc.mix[8];
+        const float w0  = hc.w_write[0], w1 = hc.w_write[1], w2 = hc.w_write[2];
+        const float r0  = hc.r_w[0],     r1 = hc.r_w[1],     r2 = hc.r_w[2];
+
+        const int vi = col_block * 32 + lane;
+        const float4 * si4 = reinterpret_cast<const float4 *>(hc.streams_in);
+        const float4 a = si4[vi * 3 + 0];
+        const float4 b = si4[vi * 3 + 1];
+        const float4 c = si4[vi * 3 + 2];
+
+        const float y00 = fmaf(m00, a.x, fmaf(m01, a.y, fmaf(m02, a.z, w0 * o0)));
+        const float y10 = fmaf(m10, a.x, fmaf(m11, a.y, fmaf(m12, a.z, w1 * o0)));
+        const float y20 = fmaf(m20, a.x, fmaf(m21, a.y, fmaf(m22, a.z, w2 * o0)));
+
+        const float y01 = fmaf(m00, a.w, fmaf(m01, b.x, fmaf(m02, b.y, w0 * o1)));
+        const float y11 = fmaf(m10, a.w, fmaf(m11, b.x, fmaf(m12, b.y, w1 * o1)));
+        const float y21 = fmaf(m20, a.w, fmaf(m21, b.x, fmaf(m22, b.y, w2 * o1)));
+
+        const float y02 = fmaf(m00, b.z, fmaf(m01, b.w, fmaf(m02, c.x, w0 * o2)));
+        const float y12 = fmaf(m10, b.z, fmaf(m11, b.w, fmaf(m12, c.x, w1 * o2)));
+        const float y22 = fmaf(m20, b.z, fmaf(m21, b.w, fmaf(m22, c.x, w2 * o2)));
+
+        const float y03 = fmaf(m00, c.y, fmaf(m01, c.z, fmaf(m02, c.w, w0 * o3)));
+        const float y13 = fmaf(m10, c.y, fmaf(m11, c.z, fmaf(m12, c.w, w1 * o3)));
+        const float y23 = fmaf(m20, c.y, fmaf(m21, c.z, fmaf(m22, c.w, w2 * o3)));
+
+        if (hc.streams_out != nullptr) {
+            float4 * so4 = reinterpret_cast<float4 *>(hc.streams_out);
+            so4[vi * 3 + 0] = make_float4(y00, y10, y20, y01);
+            so4[vi * 3 + 1] = make_float4(y11, y21, y02, y12);
+            so4[vi * 3 + 2] = make_float4(y22, y03, y13, y23);
+        }
+
+        const float v0 = fmaf(r0, y00, fmaf(r1, y10, r2 * y20));
+        const float v1 = fmaf(r0, y01, fmaf(r1, y11, r2 * y21));
+        const float v2 = fmaf(r0, y02, fmaf(r1, y12, r2 * y22));
+        const float v3 = fmaf(r0, y03, fmaf(r1, y13, r2 * y23));
+        reinterpret_cast<float4 *>(hc.read_dst)[vi] = make_float4(v0, v1, v2, v3);
+        float sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, v3 * v3)));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+
+        float sq2 = 0.0f;
+        const bool dual = (hc.read_dst2 != nullptr);
+        if (dual) {
+            const float q0 = hc.r_w2[0], q1 = hc.r_w2[1], q2 = hc.r_w2[2];
+            const float p0 = fmaf(q0, y00, fmaf(q1, y10, q2 * y20));
+            const float p1 = fmaf(q0, y01, fmaf(q1, y11, q2 * y21));
+            const float p2 = fmaf(q0, y02, fmaf(q1, y12, q2 * y22));
+            const float p3 = fmaf(q0, y03, fmaf(q1, y13, q2 * y23));
+            reinterpret_cast<float4 *>(hc.read_dst2)[vi] = make_float4(p0, p1, p2, p3);
+            sq2 = fmaf(p0, p0, fmaf(p1, p1, fmaf(p2, p2, p3 * p3)));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sq2 += __shfl_xor_sync(0xffffffffu, sq2, o);
+        }
+
+        __syncwarp();
+        if (lane == 0) {
+            atomicAdd(&hc.rms_sq[0], sq);
+            if (dual) {
+                atomicAdd(&hc.rms_sq[1], sq2);
+            }
+            __threadfence();
+            const unsigned int nb_m1 = (unsigned int) (n / 128 - 1);
+            const bool last = (atomicInc(hc.done_cnt, nb_m1) == nb_m1);
+            sh_hc_last = last;
+            if (last) {
+                const float tot0 = __ldcg(&hc.rms_sq[0]);
+                hc.rms_sq[0] = 0.0f;
+                sh_inv[0] = rsqrtf(tot0 / float(n) + hc.eps);
+                if (dual) {
+                    const float tot1 = __ldcg(&hc.rms_sq[1]);
+                    hc.rms_sq[1] = 0.0f;
+                    sh_inv[1] = rsqrtf(tot1 / float(n) + hc.eps2);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (!sh_hc_last) {
+        return;
+    }
+
+    const int n_vec4 = n >> 2;
+    const float inv1 = sh_inv[0];
+    float4 * d4 = reinterpret_cast<float4 *>(hc.read_dst);
+    const float4 * nw4 = reinterpret_cast<const float4 *>(hc.norm_w);
+    for (int vi = threadIdx.x; vi < n_vec4; vi += 128) {
+        const float4 v  = __ldcg(d4 + vi);
+        const float4 nw = nw4[vi];
+        d4[vi] = make_float4(v.x * inv1 * nw.x, v.y * inv1 * nw.y, v.z * inv1 * nw.z, v.w * inv1 * nw.w);
+    }
+    if (hc.read_dst2 != nullptr) {
+        const float inv2 = sh_inv[1];
+        float4 * d24 = reinterpret_cast<float4 *>(hc.read_dst2);
+        const float4 * nw24 = reinterpret_cast<const float4 *>(hc.norm_w2);
+        for (int vi = threadIdx.x; vi < n_vec4; vi += 128) {
+            const float4 v  = __ldcg(d24 + vi);
+            const float4 nw = nw24[vi];
+            d24[vi] = make_float4(v.x * inv2 * nw.x, v.y * inv2 * nw.y, v.z * inv2 * nw.z, v.w * inv2 * nw.w);
+        }
+    }
+}
+#endif
+
 // Narrow-CTA (128 threads, 4 warps x 2 tiles = 128 cols) M=1 dense GEMV body for half-bits K2 in {5,6,7,10,12}
 // (K=2.5, 3, 3.5, 5, 6; mul1, non-residual): doubles colblocks (halving ksplit & partial-reduction traffic on N=2048..19968),
 // overlaps initial weight cp.async prefetch with 1-barrier per-group Hadamard+INT8 quantization, and skips partials/atomics when ksplit==1.
-template <int K2, int SD = 4, bool MULTI = false, bool HC_POST = false>
+template <int K2, int SD = 4, bool MULTI = false, bool HC_POST = false, bool HC3 = false>
 __device__ __forceinline__ void gemv_int8_128_m1_body(
         const uint8_t * __restrict__ B, const float * __restrict__ x,
         const half * __restrict__ suh, const half * __restrict__ svh,
         float * __restrict__ y, float * __restrict__ partials, int * __restrict__ counters,
         int k, int n, int nrows, int col_block, int k_block, int k_blocks,
-        bool apply_sigmoid, hc_post_args hp) {
+        bool apply_sigmoid, hc_post_args hp, nc_hc3_args hc3 = {}) {
 #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= 800
     constexpr int TWORDS = 4 * K2;
     constexpr int PAIRW  = 2 * TWORDS;
@@ -2616,6 +2776,7 @@ __device__ __forceinline__ void gemv_int8_128_m1_body(
         __syncthreads();
     }
 
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
     if (warp == 0) {
         const int c = lane * 4;
         float v0 = sh_y[c], v1 = sh_y[c + 1], v2 = sh_y[c + 2], v3 = sh_y[c + 3];
@@ -2623,10 +2784,10 @@ __device__ __forceinline__ void gemv_int8_128_m1_body(
         const int gc = col_block * 128 + c;
         const half2 s01 = *reinterpret_cast<const half2 *>(svh + gc);
         const half2 s23 = *reinterpret_cast<const half2 *>(svh + gc + 2);
-        float o0 = v0 * exl3_had::SCALE * __low2float(s01);
-        float o1 = v1 * exl3_had::SCALE * __high2float(s01);
-        float o2 = v2 * exl3_had::SCALE * __low2float(s23);
-        float o3 = v3 * exl3_had::SCALE * __high2float(s23);
+        o0 = v0 * exl3_had::SCALE * __low2float(s01);
+        o1 = v1 * exl3_had::SCALE * __high2float(s01);
+        o2 = v2 * exl3_had::SCALE * __low2float(s23);
+        o3 = v3 * exl3_had::SCALE * __high2float(s23);
         if constexpr (MULTI) {
             if (apply_sigmoid) {
                 o0 = 1.0f / (1.0f + expf(-o0));
@@ -2648,22 +2809,25 @@ __device__ __forceinline__ void gemv_int8_128_m1_body(
                     __fadd_rn(__fmul_rn(o2, pvh), rv.z),
                     __fadd_rn(__fmul_rn(o3, pvh), rv.w));
             }
-        } else {
+        } else if constexpr (!HC3) {
             *reinterpret_cast<float4 *>(y + gc) = make_float4(o0, o1, o2, o3);
         }
     }
+    if constexpr (HC3) {
+        nc_hc3_epilogue(o0, o1, o2, o3, warp, lane, col_block, n, hc3, y, nullptr);
+    }
 #else
-    GGML_UNUSED_VARS(B, x, suh, svh, y, partials, counters, k, n, nrows, col_block, k_block, k_blocks, apply_sigmoid, hp);
+    GGML_UNUSED_VARS(B, x, suh, svh, y, partials, counters, k, n, nrows, col_block, k_block, k_blocks, apply_sigmoid, hp, hc3);
     NO_DEVICE_CODE;
 #endif
 }
 
-template <int K2, int SD = 4, bool MULTI = false, bool HC_POST = false>
+template <int K2, int SD = 4, bool MULTI = false, bool HC_POST = false, bool HC3 = false>
 __global__ void __launch_bounds__(128, 8) gemv_int8_128_m1_kernel(
         const uint8_t * __restrict__ B, const float * __restrict__ x,
         const half * __restrict__ suh, const half * __restrict__ svh,
         float * __restrict__ y, float * __restrict__ partials, int * __restrict__ counters,
-        int k, int n, int nrows, multi_args ma = {}, hc_post_args hp = {}) {
+        int k, int n, int nrows, multi_args ma = {}, hc_post_args hp = {}, nc_hc3_args hc3 = {}) {
 #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= 800
     int col_block, k_block, k_blocks;
     bool apply_sigmoid = false;
@@ -2690,19 +2854,19 @@ __global__ void __launch_bounds__(128, 8) gemv_int8_128_m1_kernel(
         k_block   = int(blockIdx.y);
         k_blocks  = int(gridDim.y);
     }
-    gemv_int8_128_m1_body<K2, SD, MULTI, HC_POST>(
-        B, x, suh, svh, y, partials, counters, k, n, nrows, col_block, k_block, k_blocks, apply_sigmoid, hp);
+    gemv_int8_128_m1_body<K2, SD, MULTI, HC_POST, HC3>(
+        B, x, suh, svh, y, partials, counters, k, n, nrows, col_block, k_block, k_blocks, apply_sigmoid, hp, hc3);
 #else
-    GGML_UNUSED_VARS(B, x, suh, svh, y, partials, counters, k, n, nrows, ma, hp);
+    GGML_UNUSED_VARS(B, x, suh, svh, y, partials, counters, k, n, nrows, ma, hp, hc3);
     NO_DEVICE_CODE;
 #endif
 }
 
 // Mixed-K (K=5 and K=6) M=1 multi-projection dense GEMV kernel: single shared body (no duplicate
 // SMEM or register spills) where each CTA handles one projection p uniformly with its own bitwidth.
-template <int SD = 4>
+template <int SD = 4, bool HC3 = false>
 __global__ void __launch_bounds__(128, 8) gemv_int8_128_m1_mix56_kernel(
-        int k, multi_args ma) {
+        int k, multi_args ma, nc_hc3_args hc3 = {}) {
 #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= 800
     extern __shared__ uint32_t smem[];
     __shared__ float2 sh_gs[32];
@@ -2888,6 +3052,7 @@ __global__ void __launch_bounds__(128, 8) gemv_int8_128_m1_mix56_kernel(
         __syncthreads();
     }
 
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
     if (warp == 0) {
         const int c = lane * 4;
         float v0 = sh_y[c], v1 = sh_y[c + 1], v2 = sh_y[c + 2], v3 = sh_y[c + 3];
@@ -2895,20 +3060,26 @@ __global__ void __launch_bounds__(128, 8) gemv_int8_128_m1_mix56_kernel(
         const int gc = col_block * 128 + c;
         const half2 s01 = *reinterpret_cast<const half2 *>(svh + gc);
         const half2 s23 = *reinterpret_cast<const half2 *>(svh + gc + 2);
-        float o0 = v0 * exl3_had::SCALE * __low2float(s01);
-        float o1 = v1 * exl3_had::SCALE * __high2float(s01);
-        float o2 = v2 * exl3_had::SCALE * __low2float(s23);
-        float o3 = v3 * exl3_had::SCALE * __high2float(s23);
+        o0 = v0 * exl3_had::SCALE * __low2float(s01);
+        o1 = v1 * exl3_had::SCALE * __high2float(s01);
+        o2 = v2 * exl3_had::SCALE * __low2float(s23);
+        o3 = v3 * exl3_had::SCALE * __high2float(s23);
         if (apply_sigmoid) {
             o0 = 1.0f / (1.0f + expf(-o0));
             o1 = 1.0f / (1.0f + expf(-o1));
             o2 = 1.0f / (1.0f + expf(-o2));
             o3 = 1.0f / (1.0f + expf(-o3));
         }
-        *reinterpret_cast<float4 *>(y + gc) = make_float4(o0, o1, o2, o3);
+        if constexpr (!HC3) {
+            *reinterpret_cast<float4 *>(y + gc) = make_float4(o0, o1, o2, o3);
+        }
+    }
+    if constexpr (HC3) {
+        const float * y_other = hc3.add_two ? ma.output[1 - p] : nullptr;
+        nc_hc3_epilogue(o0, o1, o2, o3, warp, lane, col_block, n, hc3, y, y_other);
     }
 #else
-    GGML_UNUSED_VARS(k, ma);
+    GGML_UNUSED_VARS(k, ma, hc3);
     NO_DEVICE_CODE;
 #endif
 }

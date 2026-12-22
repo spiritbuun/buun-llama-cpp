@@ -63,14 +63,38 @@ bool ggml_cuda_mul_mat_exl3_mul_in(ggml_backend_cuda_context & ctx,
 // Caller validates graph dependencies and memory ranges; false retains ordinary execution.
 bool ggml_cuda_exl3_bundle(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b);
 
+// Parameters for fusing a trailing NemoChonk 3-stream hyper-connection write + 1 or 2 read+RMS
+// directly into a single-token EXL3 narrow128 GEMV epilogue (and optional ADD of 2 projections in mix56).
+struct ggml_cuda_exl3_nc_hc3_params {
+    const ggml_tensor * mix         = nullptr;
+    const ggml_tensor * w_write     = nullptr;
+    const ggml_tensor * streams_in  = nullptr;
+    ggml_tensor       * streams_out = nullptr; // nullptr if streams dead after read
+    const ggml_tensor * r_w         = nullptr;
+    const ggml_tensor * norm_w      = nullptr;
+    ggml_tensor       * read_dst    = nullptr;
+    const ggml_tensor * r_w2        = nullptr; // nullptr if single read
+    const ggml_tensor * norm_w2     = nullptr;
+    ggml_tensor       * read_dst2   = nullptr;
+    float               eps         = 0.0f;
+    float               eps2        = 0.0f;
+    bool                add_two     = false;
+};
+
 // Batch up to EXL3_MULTI_MAX (6) single-token dense EXL3 projections (allowing distinct src[1]
 // inputs, mixed K=5/6 bit widths, heterogeneous K on the mix56 path, optional per-slot relu_clamp^2
-// input activation via in_override/relu_clamp, and optional trailing sigmoid on the last projection).
+// input activation via in_override/relu_clamp, optional trailing sigmoid on the last projection,
+// and optional fused NemoChonk HC3 write+read+RMS epilogue on the mix56 path).
 constexpr int GGML_CUDA_EXL3_MULTI_MAX = 6;
 bool ggml_cuda_exl3_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int n_mats,
         ggml_tensor * sigmoid_dst = nullptr,
         const ggml_tensor * const * in_override = nullptr,
-        const float * relu_clamp = nullptr);
+        const float * relu_clamp = nullptr,
+        const ggml_cuda_exl3_nc_hc3_params * hc3 = nullptr);
+
+// Fuse single-token EXL3 K=4/5/6 MUL_MAT with a trailing NemoChonk 3-stream HC3 write + 1/2 read+RMS.
+bool ggml_cuda_exl3_mul_mat_nc_hc3(ggml_backend_cuda_context & ctx, const ggml_tensor * mm,
+        const ggml_cuda_exl3_nc_hc3_params & hc3);
 
 // Fuse single-token EXL3 K=5/6 MUL_MAT with a trailing identity-comb DSV4_HC_POST (4-stream residual update).
 // Supports in-place hc_dst == hc_res. Returns false (nothing launched) when unsupported.
