@@ -1110,10 +1110,6 @@ template <int SD>
 __device__ __noinline__ void prime_2tile_rare_low(int k2, uint32_t * sb, const uint8_t * B, int ntA, int kslices, int kt0, int nrows, int lane) {
     switch (k2) {
         case 2:  prime_2tile_hb<2,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
-        case 5:  prime_2tile_hb<5,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
-        case 6:  prime_2tile_hb<6,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
-        case 7:  prime_2tile_hb<7,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
-        case 8:  prime_2tile_hb<8,  SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 10: prime_2tile_hb<10, SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 12: prime_2tile_hb<12, SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
         case 14: prime_2tile_hb<14, SD>(sb, B, ntA, kslices, kt0, nrows, lane); break;
@@ -1127,10 +1123,6 @@ __device__ __noinline__ float4 dot_2tile_rare_low(int k2, uint32_t * sb, const u
         const uint32_t * sa, const float2 * sgs, int ng, int lane) {
     switch (k2) {
         case 2:  return dot_2tile_hb<2,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
-        case 5:  return dot_2tile_hb<5,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
-        case 6:  return dot_2tile_hb<6,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
-        case 7:  return dot_2tile_hb<7,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
-        case 8:  return dot_2tile_hb<8,  SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 10: return dot_2tile_hb<10, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 12: return dot_2tile_hb<12, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         case 14: return dot_2tile_hb<14, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
@@ -1142,6 +1134,9 @@ __device__ __noinline__ float4 dot_2tile_rare_low(int k2, uint32_t * sb, const u
 template <int SD, bool LOW_K2 = false>
 __device__ __forceinline__ void prime_2tile_mix(int k2, uint32_t * sb, const uint8_t * B, int ntA, int kslices, int kt0, int nrows, int lane) {
     if constexpr (LOW_K2) {
+        // Inline k2 in {3, 4, 5, 6, 7, 8} (covers 100% of 1.5..4.0-bpw KFC routed experts, zero __noinline__ ABI calls).
+        // For k2 in {5..8} when SD >= 4 (512 words/warp allocated), 8 * 8 * k2 <= 512 so we get SD=8 prefetch for free.
+        constexpr int SD_HI = (SD >= 4) ? 8 : SD;
         switch (k2) {
             case 3:
                 if constexpr (SD >= 3) prime_group_2tile_hb<3>(sb, B, ntA, kslices, kt0, nrows >> 3, lane);
@@ -1151,6 +1146,10 @@ __device__ __forceinline__ void prime_2tile_mix(int k2, uint32_t * sb, const uin
                 if constexpr (SD >= 4) prime_group_2tile_hb<4>(sb, B, ntA, kslices, kt0, nrows >> 3, lane);
                 else                   prime_2tile_hb<4, SD>(sb, B, ntA, kslices, kt0, nrows, lane);
                 break;
+            case 5:  prime_2tile_hb<5, SD_HI>(sb, B, ntA, kslices, kt0, nrows, lane); break;
+            case 6:  prime_2tile_hb<6, SD_HI>(sb, B, ntA, kslices, kt0, nrows, lane); break;
+            case 7:  prime_2tile_hb<7, SD_HI>(sb, B, ntA, kslices, kt0, nrows, lane); break;
+            case 8:  prime_2tile_hb<8, SD_HI>(sb, B, ntA, kslices, kt0, nrows, lane); break;
             default: prime_2tile_rare_low<SD>(k2, sb, B, ntA, kslices, kt0, nrows, lane); break;
         }
     } else {
@@ -1178,6 +1177,7 @@ template <int SD, bool LOW_K2 = false>
 __device__ __forceinline__ float4 dot_2tile_mix(int k2, uint32_t * sb, const uint8_t * B, int ntA, int kslices, int kt0,
         const uint32_t * sa, const float2 * sgs, int ng, int lane) {
     if constexpr (LOW_K2) {
+        constexpr int SD_HI = (SD >= 4) ? 8 : SD;
         switch (k2) {
             case 3:
                 if constexpr (SD >= 3) return dot_group_2tile_hb<3>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
@@ -1185,6 +1185,10 @@ __device__ __forceinline__ float4 dot_2tile_mix(int k2, uint32_t * sb, const uin
             case 4:
                 if constexpr (SD >= 4) return dot_group_2tile_hb<4>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
                 else                   return dot_2tile_hb<4, SD>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+            case 5:  return dot_2tile_hb<5, SD_HI>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+            case 6:  return dot_2tile_hb<6, SD_HI>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+            case 7:  return dot_2tile_hb<7, SD_HI>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
+            case 8:  return dot_2tile_hb<8, SD_HI>(sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
             default: return dot_2tile_rare_low<SD>(k2, sb, B, ntA, kslices, kt0, sa, sgs, ng, lane);
         }
     } else {
@@ -1522,8 +1526,9 @@ __global__ void __launch_bounds__(128, 8) moe_mix_up_relu_sqr_kernel(const args 
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int nb1  = int(blockIdx.x);
-    const int pair = int(blockIdx.z);
+    // Grid (P, NB1, 1): interleave all P experts across wave 1 so high-bpw experts never straggle in the last wave.
+    const int pair = int(blockIdx.x);
+    const int nb1  = int(blockIdx.y);
     const int expert = a.ids[pair];
     if (expert < 0) return;
 

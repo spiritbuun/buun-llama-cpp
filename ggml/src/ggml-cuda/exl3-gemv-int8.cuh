@@ -223,11 +223,25 @@ __device__ __forceinline__ void ext4w_half(const uint32_t * ptr, int t,
     const int s2 = (i2 + 1) * 32 - b2;
     const uint32_t a = ptr[i0 >= NW ? i0 - NW : i0];
     const uint32_t b = ptr[i2 >= NW ? i2 - NW : i2];
-    const uint32_t p = exl3::fshift(b, a, s2);
-    w3 = p & 0xffffu;
-    w2 = (p >> KB) & 0xffffu;
-    w1 = (p >> (KB + KA)) & 0xffffu;
-    w0 = (p >> (KB + KA + KB)) & 0xffffu;
+    const uint32_t p = __funnelshift_r(b, a, s2);
+    if constexpr (K2 == 5) {
+        // KA = 2, KB = 3 -> offsets 0, 3, 5, 8 (0 and 8 are byte-aligned PRMT)
+        w3 = __byte_perm(p, 0, 0x4410);
+        EXL3_BFE16_IMM(w2, p, 3);
+        EXL3_BFE16_IMM(w1, p, 5);
+        w0 = __byte_perm(p, 0, 0x4421);
+    } else if constexpr (K2 == 7) {
+        // KA = 3, KB = 4 -> offsets 0, 4, 7, 11
+        w3 = __byte_perm(p, 0, 0x4410);
+        EXL3_BFE16_IMM(w2, p, 4);
+        EXL3_BFE16_IMM(w1, p, 7);
+        EXL3_BFE16_IMM(w0, p, 11);
+    } else {
+        w3 = p & 0xffffu;
+        w2 = (p >> KB) & 0xffffu;
+        w1 = (p >> (KB + KA)) & 0xffffu;
+        w0 = (p >> (KB + KA + KB)) & 0xffffu;
+    }
 }
 
 template <int K2>
@@ -2421,49 +2435,18 @@ struct nc_hc3_args {
     const float  * r_w;
     const float  * norm_w;
     float        * read_dst;
-    const float  * r_w2;        // nullptr if single read
-    const float  * norm_w2;
-    float        * read_dst2;
-    float        * rms_sq;      // 2 floats, zero at rest
+    float        * rms_sq;      // 1 float, zero at rest
     unsigned int * done_cnt;    // 1 uint, zero at rest
-    int          * add_cnt;     // n/128 ints, zero at rest (for add_two)
     float          eps;
-    float          eps2;
-    bool           add_two;
 };
 
 #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void nc_hc3_epilogue(
         float o0, float o1, float o2, float o3,
         int warp, int lane, int col_block, int n,
-        const nc_hc3_args & hc, float * y_self, const float * y_other) {
-    __shared__ float sh_inv[2];
-    __shared__ bool  sh_go;
+        const nc_hc3_args & hc) {
+    __shared__ float sh_inv;
     __shared__ bool  sh_hc_last;
-
-    const int gc = col_block * 128 + lane * 4;
-    if (hc.add_two) {
-        if (warp == 0) {
-            *reinterpret_cast<float4 *>(y_self + gc) = make_float4(o0, o1, o2, o3);
-            __threadfence();
-            __syncwarp();
-            if (lane == 0) {
-                const bool sec = (atomicAdd(hc.add_cnt + col_block, 1) == 1);
-                if (sec) {
-                    hc.add_cnt[col_block] = 0;
-                }
-                sh_go = sec;
-            }
-        }
-        __syncthreads();
-        if (!sh_go) {
-            return;
-        }
-        if (warp == 0) {
-            const float4 ov = __ldcg(reinterpret_cast<const float4 *>(y_other + gc));
-            o0 += ov.x; o1 += ov.y; o2 += ov.z; o3 += ov.w;
-        }
-    }
 
     if (warp == 0) {
         const float m00 = hc.mix[0], m01 = hc.mix[1], m02 = hc.mix[2];
@@ -2510,39 +2493,16 @@ __device__ __forceinline__ void nc_hc3_epilogue(
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
 
-        float sq2 = 0.0f;
-        const bool dual = (hc.read_dst2 != nullptr);
-        if (dual) {
-            const float q0 = hc.r_w2[0], q1 = hc.r_w2[1], q2 = hc.r_w2[2];
-            const float p0 = fmaf(q0, y00, fmaf(q1, y10, q2 * y20));
-            const float p1 = fmaf(q0, y01, fmaf(q1, y11, q2 * y21));
-            const float p2 = fmaf(q0, y02, fmaf(q1, y12, q2 * y22));
-            const float p3 = fmaf(q0, y03, fmaf(q1, y13, q2 * y23));
-            reinterpret_cast<float4 *>(hc.read_dst2)[vi] = make_float4(p0, p1, p2, p3);
-            sq2 = fmaf(p0, p0, fmaf(p1, p1, fmaf(p2, p2, p3 * p3)));
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) sq2 += __shfl_xor_sync(0xffffffffu, sq2, o);
-        }
-
-        __syncwarp();
         if (lane == 0) {
-            atomicAdd(&hc.rms_sq[0], sq);
-            if (dual) {
-                atomicAdd(&hc.rms_sq[1], sq2);
-            }
+            atomicAdd(hc.rms_sq, sq);
             __threadfence();
             const unsigned int nb_m1 = (unsigned int) (n / 128 - 1);
             const bool last = (atomicInc(hc.done_cnt, nb_m1) == nb_m1);
             sh_hc_last = last;
             if (last) {
-                const float tot0 = __ldcg(&hc.rms_sq[0]);
-                hc.rms_sq[0] = 0.0f;
-                sh_inv[0] = rsqrtf(tot0 / float(n) + hc.eps);
-                if (dual) {
-                    const float tot1 = __ldcg(&hc.rms_sq[1]);
-                    hc.rms_sq[1] = 0.0f;
-                    sh_inv[1] = rsqrtf(tot1 / float(n) + hc.eps2);
-                }
+                const float tot0 = __ldcg(hc.rms_sq);
+                *hc.rms_sq = 0.0f;
+                sh_inv = rsqrtf(tot0 / float(n) + hc.eps);
             }
         }
     }
@@ -2552,23 +2512,13 @@ __device__ __forceinline__ void nc_hc3_epilogue(
     }
 
     const int n_vec4 = n >> 2;
-    const float inv1 = sh_inv[0];
+    const float inv1 = sh_inv;
     float4 * d4 = reinterpret_cast<float4 *>(hc.read_dst);
     const float4 * nw4 = reinterpret_cast<const float4 *>(hc.norm_w);
     for (int vi = threadIdx.x; vi < n_vec4; vi += 128) {
         const float4 v  = __ldcg(d4 + vi);
         const float4 nw = nw4[vi];
         d4[vi] = make_float4(v.x * inv1 * nw.x, v.y * inv1 * nw.y, v.z * inv1 * nw.z, v.w * inv1 * nw.w);
-    }
-    if (hc.read_dst2 != nullptr) {
-        const float inv2 = sh_inv[1];
-        float4 * d24 = reinterpret_cast<float4 *>(hc.read_dst2);
-        const float4 * nw24 = reinterpret_cast<const float4 *>(hc.norm_w2);
-        for (int vi = threadIdx.x; vi < n_vec4; vi += 128) {
-            const float4 v  = __ldcg(d24 + vi);
-            const float4 nw = nw24[vi];
-            d24[vi] = make_float4(v.x * inv2 * nw.x, v.y * inv2 * nw.y, v.z * inv2 * nw.z, v.w * inv2 * nw.w);
-        }
     }
 }
 #endif
@@ -2814,7 +2764,7 @@ __device__ __forceinline__ void gemv_int8_128_m1_body(
         }
     }
     if constexpr (HC3) {
-        nc_hc3_epilogue(o0, o1, o2, o3, warp, lane, col_block, n, hc3, y, nullptr);
+        nc_hc3_epilogue(o0, o1, o2, o3, warp, lane, col_block, n, hc3);
     }
 #else
     GGML_UNUSED_VARS(B, x, suh, svh, y, partials, counters, k, n, nrows, col_block, k_block, k_blocks, apply_sigmoid, hp, hc3);
@@ -3075,8 +3025,7 @@ __global__ void __launch_bounds__(128, 8) gemv_int8_128_m1_mix56_kernel(
         }
     }
     if constexpr (HC3) {
-        const float * y_other = hc3.add_two ? ma.output[1 - p] : nullptr;
-        nc_hc3_epilogue(o0, o1, o2, o3, warp, lane, col_block, n, hc3, y, y_other);
+        nc_hc3_epilogue(o0, o1, o2, o3, warp, lane, col_block, n, hc3);
     }
 #else
     GGML_UNUSED_VARS(k, ma, hc3);
