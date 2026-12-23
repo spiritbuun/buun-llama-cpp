@@ -1,6 +1,7 @@
 #include "llama-safetensors-nemochonk.h"
 
 #include "llama-safetensors-metadata.h"
+#include "llama-safetensors-templates.h"
 #include "llama-safetensors-tensor.h"
 #include "llama.h"
 
@@ -278,6 +279,9 @@ llama_safetensors_nemochonk_importer::llama_safetensors_nemochonk_importer(
         if (tok_cfg.contains("chat_template") && tok_cfg.at("chat_template").is_string()) {
             chat_template_ = tok_cfg.at("chat_template").get<std::string>();
         }
+    }
+    if (!chat_template_ || chat_template_->empty()) {
+        chat_template_ = std::string(LLAMA_SAFETENSORS_NEMOCHONK_CHAT_TEMPLATE);
     }
 }
 
