@@ -149,3 +149,18 @@ void ggml_cuda_exl3_cache_mmv(const void * weights, ggml_type type,
 
 // Dequantize the whole tensor to F16 rows W[n][k] (row n contiguous over k); rows [n0, n1).
 void ggml_cuda_exl3_reconstruct_rows(const ggml_tensor * src0, int64_t n0, int64_t n1, half * dst, cudaStream_t stream);
+
+// Extract & un-Hadamard selected rows of an EXL3 weight tensor [k, n] (with svh [n] and suh [k])
+// directly into a compact GGML_TYPE_Q8_0 or GGML_TYPE_Q4_0 device buffer (used by MTP draft vocab).
+extern "C" bool ggml_cuda_exl3_extract_rows(
+    const void    * src_exl3,
+    int             src_type,
+    const void    * svh,
+    const void    * suh,
+    int64_t         k,
+    int64_t         n,
+    const int32_t * h_src_rows,
+    const int32_t * h_dst_rows,
+    int64_t         n_upd,
+    void          * dst,
+    int             dst_type);

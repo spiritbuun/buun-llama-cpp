@@ -119,8 +119,8 @@ bool llama_model_init_mtp_draft_vocab(const llama_model * model_c) {
     if (model->hparams.n_layer_nextn <= 0) {
         return false; // no built-in MTP head
     }
-    if (model->arch != LLM_ARCH_QWEN35 && model->arch != LLM_ARCH_QWEN4EXP) {
-        return false; // only the qwen35 and qwen4exp builds consume mtp_draft_vocab today
+    if (model->arch != LLM_ARCH_QWEN35 && model->arch != LLM_ARCH_QWEN4EXP && model->arch != LLM_ARCH_NEMOCHONK) {
+        return false; // only qwen35, qwen4exp, and nemochonk builds consume mtp_draft_vocab today
     }
     if (!model->loras.empty()) {
         LLAMA_LOG_INFO("%s: LoRA adapters active; the compact draft head would bypass them, keeping the full head\n", __func__);
@@ -130,6 +130,191 @@ bool llama_model_init_mtp_draft_vocab(const llama_model * model_c) {
     ggml_tensor * head = model->output;
     if (head == nullptr || head->buffer == nullptr) {
         return false;
+    }
+
+    // EXL3 compact MTP draft head (e.g. NemoChonk 262K-vocab 6-bpw head):
+    // Extract a frequency/ASCII-prioritized base + dynamic OOV ring buffer directly on GPU
+    // into compact Q4_0 or Q8_0 rows (absorbing H_out, svh, H_in, suh).
+    if (model->arch == LLM_ARCH_NEMOCHONK) {
+        if (!ggml_type_is_exl3(head->type) || ggml_type_is_exl3_mixed(head->type) ||
+                model->output_s == nullptr || model->output_in_s == nullptr ||
+                (head->ne[0] % 128) != 0 || (head->ne[1] % 128) != 0 || head->ne[1] <= 65536) {
+            return false;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(head->buffer);
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        if (dev == nullptr || ggml_backend_dev_buffer_type(dev) != buft) {
+            return false;
+        }
+        using exl3_extract_fn_t = bool (*)(const void *, int, const void *, const void *,
+                int64_t, int64_t, const int32_t *, const int32_t *, int64_t, void *, int);
+        exl3_extract_fn_t extract_fn = nullptr;
+        if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev)) {
+            extract_fn = (exl3_extract_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_exl3_extract_rows");
+        }
+        if (extract_fn == nullptr) {
+            return false;
+        }
+
+        const int64_t t0 = ggml_time_us();
+        const int64_t n_vocab = head->ne[1];
+        int64_t base_n = 49152;
+        if (env != nullptr) {
+            if (std::strcmp(env, "32k") == 0 || std::strcmp(env, "32768") == 0) {
+                base_n = 32768;
+            } else if (std::strcmp(env, "48k") == 0 || std::strcmp(env, "49152") == 0) {
+                base_n = 49152;
+            } else if (std::strcmp(env, "64k") == 0 || std::strcmp(env, "65k") == 0 || std::strcmp(env, "65536") == 0) {
+                base_n = 65536;
+            }
+        }
+        int64_t supp_cap = 1024;
+        if (const char * s_env = std::getenv("LLAMA_MTP_VOCAB_SUPP")) {
+            const int64_t s = std::atoll(s_env);
+            if (s == 0 || (s >= 64 && s <= 4096 && (s % 64) == 0)) {
+                supp_cap = s;
+            }
+        }
+        ggml_type compact_type = GGML_TYPE_Q4_0;
+        if (const char * t_env = std::getenv("LLAMA_MTP_EXL3_HEAD_TYPE")) {
+            if (std::strcmp(t_env, "q8_0") == 0 || std::strcmp(t_env, "Q8_0") == 0) {
+                compact_type = GGML_TYPE_Q8_0;
+            }
+        }
+
+        std::vector<uint64_t> bitmap((size_t) ((n_vocab + 63) / 64), 0ULL);
+        auto bm_has = [&](int64_t id) -> bool {
+            return (bitmap[(size_t) (id >> 6)] & (uint64_t(1) << (id & 63))) != 0;
+        };
+        auto bm_set = [&](int64_t id) {
+            bitmap[(size_t) (id >> 6)] |= (uint64_t(1) << (id & 63));
+        };
+
+        std::vector<int32_t> ids;
+        ids.reserve((size_t) (base_n + supp_cap));
+        const int64_t n_tok_vocab = std::min<int64_t>(n_vocab, (int64_t) model->vocab.n_tokens());
+
+        // Pass 1: special/control tokens (<1000 or control) and single-byte tokens.
+        for (int64_t id = 0; id < n_tok_vocab && (int64_t) ids.size() < base_n; ++id) {
+            const bool is_ctrl = id < 1000 || model->vocab.is_control((llama_token) id);
+            const std::string & piece = model->vocab.token_to_piece((llama_token) id);
+            if (is_ctrl || piece.size() == 1) {
+                bm_set(id);
+                ids.push_back((int32_t) id);
+            }
+        }
+        // Pass 2: lowest-rank printable ASCII tokens (code + English + punctuation).
+        for (int64_t id = 0; id < n_tok_vocab && (int64_t) ids.size() < base_n; ++id) {
+            if (bm_has(id)) {
+                continue;
+            }
+            const std::string & piece = model->vocab.token_to_piece((llama_token) id);
+            if (piece.empty()) {
+                continue;
+            }
+            bool ascii_ok = true;
+            for (unsigned char ch : piece) {
+                if (!((ch >= 32 && ch < 127) || ch == '\n' || ch == '\r' || ch == '\t')) {
+                    ascii_ok = false;
+                    break;
+                }
+            }
+            if (ascii_ok) {
+                bm_set(id);
+                ids.push_back((int32_t) id);
+            }
+        }
+        // Pass 3: fill any remaining base slots with lowest-ID tokens.
+        for (int64_t id = 0; id < n_vocab && (int64_t) ids.size() < base_n; ++id) {
+            if (!bm_has(id)) {
+                bm_set(id);
+                ids.push_back((int32_t) id);
+            }
+        }
+        const int64_t actual_base = (int64_t) ids.size();
+        // Seed dynamic OOV ring buffer with distinct remaining low-ID tokens.
+        for (int64_t id = 0; id < n_vocab && (int64_t) ids.size() < actual_base + supp_cap; ++id) {
+            if (!bm_has(id)) {
+                ids.push_back((int32_t) id);
+            }
+        }
+        const int64_t n_sel = (int64_t) ids.size();
+        const int64_t actual_supp = n_sel - actual_base;
+
+        ggml_init_params ip = { 2 * ggml_tensor_overhead(), nullptr, true };
+        st.ctx.reset(ggml_init(ip));
+        ggml_init_params vip = { 4 * ggml_tensor_overhead(), nullptr, true };
+        st.vctx.reset(ggml_init(vip));
+        if (st.ctx == nullptr || st.vctx == nullptr) {
+            st.ctx.reset();
+            st.vctx.reset();
+            return false;
+        }
+        st.compact = ggml_new_tensor_2d(st.ctx.get(), compact_type, head->ne[0], n_sel);
+        ggml_set_name(st.compact, "mtp_draft_vocab_compact");
+        st.ids = ggml_new_tensor_1d(st.vctx.get(), GGML_TYPE_I32, n_sel);
+        ggml_set_name(st.ids, "mtp_draft_vocab_ids");
+        st.scratch_ids = nullptr;
+
+        st.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(st.ctx.get(), buft));
+        st.vbuf.reset(st.buf ? ggml_backend_alloc_ctx_tensors_from_buft(st.vctx.get(), buft) : nullptr);
+        if (st.buf == nullptr || st.vbuf == nullptr) {
+            LLAMA_LOG_WARN("%s: failed to allocate EXL3 compact draft head (%.1f MiB); keeping full head\n",
+                    __func__, (double) (ggml_row_size(compact_type, head->ne[0]) * (size_t) n_sel) / (1024.0 * 1024.0));
+            st.ids = nullptr;
+            st.compact = nullptr;
+            st.vbuf.reset();
+            st.buf.reset();
+            st.vctx.reset();
+            st.ctx.reset();
+            return false;
+        }
+        ggml_backend_buffer_set_usage(st.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(st.ids, ids.data(), 0, ids.size() * sizeof(int32_t));
+
+        const bool ok = extract_fn(
+            head->data, (int) head->type,
+            model->output_s->data, model->output_in_s->data,
+            head->ne[0], head->ne[1],
+            ids.data(), nullptr, n_sel,
+            st.compact->data, (int) compact_type);
+        if (!ok) {
+            LLAMA_LOG_WARN("%s: EXL3 compact draft head GPU extraction failed; keeping full head\n", __func__);
+            st.ids = nullptr;
+            st.compact = nullptr;
+            st.vbuf.reset();
+            st.buf.reset();
+            st.vctx.reset();
+            st.ctx.reset();
+            return false;
+        }
+
+        if (actual_supp > 0) {
+            st.src_output      = head;
+            st.src_output_s    = model->output_s;
+            st.src_output_in_s = model->output_in_s;
+            st.dev             = dev;
+            st.supp_offset     = actual_base;
+            st.supp_cap        = actual_supp;
+            st.ring_pos        = 0;
+            st.base_bitmap     = std::move(bitmap);
+            st.slot_tok.resize((size_t) actual_supp);
+            st.tok_to_slot.clear();
+            st.tok_to_slot.reserve((size_t) actual_supp * 2);
+            for (int64_t i = 0; i < actual_supp; ++i) {
+                const int32_t tid = ids[(size_t) (st.supp_offset + i)];
+                st.slot_tok[(size_t) i] = tid;
+                st.tok_to_slot[tid] = (int32_t) i;
+            }
+        }
+
+        LLAMA_LOG_INFO("%s: built EXL3 compact MTP draft head: %lld/%lld rows (base=%lld+supp=%lld), %s -> %s, %.1f MiB (%.1f ms)\n",
+                __func__, (long long) n_sel, (long long) n_vocab,
+                (long long) actual_base, (long long) actual_supp,
+                ggml_type_name(head->type), ggml_type_name(compact_type),
+                (double) ggml_nbytes(st.compact) / (1024.0 * 1024.0),
+                (double) (ggml_time_us() - t0) / 1000.0);
+        return true;
     }
     if (model->output_s != nullptr || model->output_in_s != nullptr) {
         LLAMA_LOG_INFO("%s: speculative-scale head tensors present; keeping the full head\n", __func__);
@@ -313,7 +498,8 @@ void llama_model_mtp_draft_vocab_ingest(
     }
     llama_model * model = const_cast<llama_model *>(model_c);
     auto & st = model->mtp_draft_vocab;
-    if (st.supp_cap <= 0 || !st.src_output || !st.compact || !st.ids || !st.scratch_ids || !st.dev) {
+    const bool is_exl3 = st.src_output_s != nullptr && st.src_output_in_s != nullptr;
+    if (st.supp_cap <= 0 || !st.src_output || !st.compact || !st.ids || (!is_exl3 && !st.scratch_ids) || !st.dev) {
         return;
     }
     const int64_t n_vocab = st.src_output->ne[1];
@@ -372,6 +558,23 @@ void llama_model_mtp_draft_vocab_ingest(
     ggml_backend_tensor_set(
         st.ids, st.slot_tok.data(),
         (size_t) st.supp_offset * sizeof(int32_t), (size_t) st.supp_cap * sizeof(int32_t));
+
+    if (is_exl3) {
+        if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(st.dev)) {
+            using exl3_extract_fn_t = bool (*)(const void *, int, const void *, const void *,
+                    int64_t, int64_t, const int32_t *, const int32_t *, int64_t, void *, int);
+            auto fn = (exl3_extract_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_exl3_extract_rows");
+            if (fn) {
+                fn(st.src_output->data, (int) st.src_output->type,
+                   st.src_output_s->data, st.src_output_in_s->data,
+                   st.src_output->ne[0], st.src_output->ne[1],
+                   src_rows.data(), dst_slots.data(), n_upd,
+                   st.compact->data, (int) st.compact->type);
+            }
+        }
+        return;
+    }
+
     ggml_backend_tensor_set(
         st.scratch_ids, src_rows.data(), 0, (size_t) n_upd * sizeof(int32_t));
     ggml_backend_tensor_set(

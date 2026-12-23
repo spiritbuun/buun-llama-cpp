@@ -855,7 +855,9 @@ struct llama_model {
         struct ggml_tensor * ids         = nullptr;
         struct ggml_tensor * compact     = nullptr;
         struct ggml_tensor * scratch_ids = nullptr; // [2 * supp_cap] I32 (src_rows | dst_slots)
-        const struct ggml_tensor * src_output = nullptr;
+        const struct ggml_tensor * src_output      = nullptr;
+        const struct ggml_tensor * src_output_s    = nullptr;
+        const struct ggml_tensor * src_output_in_s = nullptr;
         ggml_backend_dev_t   dev         = nullptr;
         int64_t              supp_offset = 0;
         int64_t              supp_cap    = 0;

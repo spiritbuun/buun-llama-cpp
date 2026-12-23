@@ -30450,6 +30450,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_cuda_copy_bytes_rows_scatter") == 0) {
         return (void *)ggml_cuda_copy_bytes_rows_scatter;
     }
+    if (strcmp(name, "ggml_cuda_exl3_extract_rows") == 0) {
+        return (void *)ggml_cuda_exl3_extract_rows;
+    }
     return nullptr;
 }
 

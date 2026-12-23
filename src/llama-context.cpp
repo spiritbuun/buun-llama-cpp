@@ -5217,7 +5217,8 @@ bool llama_context::set_mtp_draft_chain(bool enable) {
         ggml_tensor * e    = nullptr;
         ggml_tensor * embd = nullptr;
         ggml_tensor * d2t_eff = model.d2t ? model.d2t : (cparams.embeddings_nextn_masked ? model.mtp_draft_vocab.ids : nullptr);
-        if (embd_w && embd_w->buffer && ggml_backend_buffer_is_host(embd_w->buffer) && ggml_is_contiguous(embd_w) &&
+        const bool dynamic_vocab = model.d2t == nullptr && cparams.embeddings_nextn_masked && model.mtp_draft_vocab.supp_cap > 0;
+        if (!dynamic_vocab && embd_w && embd_w->buffer && ggml_backend_buffer_is_host(embd_w->buffer) && ggml_is_contiguous(embd_w) &&
                 ggml_get_type_traits(embd_w->type)->to_float &&
                 d2t_eff && d2t_eff->type == GGML_TYPE_I32 && head_w == model.output) {
             e    = ggml_new_tensor_1d(chain_ctx.get(), GGML_TYPE_F32, embd_w->ne[0]);

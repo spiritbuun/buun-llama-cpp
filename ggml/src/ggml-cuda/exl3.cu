@@ -3745,3 +3745,295 @@ void ggml_cuda_exl3_cache_mmv(const void * weights, ggml_type type,
     EXL3_DISPATCH(exl3_cache_launch, ggml_exl3_bits(type), ggml_exl3_codebook(type),
         weights, activations, slots, activation_ids, output, k, n, expert_bytes, rows, activation_rows, stream);
 }
+
+namespace {
+
+// Extract selected rows from an EXL3 [k, n] tensor (absorbing H_out, svh, H_in, suh) directly
+// into compact Q8_0 or Q4_0 rows on GPU. Grid: (n_blks, k / 128), block: 256 (8 warps).
+template <int K2, int cb, bool IS_Q4>
+__global__ void __launch_bounds__(256) exl3_extract_rows_kernel(
+        const uint8_t * __restrict__ data,
+        const half    * __restrict__ svh,
+        const half    * __restrict__ suh,
+        const int32_t * __restrict__ blk_ids,
+        const int32_t * __restrict__ blk_off,
+        const int32_t * __restrict__ item_j,
+        const int32_t * __restrict__ item_dst,
+        int k,
+        void          * __restrict__ dst) {
+    __shared__ half smem[128][129];
+
+    const int warp    = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int b       = int(blockIdx.x);
+    const int kg      = int(blockIdx.y);
+    const int blk     = blk_ids[b];
+    const int k_tiles = k / 16;
+
+    // Step 1: Decode 8x8 tiles (128x128) for Hadamard block `blk` and K-group `kg` into smem.
+    const int nt = blk * 8 + warp;
+    const int r  = (lane & 3) * 2;
+    const int c  = lane >> 2;
+    const int r0 = warp * 16 + c;
+    const int r8 = r0 + 8;
+#pragma unroll
+    for (int kt_l = 0; kt_l < 8; ++kt_l) {
+        const uint32_t * tp = exl3_tile_hb(data, K2, nt, kg * 8 + kt_l, k_tiles);
+        uint32_t w[8];
+        exl3_int8::ext8w_hb<K2>(tp, lane << 3, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+        const half2 v01 = exl3_gemv::exl3_decode_pair<cb>(w[0], w[1]);
+        const half2 v23 = exl3_gemv::exl3_decode_pair<cb>(w[2], w[3]);
+        const half2 v45 = exl3_gemv::exl3_decode_pair<cb>(w[4], w[5]);
+        const half2 v67 = exl3_gemv::exl3_decode_pair<cb>(w[6], w[7]);
+        const int k0 = kt_l * 16 + r;
+        smem[r0][k0]     = __low2half(v01); smem[r0][k0 + 1] = __high2half(v01);
+        smem[r0][k0 + 8] = __low2half(v23); smem[r0][k0 + 9] = __high2half(v23);
+        smem[r8][k0]     = __low2half(v45); smem[r8][k0 + 1] = __high2half(v45);
+        smem[r8][k0 + 8] = __low2half(v67); smem[r8][k0 + 9] = __high2half(v67);
+    }
+    __syncthreads();
+
+    // Step 2: Apply H_out (had128 / sqrt(128)) along the 128 output rows for each of the 128 columns.
+    const int row_base = lane * 4;
+    for (int col = warp; col < 128; col += 8) {
+        float v0 = __half2float(smem[row_base + 0][col]);
+        float v1 = __half2float(smem[row_base + 1][col]);
+        float v2 = __half2float(smem[row_base + 2][col]);
+        float v3 = __half2float(smem[row_base + 3][col]);
+        exl3_had::had128(v0, v1, v2, v3, lane);
+        smem[row_base + 0][col] = __float2half_rn(v0 * EXL3_HAD_SCALE);
+        smem[row_base + 1][col] = __float2half_rn(v1 * EXL3_HAD_SCALE);
+        smem[row_base + 2][col] = __float2half_rn(v2 * EXL3_HAD_SCALE);
+        smem[row_base + 3][col] = __float2half_rn(v3 * EXL3_HAD_SCALE);
+    }
+    __syncthreads();
+
+    // Step 3: For each selected row j in this block, apply H_in + svh * suh and quantize 4 blocks (128 elems).
+    const int start    = blk_off[b];
+    const int end      = blk_off[b + 1];
+    const int col_base = lane * 4;
+    const half2 su01   = *reinterpret_cast<const half2 *>(suh + kg * 128 + col_base);
+    const half2 su23   = *reinterpret_cast<const half2 *>(suh + kg * 128 + col_base + 2);
+    const float u0     = __low2float(su01)  * EXL3_HAD_SCALE;
+    const float u1     = __high2float(su01) * EXL3_HAD_SCALE;
+    const float u2     = __low2float(su23)  * EXL3_HAD_SCALE;
+    const float u3     = __high2float(su23) * EXL3_HAD_SCALE;
+
+    for (int idx = start + warp; idx < end; idx += 8) {
+        const int j        = item_j[idx];
+        const int dst_slot = item_dst[idx];
+        float v0 = __half2float(smem[j][col_base + 0]);
+        float v1 = __half2float(smem[j][col_base + 1]);
+        float v2 = __half2float(smem[j][col_base + 2]);
+        float v3 = __half2float(smem[j][col_base + 3]);
+        exl3_had::had128(v0, v1, v2, v3, lane);
+        const float sv = __half2float(svh[blk * 128 + j]);
+        v0 *= sv * u0;
+        v1 *= sv * u1;
+        v2 *= sv * u2;
+        v3 *= sv * u3;
+
+        if constexpr (IS_Q4) {
+            float mx = v0;
+            if (fabsf(v1) > fabsf(mx)) mx = v1;
+            if (fabsf(v2) > fabsf(mx)) mx = v2;
+            if (fabsf(v3) > fabsf(mx)) mx = v3;
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                const float omx = __shfl_xor_sync(0xffffffffu, mx, o);
+                if (fabsf(omx) > fabsf(mx)) mx = omx;
+            }
+            const float d  = mx / -8.0f;
+            const float id = d != 0.0f ? (1.0f / d) : 0.0f;
+            auto q4 = [&](float v) -> uint32_t {
+                const int q = __float2int_rd(v * id + 8.5f);
+                return uint32_t(max(0, min(15, q)));
+            };
+            const uint32_t p0 = q4(v0), p1 = q4(v1), p2 = q4(v2), p3 = q4(v3);
+            const uint32_t h0 = __shfl_xor_sync(0xffffffffu, p0, 4);
+            const uint32_t h1 = __shfl_xor_sync(0xffffffffu, p1, 4);
+            const uint32_t h2 = __shfl_xor_sync(0xffffffffu, p2, 4);
+            const uint32_t h3 = __shfl_xor_sync(0xffffffffu, p3, 4);
+            block_q4_0 * out_b = reinterpret_cast<block_q4_0 *>(dst) + size_t(dst_slot) * (k / 32) + kg * 4 + (lane >> 3);
+            if ((lane & 7) == 0) {
+                out_b->d = __float2half_rn(d);
+            }
+            if ((lane & 7) < 4) {
+                const int j0 = (lane & 3) * 4;
+                out_b->qs[j0 + 0] = uint8_t(p0 | (h0 << 4));
+                out_b->qs[j0 + 1] = uint8_t(p1 | (h1 << 4));
+                out_b->qs[j0 + 2] = uint8_t(p2 | (h2 << 4));
+                out_b->qs[j0 + 3] = uint8_t(p3 | (h3 << 4));
+            }
+        } else {
+            float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            const float d  = amax / 127.0f;
+            const float id = d > 0.0f ? (1.0f / d) : 0.0f;
+            block_q8_0 * out_b = reinterpret_cast<block_q8_0 *>(dst) + size_t(dst_slot) * (k / 32) + kg * 4 + (lane >> 3);
+            if ((lane & 7) == 0) {
+                out_b->d = __float2half_rn(d);
+            }
+            const int j0 = (lane & 7) * 4;
+            out_b->qs[j0 + 0] = int8_t(max(-127, min(127, __float2int_rn(v0 * id))));
+            out_b->qs[j0 + 1] = int8_t(max(-127, min(127, __float2int_rn(v1 * id))));
+            out_b->qs[j0 + 2] = int8_t(max(-127, min(127, __float2int_rn(v2 * id))));
+            out_b->qs[j0 + 3] = int8_t(max(-127, min(127, __float2int_rn(v3 * id))));
+        }
+    }
+}
+
+template <int K2, bool IS_Q4>
+static bool exl3_extract_rows_launch(
+        const void * src_exl3, int cb, const void * svh, const void * suh,
+        const int32_t * d_blk_ids, const int32_t * d_blk_off,
+        const int32_t * d_item_j, const int32_t * d_item_dst,
+        int n_blks, int k, void * dst) {
+    const dim3 grid(unsigned(n_blks), unsigned(k / 128), 1);
+    switch (cb) {
+        case 2:
+            exl3_extract_rows_kernel<K2, 2, IS_Q4><<<grid, 256>>>(
+                static_cast<const uint8_t *>(src_exl3), static_cast<const half *>(svh), static_cast<const half *>(suh),
+                d_blk_ids, d_blk_off, d_item_j, d_item_dst, k, dst);
+            return true;
+        case 1:
+            exl3_extract_rows_kernel<K2, 1, IS_Q4><<<grid, 256>>>(
+                static_cast<const uint8_t *>(src_exl3), static_cast<const half *>(svh), static_cast<const half *>(suh),
+                d_blk_ids, d_blk_off, d_item_j, d_item_dst, k, dst);
+            return true;
+        case 0:
+            exl3_extract_rows_kernel<K2, 0, IS_Q4><<<grid, 256>>>(
+                static_cast<const uint8_t *>(src_exl3), static_cast<const half *>(svh), static_cast<const half *>(suh),
+                d_blk_ids, d_blk_off, d_item_j, d_item_dst, k, dst);
+            return true;
+        default:
+            return false;
+    }
+}
+
+} // namespace
+
+extern "C" bool ggml_cuda_exl3_extract_rows(
+        const void    * src_exl3,
+        int             src_type,
+        const void    * svh,
+        const void    * suh,
+        int64_t         k,
+        int64_t         n,
+        const int32_t * h_src_rows,
+        const int32_t * h_dst_rows,
+        int64_t         n_upd,
+        void          * dst,
+        int             dst_type) {
+    if (!src_exl3 || !svh || !suh || !h_src_rows || !dst || n_upd <= 0 ||
+            k <= 0 || (k % 128) != 0 || n <= 0 || (n % 128) != 0) {
+        return false;
+    }
+    const ggml_type st = static_cast<ggml_type>(src_type);
+    const ggml_type dt = static_cast<ggml_type>(dst_type);
+    if (!ggml_cuda_is_exl3(st) || ggml_cuda_is_exl3_mixed(st)) {
+        return false;
+    }
+    if (dt != GGML_TYPE_Q8_0 && dt != GGML_TYPE_Q4_0) {
+        return false;
+    }
+    const int k2 = ggml_cuda_exl3_half_bits(st);
+    const int cb = ggml_cuda_exl3_codebook(st);
+    if (k2 != 8 && k2 != 10 && k2 != 12 && k2 != 16) {
+        return false;
+    }
+
+    // Group requested rows by 128-row Hadamard block so each 128x128 EXL3 tile is decoded once.
+    struct row_pair { int32_t src; int32_t dst; };
+    std::vector<row_pair> pairs((size_t) n_upd);
+    for (int64_t i = 0; i < n_upd; ++i) {
+        const int32_t sr = h_src_rows[i];
+        if (sr < 0 || sr >= n) {
+            return false;
+        }
+        pairs[(size_t) i] = { sr, h_dst_rows ? h_dst_rows[i] : int32_t(i) };
+    }
+    std::sort(pairs.begin(), pairs.end(), [](const row_pair & a, const row_pair & b) {
+        return a.src < b.src;
+    });
+
+    std::vector<int32_t> h_blk_ids;
+    std::vector<int32_t> h_blk_off;
+    std::vector<int32_t> h_item_j((size_t) n_upd);
+    std::vector<int32_t> h_item_dst((size_t) n_upd);
+    h_blk_ids.reserve(std::min<size_t>((size_t) n_upd, (size_t) (n / 128)));
+    h_blk_off.reserve(std::min<size_t>((size_t) n_upd, (size_t) (n / 128)) + 1);
+    for (int64_t i = 0; i < n_upd; ++i) {
+        const int32_t blk = pairs[(size_t) i].src >> 7;
+        if (h_blk_ids.empty() || h_blk_ids.back() != blk) {
+            h_blk_ids.push_back(blk);
+            h_blk_off.push_back(int32_t(i));
+        }
+        h_item_j[(size_t) i]   = pairs[(size_t) i].src & 127;
+        h_item_dst[(size_t) i] = pairs[(size_t) i].dst;
+    }
+    h_blk_off.push_back(int32_t(n_upd));
+
+    const int n_blks = int(h_blk_ids.size());
+    const size_t n_ints = size_t(n_blks) + size_t(n_blks + 1) + size_t(n_upd) * 2;
+    std::vector<int32_t> h_pack;
+    h_pack.reserve(n_ints);
+    h_pack.insert(h_pack.end(), h_blk_ids.begin(), h_blk_ids.end());
+    h_pack.insert(h_pack.end(), h_blk_off.begin(), h_blk_off.end());
+    h_pack.insert(h_pack.end(), h_item_j.begin(), h_item_j.end());
+    h_pack.insert(h_pack.end(), h_item_dst.begin(), h_item_dst.end());
+
+    int prev_dev = -1;
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, dst) == cudaSuccess && attr.type == cudaMemoryTypeDevice) {
+        cudaGetDevice(&prev_dev);
+        if (prev_dev != attr.device) {
+            cudaSetDevice(attr.device);
+        } else {
+            prev_dev = -1;
+        }
+    }
+
+    int32_t * d_pack = nullptr;
+    cudaError_t err = cudaMalloc(&d_pack, n_ints * sizeof(int32_t));
+    bool ok = false;
+    if (err == cudaSuccess) {
+        err = cudaMemcpy(d_pack, h_pack.data(), n_ints * sizeof(int32_t), cudaMemcpyHostToDevice);
+        if (err == cudaSuccess) {
+            const int32_t * d_blk_ids  = d_pack;
+            const int32_t * d_blk_off  = d_blk_ids  + n_blks;
+            const int32_t * d_item_j   = d_blk_off  + (n_blks + 1);
+            const int32_t * d_item_dst = d_item_j   + n_upd;
+            const bool is_q4 = (dt == GGML_TYPE_Q4_0);
+            if (is_q4) {
+                switch (k2) {
+                    case 8:  ok = exl3_extract_rows_launch<8,  true>(src_exl3, cb, svh, suh, d_blk_ids, d_blk_off, d_item_j, d_item_dst, n_blks, int(k), dst); break;
+                    case 10: ok = exl3_extract_rows_launch<10, true>(src_exl3, cb, svh, suh, d_blk_ids, d_blk_off, d_item_j, d_item_dst, n_blks, int(k), dst); break;
+                    case 12: ok = exl3_extract_rows_launch<12, true>(src_exl3, cb, svh, suh, d_blk_ids, d_blk_off, d_item_j, d_item_dst, n_blks, int(k), dst); break;
+                    case 16: ok = exl3_extract_rows_launch<16, true>(src_exl3, cb, svh, suh, d_blk_ids, d_blk_off, d_item_j, d_item_dst, n_blks, int(k), dst); break;
+                    default: break;
+                }
+            } else {
+                switch (k2) {
+                    case 8:  ok = exl3_extract_rows_launch<8,  false>(src_exl3, cb, svh, suh, d_blk_ids, d_blk_off, d_item_j, d_item_dst, n_blks, int(k), dst); break;
+                    case 10: ok = exl3_extract_rows_launch<10, false>(src_exl3, cb, svh, suh, d_blk_ids, d_blk_off, d_item_j, d_item_dst, n_blks, int(k), dst); break;
+                    case 12: ok = exl3_extract_rows_launch<12, false>(src_exl3, cb, svh, suh, d_blk_ids, d_blk_off, d_item_j, d_item_dst, n_blks, int(k), dst); break;
+                    case 16: ok = exl3_extract_rows_launch<16, false>(src_exl3, cb, svh, suh, d_blk_ids, d_blk_off, d_item_j, d_item_dst, n_blks, int(k), dst); break;
+                    default: break;
+                }
+            }
+            if (ok) {
+                err = cudaStreamSynchronize(0);
+                ok = (err == cudaSuccess);
+            }
+        }
+        cudaFree(d_pack);
+    }
+
+    if (prev_dev >= 0) {
+        cudaSetDevice(prev_dev);
+    }
+    return ok;
+}

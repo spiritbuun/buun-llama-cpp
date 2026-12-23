@@ -229,13 +229,32 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
     if (!chain_out) {
         res->t_embd = x;
     }
-    auto * logits = build_lora_mm(model.output, x, model.output_s, model.output_in_s);
+    ggml_tensor * head_w    = model.output;
+    ggml_tensor * head_s    = model.output_s;
+    ggml_tensor * head_in_s = model.output_in_s;
+    ggml_tensor * d2t_eff   = model.d2t;
+    if (draft && d2t_eff == nullptr && cparams.embeddings_nextn_masked &&
+            model.mtp_draft_vocab.compact != nullptr &&
+            model.mtp_draft_vocab.ids != nullptr) {
+        head_w    = model.mtp_draft_vocab.compact;
+        head_s    = nullptr;
+        head_in_s = nullptr;
+        d2t_eff   = model.mtp_draft_vocab.ids;
+    }
+    auto * logits = build_lora_mm(head_w, x, head_s, head_in_s);
     cb(logits, "result_output", -1);
     if (chain_out) {
         GGML_ASSERT(x->ne[1] == 1);
-        auto * tok = ggml_argmax(ctx0, logits);
+        auto * head_tok = ggml_argmax(ctx0, logits);
+        auto * tok = d2t_eff ? ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, d2t_eff, 1, logits->ne[0]), head_tok) : head_tok;
+        if (cparams.mtp_chain_e) {
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_get_rows(ctx0, cparams.mtp_chain_embd, head_tok), cparams.mtp_chain_e));
+        }
         build_mtp_chain_out(gf, logits, tok, x);
         return;
+    }
+    if (d2t_eff) {
+        logits = build_d2t_logits(logits, d2t_eff, (int64_t) model.vocab.n_tokens());
     }
     res->t_logits = logits;
     ggml_build_forward_expand(gf, res->t_logits);
