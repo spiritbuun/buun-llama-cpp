@@ -183,6 +183,10 @@ LLAMA_API size_t llama_model_host_offload_weight_bytes(const struct llama_model 
 // by row lookup rather than multiplying, so they add no per-token FLOPs.
 LLAMA_API uint64_t llama_model_n_lookup_params(const struct llama_model * model);
 
+// True when the model has an untied token_embd.weight currently backed by a non-host device buffer
+// in a CPU-readable GET_ROWS format, so offloading it to CPU frees VRAM without moving output.weight.
+LLAMA_API bool llama_model_has_offloadable_tok_embd(const struct llama_model * model);
+
 // The largest 2D block weight (routed experts and the embedding/output matrices aside), the
 // matmul that dominates a dense prefill. Returns false when the model has none.
 LLAMA_API bool llama_model_largest_block_weight(

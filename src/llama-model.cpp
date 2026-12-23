@@ -6203,6 +6203,24 @@ uint64_t llama_model_n_lookup_params(const llama_model * model) {
     return n;
 }
 
+bool llama_model_has_offloadable_tok_embd(const llama_model * model) {
+    if (!model || !model->tok_embd || !model->output) {
+        return false;
+    }
+    const ggml_tensor * embd = model->tok_embd->view_src ? model->tok_embd->view_src : model->tok_embd;
+    const ggml_tensor * out  = model->output->view_src   ? model->output->view_src   : model->output;
+    if (embd == out || strcmp(embd->name, "token_embd.weight") != 0 || strcmp(out->name, embd->name) == 0) {
+        return false;
+    }
+    if (!embd->buffer || ggml_backend_buffer_is_host(embd->buffer)) {
+        return false;
+    }
+    if (ggml_type_is_exl3(embd->type)) {
+        return false;
+    }
+    return true;
+}
+
 bool llama_model_largest_block_weight(
         const llama_model * model, ggml_type * type, int64_t * ne0, int64_t * ne1) {
     const ggml_tensor * best = nullptr;
