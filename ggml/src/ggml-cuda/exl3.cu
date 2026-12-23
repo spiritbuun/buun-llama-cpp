@@ -44,6 +44,7 @@
 #if !defined(GGML_USE_HIP)
 #include "exl3-gemm.cuh"
 #include "exl3-head.cuh"
+#include "exl3-igemm.cuh"
 #endif
 
 namespace {
@@ -2653,7 +2654,50 @@ static bool exl3_tile_gemm_applicable(int cc, int m, int n, int k) {
 // Above m = 128, reconstructing once + full-rate FP16-accumulate cuBLAS beats the
 // inline-dequant FP32-accumulate tiled GEMM.
 constexpr int    EXL3_TILE_GEMM_MAX_M    = 128;
+constexpr int    EXL3_IGEMM_MIN_M        = 65;
 constexpr size_t EXL3_RECON_CHUNK_BYTES  = size_t(128) << 20;
+
+static bool exl3_igemm_prefill_allowed(const ggml_backend_cuda_context & ctx, const ggml_tensor * src0, int m) {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_CUDA_EXL3_INT8_PREFILL");
+        return env == nullptr || std::atoi(env) != 0;
+    }();
+    if (!enabled || m < EXL3_IGEMM_MIN_M) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (cc < GGML_CUDA_CC_AMPERE || ggml_cuda_highest_compiled_arch(cc) < 800) {
+        return false;
+    }
+    const int cb = ggml_cuda_exl3_codebook(src0->type);
+    const int k2 = ggml_cuda_exl3_half_bits(src0->type);
+    // Exact affine INT8 reconstruction applies to mul1 codebook with K <= 5 (1..5 bpw, incl. half-int).
+    if (cb != 2 || k2 < 2 || k2 > 10 || (src0->ne[0] % 128) != 0 || (src0->ne[1] % 128) != 0) {
+        return false;
+    }
+    if (strcmp(src0->name, "output.weight") == 0) {
+        return false;
+    }
+    return true;
+}
+
+static void exl3_prefill_int8_igemm(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+        const int8_t * xq, const half * svh, const float * row_scales,
+        float * y, int k, int n, int m, cudaStream_t stream) {
+    constexpr size_t chunk_bytes = size_t(96) << 20;
+    const int64_t max_rows = std::max<int64_t>(128, int64_t(chunk_bytes / size_t(k)) / 128 * 128);
+    const int64_t n_chunks = (int64_t(n) + max_rows - 1) / max_rows;
+    const int rows_per_chunk = int(std::min<int64_t>(n, ((int64_t(n) + n_chunks - 1) / n_chunks + 127) / 128 * 128));
+    ggml_cuda_pool_alloc<int8_t> wq(ctx.pool(), size_t(rows_per_chunk) * k);
+    const uint8_t * weights = static_cast<const uint8_t *>(src0->data);
+    const int k2 = ggml_cuda_exl3_half_bits(src0->type);
+    for (int row0 = 0; row0 < n; row0 += rows_per_chunk) {
+        const int rows = std::min(rows_per_chunk, n - row0);
+        exl3_igemm::reconstruct_int8_rows(weights, k2, k, row0, rows, wq.get(), stream);
+        exl3_igemm::launch_igemm_had_f32(ctx.device, xq, wq.get(), y, row_scales, svh, m, rows, k, row0, n, stream);
+    }
+}
 
 static bool exl3_fp16_acc_allowed(const ggml_backend_cuda_context & ctx, const ggml_tensor * src0, int m) {
     static const bool enabled = []() {
@@ -2845,6 +2889,14 @@ static void exl3_mul_mat_plane(ggml_backend_cuda_context & ctx, const ggml_tenso
     }
 
 #if !defined(GGML_USE_HIP)
+    if (exl3_igemm_prefill_allowed(ctx, src0, m)) {
+        ggml_cuda_pool_alloc<int8_t> xq(ctx.pool(), size_t(m) * k);
+        ggml_cuda_pool_alloc<float> row_scales(ctx.pool(), size_t(m));
+        exl3_igemm::launch_had_in_quant_int8<false>(
+            ctx, static_cast<const float *>(src1->data), nullptr, suh, xq.get(), row_scales.get(), k, m, stream);
+        exl3_prefill_int8_igemm(ctx, src0, xq.get(), svh, row_scales.get(), y, k, n, m, stream);
+        return;
+    }
     const bool will_use_tile_gemm = !half_int && bits == 4 && cb == 2 && m <= EXL3_TILE_GEMM_MAX_M &&
             exl3_tile_gemm_applicable(ggml_cuda_info().devices[ctx.device].cc, m, n, k);
     const bool will_use_gemv = !will_use_tile_gemm && !half_int && m <= EXL3_GEMV_MAX_M &&
@@ -2959,28 +3011,43 @@ bool ggml_cuda_mul_mat_exl3_glu(ggml_backend_cuda_context & ctx, const ggml_tens
     const int m = int(glu->ne[1]);
     const int bits = ggml_cuda_exl3_bits(src0->type);
 #if !defined(GGML_USE_HIP)
-    // Prefill fusion: compute silu(gate) * up inside the smem-staged per-row scaled input
-    // transform, eliminating the full [k, m] F32 SwiGLU intermediate round-trip.
-    if (m >= 17 && sum == nullptr && glu_op == GGML_GLU_OP_SWIGLU &&
-            exl3_had_in_scaled_smem_fits(ctx.device, k) &&
-            exl3_fp16_acc_allowed(ctx, src0, m)) {
-        const int half_bits = ggml_cuda_exl3_half_bits(src0->type);
-        const bool half_int = (half_bits & 1) != 0;
-        const int cb = ggml_cuda_exl3_codebook(src0->type);
-        const bool will_use_tile_gemm = !half_int && bits == 4 && cb == 2 && m <= EXL3_TILE_GEMM_MAX_M &&
-                exl3_tile_gemm_applicable(ggml_cuda_info().devices[ctx.device].cc, m, n, k);
-        if (!will_use_tile_gemm) {
+    // Prefill fusion: compute silu(gate) * up inline inside the smem-staged input Hadamard,
+    // eliminating the full [k, m] F32 SwiGLU intermediate round-trip.
+    if (m >= 17 && sum == nullptr && glu_op == GGML_GLU_OP_SWIGLU) {
+        if (exl3_igemm::had_in_quant_smem_fits(ctx.device, k) &&
+                exl3_igemm_prefill_allowed(ctx, src0, m)) {
             cudaStream_t stream = ctx.stream();
             const half * suh = static_cast<const half *>(dst->src[3]->data);
             const half * svh = static_cast<const half *>(dst->src[2]->data);
             float * y = static_cast<float *>(dst->data);
-            ggml_cuda_pool_alloc<half> xh(ctx.pool(), size_t(m) * k);
+            ggml_cuda_pool_alloc<int8_t> xq(ctx.pool(), size_t(m) * k);
             ggml_cuda_pool_alloc<float> row_scales(ctx.pool(), size_t(m));
-            exl3_launch_had_in_scaled<true>(
+            exl3_igemm::launch_had_in_quant_int8<true>(
                 ctx, static_cast<const float *>(gate->data), static_cast<const float *>(up->data),
-                suh, xh.get(), row_scales.get(), k, m, stream);
-            exl3_prefill_fp16_cublas(ctx, src0, xh.get(), svh, row_scales.get(), y, k, n, m, stream);
+                suh, xq.get(), row_scales.get(), k, m, stream);
+            exl3_prefill_int8_igemm(ctx, src0, xq.get(), svh, row_scales.get(), y, k, n, m, stream);
             return true;
+        }
+        if (exl3_had_in_scaled_smem_fits(ctx.device, k) &&
+                exl3_fp16_acc_allowed(ctx, src0, m)) {
+            const int half_bits = ggml_cuda_exl3_half_bits(src0->type);
+            const bool half_int = (half_bits & 1) != 0;
+            const int cb = ggml_cuda_exl3_codebook(src0->type);
+            const bool will_use_tile_gemm = !half_int && bits == 4 && cb == 2 && m <= EXL3_TILE_GEMM_MAX_M &&
+                    exl3_tile_gemm_applicable(ggml_cuda_info().devices[ctx.device].cc, m, n, k);
+            if (!will_use_tile_gemm) {
+                cudaStream_t stream = ctx.stream();
+                const half * suh = static_cast<const half *>(dst->src[3]->data);
+                const half * svh = static_cast<const half *>(dst->src[2]->data);
+                float * y = static_cast<float *>(dst->data);
+                ggml_cuda_pool_alloc<half> xh(ctx.pool(), size_t(m) * k);
+                ggml_cuda_pool_alloc<float> row_scales(ctx.pool(), size_t(m));
+                exl3_launch_had_in_scaled<true>(
+                    ctx, static_cast<const float *>(gate->data), static_cast<const float *>(up->data),
+                    suh, xh.get(), row_scales.get(), k, m, stream);
+                exl3_prefill_fp16_cublas(ctx, src0, xh.get(), svh, row_scales.get(), y, k, n, m, stream);
+                return true;
+            }
         }
     }
 #endif
