@@ -6735,6 +6735,36 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_content("You invoke it like this:\n" + call_markup)
             .run();
 
+        // Muse 1.5 can emit a user-visible progress message before its final answer.
+        // The earlier private channel and all recipient headers must stay out of content.
+        tst.test(" to=self<|message|>private<|eom|>"
+                 "<|start|>assistant to=commentary<|message|>Checking. <|eom|>"
+                 "<|start|>assistant to=user<|message|>Done.<|eot|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("private")
+            .expect_content("Checking. Done.")
+            .run();
+
+        tst.test(" to=commentary<|message|>Checking.<|eom|>"
+                 "<|start|>assistant to=special_function<|message|>" + call_markup)
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_with_content_and_tool_call("Checking.", "special_function", "{\"arg1\":1}"))
+            .run();
+
+        // A token limit can end the response before the context switches to user.
+        tst.test(" to=self<|message|>still working")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("still working")
+            .expect_content("")
+            .run();
+        tst.test(" to=self<|message|>private<|eom|>"
+                 "<|start|>assistant to=commentary<|message|>Checking.")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("private")
+            .expect_content("Checking.")
+            .run();
+
         // Structured output, straight to the final answer
         tst.test(" to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)

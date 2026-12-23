@@ -60,7 +60,11 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         } else {
             p.rule("analysis", p.literal(" to=self<|message|>") + p.content(p.until("<|eom|>")) + p.literal("<|eom|>"));
         }
-        auto analysis = p.ref("analysis");
+        // The 1.5 template can send progress to commentary before the next
+        // assistant message. It is visible content, not analysis or a tool.
+        auto commentary = p.rule("commentary", p.literal(" to=commentary<|message|>") +
+            p.content(p.until("<|eom|>")) + p.literal("<|eom|>"));
+        auto preamble = p.zero_or_more(start + (p.ref("analysis") | commentary));
 
         auto recipient  = p.optional(p.literal(" to=user"));
         auto final_msg  = p.rule("final", recipient + p.literal("<|message|>") +
@@ -72,7 +76,7 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
                 recipient + p.literal("<|message|>") +
                 ((p.literal("```json") + p.space() + response_json + p.space() + p.literal("```")) | response_json));
 
-            return p.zero_or_more(start + analysis) + start + response_format;
+            return p.zero_or_more(start + p.ref("analysis")) + start + response_format;
         }
 
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
@@ -122,13 +126,13 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
 
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
-                return p.zero_or_more(start + analysis) + start + tool_calls;
+                return preamble + start + tool_calls;
             }
             auto trailing_calls = p.optional(p.literal("<|eom|>") + start + tool_calls);
-            return p.zero_or_more(start + analysis) + start + (tool_calls | (final_msg + trailing_calls));
+            return preamble + start + (tool_calls | (final_msg + trailing_calls));
         }
 
-        return p.zero_or_more(start + analysis) + start + final_msg;
+        return preamble + start + final_msg;
     });
 
     data.parser = parser.save();
@@ -140,7 +144,7 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         });
         data.grammar_triggers = {
             { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN,
-              "(?:^|<\\|start\\|>assistant)( to=(?!self<\\|message\\|>)(?!user<\\|message\\|>)[^<]*?<\\|message\\|>)" },
+              "(?:^|<\\|start\\|>assistant)( to=(?!(?:self|user|commentary)<\\|message\\|>)[^<]*?<\\|message\\|>)" },
         };
     }
 
