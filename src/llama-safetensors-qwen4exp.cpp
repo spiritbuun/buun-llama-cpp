@@ -61,6 +61,33 @@ struct source_spec {
     }
 };
 
+// Offsets in EXL3_MIX are relative to the beginning of the entire stack,
+// including the padded directory. Uniform weights and side vectors have no header.
+size_t mixed_stack_layout(const source_spec & spec, std::vector<uint8_t> * directory = nullptr) {
+    const auto & shape = spec.stack_exl3.front().target_shape;
+    const auto count = static_cast<uint32_t>(spec.stack_exl3.size());
+    size_t offset = ggml_exl3_mix_header_bytes(count);
+    if (directory) {
+        directory->resize(offset, 0);
+        ggml_exl3_mix_header hdr{};
+        hdr.magic = GGML_EXL3_MIX_MAGIC;
+        hdr.n_expert = count;
+        hdr.k = shape.at(0);
+        hdr.n = shape.at(1);
+        std::memcpy(directory->data(), &hdr, sizeof(hdr));
+    }
+    const size_t tiles = size_t(shape.at(0) / 16) * size_t(shape.at(1) / 16);
+    for (size_t i = 0; i < count; ++i) {
+        const auto hb = ggml_exl3_half_bits(spec.stack_exl3[i].target_type);
+        if (directory) {
+            const uint64_t entry = (uint64_t(offset) << 8) | uint64_t(hb);
+            std::memcpy(directory->data() + sizeof(ggml_exl3_mix_header) + i * sizeof(entry), &entry, sizeof(entry));
+        }
+        offset += tiles * 16u * size_t(hb);
+    }
+    return offset;
+}
+
 class unsupported_target : public std::runtime_error {
   public:
     explicit unsupported_target(const std::string & target) :
@@ -1335,13 +1362,8 @@ bool llama_safetensors_qwen4exp_importer::describe(
                     first.target_shape[0] % 128 != 0 || first.target_shape[1] % 128 != 0) {
                 throw std::runtime_error("mixed-bitrate stacked experts require 128-aligned EXL3 mul1 weights");
             }
-            const size_t n_tiles = size_t(first.target_shape[0] / 16) * size_t(first.target_shape[1] / 16);
-            size_t total_bytes = ggml_exl3_mix_header_bytes(static_cast<uint32_t>(spec.stack_exl3.size()));
-            for (const auto & item : spec.stack_exl3) {
-                total_bytes += n_tiles * 16u * size_t(ggml_exl3_half_bits(item.target_type));
-            }
             type  = GGML_TYPE_EXL3_MIX;
-            shape = { static_cast<int64_t>(total_bytes) };
+            shape = { static_cast<int64_t>(mixed_stack_layout(spec)) };
         }
     } else if (!spec.stack_quant_weights.empty()) {
         const auto & first = spec.stack_quant_weights.front();
@@ -1493,6 +1515,18 @@ void llama_safetensors_qwen4exp_importer::stream(
             llama_safetensors_stream_raw(registry_, require_tensor(registry_, name), write);
         }
     } else if (!spec.stack_exl3.empty()) {
+        if (std::any_of(spec.stack_exl3.begin(), spec.stack_exl3.end(), [&](const auto & binding) {
+                return binding.target_type != spec.stack_exl3.front().target_type;
+            })) {
+            ggml_type type;
+            std::array<int64_t, GGML_MAX_DIMS> ne;
+            if (!describe(target, type, ne) || type != GGML_TYPE_EXL3_MIX) {
+                throw std::runtime_error("invalid Qwen4 mixed expert stack: " + target);
+            }
+            std::vector<uint8_t> directory;
+            mixed_stack_layout(spec, &directory);
+            write(directory.data(), directory.size());
+        }
         for (const auto & binding : spec.stack_exl3) quant_->stream(binding, write);
     } else {
         quant_->stream(*spec.quant, write);
@@ -1673,20 +1707,7 @@ std::vector<uint8_t> llama_safetensors_qwen4exp_importer::materialize(
             if (error) std::rethrow_exception(error);
             result.reserve(target_size);
             if (target_type == GGML_TYPE_EXL3_MIX) {
-                const size_t hdr_bytes = ggml_exl3_mix_header_bytes(static_cast<uint32_t>(n_expert));
-                result.resize(hdr_bytes, 0);
-                auto * hdr = reinterpret_cast<ggml_exl3_mix_header *>(result.data());
-                hdr->magic    = GGML_EXL3_MIX_MAGIC;
-                hdr->n_expert = static_cast<uint32_t>(n_expert);
-                hdr->k        = static_cast<uint32_t>(spec.stack_exl3.front().target_shape[0]);
-                hdr->n        = static_cast<uint32_t>(spec.stack_exl3.front().target_shape[1]);
-                auto * entries = reinterpret_cast<uint64_t *>(result.data() + sizeof(ggml_exl3_mix_header));
-                uint64_t offset = hdr_bytes;
-                for (size_t i = 0; i < n_expert; ++i) {
-                    const uint64_t hb = static_cast<uint64_t>(ggml_exl3_half_bits(spec.stack_exl3[i].target_type));
-                    entries[i] = (offset << 8) | hb;
-                    offset += parts[i].size();
-                }
+                mixed_stack_layout(spec, &result);
             }
             for (const auto & bytes : parts) {
                 result.insert(result.end(), bytes.begin(), bytes.end());

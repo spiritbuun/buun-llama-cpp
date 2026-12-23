@@ -1274,6 +1274,34 @@ int main(int argc, char ** argv) try {
             require(actual == expected, "streamed expert order/bytes differ");
         };
         check_stack(llama_safetensors_qwen4exp_importer(path, config, llama_safetensors_io_mode::BUFFERED));
+        const auto mix_path = dir.path / "qwen4-streamed-mixed-exl3";
+        auto mixed = tensors;
+        mixed[3].shape.back() = 48; // K=3 after a K=2 expert
+        mixed[3].data.resize(8 * 8 * 48 * 2, 0x59);
+        for (int e = 0; e < 2; ++e) {
+            mixed.push_back({"model.layers.0.mlp.experts." + std::to_string(e) + ".gate_proj.mul1",
+                             "I32", {}, std::vector<uint8_t>(4)});
+        }
+        write_single_shard_model(mix_path, mixed);
+        write_text(mix_path / "tokenizer.json", "{}");
+        for (auto mode : {llama_safetensors_io_mode::BUFFERED, llama_safetensors_io_mode::MMAP}) {
+            llama_safetensors_qwen4exp_importer importer(mix_path, config, mode);
+            check_stack(importer);
+            ggml_type type;
+            std::array<int64_t, GGML_MAX_DIMS> ne;
+            const std::string name = "blk.0.ffn_gate_exps.weight";
+            const size_t hdr_size = ggml_exl3_mix_header_bytes(2);
+            require(importer.describe(name, type, ne) && type == GGML_TYPE_EXL3_MIX &&
+                    size_t(ne[0]) == hdr_size + 4096 + 6144, "wrong mixed stack layout");
+            const auto bytes = importer.materialize(name, type, ne[0]);
+            ggml_exl3_mix_header hdr;
+            uint64_t entries[2];
+            std::memcpy(&hdr, bytes.data(), sizeof(hdr));
+            std::memcpy(entries, bytes.data() + sizeof(hdr), sizeof(entries));
+            require(hdr.magic == GGML_EXL3_MIX_MAGIC && hdr.n_expert == 2 && hdr.k == 128 && hdr.n == 128 &&
+                    entries[0] == ((hdr_size << 8) | 4) && entries[1] == (((hdr_size + 4096) << 8) | 6),
+                    "wrong mixed expert directory");
+        }
         config["model_type"] = "qwen3_5_moe_text";
         config["num_hidden_layers"] = 40;
         check_stack(llama_safetensors_qwen35_importer(path, config, llama_safetensors_io_mode::BUFFERED));
