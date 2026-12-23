@@ -134,6 +134,10 @@ struct common_params_context {
 //       this is a side-effect that should be avoided
 bool common_params_parse(int argc, char ** argv, common_params & params, llama_example ex, void(*print_usage)(int, char **) = nullptr);
 
+// Concrete K/V cache types only. VBR is a policy, not a ggml type.
+// Returns GGML_TYPE_COUNT for unknown names.
+ggml_type common_kv_cache_type_from_name(const std::string & name);
+
 // load all backends and print the list of available (non-CPU) devices to stdout
 void common_print_available_devices();
 

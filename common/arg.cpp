@@ -369,10 +369,9 @@ static ggml_type kv_cache_type_from_str(const std::string & s_raw, bool allow_vb
         return GGML_TYPE_TURBO3_TCQ;
     }
 
-    for (const auto & type : kv_cache_types) {
-        if (ggml_type_name(type) == s) {
-            return type;
-        }
+    const ggml_type type = common_kv_cache_type_from_name(s);
+    if (type != GGML_TYPE_COUNT) {
+        return type;
     }
     throw std::runtime_error("Unsupported cache type: " + s);
 }
@@ -385,6 +384,7 @@ static std::string get_all_kv_cache_types(bool include_vbr = true) {
     if (include_vbr) {
         msg << ", vbr";
     }
+    msg << " (Turbo tier aliases: t8, t4, t3, t2, t1)";
     return msg.str();
 }
 
@@ -462,6 +462,22 @@ static bool common_vbr_budget_to_type(
         return true;
     }
     return false;
+}
+
+ggml_type common_kv_cache_type_from_name(const std::string & name) {
+    const std::string s = common_vbr_lower(name);
+    for (const auto type : kv_cache_types) {
+        if (s == ggml_type_name(type)) {
+            return type;
+        }
+    }
+    // Use the same Turbo tier names as --vbr-entry, but not numeric VBR budgets.
+    ggml_type type;
+    const char * tier;
+    if (!s.empty() && s.front() == 't' && common_vbr_budget_to_type(s, LLAMA_VBR_CODEC_TURBO, type, tier)) {
+        return type;
+    }
+    return GGML_TYPE_COUNT;
 }
 
 ggml_type common_vbr_entry_type(const std::string & entry, llama_vbr_codec codec) {

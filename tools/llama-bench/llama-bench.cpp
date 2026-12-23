@@ -600,6 +600,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -ub, --ubatch-size <n>                            (default: %s)\n", join(cmd_params_defaults.n_ubatch, ",").c_str());
     printf("  -ctk, --cache-type-k <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_k, cmd_cache_type_name), ",").c_str());
     printf("  -ctv, --cache-type-v <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_v, cmd_cache_type_name), ",").c_str());
+    printf("                                                    fixed Turbo tier aliases: t8, t4, t3, t2, t1\n");
     printf("  --vbr-codec <turbo|classic>                        dynamic VBR codec ladder (default: turbo)\n");
     printf("  --vbr-entry <tier>                                  dynamic VBR entry tier (default: f16)\n");
     printf("  --vbr-floor <tier|bits|auto>                        arm dynamic VBR (both sides), aggregate floor\n");
@@ -637,56 +638,6 @@ static void print_usage(int /* argc */, char ** argv) {
         "Multiple values can be given for list-valued parameters by separating them with ','\n"
         "or by specifying the parameter multiple times. Supported ranges can be given as\n"
         "'first-last' or 'first-last+step' or 'first-last*mult'.\n");
-}
-
-static ggml_type ggml_type_from_name(const std::string & s) {
-    if (s == "f16") {
-        return GGML_TYPE_F16;
-    }
-    if (s == "bf16") {
-        return GGML_TYPE_BF16;
-    }
-    if (s == "q8_0") {
-        return GGML_TYPE_Q8_0;
-    }
-    if (s == "q4_0") {
-        return GGML_TYPE_Q4_0;
-    }
-    if (s == "q4_1") {
-        return GGML_TYPE_Q4_1;
-    }
-    if (s == "q5_0") {
-        return GGML_TYPE_Q5_0;
-    }
-    if (s == "q5_1") {
-        return GGML_TYPE_Q5_1;
-    }
-    if (s == "iq4_nl") {
-        return GGML_TYPE_IQ4_NL;
-    }
-    if (s == "turbo2") {
-        return GGML_TYPE_TURBO2_0;
-    }
-    if (s == "turbo3") {
-        return GGML_TYPE_TURBO3_0;
-    }
-    if (s == "turbo4") {
-        return GGML_TYPE_TURBO4_0;
-    }
-    if (s == "turbo8") {
-        return GGML_TYPE_TURBO8_0;
-    }
-    if (s == "turbo3_tcq") {
-        return GGML_TYPE_TURBO3_TCQ;
-    }
-    if (s == "turbo2_tcq") {
-        return GGML_TYPE_TURBO2_TCQ;
-    }
-    if (s == "turbo1_tcq") {
-        return GGML_TYPE_TURBO1_TCQ;
-    }
-
-    return GGML_TYPE_COUNT;
 }
 
 static cmd_params parse_cmd_params(int argc, char ** argv) {
@@ -841,7 +792,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                         types.push_back({ GGML_TYPE_F16, true, true });
                         continue;
                     }
-                    ggml_type gt = ggml_type_from_name(t);
+                    ggml_type gt = common_kv_cache_type_from_name(t);
                     if (gt == GGML_TYPE_COUNT) {
                         invalid_param = true;
                         break;
@@ -866,7 +817,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                         types.push_back({ GGML_TYPE_F16, true, true });
                         continue;
                     }
-                    ggml_type gt = ggml_type_from_name(t);
+                    ggml_type gt = common_kv_cache_type_from_name(t);
                     if (gt == GGML_TYPE_COUNT) {
                         invalid_param = true;
                         break;

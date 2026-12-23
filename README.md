@@ -477,6 +477,11 @@ all your spare VRAM on quality, and keeps a t4 quality floor:
 Use explicit `-ct vbr` to open the complete ladder to t1 for maximum context. The fixed-tier codecs
 below are for pinning a specific tier — benchmarking, a fixed budget, or a backend without VBR support.
 
+For a fixed cache, `-ct t4` means `-ctk turbo4 -ctv turbo4`. The aliases
+`t8`, `t4`, `t3`, `t2`, and `t1` map to `turbo8`, `turbo4`, `turbo3_tcq`,
+`turbo2_tcq`, and `turbo1_tcq`, respectively. Use `turbo3` or `turbo2` explicitly
+for the scalar codecs. In `llama-bench`, use the separate `-ctk` and `-ctv` flags.
+
 ### turbo4 (4.125 bpv) -- low divergence, great compression
 
 The safe fixed-tier default. 4-bit KV cache at ~3.8x compression with no speed penalty — higher fidelity (lower KL-divergence from FP16) than the 2–3 bit codecs below.

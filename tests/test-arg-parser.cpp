@@ -830,6 +830,26 @@ static void test(void) {
         assert(!mixed_explicit_k.vbr_enabled());
 
         // A concrete cache type opts out of the implicit VBR default.
+        for (const auto & [name, type] : std::vector<std::pair<std::string, ggml_type>>{
+                {"t8", GGML_TYPE_TURBO8_0}, {"T4", GGML_TYPE_TURBO4_0},
+                {"t3", GGML_TYPE_TURBO3_TCQ}, {"t2", GGML_TYPE_TURBO2_TCQ},
+                {"t1", GGML_TYPE_TURBO1_TCQ}, {"turbo3", GGML_TYPE_TURBO3_0},
+                {"turbo2", GGML_TYPE_TURBO2_0}}) {
+            common_params fixed;
+            argv = {"binary_name", "-m", "model.gguf", "-ct", name, "-ctkd", name, "-ctvd", name};
+            assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), fixed, LLAMA_EXAMPLE_COMMON));
+            assert(fixed.cache_type_k == type && fixed.cache_type_v == type && !fixed.vbr_enabled());
+            assert(fixed.speculative.draft.cache_type_k == type && fixed.speculative.draft.cache_type_v == type);
+        }
+        common_params mixed_fixed;
+        argv = {"binary_name", "-m", "model.gguf", "-ctk", "t8", "-ctv", "t4"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), mixed_fixed, LLAMA_EXAMPLE_COMMON));
+        assert(mixed_fixed.cache_type_k == GGML_TYPE_TURBO8_0 && mixed_fixed.cache_type_v == GGML_TYPE_TURBO4_0);
+        assert(!mixed_fixed.vbr_enabled());
+        for (const char * invalid : {"t5", "4", "vbr"}) {
+            assert(common_kv_cache_type_from_name(invalid) == GGML_TYPE_COUNT);
+        }
+
         common_params vbr_opt_out;
         argv = {"binary_name", "-m", "model.gguf", "-ct", "f16"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), vbr_opt_out, LLAMA_EXAMPLE_COMMON));
