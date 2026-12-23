@@ -717,6 +717,11 @@ struct common_params {
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
     int32_t control_vector_layer_start = -1; // layer range for control vector
     int32_t control_vector_layer_end   = -1; // layer range for control vector
+    enum llama_cvec_mode control_vector_mode = LLAMA_CVEC_MODE_ADD;
+    std::string decensor_spec;                  // "", "auto", "pull[:family]", "hf:repo:file", or "<path.gguf>"
+    std::string decensor_dir;                   // optional cache directory override for --decensor
+    std::string decensor_repo;                  // optional HF repo (owner/repo) for --decensor pull
+    float       decensor_strength      = 1.0f;  // linear projection strength for --decensor
     std::array<uint8_t, 32> control_vector_applied_digest = {};
     bool control_vector_applied_digest_valid = false;
     bool    offline                    = false;
@@ -1599,8 +1604,10 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
 
 struct common_control_vector_data {
     int n_embd;
+    int n_dir = 1;
+    float scale = 1.0f;
 
-    // stores data for layers [1, n_layer] where n_layer = data.size() / n_embd
+    // stores data for layers [1, n_layer] where n_layer = data.size() / (n_embd * n_dir)
     std::vector<float> data;
     std::array<uint8_t, 32> applied_digest = {};
     bool applied_digest_valid = false;
@@ -1612,9 +1619,15 @@ struct common_control_vector_load_info {
     std::string fname;
 };
 
-// Load control vectors, scale each by strength, and add them together.
-// On error, returns {-1, empty}
-common_control_vector_data common_control_vector_load(const std::vector<common_control_vector_load_info> & load_infos);
+// Load control vectors. In ADD mode, scales each by strength and adds them together.
+// In PROJECT / PROJECT_POS mode, accepts 1D [n_embd] or 2D [n_embd, k] direction bases
+// and concatenates multiple files as basis columns per layer (scaled linearly by scale).
+// When n_layer > 0, direction layer indices must be in [1, n_layer].
+// On error, returns {-1, ...}
+common_control_vector_data common_control_vector_load(
+        const std::vector<common_control_vector_load_info> & load_infos,
+        int32_t n_layer = -1,
+        enum llama_cvec_mode mode = LLAMA_CVEC_MODE_ADD);
 
 //
 // Split utils

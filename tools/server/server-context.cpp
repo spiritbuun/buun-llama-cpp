@@ -310,12 +310,29 @@ server_slot_runtime_identity server_slot_runtime_identity_from_owner_receipts(
     if (has_mmproj) {
         family_compatible = false;
     }
+    const auto write_f32 = [&](float value) {
+        uint32_t bits = 0;
+        static_assert(sizeof(bits) == sizeof(value));
+        std::memcpy(&bits, &value, sizeof(bits));
+        writer.u32(bits);
+    };
     writer.u32(uint32_t(params.control_vectors.size()));
     if (!params.control_vectors.empty()) {
         family_compatible = family_compatible &&
             params.control_vector_applied_digest_valid;
         writer.bytes(params.control_vector_applied_digest.data(),
                      params.control_vector_applied_digest.size());
+    }
+    if (params.control_vector_mode != LLAMA_CVEC_MODE_ADD) {
+        writer.u32(uint32_t(params.control_vector_mode));
+    }
+    if (params.control_vectors.empty() && !params.decensor_spec.empty()) {
+        static constexpr char decensor_tag[] = "decensor-v1";
+        writer.string(decensor_tag, sizeof(decensor_tag) - 1);
+        writer.string(params.decensor_spec.data(), params.decensor_spec.size());
+        write_f32(params.decensor_strength);
+        // Runtime decensoring has no semantic-family receipt yet.
+        family_compatible = false;
     }
     writer.u32(uint32_t(params.control_vector_layer_start));
     writer.u32(uint32_t(params.control_vector_layer_end));
@@ -325,12 +342,6 @@ server_slot_runtime_identity server_slot_runtime_identity_from_owner_receipts(
     // loaded adapter content identity and scale at save/restore time.
     writer.u32(model ? uint32_t(llama_vocab_n_tokens(
         llama_model_get_vocab(model))) : 0);
-    const auto write_f32 = [&](float value) {
-        uint32_t bits = 0;
-        static_assert(sizeof(bits) == sizeof(value));
-        std::memcpy(&bits, &value, sizeof(bits));
-        writer.u32(bits);
-    };
     writer.u32(runtime_geometry.n_ctx);
     writer.u32(runtime_geometry.n_ctx_seq);
     writer.u32(uint32_t(params.grp_attn_n));
@@ -418,6 +429,17 @@ server_slot_runtime_identity server_resume_key_build(
         valid = valid && params.control_vector_applied_digest_valid;
         writer.bytes(params.control_vector_applied_digest.data(),
                      params.control_vector_applied_digest.size());
+        writer.u32(uint32_t(params.control_vector_layer_start));
+        writer.u32(uint32_t(params.control_vector_layer_end));
+    }
+    if (params.control_vector_mode != LLAMA_CVEC_MODE_ADD) {
+        writer.u32(uint32_t(params.control_vector_mode));
+    }
+    if (params.control_vectors.empty() && !params.decensor_spec.empty()) {
+        static constexpr char decensor_tag[] = "decensor-v1";
+        writer.string(decensor_tag, sizeof(decensor_tag) - 1);
+        writer.string(params.decensor_spec.data(), params.decensor_spec.size());
+        write_f32(params.decensor_strength);
         writer.u32(uint32_t(params.control_vector_layer_start));
         writer.u32(uint32_t(params.control_vector_layer_end));
     }

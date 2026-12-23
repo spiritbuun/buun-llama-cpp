@@ -855,6 +855,13 @@ extern "C" {
     // to an n_embd x n_layers buffer starting from layer 1.
     // il_start and il_end are the layer range the vector should apply to (both inclusive)
     // See llama_control_vector_load in common to load a control vector.
+    // Control vector application mode.
+    enum llama_cvec_mode {
+        LLAMA_CVEC_MODE_ADD         = 0, // additive: x <- x + v
+        LLAMA_CVEC_MODE_PROJECT     = 1, // orthogonal projection: x <- x - scale * sum_j (x . d_j) d_j
+        LLAMA_CVEC_MODE_PROJECT_POS = 2, // positive half-space projection: x <- x - scale * sum_j max(0, x . d_j) d_j
+    };
+
     LLAMA_API int32_t llama_set_adapter_cvec(
             struct llama_context * ctx,
                      const float * data,
@@ -862,6 +869,29 @@ extern "C" {
                          int32_t   n_embd,
                          int32_t   il_start,
                          int32_t   il_end);
+
+    // Extended control vector setter supporting orthogonal projection modes and
+    // multi-direction bases (n_dir >= 1).
+    // data stores per-layer blocks of (n_embd * n_dir) floats starting at layer 1,
+    // laid out as n_dir contiguous direction vectors of length n_embd per layer.
+    // In projection modes, non-zero directions per layer are Gram-Schmidt orthonormalized
+    // automatically and scaled linearly by scale.
+    LLAMA_API int32_t llama_set_adapter_cvec_ex(
+            struct llama_context * ctx,
+                     const float * data,
+                          size_t   len,
+                         int32_t   n_embd,
+                         int32_t   n_dir,
+                         int32_t   il_start,
+                         int32_t   il_end,
+            enum llama_cvec_mode   mode,
+                           float   scale);
+
+    // Dynamically set or clear the graph evaluation callback on an existing context.
+    LLAMA_API void llama_set_eval_callback(
+            struct llama_context * ctx,
+            ggml_backend_sched_eval_callback cb_eval,
+            void * user_data);
 
     //
     // Memory
