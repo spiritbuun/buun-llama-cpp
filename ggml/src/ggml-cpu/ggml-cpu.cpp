@@ -427,6 +427,11 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         op->op == GGML_OP_PERMUTE || op->op == GGML_OP_TRANSPOSE;
     // Tiled EXL3 has a matrix executor, not a standalone row dequantizer.
     for (int i = 0; i < GGML_MAX_SRC && !layout_op; ++i) {
+        if (op->src[i] != nullptr && ggml_type_is_fitq(op->src[i]->type)) {
+            // Opaque FITQ matrix blobs require the CUDA executor. The distinct
+            // FITQ_INT8ROW embedding format still supports CPU row lookups.
+            return false;
+        }
         if (op->src[i] != nullptr && ggml_type_is_exl3(op->src[i]->type)) {
             return ggml_cpu_exl3_supports(op);
         }

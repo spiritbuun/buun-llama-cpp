@@ -1053,6 +1053,11 @@ void ggml_backend_multi_buffer_set_usage(ggml_backend_buffer_t buffer, enum ggml
 // creates a copy of the tensor with the same memory layout
 static struct ggml_tensor * ggml_dup_tensor_layout(struct ggml_context * ctx, const struct ggml_tensor * tensor) {
     struct ggml_tensor * dup = ggml_dup_tensor(ctx, tensor);
+    if (ggml_type_is_fitq(tensor->type)) {
+        // The 1D blob shape describes storage; CUDA uses k, n and slice count
+        // from the weight's metadata, including on scheduler staging copies.
+        memcpy(dup->op_params, tensor->op_params, 3 * sizeof(tensor->op_params[0]));
+    }
     for (int i = 0; i < GGML_MAX_DIMS; i++) {
         dup->nb[i] = tensor->nb[i];
     }
@@ -1996,7 +2001,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             if (node->op == GGML_OP_MUL_MAT_ID && node->src[2]->ne[1] >= 2048) {
                 for (int j = 0; j < split->n_inputs; ++j) {
                     auto * source = split->inputs[j];
-                    if (!ggml_type_is_exl3_mixed(source->type) &&
+                    if (!ggml_type_is_exl3_mixed(source->type) && !ggml_type_is_fitq(source->type) &&
                             node->src[0] == tensor_copy(source, split->backend_id, sched->cur_copy) &&
                             ggml_moe_cache.prefetch_supported(sched->backends[split->backend_id], source)) {
                         split->prefetch_input = j;
@@ -2589,6 +2594,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 // when offloading MoE weights, we can reduce the amount of data copied by copying only the experts that are used
                 ggml_tensor * node = split->graph.n_nodes ? split->graph.nodes[0] : nullptr;
                 const bool expert_copy = node &&
+                    !ggml_type_is_fitq(input->type) && // variable slice offsets: copy the complete FITQ blob
                     ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                     ggml_backend_buffer_is_host(input->buffer) && (
                     (node->src[0] == input_cpy && node->op == GGML_OP_MUL_MAT_ID)
