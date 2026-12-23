@@ -714,6 +714,7 @@ struct llama_layer {
 
     // Inkling-2 DSpark per-layer DFlare + separate context KV projections
     struct ggml_tensor * dflare_norm      = nullptr;
+    struct ggml_tensor * dspark_ctx_mix   = nullptr;
     struct ggml_tensor * wk_ctx           = nullptr;
     struct ggml_tensor * wv_ctx           = nullptr;
     struct ggml_tensor * attn_k_norm_ctx  = nullptr;
@@ -878,6 +879,9 @@ struct llama_model {
     // Inkling-2 DSpark (DFlare + recurrent rnn_hidden Markov head)
     struct ggml_tensor * dspark_fuse_weight        = nullptr; // [n_taps, n_layers+1] F32 (pre-softmaxed alpha)
     struct ggml_tensor * dspark_mask_embed         = nullptr; // [n_embd]
+    struct ggml_tensor * dspark_markov_ctx_mix     = nullptr;
+    struct ggml_tensor * dspark_joint_proj         = nullptr;
+    struct ggml_tensor * dspark_markov_w2_b        = nullptr;
     struct ggml_tensor * dspark_markov_dflare_norm = nullptr; // [n_embd]
     struct ggml_tensor * dspark_rnn_proj_state     = nullptr; // [2*rank, 3*rank]
     struct ggml_tensor * dspark_rnn_proj_ctx       = nullptr; // [2*n_embd, 3*rank]

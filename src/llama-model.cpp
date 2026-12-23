@@ -5450,11 +5450,11 @@ bool llama_model_dspark_has_markov_head(const llama_model * model) {
 }
 
 bool llama_model_dspark_has_dflare(const llama_model * model) {
-    return model->dspark_fuse_weight != nullptr;
+    return model->dspark_fuse_weight != nullptr || model->dspark_markov_ctx_mix != nullptr;
 }
 
 bool llama_model_dspark_has_rnn_markov(const llama_model * model) {
-    return model->dspark_rnn_proj_state != nullptr;
+    return model->dspark_rnn_proj_state != nullptr || model->dspark_joint_proj != nullptr;
 }
 
 extern "C" LLAMA_API bool llama_model_dflash2_has_selector(const llama_model * model) {

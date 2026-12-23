@@ -582,7 +582,21 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     std::array<int64_t, GGML_MAX_DIMS> markov_ne{};
     const bool has_markov    = ml->get_tensor_info("markov_w1.weight", markov_type, markov_ne);
     const bool has_rnn_state = ml->has_tensor("dspark.rnn_proj_state.weight");
-    const bool has_dflare    = ml->has_tensor("dspark.fuse_weight");
+    const bool fork_mix      = ml->has_tensor("dspark.fuse_weight");
+    const bool upstream_mix  = ml->has_tensor("blk.0.ctx_mix.weight");
+    const bool has_dflare    = fork_mix || upstream_mix;
+    if (upstream_mix && (fork_mix || has_rnn_state || !has_markov || d2t_meta ||
+            !ml->has_tensor("joint_proj.weight") || hparams.dflash_block_size < 2)) {
+        throw std::runtime_error("unsupported or inconsistent Inkling DSpark context-mix schema");
+    }
+    if (upstream_mix) {
+        const auto anchor = gguf_kv.find("dflash.sample_from_anchor");
+        const auto ctx    = gguf_kv.find("dflash.has_markov_context");
+        if (anchor == gguf_kv.end() || anchor->second != "false" ||
+                (ctx != gguf_kv.end() && ctx->second != "true") || ml->has_tensor("conf_proj.weight")) {
+            throw std::runtime_error("Inkling DSpark joint projection requires a bonus anchor with Markov context and no confidence head");
+        }
+    }
     if (has_markov) {
         const int64_t dspark_markov_rank = markov_ne[0];
 
@@ -596,6 +610,15 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
             dspark_markov_dflare_norm = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_DFLARE_NORM, "weight"), { n_embd }, TENSOR_NOT_REQUIRED);
             LLAMA_LOG_INFO("%s: DFlash with Inkling-2 DSpark recurrent Markov head (rank = %lld)\n",
                     __func__, (long long) dspark_markov_rank);
+        } else if (upstream_mix) {
+            dspark_joint_proj = create_tensor(tn(LLM_TENSOR_DSPARK_JOINT_PROJ, "weight"),
+                    { 2*n_embd + 2*dspark_markov_rank, 3*dspark_markov_rank }, 0);
+            dspark_rnn_proj_b = create_tensor(tn(LLM_TENSOR_DSPARK_JOINT_PROJ, "bias"), { 3*dspark_markov_rank }, 0);
+            dspark_markov_w2 = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "weight"), { dspark_markov_rank, n_vocab }, 0);
+            dspark_markov_w2_b = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "bias"), { n_vocab }, TENSOR_NOT_REQUIRED);
+            dspark_markov_ctx_mix = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_CTX_MIX, "weight"),
+                    { hparams.dflash_n_target_layers }, 0);
+            dspark_markov_dflare_norm = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_CTX_NORM, "weight"), { n_embd }, 0);
         } else {
             dspark_markov_w2   = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "weight"), { dspark_markov_rank, n_vocab_draft }, 0);
             dspark_markov_w2_s = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "scale"),  { 1 }, TENSOR_NOT_REQUIRED);
@@ -607,7 +630,11 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         }
     }
 
-    if (has_dflare) {
+    if (upstream_mix) {
+        dspark_mask_embed = create_tensor(tn(LLM_TENSOR_DSPARK_MASK_EMBD, "weight"),
+                { n_embd, int64_t(hparams.dflash_block_size) - 1 }, 0);
+        tok_norm = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), { n_embd }, TENSOR_NOT_REQUIRED);
+    } else if (fork_mix) {
         const int64_t n_taps = hparams.dflash_n_target_layers;
         dspark_fuse_weight = create_tensor(tn(LLM_TENSOR_DSPARK_FUSE_WEIGHT), { n_taps, n_layer + 1 }, 0);
         dspark_mask_embed  = create_tensor(tn(LLM_TENSOR_DSPARK_MASK_EMBED),  { n_embd }, 0);
@@ -710,10 +737,14 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, 0);
 
         if (has_dflare) {
-            layer.dflare_norm     = create_tensor(tn(LLM_TENSOR_DSPARK_DFLARE_NORM, "weight", i), { n_embd }, 0);
+            if (upstream_mix) {
+                layer.dspark_ctx_mix = create_tensor(tn(LLM_TENSOR_DSPARK_CTX_MIX, "weight", i),
+                        { hparams.dflash_n_target_layers }, 0);
+            }
+            layer.dflare_norm     = create_tensor(tn(upstream_mix ? LLM_TENSOR_DSPARK_CTX_NORM : LLM_TENSOR_DSPARK_DFLARE_NORM, "weight", i), { n_embd }, 0);
             layer.wk_ctx          = create_tensor(tn(LLM_TENSOR_ATTN_K_CTX,         "weight", i), { n_embd, n_embd_k_gqa }, 0);
             layer.wv_ctx          = create_tensor(tn(LLM_TENSOR_ATTN_V_CTX,         "weight", i), { n_embd, n_embd_v_gqa }, 0);
-            layer.attn_k_norm_ctx = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM_CTX,    "weight", i), { n_embd_head_k }, 0);
+            layer.attn_k_norm_ctx = create_tensor(tn(upstream_mix ? LLM_TENSOR_DSPARK_ATTN_K_CTX_NORM : LLM_TENSOR_ATTN_K_NORM_CTX, "weight", i), { n_embd_head_k }, 0);
         }
 
         layer.attn_post_norm = create_tensor(tn(LLM_TENSOR_ATTN_POST_NORM, "weight", i), { n_embd }, TENSOR_NOT_REQUIRED);
@@ -812,13 +843,16 @@ static ggml_tensor * build_dflare_mix(
         int il) {
     ggml_context * ctx0 = g.ctx0;
     const int64_t n_embd = g.hparams.n_embd;
-    const int64_t n_taps = model.dspark_fuse_weight->ne[0];
+    const int64_t n_taps = g.hparams.dflash_n_target_layers;
     const int64_t n_rows = raw_taps->ne[1];
     GGML_ASSERT(raw_taps->ne[0] == n_embd * n_taps);
-    GGML_ASSERT(row_idx >= 0 && row_idx < model.dspark_fuse_weight->ne[1]);
-
-    ggml_tensor * alpha_row = ggml_view_1d(ctx0, model.dspark_fuse_weight, n_taps,
-            (size_t) row_idx * model.dspark_fuse_weight->nb[1]);
+    ggml_tensor * alpha_row;
+    if (model.dspark_fuse_weight) {
+        GGML_ASSERT(row_idx >= 0 && row_idx < model.dspark_fuse_weight->ne[1]);
+        alpha_row = ggml_view_1d(ctx0, model.dspark_fuse_weight, n_taps, row_idx * model.dspark_fuse_weight->nb[1]);
+    } else {
+        alpha_row = il < 0 ? model.dspark_markov_ctx_mix : model.layers.at(il).dspark_ctx_mix;
+    }
     ggml_tensor * taps_3d = ggml_reshape_3d(ctx0, raw_taps, n_embd, n_taps, n_rows);
     ggml_tensor * weighted = ggml_mul(ctx0, taps_3d, ggml_reshape_3d(ctx0, alpha_row, 1, n_taps, 1));
 
@@ -1153,7 +1187,7 @@ static void build_dspark_rnn_markov_head(
     ggml_tensor * w1 = model.dspark_markov_w1;
     ggml_tensor * base = res->t_logits; // [n_vocab_real, n_tok]
     ggml_tensor * hidden = res->t_embd; // [n_embd, n_tok]
-    GGML_ASSERT(w1 && model.dspark_rnn_proj_state && model.dspark_rnn_proj_ctx && model.dspark_rnn_proj_b);
+    GGML_ASSERT(w1 && (model.dspark_joint_proj || (model.dspark_rnn_proj_state && model.dspark_rnn_proj_ctx)) && model.dspark_rnn_proj_b);
 
     const int64_t n_vocab = base->ne[0];
     const int64_t n_tok   = hidden->ne[1];
@@ -1235,10 +1269,9 @@ static void build_dspark_rnn_markov_head(
     ggml_tensor * ctx_inp = ggml_reshape_2d(ctx0,
             ggml_concat(ctx0, hidden_steps, f_rnn_rep, 0),
             2 * n_embd, n_steps * n_blocks);
-    ggml_tensor * rnn_ctx = ggml_add(ctx0,
-            ggml_mul_mat(ctx0, model.dspark_rnn_proj_ctx, ctx_inp),
-            model.dspark_rnn_proj_b); // [3*rank, n_steps * n_blocks]
-    rnn_ctx = ggml_reshape_3d(ctx0, rnn_ctx, 3 * rank, n_steps, n_blocks);
+    ggml_tensor * rnn_ctx = model.dspark_joint_proj ? ctx_inp : ggml_add(ctx0,
+            ggml_mul_mat(ctx0, model.dspark_rnn_proj_ctx, ctx_inp), model.dspark_rnn_proj_b);
+    rnn_ctx = ggml_reshape_3d(ctx0, rnn_ctx, rnn_ctx->ne[0], n_steps, n_blocks);
 
     // Fast ids-only GPU argmax path for greedy single-block DSpark: avoids materializing
     // [n_vocab, block_drafts] concatenated logits (6.4 MB) and the redundant 8-row argmax_ext kernel.
@@ -1259,11 +1292,16 @@ static void build_dspark_rnn_markov_head(
 
         ggml_tensor * w1_prev  = ggml_get_rows(ctx0, w1, prev);              // [rank, n_blocks]
         ggml_tensor * step_inp = ggml_concat(ctx0, state, w1_prev, 0);       // [2*rank, n_blocks]
-        ggml_tensor * ctx_s    = ggml_view_2d(ctx0, rnn_ctx, 3 * rank, n_blocks,
+        ggml_tensor * ctx_s    = ggml_view_2d(ctx0, rnn_ctx, rnn_ctx->ne[0], n_blocks,
                 rnn_ctx->nb[2], (size_t) s * rnn_ctx->nb[1]);
-        ggml_tensor * raw      = ggml_add(ctx0,
-                ggml_mul_mat(ctx0, model.dspark_rnn_proj_state, step_inp),
-                ctx_s);                                                      // [3*rank, n_blocks]
+        ggml_tensor * raw;
+        if (model.dspark_joint_proj) {
+            // Upstream stores [state, previous token, hidden, context] in one quantized matrix.
+            ggml_tensor * joint = ggml_concat(ctx0, step_inp, ctx_s, 0);
+            raw = ggml_add(ctx0, ggml_mul_mat(ctx0, model.dspark_joint_proj, joint), model.dspark_rnn_proj_b);
+        } else {
+            raw = ggml_add(ctx0, ggml_mul_mat(ctx0, model.dspark_rnn_proj_state, step_inp), ctx_s);
+        }
 
         ggml_tensor * raw_gate = ggml_cont(ctx0, ggml_view_2d(ctx0, raw, rank, n_blocks, raw->nb[1], (size_t) 0 * rank * raw->nb[0]));
         ggml_tensor * raw_cand = ggml_cont(ctx0, ggml_view_2d(ctx0, raw, rank, n_blocks, raw->nb[1], (size_t) 1 * rank * raw->nb[0]));
@@ -1279,7 +1317,12 @@ static void build_dspark_rnn_markov_head(
         ggml_build_forward_expand(g.gf, state);
 
         ggml_tensor * bias;
-        if (model.dspark_fold_w != nullptr) {
+        if (model.dspark_joint_proj) {
+            bias = ggml_mul_mat(ctx0, model.dspark_markov_w2, latent);
+            if (model.dspark_markov_w2_b) {
+                bias = ggml_add(ctx0, bias, model.dspark_markov_w2_b);
+            }
+        } else if (model.dspark_fold_w != nullptr) {
             bias = ggml_mul_mat(ctx0, model.dspark_fold_w, latent); // [n_vocab, n_blocks]
             if (model.dspark_fold_b != nullptr) {
                 bias = ggml_add(ctx0, bias, model.dspark_fold_b);
@@ -1374,7 +1417,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
                     ext_factor, attn_factor, beta_fast, beta_slow);
     };
 
-    const bool has_dflare = model.dspark_fuse_weight != nullptr;
+    const bool has_dflare = llama_model_dspark_has_dflare(&model);
 
     // KV cache injection
     ASSERT_EMBD_OR_TOKEN(ubatch);
@@ -1534,8 +1577,12 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
                 anchor_emb = build_norm(anchor_emb, tok_norm, nullptr, LLM_NORM_RMS, -1);
             }
             ggml_tensor * anchor_3d = ggml_reshape_3d(ctx0, anchor_emb, n_embd, 1, n_blocks_emb);
-            ggml_tensor * masks_3d  = ggml_repeat_4d(ctx0,
-                    ggml_reshape_3d(ctx0, model.dspark_mask_embed, n_embd, 1, 1),
+            ggml_tensor * mask = model.dspark_mask_embed;
+            if (model.dspark_joint_proj) {
+                mask = ggml_view_2d(ctx0, mask, n_embd, blk_sz - 1, mask->nb[1], 0);
+                mask = ggml_cast(ctx0, mask, GGML_TYPE_F32);
+            }
+            ggml_tensor * masks_3d  = ggml_repeat_4d(ctx0, mask,
                     n_embd, blk_sz - 1, n_blocks_emb, 1);
             inpL = ggml_reshape_2d(ctx0, ggml_concat(ctx0, anchor_3d, masks_3d, 1), n_embd, n_noise);
         } else {
@@ -1754,7 +1801,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     const int64_t df2_blk_sz = cparams.dflash_block_size > 0
         ? cparams.dflash_block_size : hparams.dflash_block_size;
     const bool dspark_rnn_ids_only =
-        model.dspark_rnn_proj_state != nullptr && n_blocks_est == 1 &&
+        llama_model_dspark_has_rnn_markov(&model) && n_blocks_est == 1 &&
         cparams.dflash_argmax && cparams.dflash_topk <= 1 && cparams.dflash_sample_temp <= 0.0f &&
         cur->ne[1] > 1;
     const bool dflash2_ids_only =
@@ -1807,7 +1854,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     ggml_build_forward_expand(gf, cur);
 
     // DSpark: bias the draft logits with the Markov head
-    if (model.dspark_rnn_proj_state) {
+    if (llama_model_dspark_has_rnn_markov(&model)) {
         build_dspark_rnn_markov_head(*this, model, dflash_noise_tokens(ctx0, inp_tokens, n_inj),
                 f_rnn_cur, output, output_s, output_in_s);
     } else if (model.dspark_markov_w1) {
