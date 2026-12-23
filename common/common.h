@@ -866,6 +866,7 @@ struct common_params {
 
     // multimodal models (see tools/mtmd)
     struct common_params_model mmproj;
+    bool mmproj_from_model = false;             // bare --mmproj: use embedded vision tower from -m safetensors if present
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
     bool mmproj_gpu_swap = false;               // swap MTP↔mmproj VRAM on vision requests

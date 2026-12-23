@@ -97,6 +97,18 @@ ggml_cgraph * clip_graph_muse_glimmer::build() {
 
     // 2D RoPE: first half of head_dim uses width pos, second half uses height pos
     auto add_pos = [&](ggml_tensor * cur, const clip_layer &) {
+        if (hparams.rope_neox) {
+            if (!ggml_is_contiguous(cur)) {
+                cur = ggml_cont(ctx0, cur);
+            }
+            const int64_t ne0 = cur->ne[0];
+            const int64_t ne1 = cur->ne[1];
+            const int64_t ne2 = cur->ne[2];
+            const int64_t ne3 = cur->ne[3];
+            cur = ggml_reshape_4d(ctx0, cur, ne0 / 2, 2, ne1, ne2 * ne3);
+            cur = ggml_permute(ctx0, cur, 1, 0, 2, 3);
+            cur = ggml_cont_4d(ctx0, cur, ne0, ne1, ne2, ne3);
+        }
         return build_rope_2d(ctx0, cur, pos_w, pos_h, rope_base, false);
     };
 

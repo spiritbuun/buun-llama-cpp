@@ -32,6 +32,7 @@ struct common_arg {
     bool is_spec = false; // is current arg a speculative decoding param?
     bool is_preset_only = false; // is current arg preset-only (not treated as CLI arg)
     bool is_hidden = false; // omit from --help / shell completion (arg stays functional; for internal/harness flags)
+    bool optional_value = false; // string arg may be passed bare (next token is absent or another option)
     void (*handler_void)   (common_params & params) = nullptr;
     void (*handler_string) (common_params & params, const std::string &) = nullptr;
     void (*handler_str_str)(common_params & params, const std::string &, const std::string &) = nullptr;
@@ -83,6 +84,7 @@ struct common_arg {
     common_arg & set_spec();
     common_arg & set_preset_only();
     common_arg & set_hidden();
+    common_arg & set_optional_value();
     bool in_example(enum llama_example ex);
     bool is_exclude(enum llama_example ex);
     bool get_value_from_env(std::string & output) const;

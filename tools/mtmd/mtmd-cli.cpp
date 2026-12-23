@@ -461,6 +461,18 @@ int main(int argc, char ** argv) {
 
     mtmd_helper_log_set(common_log_default_callback, nullptr);
 
+    if (params.mmproj_from_model && !params.no_mmproj &&
+            params.mmproj.path.empty() && !params.model.path.empty()) {
+        if (mtmd_safetensors_has_vision(params.model.path.c_str())) {
+            params.mmproj.path = params.model.path;
+            LOG_INF("%s: using embedded safetensors vision tower from '%s'\n", __func__, params.model.path.c_str());
+        } else {
+            LOG_ERR("ERR: --mmproj specified without a file, and '%s' has no embedded safetensors vision tower\n",
+                    params.model.path.c_str());
+            return 1;
+        }
+    }
+
     if (params.mmproj.path.empty()) {
         show_additional_info(argc, argv);
         LOG_ERR("ERR: Missing --mmproj argument\n");

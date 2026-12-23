@@ -9845,6 +9845,17 @@ private:
         // The post-load resolver remains as a safety net for non-server callers.
         const bool preflight_dflash2 = server_preflight_dflash2(params_base);
 
+        if (params_base.mmproj_from_model && !params_base.no_mmproj &&
+                params_base.mmproj.path.empty() && !params_base.model.path.empty()) {
+            if (mtmd_safetensors_has_vision(params_base.model.path.c_str())) {
+                params_base.mmproj.path = params_base.model.path;
+                SRV_INF("using embedded safetensors vision tower from '%s'\n", params_base.model.path.c_str());
+            } else {
+                SRV_WRN("--mmproj specified without a file, but '%s' has no embedded safetensors vision tower; continuing without vision\n",
+                        params_base.model.path.c_str());
+            }
+        }
+
         const bool has_mmproj = !params_base.mmproj.path.empty();
         const bool has_draft = params_base.speculative.has_dft();
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),

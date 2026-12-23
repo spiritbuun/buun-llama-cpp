@@ -363,6 +363,10 @@ struct mtmd_caps {
 };
 MTMD_API struct mtmd_caps mtmd_get_cap_from_file(const char * mmproj_fname);
 
+// Returns true when model_path is a native safetensors directory containing a supported
+// embedded vision tower (used to resolve bare --mmproj without a file argument).
+MTMD_API bool mtmd_safetensors_has_vision(const char * model_path);
+
 /////////////////////////////////////////
 // EXPERIMENTAL API for audio generation, subjected to breaking changes
 

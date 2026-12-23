@@ -573,6 +573,10 @@ void server_model_meta::update_caps(const common_params & base) {
     bool inp_image = false;
     bool inp_audio = false;
     try {
+        if (!params.no_mmproj && params.mmproj.path.empty() && params.mmproj_from_model &&
+                !params.model.path.empty() && mtmd_safetensors_has_vision(params.model.path.c_str())) {
+            params.mmproj.path = params.model.path;
+        }
         if (!params.no_mmproj && !params.mmproj.path.empty()) {
             mtmd_caps caps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
             inp_image = caps.inp_vision;

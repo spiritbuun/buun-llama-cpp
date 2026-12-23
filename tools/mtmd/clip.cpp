@@ -298,6 +298,30 @@ clip_graph::clip_graph(const clip_graph & parent) :
 }
 
 ggml_tensor * clip_graph::build_mm(ggml_tensor * w, ggml_tensor * x) const {
+    if (ggml_type_is_exl3(w->type)) {
+        auto it = model.exl3_weights.find(w);
+        GGML_ASSERT(it != model.exl3_weights.end() && it->second.svh != nullptr && it->second.suh != nullptr);
+        if (x->type != GGML_TYPE_F32) {
+            x = ggml_cast(ctx0, x, GGML_TYPE_F32);
+        }
+        if (!ggml_is_contiguous(x)) {
+            x = ggml_cont(ctx0, x);
+        }
+        const bool need_reshape = x->ne[2] > 1 || x->ne[3] > 1;
+        const int64_t ne1 = x->ne[1];
+        const int64_t ne2 = x->ne[2];
+        const int64_t ne3 = x->ne[3];
+        if (need_reshape) {
+            x = ggml_reshape_2d(ctx0, x, x->ne[0], ne1 * ne2 * ne3);
+        }
+        ggml_tensor * res = ggml_mul_mat(ctx0, w, x);
+        res->src[2] = it->second.svh;
+        res->src[3] = it->second.suh;
+        if (need_reshape) {
+            res = ggml_reshape_4d(ctx0, res, w->ne[1], ne1, ne2, ne3);
+        }
+        return res;
+    }
     return ggml_mul_mat(ctx0, w, x);
 }
 
@@ -1365,6 +1389,7 @@ struct clip_model_loader {
             if (is_vision) {
                 get_u32(KEY_IMAGE_SIZE, hparams.image_size);
                 get_u32(KEY_PATCH_SIZE, hparams.patch_size);
+                get_bool(KEY_VISION_ROPE_NEOX, hparams.rope_neox, false);
                 get_i32(KEY_MINICPMV_VERSION, hparams.minicpmv_version, false); // legacy
                 get_u32(KEY_MINICPMV_QUERY_NUM, hparams.minicpmv_query_num, false);
                 if (hparams.minicpmv_query_num == 0) {
@@ -2283,7 +2308,7 @@ struct clip_model_loader {
 
         // helper function
         std::unordered_set<std::string> loaded_tensor_names;
-        auto get_tensor = [&](const std::string & name, bool required = true) {
+        auto load_one = [&](const std::string & name, bool required) {
             // Each tensor should only be loaded once; duplicates indicate a bug
             if (loaded_tensor_names.count(name)) {
                 throw std::runtime_error(string_format("%s: tensor already loaded: %s\n", __func__, name.c_str()));
@@ -2300,6 +2325,20 @@ struct clip_model_loader {
                 cur = data_tensor;
                 // add to weight memory counter
                 ctx_clip.mem_usage[ggml_backend_get_device(ctx_clip.backend)] += ggml_nbytes(cur);
+            }
+            return cur;
+        };
+        auto get_tensor = [&](const std::string & name, bool required = true) {
+            ggml_tensor * cur = load_one(name, required);
+            if (cur && ggml_type_is_exl3(cur->type)) {
+                const std::string tname(cur->name);
+                if (!string_ends_with(tname, ".weight")) {
+                    throw std::runtime_error(string_format("%s: EXL3 tensor '%s' does not end with .weight\n", __func__, tname.c_str()));
+                }
+                const std::string base = tname.substr(0, tname.size() - std::strlen(".weight"));
+                ggml_tensor * svh = load_one(base + ".scale", true);
+                ggml_tensor * suh = load_one(base + ".input_scale", true);
+                model.exl3_weights[cur] = { svh, suh };
             }
             return cur;
         };
@@ -2333,7 +2372,7 @@ struct clip_model_loader {
             std::vector<float> result;
             if (source_safetensors) {
                 throw std::runtime_error(string_format(
-                    "%s: scalar/vector side tensor '%s' is not supported by the native Qwen4 vision source\n",
+                    "%s: scalar/vector side tensor '%s' is not supported by the native safetensors vision source\n",
                     __func__, name.c_str()));
             }
             auto it = tensor_offset.find(name);
@@ -3791,6 +3830,10 @@ struct clip_model_loader {
             // alloc memory and offload data
             ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
             ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
+            if (!ctx_clip.buf) {
+                throw std::runtime_error(string_format("%s: failed to allocate %zu bytes on %s\n",
+                    __func__, total_data_size, ggml_backend_buft_name(buft)));
+            }
             ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
             if (!ctx_clip.no_alloc) {
@@ -3802,7 +3845,7 @@ struct clip_model_loader {
                     if (source_safetensors) {
                         if (!source_safetensors->load(t->name, cur)) {
                             throw std::runtime_error(string_format(
-                                "%s: native Qwen4 vision source did not bind tensor %s\n", __func__, t->name));
+                                "%s: native safetensors vision source did not bind tensor %s\n", __func__, t->name));
                         }
                     } else {
                         auto it_off = tensor_offset.find(t->name);

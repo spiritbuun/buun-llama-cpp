@@ -1,5 +1,6 @@
 #include "clip.h"
 #include "clip-impl.h"
+#include "clip-safetensors.h"
 #include "mtmd.h"
 #include "mtmd-internal.h"
 #include "mtmd-audio.h"
@@ -2686,6 +2687,13 @@ struct mtmd_caps mtmd_get_cap_from_file(const char * fname) {
         LOG_ERR("%s: failed to get capabilities from file '%s': %s\n", __func__, fname, e.what());
         return mtmd_caps{ false, false };
     }
+}
+
+bool mtmd_safetensors_has_vision(const char * model_path) {
+    if (model_path == nullptr || model_path[0] == '\0') {
+        return false;
+    }
+    return clip_safetensors_source::supports(model_path);
 }
 
 //

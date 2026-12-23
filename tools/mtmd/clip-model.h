@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <vector>
+#include <unordered_map>
 #include <unordered_set>
 #include <cstdint>
 #include <cmath>
@@ -98,6 +99,7 @@ struct clip_hparams {
 
     float eps = 1e-6;
     float rope_theta = 0.0;
+    bool rope_neox = false;
 
     float swiglu_clamp = 0.0f;
     int32_t n_expert_used = 0;
@@ -892,6 +894,13 @@ struct clip_model {
     ggml_tensor * ctc_out_mid_b = nullptr;
     // qformer projector(s)
     std::vector<qf_block> qf_proj_blocks;
+
+    // EXL3 auxiliary sign vectors (svh = output/weight scale, suh = input scale)
+    struct exl3_scales {
+        ggml_tensor * svh = nullptr;
+        ggml_tensor * suh = nullptr;
+    };
+    std::unordered_map<const ggml_tensor *, exl3_scales> exl3_weights;
 
     bool audio_has_avgpool() const {
         return proj_type == PROJECTOR_TYPE_QWEN2A

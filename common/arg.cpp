@@ -120,6 +120,11 @@ common_arg & common_arg::set_hidden() {
     return *this;
 }
 
+common_arg & common_arg::set_optional_value() {
+    optional_value = true;
+    return *this;
+}
+
 bool common_arg::in_example(enum llama_example ex) {
     return examples.find(ex) != examples.end();
 }
@@ -1671,7 +1676,26 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     continue;
                 }
 
-                // arg with single value
+                // arg with single value (or optional value when next token is missing or another option)
+                if (opt.optional_value && opt.handler_string) {
+                    bool has_val = false;
+                    if (i + 1 < argc) {
+                        std::string next = argv[i + 1];
+                        std::string next_norm = next;
+                        if (next_norm.compare(0, arg_prefix.size(), arg_prefix) == 0) {
+                            std::replace(next_norm.begin(), next_norm.end(), '_', '-');
+                        }
+                        if (!next.empty() && next[0] != '-' && arg_to_options.find(next_norm) == arg_to_options.end()) {
+                            has_val = true;
+                        }
+                    }
+                    if (has_val) {
+                        opt.handler_string(params, argv[++i]);
+                    } else {
+                        opt.handler_string(params, "");
+                    }
+                    continue;
+                }
                 check_arg(i);
                 std::string val = argv[++i];
                 if (opt.handler_int) {
@@ -2083,9 +2107,24 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
             val = is_neg ? "0" : "1";
         }
         if (opt.value_hint != nullptr) {
-            // arg with single value
-            check_arg(i);
-            val = argv[++i];
+            if (opt.optional_value) {
+                bool has_val = false;
+                if (i + 1 < argc) {
+                    std::string next = argv[i + 1];
+                    std::string next_norm = next;
+                    if (next_norm.compare(0, arg_prefix.size(), arg_prefix) == 0) {
+                        std::replace(next_norm.begin(), next_norm.end(), '_', '-');
+                    }
+                    if (!next.empty() && next[0] != '-' && arg_to_options.find(next_norm) == arg_to_options.end()) {
+                        has_val = true;
+                    }
+                }
+                val = has_val ? argv[++i] : "";
+            } else {
+                // arg with single value
+                check_arg(i);
+                val = argv[++i];
+            }
         }
         if (opt.value_hint_2 != nullptr) {
             // TODO: support arg with 2 values
@@ -3647,13 +3686,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CONT_BATCHING"));
     add_opt(common_arg(
-        {"-mm", "--mmproj"}, "FILE",
-        "path to a multimodal projector file. see tools/mtmd/README.md\n"
+        {"-mm", "--mmproj"}, "[FILE]",
+        "path to a multimodal projector file (or omit FILE to use the embedded vision tower in -m safetensors if present). see tools/mtmd/README.md\n"
         "note: if -hf is used, this argument can be omitted",
         [](common_params & params, const std::string & value) {
-            params.mmproj.path = value;
+            if (value.empty()) {
+                params.mmproj.path.clear();
+                params.mmproj_from_model = true;
+                params.no_mmproj = false;
+            } else {
+                params.mmproj.path = value;
+                params.mmproj_from_model = false;
+            }
         }
-    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ"));
+    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ").set_optional_value());
     add_opt(common_arg(
         {"-mmu", "--mmproj-url"}, "URL",
         "URL to a multimodal projector file. see tools/mtmd/README.md",
