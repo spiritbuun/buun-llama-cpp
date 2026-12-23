@@ -3962,6 +3962,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
+                if (!chain_heads) {
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                        if (i_batch_beg[seq_id] < 0) { continue; }
+                        const llama_pos rm_pos = batch_in.pos[i_batch_beg[seq_id]];
+                        llama_memory_seq_rm(mem_dft, seq_id, rm_pos, -1);
+                    }
+                }
 
                 const int32_t rc = llama_decode(ctx_dft, batch);
                 if (rc != 0) {
@@ -7114,6 +7121,9 @@ common_speculative_init_result::common_speculative_init_result(
     cparams_mtp.n_seq_max  = mtp_context.n_seq_max;
     cparams_mtp.kv_unified = mtp_context.kv_unified;
     cparams_mtp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    if (params.speculative.draft.max_ctx > 0) cparams_mtp.n_ctx = std::min<uint32_t>(cparams_mtp.n_ctx, (uint32_t) params.speculative.draft.max_ctx);
+    if (params.speculative.draft.n_batch > 0) cparams_mtp.n_batch = params.speculative.draft.n_batch;
+    if (params.speculative.draft.n_ubatch > 0) cparams_mtp.n_ubatch = params.speculative.draft.n_ubatch;
 
     std::string model_path;
     if (has_draft) {
