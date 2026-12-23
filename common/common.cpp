@@ -1481,6 +1481,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             cparams_dft.n_seq_max  = mtp_context.n_seq_max;
             cparams_dft.kv_unified = mtp_context.kv_unified;
             cparams_dft.ctx_type   = LLAMA_CONTEXT_TYPE_MTP;
+            common_speculative_mtp_apply_caps(cparams_dft, params.speculative.draft);
         }
         cparams_dft.n_rs_seq = 0;
 
@@ -1494,6 +1495,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         cparams_mtp.n_seq_max  = mtp_context.n_seq_max;
         cparams_mtp.kv_unified = mtp_context.kv_unified;
         cparams_mtp.ctx_type   = LLAMA_CONTEXT_TYPE_MTP;
+        common_speculative_mtp_apply_caps(cparams_mtp, params.speculative.draft);
 
         const common_fit_extra_model extra_mtp = {
             /*.path_model   =*/ params.model.path.c_str(),
@@ -1505,6 +1507,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 ? (uint32_t) params.speculative.draft.n_ctx : 0,
             /*.next         =*/ nullptr,
             /*.optional_if_no_mtp =*/ true,
+            /*.borrows_target_tensors =*/ false,
+            /*.target_n_rs_seq_tensor =*/ UINT32_MAX,
+            /*.max_n_ctx =*/ uint32_t(params.speculative.draft.max_ctx),
         };
 
         const common_fit_extra_model extra_dft = {
@@ -1520,6 +1525,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             // EAGLE3/DFlash/DSpark sidecars may omit the embedding and output and need the target to build a context
             /*.borrows_target_tensors =*/ has_draft && (extra_is_mtp || params.speculative.has_target_feature_drafter()),
             /*.target_n_rs_seq_tensor =*/ params.speculative.need_n_rs_seq_tensor(),
+            /*.max_n_ctx =*/ extra_is_mtp ? uint32_t(params.speculative.draft.max_ctx) : 0,
         };
 
         // LoRA adapters load after the fit and have no tensor split rules, so they keep the split mode
@@ -1865,7 +1871,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         if (!params.decensor_spec.empty()) {
             COM_WRN("%s", "decensor: explicit --control-vector supplied; skipping --decensor\n");
         }
-    } else if (!params.decensor_spec.empty()) {
+    } else if (!params.decensor_spec.empty() && params.decensor_strength != 0.0f) {
         common_decensor_params dp;
         dp.spec          = params.decensor_spec;
         dp.cache_dir     = params.decensor_dir;
@@ -1877,7 +1883,9 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         dp.layer_end     = params.control_vector_layer_end;
         dp.offline       = params.offline;
         dp.is_embedding  = params.embedding;
-        if (!common_decensor_apply(model, lctx, params.model.path, dp)) {
+        dp.digest = &params.control_vector_applied_digest;
+        params.control_vector_applied_digest_valid = common_decensor_apply(model, lctx, params.model.path, dp);
+        if (!params.control_vector_applied_digest_valid) {
             COM_WRN("%s", "decensor: failed to apply runtime decensoring map; continuing without it\n");
         }
     }
@@ -2583,34 +2591,38 @@ common_control_vector_data common_control_vector_load(
     if (result.n_embd == -1) {
         COM_ERR("%s", "no valid control vector files passed\n");
         result.data.clear();
+    } else if (is_project) {
+        result.applied_digest = common_projection_digest(mode, result.n_embd, result.n_dir, result.scale, result.data);
+        result.applied_digest_valid = true;
     } else {
         llama_sha256_writer writer;
-        if (is_project) {
-            static constexpr char domain[] =
-                "llama.control-vector.applied-data/v2";
-            writer.string(domain, sizeof(domain) - 1);
-            writer.u32(uint32_t(mode));
-            writer.u32(uint32_t(result.n_embd));
-            writer.u32(uint32_t(result.n_dir));
-            uint32_t scale_bits = 0;
-            static_assert(sizeof(scale_bits) == sizeof(result.scale));
-            std::memcpy(&scale_bits, &result.scale, sizeof(scale_bits));
-            writer.u32(scale_bits);
-            writer.u64(uint64_t(result.data.size()));
-            writer.bytes(result.data.data(), result.data.size()*sizeof(float));
-        } else {
-            static constexpr char domain[] =
-                "llama.control-vector.applied-data/v1";
-            writer.string(domain, sizeof(domain) - 1);
-            writer.u32(uint32_t(result.n_embd));
-            writer.u64(uint64_t(result.data.size()));
-            writer.bytes(result.data.data(), result.data.size()*sizeof(float));
-        }
+        static constexpr char domain[] = "llama.control-vector.applied-data/v1";
+        writer.string(domain, sizeof(domain) - 1);
+        writer.u32(uint32_t(result.n_embd));
+        writer.u64(uint64_t(result.data.size()));
+        writer.bytes(result.data.data(), result.data.size()*sizeof(float));
         result.applied_digest = writer.finish();
         result.applied_digest_valid = true;
     }
 
     return result;
+}
+
+std::array<uint8_t, 32> common_projection_digest(llama_cvec_mode mode, int32_t n_embd, int32_t n_dir,
+        float scale, const std::vector<float> & data) {
+    llama_sha256_writer writer;
+    static constexpr char domain[] = "llama.control-vector.applied-data/v2";
+    writer.string(domain, sizeof(domain) - 1);
+    writer.u32(uint32_t(mode));
+    writer.u32(uint32_t(n_embd));
+    writer.u32(uint32_t(n_dir));
+    uint32_t bits;
+    static_assert(sizeof(bits) == sizeof(scale));
+    std::memcpy(&bits, &scale, sizeof(bits));
+    writer.u32(bits);
+    writer.u64(data.size());
+    writer.bytes(data.data(), data.size() * sizeof(float));
+    return writer.finish();
 }
 
 ggml_opt_dataset_t common_opt_dataset_init(struct llama_context * ctx, const std::vector<llama_token> & tokens, int64_t stride) {

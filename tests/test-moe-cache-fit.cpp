@@ -79,6 +79,10 @@ int main() {
         }
     }
 
+    expect(common_fit_extra_context_size(8192, 2, true, 0, 2048) == 2048 &&
+           common_fit_extra_context_size(8192, 2, true, 6144, 2048) == 2048 &&
+           common_fit_extra_context_size(513, 2, true, 0, 2048) == 1024,
+           "MTP cap applies to both fixed and realized shared draft sizes without increasing either");
     expect(common_fit_extra_context_size(8192, 2, true, 0) == 8192,
             "implicit MTP fit must cover all target streams");
     expect(common_fit_extra_context_size(8192, 2, false, 0) == 8192,

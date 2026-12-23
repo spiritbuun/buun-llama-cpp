@@ -100,6 +100,21 @@ static void test(void) {
         assert(explicit_unified.kv_unified);
 
         common_params_speculative pure_mtp;
+        auto caps = llama_context_default_params();
+        caps.n_ctx = 2048;
+        caps.n_batch = 128;
+        caps.n_ubatch = 32;
+        pure_mtp.draft.max_ctx = 4096;
+        pure_mtp.draft.n_batch = 256;
+        pure_mtp.draft.n_ubatch = 64;
+        common_speculative_mtp_apply_caps(caps, pure_mtp.draft);
+        assert(caps.n_ctx == 2048 && caps.n_batch == 128 && caps.n_ubatch == 32);
+        pure_mtp.draft.max_ctx = 512;
+        pure_mtp.draft.n_batch = 64;
+        caps.n_ubatch = 0;
+        pure_mtp.draft.n_ubatch = 16;
+        common_speculative_mtp_apply_caps(caps, pure_mtp.draft);
+        assert(caps.n_ctx == 512 && caps.n_batch == 64 && caps.n_ubatch == 16);
         pure_mtp.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
         pure_mtp.draft.ctx_dft = reinterpret_cast<llama_context *>(uintptr_t(1));
         assert(common_speculative_mtp_context_available(pure_mtp));

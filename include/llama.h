@@ -888,6 +888,8 @@ extern "C" {
                            float   scale);
 
     // Dynamically set or clear the graph evaluation callback on an existing context.
+    LLAMA_API ggml_backend_sched_eval_callback llama_get_eval_callback(
+            const struct llama_context * ctx, void ** user_data);
     LLAMA_API void llama_set_eval_callback(
             struct llama_context * ctx,
             ggml_backend_sched_eval_callback cb_eval,

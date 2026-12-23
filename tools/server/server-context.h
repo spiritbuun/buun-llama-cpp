@@ -58,6 +58,7 @@ struct server_slot_frontier_logits_test_result {
     bool sequence_geometry_changes_identity = false;
     bool padding_equivalent_geometry_matches = false;
     bool control_content_mutation_refused = false;
+    bool projection_content_isolated = false;
     bool missing_family_receipt_disables_hot = false;
     bool adapter_mutation_refused = false;
     bool token_count_mutation_refused = false;

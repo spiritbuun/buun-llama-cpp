@@ -449,7 +449,7 @@ static bool load_and_attach_gguf(
         int32_t il_start,
         int32_t il_end,
         float strength,
-        int32_t * out_n_dir) {
+        int32_t * out_n_dir, std::array<uint8_t, 32> * digest) {
     const auto cvec = common_control_vector_load(
             {{ strength, path }},
             n_layer,
@@ -472,6 +472,9 @@ static bool load_and_attach_gguf(
     }
     if (out_n_dir) {
         *out_n_dir = cvec.n_dir;
+    }
+    if (digest) {
+        *digest = cvec.applied_digest;
     }
     return true;
 }
@@ -837,7 +840,7 @@ bool common_decensor_apply(
             }
         }
         int32_t n_dir = 0;
-        if (load_and_attach_gguf(ctx, local_hf.string(), n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+        if (load_and_attach_gguf(ctx, local_hf.string(), n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir, dparams.digest)) {
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             LOG_INF("decensor: applied HF map %s (n_dir=%d, strength=%.2f) in %.3fs\n",
                     local_hf.string().c_str(), n_dir, dparams.strength, sec);
@@ -853,7 +856,7 @@ bool common_decensor_apply(
 
     if (!is_auto && !is_pull) {
         int32_t n_dir = 0;
-        if (load_and_attach_gguf(ctx, spec, n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+        if (load_and_attach_gguf(ctx, spec, n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir, dparams.digest)) {
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             LOG_INF("decensor: loaded explicit map %s (n_dir=%d, strength=%.2f) in %.3fs\n",
                     spec.c_str(), n_dir, dparams.strength, sec);
@@ -867,7 +870,7 @@ bool common_decensor_apply(
     std::error_code ec;
     if (std::filesystem::exists(hash_cache_path, ec) && !ec) {
         int32_t n_dir = 0;
-        if (load_and_attach_gguf(ctx, hash_cache_path.string(), n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+        if (load_and_attach_gguf(ctx, hash_cache_path.string(), n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir, dparams.digest)) {
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             LOG_INF("decensor: loaded cached map %s (n_dir=%d, strength=%.2f) in %.3fs\n",
                     hash_cache_path.string().c_str(), n_dir, dparams.strength, sec);
@@ -894,7 +897,7 @@ bool common_decensor_apply(
             for (const auto & cand : candidates) {
                 if (try_pull_remote_map(cand.first, cand.second, dparams)) {
                     int32_t n_dir = 0;
-                    if (load_and_attach_gguf(ctx, cand.second.string(), n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+                    if (load_and_attach_gguf(ctx, cand.second.string(), n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir, dparams.digest)) {
                         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
                         LOG_INF("decensor: pulled & applied map from %s (n_dir=%d, strength=%.2f) in %.3fs\n",
                                 cand.first.c_str(), n_dir, dparams.strength, sec);
@@ -948,7 +951,10 @@ bool common_decensor_apply(
             fp.c_str(), family.c_str(), n_modes, n_prompts_total, hash_cache_path.string().c_str());
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
-    const int32_t max_tok = std::max<int32_t>(32, std::min<int32_t>((int32_t) llama_n_ubatch(ctx), (int32_t) llama_n_ctx(ctx) - 8));
+    const int32_t max_tok = std::min<int32_t>(llama_n_ubatch(ctx), (int32_t) llama_n_ctx(ctx) - 8);
+    if (max_tok < 1) {
+        return false;
+    }
 
     const size_t layer_embd = (size_t) n_layer * (size_t) n_embd;
     std::vector<std::vector<double>> sum_harmful((size_t) n_modes, std::vector<double>(layer_embd, 0.0));
@@ -966,6 +972,20 @@ bool common_decensor_apply(
     cap.mid_acts.assign(layer_embd, 0.0f);
     cap.seen.assign((size_t) n_layer, 0);
 
+    struct capture_scope {
+        llama_context * ctx;
+        void * previous_data = nullptr;
+        ggml_backend_sched_eval_callback previous_cb = llama_get_eval_callback(ctx, &previous_data);
+        void restore() {
+            if (ctx) {
+                llama_set_eval_callback(ctx, previous_cb, previous_data);
+                llama_memory_clear(llama_get_memory(ctx), true);
+                llama_perf_context_reset(ctx);
+                ctx = nullptr;
+            }
+        }
+        ~capture_scope() { restore(); }
+    } capture_guard{ctx};
     llama_set_eval_callback(ctx, decensor_eval_cb, &cap);
 
     bool ok = true;
@@ -1097,9 +1117,7 @@ bool common_decensor_apply(
     cap.multi_pos.clear();
 
     // Restore clean context state immediately before computing directions
-    llama_set_eval_callback(ctx, nullptr, nullptr);
-    llama_memory_clear(llama_get_memory(ctx), true);
-    llama_perf_context_reset(ctx);
+    capture_guard.restore();
 
     if (!ok) {
         return false;
@@ -1221,6 +1239,9 @@ bool common_decensor_apply(
     }
 
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    if (dparams.digest) {
+        *dparams.digest = common_projection_digest(LLAMA_CVEC_MODE_PROJECT, n_embd, n_modes, dparams.strength, flat_data);
+    }
     const double kib = (double) (active_layers.size() * layer_stride * sizeof(float)) / 1024.0;
     LOG_INF("decensor: extracted %zu/%d layers x %d dirs (%s, %.1f KiB) in %.2fs -> cached at %s (family=%s, strength=%.2f)\n",
             active_layers.size(), n_layer, n_modes, modes_csv.c_str(), kib, sec,

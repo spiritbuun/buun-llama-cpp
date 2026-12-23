@@ -1622,6 +1622,9 @@ struct common_control_vector_load_info {
     std::string fname;
 };
 
+std::array<uint8_t, 32> common_projection_digest(llama_cvec_mode mode, int32_t n_embd, int32_t n_dir,
+        float scale, const std::vector<float> & data);
+
 // Load control vectors. In ADD mode, scales each by strength and adds them together.
 // In PROJECT / PROJECT_POS mode, accepts 1D [n_embd] or 2D [n_embd, k] direction bases
 // and concatenates multiple files as basis columns per layer (scaled linearly by scale).

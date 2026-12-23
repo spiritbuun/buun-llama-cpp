@@ -79,6 +79,8 @@ common_speculative_mtp_context_params common_speculative_mtp_context_params_reso
 
 bool common_speculative_mtp_context_available(const common_params_speculative & params);
 
+void common_speculative_mtp_apply_caps(llama_context_params & ctx, const common_params_speculative_draft & draft);
+
 // Compact external MTP sidecars borrow their missing global tensors from the
 // loaded target. Other external drafters and native MTP keep independent model
 // loading contracts.

@@ -6,6 +6,7 @@
 
 #include "llama.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -27,6 +28,7 @@ struct common_decensor_params {
     int32_t     layer_end   = -1;      // optional layer range end (1-based inclusive; <=0 = auto)
     bool        offline     = false;   // forbid remote pulls
     bool        is_embedding = false;  // skip embedding models
+    std::array<uint8_t, 32> * digest = nullptr; // identity of the map actually attached
 };
 
 // Resolve the platform cache directory (or explicit override / LLAMA_DECENSOR_CACHE env var).

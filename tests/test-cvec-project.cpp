@@ -270,6 +270,10 @@ static void test_gguf_loader_and_cli() {
         const char * argv1[] = { "test", "-m", "dummy.gguf", "--control-vector-mode", "project" };
         CHECK(common_params_parse(5, (char **) argv1, params, LLAMA_EXAMPLE_COMMON), "parse --control-vector-mode project");
         CHECK(params.control_vector_mode == LLAMA_CVEC_MODE_PROJECT, "mode == PROJECT");
+        CHECK(params.decensor_spec.empty(), "projection feature defaults off");
+        const char * bare[] = { "test", "-m", "dummy.gguf", "--decensor", "--threads", "4" };
+        CHECK(common_params_parse(6, (char **) bare, params, LLAMA_EXAMPLE_COMMON), "parse bare flag before --threads");
+        CHECK(params.decensor_spec == "auto" && params.cpuparams.n_threads == 4, "next flag is not consumed");
 
         const char * argv2[] = { "test", "-m", "dummy.gguf", "--cvec-mode", "project-pos" };
         CHECK(common_params_parse(5, (char **) argv2, params, LLAMA_EXAMPLE_COMMON), "parse --cvec-mode project-pos");

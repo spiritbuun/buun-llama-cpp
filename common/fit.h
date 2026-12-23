@@ -78,13 +78,15 @@ struct common_fit_extra_model {
     bool borrows_target_tensors = false;
     // the target's rollback planes when it lands on tensor split, where the drafter may draft fewer tokens
     uint32_t target_n_rs_seq_tensor = UINT32_MAX;
+    uint32_t max_n_ctx = 0;
 };
 
 uint32_t common_fit_extra_context_size(
         uint32_t target_n_ctx,
         uint32_t target_n_streams,
         bool follows_target_capacity,
-        uint32_t fixed_n_ctx);
+        uint32_t fixed_n_ctx,
+        uint32_t max_n_ctx = 0);
 
 // Deterministic seam for the linked-extra cache policy. The production fitter
 // and this probe share the same refresh, optional-missing, and aggregation

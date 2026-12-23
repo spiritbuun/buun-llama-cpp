@@ -360,6 +360,7 @@ void test_slot_frontier_logits_companion() {
     CHECK(result.sequence_geometry_changes_identity);
     CHECK(result.padding_equivalent_geometry_matches);
     CHECK(result.control_content_mutation_refused);
+    CHECK(result.projection_content_isolated);
     CHECK(result.missing_family_receipt_disables_hot);
     CHECK(result.adapter_mutation_refused);
     CHECK(result.token_count_mutation_refused);

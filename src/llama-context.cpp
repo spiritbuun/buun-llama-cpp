@@ -5564,8 +5564,12 @@ bool llama_context::set_adapter_cvec_ex(
 }
 
 void llama_context::set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * user_data) {
+    synchronize();
     cparams.cb_eval           = cb_eval;
     cparams.cb_eval_user_data = user_data;
+    if (sched) {
+        ggml_backend_sched_set_eval_callback(sched.get(), cb_eval, user_data);
+    }
     sched_need_reserve        = true;
 }
 
@@ -11158,6 +11162,13 @@ int32_t llama_set_adapter_cvec_ex(
     bool res = ctx->set_adapter_cvec_ex(data, len, n_embd, n_dir, il_start, il_end, mode, scale);
 
     return res ? 0 : -1;
+}
+
+ggml_backend_sched_eval_callback llama_get_eval_callback(const llama_context * ctx, void ** user_data) {
+    if (user_data) {
+        *user_data = ctx ? ctx->get_cparams().cb_eval_user_data : nullptr;
+    }
+    return ctx ? ctx->get_cparams().cb_eval : nullptr;
 }
 
 void llama_set_eval_callback(
