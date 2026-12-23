@@ -348,6 +348,9 @@ struct common_params_speculative_draft {
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
     int32_t n_min_adaptive = 1; // minimum adaptive MTP draft depth (--spec-type draft-mtp-adaptive)
     bool n_max_set = false; // true when the user explicitly overrides the draft depth
+    int32_t max_ctx = 0; // cap draft n_ctx (0 = no cap)
+    int32_t n_ubatch = 0; // cap draft n_ubatch (0 = use target value)
+    int32_t n_batch = 0; // cap draft n_batch (0 = use target value)
 
     // Qwen-27B MTP-only sidecars: 32768 enables the experimental public
     // balanced FR-Spec map; 0 keeps the full vocabulary (default).
