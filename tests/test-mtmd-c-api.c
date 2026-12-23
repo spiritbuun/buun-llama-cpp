@@ -90,13 +90,15 @@ int main(void) {
         rc = mtmd_input_chunk_save(chunk, buf, expected_len, NULL);
         assert(rc == 0);
 
-        // Version 2 adds image lead padding; do not interpret a v1 payload as v2.
+        // v4 adds the image suffix and grid; only the fork's v3 and v4 layouts are readable.
         uint64_t version;
         memcpy(&version, buf, sizeof(version));
-        assert(version == 2);
-        const uint64_t old_version = 1;
-        memcpy(buf, &old_version, sizeof(old_version));
-        assert(mtmd_input_chunk_load(buf, expected_len) == NULL);
+        assert(version == 4);
+        const uint64_t unsupported[] = { 1, 2, 5 };
+        for (size_t j = 0; j < sizeof(unsupported) / sizeof(unsupported[0]); ++j) {
+            memcpy(buf, &unsupported[j], sizeof(version));
+            assert(mtmd_input_chunk_load(buf, expected_len) == NULL);
+        }
         memcpy(buf, &version, sizeof(version));
 
         // loading from a truncated buffer must fail gracefully, not crash

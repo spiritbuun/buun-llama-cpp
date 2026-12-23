@@ -247,11 +247,22 @@ MAKE_TEST(test_decoder_pos_minicpmv4_7) {
         const mtmd_image_tokens * image_tokens = mtmd_input_chunk_get_tokens_image(chunk.get());
         const size_t n_tokens = mtmd_image_tokens_get_n_tokens(image_tokens);
         t.assert_equal(name + " token count", tc.pos.size(), n_tokens);
+        mtmd::input_chunk_ptr saved(mtmd_input_chunk_get_placeholder(chunk.get()));
+        if (!t.assert_true(name + " placeholder reload", saved != nullptr)) {
+            continue;
+        }
+        const auto * restored = mtmd_input_chunk_get_tokens_image(saved.get());
+        if (!t.assert_true(name + " restored token count", n_tokens == mtmd_image_tokens_get_n_tokens(restored))) {
+            continue;
+        }
 
         // The mask orders cells by t, then (y, x) (llama_kv_cell_ext::is_2d_gt). Text must start after the last t.
         mtmd_decoder_pos prev{};
         for (size_t i = 0; i < n_tokens; i++) {
             const mtmd_decoder_pos got = mtmd_image_tokens_get_decoder_pos(image_tokens, pos_0, i);
+            const auto cached = mtmd_image_tokens_get_decoder_pos(restored, pos_0, i);
+            t.assert_true(name + " cached position " + std::to_string(i),
+                std::tie(cached.t, cached.y, cached.x, cached.z) == std::tie(got.t, got.y, got.x, got.z));
             const auto & want = tc.pos[i];
             t.assert_equal(name + " Z " + std::to_string(i), want[0], got.z);
             t.assert_equal(name + " H " + std::to_string(i), want[1], got.y);
@@ -280,6 +291,24 @@ MAKE_TEST(test_decoder_pos_minicpmv4_7) {
 }
 
 //
+// Legacy image placeholder written by the fork before MiniCPM-V 4.7 (v3).
+MAKE_TEST(test_image_placeholder_v3) {
+    static const unsigned char wire[] = {
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x76, 0x33, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    mtmd::input_chunk_ptr chunk(mtmd_input_chunk_load(reinterpret_cast<const char *>(wire), sizeof(wire)));
+    if (!t.assert_true("read v3 chunk", chunk != nullptr)) {
+        return;
+    }
+    t.assert_equal("v3 id", std::string("v3"), std::string(mtmd_input_chunk_get_id(chunk.get())));
+    t.assert_equal("v3 image tokens", size_t(6), mtmd_input_chunk_get_n_tokens(chunk.get()));
+    t.assert_equal("v3 image positions", llama_pos(3), mtmd_input_chunk_get_n_pos(chunk.get()));
+}
+
 // mtmd_audio
 //
 

@@ -1073,7 +1073,6 @@ class MODEL_TENSOR(IntEnum):
     DFLASH_HIDDEN_NORM   = auto() # DFlash drafter fusion norm
     GEMMA4_DFLASH_FC          = auto() # gemma4 DFlash drafter fusion (dot-form name)
     GEMMA4_DFLASH_HIDDEN_NORM = auto() # gemma4 DFlash drafter fusion norm (dot-form name)
-    V_TOK_EMBD_SEP       = auto() # MiniCPM-V 4.7
     V_RESMPL_QUERY_768   = auto() # Deepseek-OCR-2
     V_RESMPL_QUERY_1024  = auto() # Deepseek-OCR-2
 
@@ -1380,6 +1379,7 @@ class MODEL_TENSOR(IntEnum):
     HC_FFN_READ        = auto()
     HC_FFN_WRITE       = auto()
     FFN_PRE_EXP_NORM   = auto()
+    V_TOK_EMBD_SEP     = auto() # MiniCPM-V 4.7
 
 
 MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
