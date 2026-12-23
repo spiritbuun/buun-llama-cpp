@@ -1996,7 +1996,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             if (node->op == GGML_OP_MUL_MAT_ID && node->src[2]->ne[1] >= 2048) {
                 for (int j = 0; j < split->n_inputs; ++j) {
                     auto * source = split->inputs[j];
-                    if (node->src[0] == tensor_copy(source, split->backend_id, sched->cur_copy) &&
+                    if (!ggml_type_is_exl3_mixed(source->type) &&
+                            node->src[0] == tensor_copy(source, split->backend_id, sched->cur_copy) &&
                             ggml_moe_cache.prefetch_supported(sched->backends[split->backend_id], source)) {
                         split->prefetch_input = j;
                         break;
@@ -2586,8 +2587,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_tensor_copy(input, input_cpy);
             } else {
                 // when offloading MoE weights, we can reduce the amount of data copied by copying only the experts that are used
-                ggml_tensor * node = split->graph.nodes[0];
-                const bool expert_copy = split->graph.n_nodes > 0 &&
+                ggml_tensor * node = split->graph.n_nodes ? split->graph.nodes[0] : nullptr;
+                const bool expert_copy = node &&
                     ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                     ggml_backend_buffer_is_host(input->buffer) && (
                     (node->src[0] == input_cpy && node->op == GGML_OP_MUL_MAT_ID)
@@ -2636,6 +2637,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         mix_hdr = (const ggml_exl3_mix_header *) input->data;
                         GGML_ASSERT(mix_hdr->magic == GGML_EXL3_MIX_MAGIC);
                         n_expert = (int64_t) mix_hdr->n_expert;
+                        GGML_ASSERT(n_expert > 0 && n_expert <= INT32_MAX);
                         mix_hdr_bytes = ggml_exl3_mix_header_bytes(mix_hdr->n_expert);
                         GGML_ASSERT(mix_total_bytes >= mix_hdr_bytes);
                         mix_entries = (const uint64_t *) ((const uint8_t *) input->data + sizeof(ggml_exl3_mix_header));
@@ -2659,8 +2661,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                         if (i == input_id) {
                             continue;
                         }
-                        if ((i > input_id || !ggml_backend_buffer_is_host(split->inputs[i]->buffer)) &&
-                                ids_tensor == tensor_copy(split->inputs[i], split_backend_id, sched->cur_copy)) {
+                        if (ids_tensor == tensor_copy(split->inputs[i], split_backend_id, sched->cur_copy) &&
+                                (i > input_id || !split->inputs_compute[i] ||
+                                 !ggml_backend_buffer_is_host(split->inputs[i]->buffer))) {
                             ids_tensor = split->inputs[i];
                             ids_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[i]);
                             break;
@@ -2712,13 +2715,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     while (id < n_expert && !ggml_bitset_get(used_ids.data(), id)) {
                         id++;
                     }
-                    if (id == n_expert) {
-                        // A zero-output token batch selects no experts to transfer.
-                        continue;
-                    }
                     if (exl3_mix) {
                         // EXL3_MIX kernels read the header + per-expert offset table at byte 0 of the weight buffer
                         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, mix_hdr_bytes);
+                    }
+                    if (id == n_expert) {
+                        // Masked rows select no payload, but the blob metadata is still valid.
+                        continue;
                     }
                     int32_t first_id = id;
                     int32_t last_id = first_id;

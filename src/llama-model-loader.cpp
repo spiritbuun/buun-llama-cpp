@@ -2092,7 +2092,20 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         if (tensor_source != nullptr && !(flags & TENSOR_DUPLICATED)) {
             n_created++;
             created_tensors.insert(tn.str());
-            n_elements += ggml_nelements(ret);
+            if (exl3_mix_blob) {
+                // ne[0] of a packed mixed-expert tensor is its byte length.
+                // Count logical parameters for model statistics and fit's FLOP estimate.
+                uint64_t count = 1;
+                for (const int64_t dim : ne) {
+                    if (dim <= 0 || uint64_t(dim) > UINT64_MAX / count) {
+                        throw std::runtime_error(format("invalid expert dimensions for '%s'", tn.str().c_str()));
+                    }
+                    count *= dim;
+                }
+                n_elements += count;
+            } else {
+                n_elements += ggml_nelements(ret);
+            }
             n_bytes    += ggml_nbytes(ret);
         }
         size_data += ggml_nbytes(ret);

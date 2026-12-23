@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -37,6 +38,18 @@ enum common_layer_fraction_t {
 class common_params_fit_exception : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+
+// Placements keep raw pattern pointers, including across subsequent fit attempts.
+static const char * common_fit_expert_pattern(int32_t layer) {
+    static std::map<int32_t, std::string> patterns;
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> guard(mutex);
+    auto it = patterns.find(layer);
+    if (it == patterns.end()) {
+        it = patterns.emplace(layer, llm_ffn_block_regex(layer, LLM_FFN_EXPS_REGEX)).first;
+    }
+    return it->second.c_str();
+}
 
 struct common_fit_ubatch_stats {
     double n_params        = 0.0;
@@ -1616,10 +1629,6 @@ static void common_params_fit_impl(
         if (common_fit_same_devices(embd_devs, devs) && dmds_embd_target.size() == nd + 1) {
             dmds_t dmds_embd = dmds_embd_target;
             add_extra_memory(dmds_embd, &embd_mparams);
-            const dmds_t dmds_embd_extra = dmds_extra;
-
-            int64_t sum_embd_used  = 0;
-            int64_t sum_embd_free  = 0;
             int64_t sum_embd_model = 0;
             std::vector<int64_t> embd_proj_free;
             embd_proj_free.reserve(nd);
@@ -1628,94 +1637,76 @@ static void common_params_fit_impl(
                 const int64_t used  = (int64_t) dmds_embd[id].mb.total();
                 const int64_t pfree = dmds_embd[id].free - used;
                 embd_proj_free.push_back(pfree);
-                sum_embd_used  += used;
-                sum_embd_free  += dmds_embd[id].free;
                 sum_embd_model += dmds_embd[id].mb.model;
                 if (pfree < margins[id]) {
                     embd_all_fit = false;
                 }
             }
 
-            if (sum_embd_model < sum_projected_model) {
+            if (sum_embd_model < sum_projected_model && dmds_embd.back().mb.total() <= (uint64_t) dmds_embd.back().free) {
                 tok_embd_offloaded = true;
                 LOG_INF("%s: offloaded untied token_embd.weight to CPU (saved %" PRId64 " MiB VRAM)\n",
                     __func__, (sum_projected_model - sum_embd_model) / MiB);
 
-                int64_t sum_used_target = sum_embd_free;
-                for (size_t id = 0; id < nd; id++) {
-                    sum_used_target -= margins[id];
-                }
-                if (nd > 1) {
-                    const int64_t model_per_layer = sum_embd_model / std::min(uint32_t(mparams->n_gpu_layers), hp_ngl);
-                    sum_used_target -= (nd + 1) * model_per_layer / (hp_nex == 0 ? 2 : 6);
-                }
-
-                if (embd_all_fit || (nd > 1 && sum_used_target > sum_embd_used)) {
-                    bool n_ctx_grew = false;
-                    if (n_ctx_auto && n_ctx_max > cparams->n_ctx) {
-                        const uint32_t n_ctx_low = cparams->n_ctx;
-                        cparams->n_ctx = n_ctx_max;
-                        dmds_t dmds_embd_max_target = common_get_device_memory_data_impl(
-                            path_model, &embd_mparams, cparams, embd_devs, embd_ngl, embd_nct, embd_nex, log_level);
-                        dmds_t dmds_embd_max = dmds_embd_max_target;
-                        add_extra_memory(dmds_embd_max, &embd_mparams);
-                        const dmds_t dmds_embd_max_extra = dmds_extra;
-
-                        dmds_target_full = dmds_embd_max_target;
-                        dmds_extra_full  = dmds_embd_max_extra;
-
-                        int64_t sum_embd_max_used = 0;
-                        std::vector<int64_t> embd_max_proj_free;
-                        embd_max_proj_free.reserve(nd);
-                        bool embd_max_all_fit = true;
-                        for (size_t id = 0; id < nd; id++) {
-                            const int64_t used  = (int64_t) dmds_embd_max[id].mb.total();
-                            const int64_t pfree = dmds_embd_max[id].free - used;
-                            embd_max_proj_free.push_back(pfree);
-                            sum_embd_max_used += used;
-                            if (pfree < margins[id]) {
-                                embd_max_all_fit = false;
+                if (embd_all_fit) {
+                    // Interpolation only proposes a context: graph scratch can have
+                    // discontinuities. Check the selected placement on every device.
+                    const uint32_t low = cparams->n_ctx;
+                    auto try_ctx = [&](uint32_t ctx, double * fraction) {
+                        cparams->n_ctx = ctx;
+                        auto target = common_get_device_memory_data_impl(path_model, &embd_mparams, cparams,
+                                embd_devs, embd_ngl, embd_nct, embd_nex, log_level);
+                        if (!common_fit_same_devices(embd_devs, devs) || target.size() != nd + 1) {
+                            return false;
+                        }
+                        auto measured = target;
+                        add_extra_memory(measured, &embd_mparams);
+                        std::vector<int64_t> remaining(nd);
+                        bool fits = measured.back().mb.total() <= (uint64_t) measured.back().free;
+                        for (size_t id = 0; id < nd; ++id) {
+                            remaining[id] = measured[id].free - (int64_t) measured[id].mb.total();
+                            if (remaining[id] < margins[id]) {
+                                fits = false;
+                                if (fraction) {
+                                    const double spare = double(embd_proj_free[id] - margins[id]);
+                                    *fraction = std::min(*fraction, spare / (spare + double(margins[id] - remaining[id])));
+                                }
                             }
                         }
-
-                        if (embd_max_all_fit) {
-                            vbr_dynamic_arm_budget(embd_max_proj_free, 0);
-                            vbr_cap_advert();
-                            tensor_buft_overrides[0] = embd_overrides[0];
-                            tensor_buft_overrides[1] = { nullptr, nullptr };
-                            mparams->tensor_buft_overrides = tensor_buft_overrides;
-                            LOG_TRC("%s: entire model fits at full context after offloading token_embd.weight to CPU\n", __func__);
-                            return;
+                        if (fraction) {
+                            // Advert capacity is computed from full-context KV bytes.
+                            dmds_target_full = target;
+                            dmds_extra_full = dmds_extra;
                         }
-
-                        if (sum_used_target > sum_embd_used && sum_embd_max_used > sum_embd_used) {
-                            cparams->n_ctx = n_ctx_low + (n_ctx_max - n_ctx_low) * (sum_used_target - sum_embd_used)
-                                / (sum_embd_max_used - sum_embd_used);
-                            const uint32_t align = 256 * n_streams;
-                            cparams->n_ctx = std::max(cparams->n_ctx - cparams->n_ctx % align, n_ctx_low);
-                            n_ctx_grew = cparams->n_ctx > n_ctx_low;
-                        } else {
-                            cparams->n_ctx = n_ctx_low;
+                        if (fits) {
+                            embd_proj_free = std::move(remaining);
+                            dmds_embd_target = std::move(target);
+                        }
+                        return fits;
+                    };
+                    if (n_ctx_auto && low > 0 && n_ctx_max > low) {
+                        double fraction = 1.0;
+                        if (!try_ctx(n_ctx_max, &fraction)) {
+                            const uint64_t align = uint64_t(256) * n_streams;
+                            const uint64_t guess = low + uint64_t(double(n_ctx_max - low) * fraction);
+                            const uint32_t ctx = uint32_t(std::max<uint64_t>(low, guess - guess % align));
+                            if (ctx <= low || ctx >= n_ctx_max || !try_ctx(ctx, nullptr)) {
+                                cparams->n_ctx = low;
+                            }
                         }
                         vbr_cap_advert();
-                        // Arm the auto VBR KV budget from the low-context measurement so a huge
-                        // compute buffer at n_ctx_max (e.g. 1M tokens) does not zero out headroom.
-                        dmds_target_full = dmds_embd_target;
-                        dmds_extra_full  = dmds_embd_extra;
-                        vbr_dynamic_arm_budget(embd_proj_free, 0);
-                    } else {
-                        dmds_target_full = dmds_embd_target;
-                        dmds_extra_full  = dmds_embd_extra;
-                        vbr_dynamic_arm_budget(embd_proj_free, 0);
                     }
-
-                    if (nd <= 1 || (embd_all_fit && !n_ctx_grew)) {
-                        tensor_buft_overrides[0] = embd_overrides[0];
-                        tensor_buft_overrides[1] = { nullptr, nullptr };
-                        mparams->tensor_buft_overrides = tensor_buft_overrides;
-                        LOG_TRC("%s: entire model fits in device memory after offloading token_embd.weight to CPU\n", __func__);
-                        return;
+                    // A rejected growth probe also updated its companion contexts.
+                    for (const auto * extra_model : extra_models) {
+                        extra_model->cparams->n_ctx = common_fit_extra_context_size(cparams->n_ctx, n_streams,
+                                extra_model->follows_target_capacity, extra_model->fixed_n_ctx);
                     }
+                    dmds_target_full = dmds_embd_target;
+                    vbr_dynamic_arm_budget(embd_proj_free, 0);
+                    tensor_buft_overrides[0] = embd_overrides[0];
+                    tensor_buft_overrides[1] = {nullptr, nullptr};
+                    mparams->tensor_buft_overrides = tensor_buft_overrides;
+                    return;
                 }
             }
         }
@@ -2438,9 +2429,6 @@ static void common_params_fit_impl(
                         __func__, soft_fit.reason.c_str());
 
                 const int total_layers = (int)(hp_ngl + 1);
-                static std::vector<std::string> pattern_strings;
-                pattern_strings.clear();
-                pattern_strings.reserve(total_layers);
 
                 // Per-layer routed-expert bytes from tensor metadata. Evicting
                 // layers in ascending footprint order makes the search minimize
@@ -2487,15 +2475,12 @@ static void common_params_fit_impl(
                     candidate.tensor_split = candidate_split.data();
 
                     // Per-layer overrides: evict the chosen layers' experts to CPU
-                    pattern_strings.clear();
                     int n_overrides = 0;
                     if (tok_embd_offloaded && n_overrides < (int)ntbo - 1) {
                         candidate_overrides[n_overrides++] = {tok_embd_override_pattern, ggml_backend_cpu_buffer_type()};
                     }
                     for (int i = 0; i < mid && n_overrides < (int)ntbo - 1; i++) {
-                        pattern_strings.push_back(
-                            llm_ffn_block_regex(order[i], LLM_FFN_EXPS_REGEX));
-                        candidate_overrides[n_overrides++] = {pattern_strings.back().c_str(), ggml_backend_cpu_buffer_type()};
+                        candidate_overrides[n_overrides++] = {common_fit_expert_pattern(order[i]), ggml_backend_cpu_buffer_type()};
                     }
                     candidate_overrides[n_overrides] = {nullptr, nullptr};
                     candidate.tensor_buft_overrides = candidate_overrides.data();
@@ -2551,15 +2536,12 @@ static void common_params_fit_impl(
                     mparams->tensor_split = tensor_split;
 
                     // Generate final per-layer overrides
-                    pattern_strings.clear();
                     int n_overrides = 0;
                     if (tok_embd_offloaded && n_overrides < (int)ntbo - 1) {
                         tensor_buft_overrides[n_overrides++] = {tok_embd_override_pattern, ggml_backend_cpu_buffer_type()};
                     }
                     for (int i = 0; i < best_n_evict && n_overrides < (int)ntbo - 1; i++) {
-                        pattern_strings.push_back(
-                            llm_ffn_block_regex(order[i], LLM_FFN_EXPS_REGEX));
-                        tensor_buft_overrides[n_overrides++] = {pattern_strings.back().c_str(), ggml_backend_cpu_buffer_type()};
+                        tensor_buft_overrides[n_overrides++] = {common_fit_expert_pattern(order[i]), ggml_backend_cpu_buffer_type()};
                     }
                     tensor_buft_overrides[n_overrides] = {nullptr, nullptr};
                     mparams->tensor_buft_overrides = tensor_buft_overrides;
@@ -2967,12 +2949,9 @@ static bool common_fit_resident_multi_gpu(
 // Puts the routed experts of the MTP blocks, which only the draft runs, one token at a time, on the host.
 static void common_fit_draft_experts_to_host(
         const common_fit_ubatch_stats & stats, std::vector<llama_model_tensor_buft_override> & tbo) {
-    // interned per layer and never freed: the overrides of an earlier fit may still point at them
-    static std::map<int32_t, std::string> patterns;
     size_t n = 0;
     for (int32_t il = stats.draft_layer0; il < stats.draft_layer0 + stats.n_draft_layers && n + 1 < tbo.size(); il++) {
-        auto it = patterns.emplace(il, llm_ffn_block_regex(il, LLM_FFN_EXPS_REGEX)).first;
-        tbo[n++] = {it->second.c_str(), ggml_backend_cpu_buffer_type()};
+        tbo[n++] = {common_fit_expert_pattern(il), ggml_backend_cpu_buffer_type()};
     }
     tbo[n] = {nullptr, nullptr};
 }

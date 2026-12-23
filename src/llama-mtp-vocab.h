@@ -1,10 +1,13 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 #include <vector>
 
 struct llama_model;
 struct llama_vocab;
+
+std::size_t llama_mtp_exl3_draft_vocab_bytes(const llama_model & model);
 
 // Built-in MTP draft-vocabulary shortlist (the llamAmpere "qwen3.8-27b-65536"
 // map; the same bitmap common/mtp-vocab-trim embeds for sidecar derivative

@@ -152,7 +152,7 @@ void ggml_cuda_exl3_reconstruct_rows(const ggml_tensor * src0, int64_t n0, int64
 
 // Extract & un-Hadamard selected rows of an EXL3 weight tensor [k, n] (with svh [n] and suh [k])
 // directly into a compact GGML_TYPE_Q8_0 or GGML_TYPE_Q4_0 device buffer (used by MTP draft vocab).
-extern "C" bool ggml_cuda_exl3_extract_rows(
+extern "C" bool ggml_cuda_exl3_extract_rows_v2(
     const void    * src_exl3,
     int             src_type,
     const void    * svh,
@@ -163,4 +163,5 @@ extern "C" bool ggml_cuda_exl3_extract_rows(
     const int32_t * h_dst_rows,
     int64_t         n_upd,
     void          * dst,
-    int             dst_type);
+    int             dst_type,
+    int64_t         dst_rows);

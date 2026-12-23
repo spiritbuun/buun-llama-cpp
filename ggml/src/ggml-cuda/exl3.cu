@@ -3843,6 +3843,9 @@ __global__ void __launch_bounds__(256) exl3_extract_rows_kernel(
                 const float omx = __shfl_xor_sync(0xffffffffu, mx, o);
                 if (fabsf(omx) > fabsf(mx)) mx = omx;
             }
+            // Equal-magnitude extrema can have opposite signs. Use the
+            // same signed scale as the lane that writes the block header.
+            mx = __shfl_sync(0xffffffffu, mx, lane & ~7);
             const float d  = mx / -8.0f;
             const float id = d != 0.0f ? (1.0f / d) : 0.0f;
             auto q4 = [&](float v) -> uint32_t {
@@ -3915,7 +3918,7 @@ static bool exl3_extract_rows_launch(
 
 } // namespace
 
-extern "C" bool ggml_cuda_exl3_extract_rows(
+extern "C" bool ggml_cuda_exl3_extract_rows_v2(
         const void    * src_exl3,
         int             src_type,
         const void    * svh,
@@ -3926,9 +3929,11 @@ extern "C" bool ggml_cuda_exl3_extract_rows(
         const int32_t * h_dst_rows,
         int64_t         n_upd,
         void          * dst,
-        int             dst_type) {
+        int             dst_type,
+        int64_t         dst_rows) {
     if (!src_exl3 || !svh || !suh || !h_src_rows || !dst || n_upd <= 0 ||
-            k <= 0 || (k % 128) != 0 || n <= 0 || (n % 128) != 0) {
+            k <= 0 || k / 128 > 65535 || (k % 128) != 0 || n <= 0 || n > INT32_MAX ||
+            (n % 128) != 0 || n_upd > dst_rows || dst_rows > INT32_MAX) {
         return false;
     }
     const ggml_type st = static_cast<ggml_type>(src_type);
@@ -3950,10 +3955,11 @@ extern "C" bool ggml_cuda_exl3_extract_rows(
     std::vector<row_pair> pairs((size_t) n_upd);
     for (int64_t i = 0; i < n_upd; ++i) {
         const int32_t sr = h_src_rows[i];
-        if (sr < 0 || sr >= n) {
+        const int32_t dr = h_dst_rows ? h_dst_rows[i] : int32_t(i);
+        if (sr < 0 || sr >= n || dr < 0 || dr >= dst_rows) {
             return false;
         }
-        pairs[(size_t) i] = { sr, h_dst_rows ? h_dst_rows[i] : int32_t(i) };
+        pairs[(size_t) i] = { sr, dr };
     }
     std::sort(pairs.begin(), pairs.end(), [](const row_pair & a, const row_pair & b) {
         return a.src < b.src;
@@ -3987,13 +3993,14 @@ extern "C" bool ggml_cuda_exl3_extract_rows(
 
     int prev_dev = -1;
     cudaPointerAttributes attr{};
-    if (cudaPointerGetAttributes(&attr, dst) == cudaSuccess && attr.type == cudaMemoryTypeDevice) {
-        cudaGetDevice(&prev_dev);
-        if (prev_dev != attr.device) {
-            cudaSetDevice(attr.device);
-        } else {
-            prev_dev = -1;
-        }
+    if (cudaPointerGetAttributes(&attr, dst) != cudaSuccess || attr.type != cudaMemoryTypeDevice ||
+        cudaGetDevice(&prev_dev) != cudaSuccess) {
+        return false;
+    }
+    if (prev_dev == attr.device) {
+        prev_dev = -1;
+    } else if (cudaSetDevice(attr.device) != cudaSuccess) {
+        return false;
     }
 
     int32_t * d_pack = nullptr;
@@ -4001,7 +4008,7 @@ extern "C" bool ggml_cuda_exl3_extract_rows(
     bool ok = false;
     if (err == cudaSuccess) {
         err = cudaMemcpy(d_pack, h_pack.data(), n_ints * sizeof(int32_t), cudaMemcpyHostToDevice);
-        if (err == cudaSuccess) {
+        if (err == cudaSuccess && cudaGetLastError() == cudaSuccess) {
             const int32_t * d_blk_ids  = d_pack;
             const int32_t * d_blk_off  = d_blk_ids  + n_blks;
             const int32_t * d_item_j   = d_blk_off  + (n_blks + 1);
@@ -4025,8 +4032,12 @@ extern "C" bool ggml_cuda_exl3_extract_rows(
                 }
             }
             if (ok) {
-                err = cudaStreamSynchronize(0);
-                ok = (err == cudaSuccess);
+                // A launch failure wrote nothing. An execution fault may have
+                // partially overwritten live rows: don't resume with stale IDs.
+                ok = cudaGetLastError() == cudaSuccess;
+                if (ok) {
+                    CUDA_CHECK(cudaStreamSynchronize(0));
+                }
             }
         }
         cudaFree(d_pack);

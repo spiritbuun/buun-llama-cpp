@@ -13,6 +13,9 @@
 
 namespace {
 
+using exl3_extract_fn_t = bool (*)(const void *, int, const void *, const void *, int64_t, int64_t,
+        const int32_t *, const int32_t *, int64_t, void *, int, int64_t);
+
 // Same identity constants as common/mtp-vocab-trim.cpp: the map is valid only
 // for the exact Qwen-27B tokenizer content it was derived from.
 constexpr const char * TOKENIZER_DOMAIN = "buun.qwen27b-tokenizer-tokens/v1";
@@ -59,6 +62,56 @@ std::string hex_digest(const std::array<uint8_t, 32> & digest) {
 
 } // namespace
 
+static void exl3_compact_config(const char * env, int64_t & base_n, int64_t & supp_cap, ggml_type & compact_type) {
+    base_n = 49152;
+    if (env != nullptr) {
+        if (std::strcmp(env, "32k") == 0 || std::strcmp(env, "32768") == 0) {
+            base_n = 32768;
+        } else if (std::strcmp(env, "48k") == 0 || std::strcmp(env, "49152") == 0) {
+            base_n = 49152;
+        } else if (std::strcmp(env, "64k") == 0 || std::strcmp(env, "65k") == 0 || std::strcmp(env, "65536") == 0) {
+            base_n = 65536;
+        }
+    }
+    supp_cap = 1024;
+    if (const char * s_env = std::getenv("LLAMA_MTP_VOCAB_SUPP")) {
+        const int64_t s = std::atoll(s_env);
+        if (s == 0 || (s >= 64 && s <= 4096 && (s % 64) == 0)) {
+            supp_cap = s;
+        }
+    }
+    compact_type = GGML_TYPE_Q4_0;
+    if (const char * t_env = std::getenv("LLAMA_MTP_EXL3_HEAD_TYPE")) {
+        if (std::strcmp(t_env, "q8_0") == 0 || std::strcmp(t_env, "Q8_0") == 0) {
+            compact_type = GGML_TYPE_Q8_0;
+        }
+    }
+}
+
+size_t llama_mtp_exl3_draft_vocab_bytes(const llama_model & model) {
+    const auto * head = model.output;
+    if (model.arch != LLM_ARCH_NEMOCHONK || !head || !head->buffer || !model.output_s ||
+            !model.output_in_s || model.d2t || !model.loras.empty() || model.hparams.n_layer_nextn <= 0 ||
+            !ggml_type_is_exl3(head->type) || ggml_type_is_exl3_mixed(head->type) || head->ne[1] <= 65536 ||
+            head->ne[0] % 128 || head->ne[1] % 128 || ggml_backend_buffer_is_host(head->buffer)) {
+        return 0;
+    }
+    const auto & st = model.mtp_draft_vocab;
+    if (!model.hparams.no_alloc) {
+        return st.buf && st.vbuf ? ggml_backend_buffer_get_size(st.buf.get()) + ggml_backend_buffer_get_size(st.vbuf.get()) : 0;
+    }
+    const char * env = std::getenv("LLAMA_MTP_VOCAB_MAP");
+    if (env && env[0] == '0') return 0;
+    int64_t base, supp;
+    ggml_type type;
+    exl3_compact_config(env, base, supp, type);
+    const size_t rows = size_t(std::min(head->ne[1], base + supp));
+    const size_t alignment = ggml_backend_buft_get_alignment(ggml_backend_buffer_get_type(head->buffer));
+    // The initial extraction also keeps its packed row/block index on device.
+    return rows * (ggml_row_size(type, head->ne[0]) + sizeof(int32_t)) + 2 * alignment +
+           (2 * rows + 2 * std::min(rows, size_t(head->ne[1] / 128)) + 1) * sizeof(int32_t);
+}
+
 bool llama_mtp_vocab_builtin_matches(const llama_vocab & vocab) {
     if ((int64_t) vocab.n_tokens() != LLAMA_MTP_VOCAB_BUILTIN_N_VOCAB) {
         return false;
@@ -100,6 +153,7 @@ bool llama_model_init_mtp_draft_vocab(const llama_model * model_c) {
     llama_model * model = const_cast<llama_model *>(model_c);
 
     auto & st = model->mtp_draft_vocab;
+    std::lock_guard<std::mutex> lock(st.mtx);
     if (st.compact != nullptr) {
         return true; // already built
     }
@@ -146,11 +200,17 @@ bool llama_model_init_mtp_draft_vocab(const llama_model * model_c) {
         if (dev == nullptr || ggml_backend_dev_buffer_type(dev) != buft) {
             return false;
         }
-        using exl3_extract_fn_t = bool (*)(const void *, int, const void *, const void *,
-                int64_t, int64_t, const int32_t *, const int32_t *, int64_t, void *, int);
+        auto valid_scale = [&](const ggml_tensor * t, int64_t width) {
+            return t->buffer && ggml_backend_buffer_get_type(t->buffer) == buft && t->data &&
+                   t->type == GGML_TYPE_F16 && ggml_is_contiguous(t) && ggml_nelements(t) == width;
+        };
+        if (!head->data || !valid_scale(model->output_s, head->ne[1]) ||
+                !valid_scale(model->output_in_s, head->ne[0])) {
+            return false;
+        }
         exl3_extract_fn_t extract_fn = nullptr;
         if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev)) {
-            extract_fn = (exl3_extract_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_exl3_extract_rows");
+            extract_fn = (exl3_extract_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_exl3_extract_rows_v2");
         }
         if (extract_fn == nullptr) {
             return false;
@@ -158,29 +218,9 @@ bool llama_model_init_mtp_draft_vocab(const llama_model * model_c) {
 
         const int64_t t0 = ggml_time_us();
         const int64_t n_vocab = head->ne[1];
-        int64_t base_n = 49152;
-        if (env != nullptr) {
-            if (std::strcmp(env, "32k") == 0 || std::strcmp(env, "32768") == 0) {
-                base_n = 32768;
-            } else if (std::strcmp(env, "48k") == 0 || std::strcmp(env, "49152") == 0) {
-                base_n = 49152;
-            } else if (std::strcmp(env, "64k") == 0 || std::strcmp(env, "65k") == 0 || std::strcmp(env, "65536") == 0) {
-                base_n = 65536;
-            }
-        }
-        int64_t supp_cap = 1024;
-        if (const char * s_env = std::getenv("LLAMA_MTP_VOCAB_SUPP")) {
-            const int64_t s = std::atoll(s_env);
-            if (s == 0 || (s >= 64 && s <= 4096 && (s % 64) == 0)) {
-                supp_cap = s;
-            }
-        }
-        ggml_type compact_type = GGML_TYPE_Q4_0;
-        if (const char * t_env = std::getenv("LLAMA_MTP_EXL3_HEAD_TYPE")) {
-            if (std::strcmp(t_env, "q8_0") == 0 || std::strcmp(t_env, "Q8_0") == 0) {
-                compact_type = GGML_TYPE_Q8_0;
-            }
-        }
+        int64_t base_n, supp_cap;
+        ggml_type compact_type;
+        exl3_compact_config(env, base_n, supp_cap, compact_type);
 
         std::vector<uint64_t> bitmap((size_t) ((n_vocab + 63) / 64), 0ULL);
         auto bm_has = [&](int64_t id) -> bool {
@@ -277,7 +317,7 @@ bool llama_model_init_mtp_draft_vocab(const llama_model * model_c) {
             model->output_s->data, model->output_in_s->data,
             head->ne[0], head->ne[1],
             ids.data(), nullptr, n_sel,
-            st.compact->data, (int) compact_type);
+            st.compact->data, (int) compact_type, n_sel);
         if (!ok) {
             LLAMA_LOG_WARN("%s: EXL3 compact draft head GPU extraction failed; keeping full head\n", __func__);
             st.ids = nullptr;
@@ -522,6 +562,7 @@ void llama_model_mtp_draft_vocab_ingest(
     std::lock_guard<std::mutex> lock(st.mtx);
     std::vector<int32_t> src_rows;
     std::vector<int32_t> dst_slots;
+    const auto old_ring_pos = st.ring_pos;
     for (int32_t i = 0; i < n_tokens; ++i) {
         const int32_t t = tokens[i];
         if (t < 0 || (int64_t) t >= n_vocab) {
@@ -555,26 +596,32 @@ void llama_model_mtp_draft_vocab_ingest(
         dst_slots.erase(dst_slots.begin(), dst_slots.begin() + drop);
     }
     const int64_t n_upd = (int64_t) src_rows.size();
-    ggml_backend_tensor_set(
-        st.ids, st.slot_tok.data(),
-        (size_t) st.supp_offset * sizeof(int32_t), (size_t) st.supp_cap * sizeof(int32_t));
-
     if (is_exl3) {
-        if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(st.dev)) {
-            using exl3_extract_fn_t = bool (*)(const void *, int, const void *, const void *,
-                    int64_t, int64_t, const int32_t *, const int32_t *, int64_t, void *, int);
-            auto fn = (exl3_extract_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_exl3_extract_rows");
-            if (fn) {
-                fn(st.src_output->data, (int) st.src_output->type,
-                   st.src_output_s->data, st.src_output_in_s->data,
-                   st.src_output->ne[0], st.src_output->ne[1],
-                   src_rows.data(), dst_slots.data(), n_upd,
-                   st.compact->data, (int) st.compact->type);
+        auto reg = ggml_backend_dev_backend_reg(st.dev);
+        auto fn = reg ? (exl3_extract_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_exl3_extract_rows_v2") : nullptr;
+        if (!fn || !fn(st.src_output->data, (int) st.src_output->type,
+                       st.src_output_s->data, st.src_output_in_s->data,
+                       st.src_output->ne[0], st.src_output->ne[1], src_rows.data(), dst_slots.data(),
+                       n_upd, st.compact->data, (int) st.compact->type, st.compact->ne[1])) {
+            // Nothing was launched. Recover the last published mapping, including
+            // any evictions, without copying the entire ring on successful updates.
+            ggml_backend_tensor_get(st.ids, st.slot_tok.data(), st.supp_offset * sizeof(int32_t),
+                                    st.supp_cap * sizeof(int32_t));
+            st.ring_pos = old_ring_pos;
+            st.tok_to_slot.clear();
+            for (int32_t slot = 0; slot < st.supp_cap; ++slot) {
+                st.tok_to_slot[st.slot_tok[slot]] = slot;
             }
+            LLAMA_LOG_WARN("%s: compact draft head update skipped; retained previous rows\n", __func__);
+            return;
         }
+        ggml_backend_tensor_set(st.ids, st.slot_tok.data(), st.supp_offset * sizeof(int32_t),
+                                st.supp_cap * sizeof(int32_t));
         return;
     }
 
+    ggml_backend_tensor_set(st.ids, st.slot_tok.data(), st.supp_offset * sizeof(int32_t),
+                            st.supp_cap * sizeof(int32_t));
     ggml_backend_tensor_set(
         st.scratch_ids, src_rows.data(), 0, (size_t) n_upd * sizeof(int32_t));
     ggml_backend_tensor_set(

@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-mtp-vocab.h"
 #include "llama-vbr-codec.h"
 
 // minimum number of output rows reserved at context creation (covers MTP verification widths);
@@ -9542,6 +9543,16 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data> ret;
     for (const auto & [buft, size] : model.memory_breakdown()) {
         ret[buft].model += size;
+    }
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        // Fixed draft-only bytes: the fit pass strips duplicate model weights
+        // from shared-model probes, so these must not be charged as model bytes.
+        const size_t size = llama_mtp_exl3_draft_vocab_bytes(model);
+        if (size) {
+            auto & mb = ret[ggml_backend_buffer_get_type(model.output->buffer)];
+            mb.context += size;
+            mb.context_fixed += size;
+        }
     }
     if (memory) {
         for (const auto & [buft, size] : memory->memory_breakdown()) {

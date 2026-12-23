@@ -18,6 +18,38 @@
 
 namespace {
 
+// Bound transient read/repack buffers independently of host CPU count. Join
+// existing workers even if starting another thread or reading a shard fails.
+template <class F> void for_each_expert(size_t n, F fn) {
+    const size_t nt = std::min({n, size_t(8), size_t(std::max(1u, std::thread::hardware_concurrency()))});
+    std::atomic<size_t> next{0};
+    std::exception_ptr error;
+    std::mutex mutex;
+    auto worker = [&]() {
+        try {
+            for (size_t i; (i = next.fetch_add(1)) < n;) {
+                fn(i);
+            }
+        } catch (...) {
+            next.store(n);
+            std::lock_guard<std::mutex> guard(mutex);
+            if (!error) error = std::current_exception();
+        }
+    };
+    std::vector<std::thread> workers;
+    workers.reserve(nt);
+    try {
+        for (size_t i = 1; i < nt; ++i) workers.emplace_back(worker);
+        worker();
+    } catch (...) {
+        next.store(n);
+        for (auto & w : workers) w.join();
+        throw;
+    }
+    for (auto & w : workers) w.join();
+    if (error) std::rethrow_exception(error);
+}
+
 llama_safetensors_source_name plain_source(std::string name) {
     return { std::move(name), {}, std::nullopt };
 }
@@ -70,6 +102,9 @@ std::vector<float> to_f32_vec(const llama_safetensors_tensor & tensor, const std
         default:
             throw std::runtime_error("unsupported NemoChonk float dtype for '" + tensor.name + "'");
     }
+    if (f32.size() % sizeof(float)) {
+        throw std::runtime_error("misaligned NemoChonk float data: " + tensor.name);
+    }
     std::vector<float> out(f32.size() / sizeof(float));
     std::memcpy(out.data(), f32.data(), f32.size());
     return out;
@@ -86,7 +121,7 @@ std::vector<uint8_t> reorder_gdp_rows(
         const std::vector<uint8_t> & src, size_t total_rows, size_t row_bytes,
         uint32_t n_heads, uint32_t n_householder) {
     const size_t group = size_t(n_heads) * size_t(n_householder);
-    if (total_rows % group != 0 || src.size() != total_rows * row_bytes) {
+    if (!group || !total_rows || total_rows % group || src.size() % total_rows || src.size() / total_rows != row_bytes) {
         throw std::runtime_error("invalid NemoChonk GDP row dimensions for update reordering");
     }
     const size_t per_head = total_rows / group;
@@ -694,6 +729,9 @@ std::vector<uint8_t> llama_safetensors_nemochonk_importer::materialize(
         case spec_kind::RETENTION_DIAG_F32: {
             const auto * t = registry_.find(spec.source->source);
             auto vals = to_f32_vec(*t, registry_.read(*t));
+            if (vals.size() != hc_mult_) {
+                throw std::runtime_error("invalid NemoChonk retention vector: " + target_name);
+            }
             std::vector<float> mat(size_t(hc_mult_) * size_t(hc_mult_), 0.0f);
             for (uint32_t i = 0; i < hc_mult_; ++i) {
                 const float sig_neg = 1.0f / (1.0f + std::exp(vals[i]));
@@ -716,6 +754,7 @@ std::vector<uint8_t> llama_safetensors_nemochonk_importer::materialize(
             llama_safetensors_describe_tensor(registry_, b, ttype, tne);
             auto raw = llama_safetensors_materialize_tensor(registry_, *quant_, b, target_type, target_size);
             const size_t total_rows = static_cast<size_t>(tne[1]);
+            if (!total_rows) throw std::runtime_error("empty NemoChonk GDP matrix: " + target_name);
             const size_t row_bytes  = raw.size() / total_rows;
             result = reorder_gdp_rows(raw, total_rows, row_bytes, ssm_n_group_, ssm_householder_);
             break;
@@ -742,87 +781,78 @@ std::vector<uint8_t> llama_safetensors_nemochonk_importer::materialize(
         }
         case spec_kind::STACK_EXPERTS_EXL3: {
             const size_t n_exp = spec.stack_exl3.size();
-            std::vector<std::vector<uint8_t>> parts(n_exp);
-            const size_t n_threads = std::min<size_t>(std::max<size_t>(1, std::thread::hardware_concurrency()), n_exp);
-            std::atomic<size_t> next{ 0 };
-            std::exception_ptr error;
-            std::mutex error_mutex;
-            std::vector<std::thread> workers;
-            workers.reserve(n_threads);
-            for (size_t t = 0; t < n_threads; ++t) {
-                workers.emplace_back([&]() {
-                    for (;;) {
-                        const size_t i = next.fetch_add(1);
-                        if (i >= n_exp) break;
-                        try {
-                            parts[i] = quant_->finalize(spec.stack_exl3[i], quant_->read(spec.stack_exl3[i]));
-                        } catch (...) {
-                            std::lock_guard<std::mutex> lock(error_mutex);
-                            if (!error) error = std::current_exception();
-                            next.store(n_exp);
-                        }
-                    }
-                });
+            const bool mixed = target_type == GGML_TYPE_EXL3_MIX;
+            if (!n_exp || (!mixed && target_size % n_exp)) {
+                throw std::runtime_error("invalid stacked EXL3 dimensions: " + target_name);
             }
-            for (auto & w : workers) w.join();
-            if (error) std::rethrow_exception(error);
-
-            result.reserve(target_size);
-            if (target_type == GGML_TYPE_EXL3_MIX) {
-                const size_t hdr_bytes = ggml_exl3_mix_header_bytes(static_cast<uint32_t>(n_exp));
-                result.resize(hdr_bytes, 0);
+            std::vector<size_t> offsets(n_exp + 1);
+            offsets[0] = mixed ? ggml_exl3_mix_header_bytes(n_exp) : 0;
+            if (offsets[0] > target_size) {
+                throw std::runtime_error("invalid stacked EXL3 header size: " + target_name);
+            }
+            for (size_t i = 0; i < n_exp; ++i) {
+                const auto & item = spec.stack_exl3[i];
+                // A packed trellis changes layout, but not byte count.
+                const auto * src = mixed ? registry_.find(item.primary) : nullptr;
+                if (mixed && !src) {
+                    throw std::runtime_error("missing expert trellis: " + item.primary);
+                }
+                const uint64_t bytes = mixed ? src->size : target_size / n_exp;
+                if (bytes > target_size - offsets[i]) {
+                    throw std::runtime_error("stacked EXL3 expert exceeds destination: " + item.primary);
+                }
+                offsets[i + 1] = offsets[i] + bytes;
+            }
+            if (offsets.back() != target_size) {
+                throw std::runtime_error("stacked EXL3 size mismatch: " + target_name);
+            }
+            result.resize(target_size);
+            if (mixed) {
                 auto * hdr = reinterpret_cast<ggml_exl3_mix_header *>(result.data());
                 hdr->magic    = GGML_EXL3_MIX_MAGIC;
                 hdr->n_expert = static_cast<uint32_t>(n_exp);
                 hdr->k        = static_cast<uint32_t>(spec.stack_exl3.front().target_shape[0]);
                 hdr->n        = static_cast<uint32_t>(spec.stack_exl3.front().target_shape[1]);
-                auto * entries = reinterpret_cast<uint64_t *>(result.data() + sizeof(ggml_exl3_mix_header));
-                uint64_t offset = hdr_bytes;
+                auto * entries = reinterpret_cast<uint64_t *>(result.data() + sizeof(*hdr));
                 for (size_t i = 0; i < n_exp; ++i) {
-                    const uint64_t hb = static_cast<uint64_t>(ggml_exl3_half_bits(spec.stack_exl3[i].target_type));
-                    entries[i] = (offset << 8) | hb;
-                    offset += parts[i].size();
+                    entries[i] = (uint64_t(offsets[i]) << 8) | ggml_exl3_half_bits(spec.stack_exl3[i].target_type);
                 }
             }
-            for (const auto & p : parts) {
-                result.insert(result.end(), p.begin(), p.end());
-            }
+            for_each_expert(n_exp, [&](size_t i) {
+                const auto & item = spec.stack_exl3[i];
+                auto part = quant_->finalize(item, quant_->read(item));
+                if (part.size() != offsets[i + 1] - offsets[i]) {
+                    throw std::runtime_error("invalid finalized expert size: " + item.primary);
+                }
+                std::copy(part.begin(), part.end(), result.begin() + offsets[i]);
+            });
             break;
         }
         case spec_kind::STACK_EXPERTS_MXFP4: {
             const size_t n_exp = spec.stack_mxfp4_w.size();
-            const auto * w0 = registry_.find(spec.stack_mxfp4_w.front());
-            const size_t rows = static_cast<size_t>(w0->shape[0]);
-            const size_t packed_cols = static_cast<size_t>(w0->shape[1]);
-            const size_t exp_bytes = rows * ((packed_cols * 2) / 32) * 17;
-            result.resize(n_exp * exp_bytes);
-            const size_t n_threads = std::min<size_t>(std::max<size_t>(1, std::thread::hardware_concurrency()), n_exp);
-            std::atomic<size_t> next{ 0 };
-            std::exception_ptr error;
-            std::mutex error_mutex;
-            std::vector<std::thread> workers;
-            workers.reserve(n_threads);
-            for (size_t t = 0; t < n_threads; ++t) {
-                workers.emplace_back([&]() {
-                    for (;;) {
-                        const size_t i = next.fetch_add(1);
-                        if (i >= n_exp) break;
-                        try {
-                            const auto * tw = registry_.find(spec.stack_mxfp4_w[i]);
-                            const auto * ts = registry_.find(spec.stack_mxfp4_s[i]);
-                            const auto bw = registry_.read(*tw);
-                            const auto bs = registry_.read(*ts);
-                            repack_mxfp4_expert(bw.data(), bs.data(), result.data() + i * exp_bytes, rows, packed_cols);
-                        } catch (...) {
-                            std::lock_guard<std::mutex> lock(error_mutex);
-                            if (!error) error = std::current_exception();
-                            next.store(n_exp);
-                        }
-                    }
-                });
+            const auto * w0 = n_exp ? registry_.find(spec.stack_mxfp4_w.front()) : nullptr;
+            if (!w0 || w0->shape.size() != 2 || !w0->shape[0] || !w0->shape[1] || w0->shape[1] % 16 ||
+                    target_size % n_exp) {
+                throw std::runtime_error("invalid stacked MXFP4 dimensions: " + target_name);
             }
-            for (auto & w : workers) w.join();
-            if (error) std::rethrow_exception(error);
+            const size_t rows = w0->shape[0], packed_cols = w0->shape[1];
+            const size_t exp_bytes = target_size / n_exp;
+            if (exp_bytes % 17 || exp_bytes / 17 % rows || exp_bytes / 17 / rows != packed_cols / 16) {
+                throw std::runtime_error("invalid stacked MXFP4 size: " + target_name);
+            }
+            result.resize(target_size);
+            for_each_expert(n_exp, [&](size_t i) {
+                const auto * tw = registry_.find(spec.stack_mxfp4_w[i]);
+                const auto * ts = registry_.find(spec.stack_mxfp4_s[i]);
+                if (!tw || !ts || tw->shape != w0->shape || ts->shape.size() != 2 ||
+                        ts->shape[0] != rows || ts->shape[1] != packed_cols / 16 ||
+                        tw->size != exp_bytes / 17 * 16 || ts->size != exp_bytes / 17) {
+                    throw std::runtime_error("unmatched MXFP4 weight/scale: " + spec.stack_mxfp4_w[i]);
+                }
+                const auto bw = registry_.read(*tw);
+                const auto bs = registry_.read(*ts);
+                repack_mxfp4_expert(bw.data(), bs.data(), result.data() + i * exp_bytes, rows, packed_cols);
+            });
             break;
         }
         default:
