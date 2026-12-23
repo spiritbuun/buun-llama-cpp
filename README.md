@@ -180,6 +180,22 @@ With `-np 1`, the projector stays on GPU across intervening text until the last 
 
 When combined with auto-fit (no `-c` flag), the server automatically sizes context to leave room for the swap. With a single slot, it also auto-enables `--kv-unified` to avoid splitting the KV cache into separate streams, which doubles usable per-slot context.
 
+## Runtime refusal projection (`--decensor`)
+
+This fork can reduce refusals by projecting learned refusal directions out of the model's
+hidden states during inference. The feature is **off by default** and does not modify the
+model file or require a new quant. Its effect depends on the model.
+
+```sh
+llama-server -m model.gguf --decensor
+```
+
+A bare `--decensor` means `--decensor auto`: it reuses a cached projection map for the model,
+or runs calibration at startup and caches the result for later runs. Use `--decensor-dir DIR`
+to choose the cache directory, or `--decensor /path/to/map.gguf` to load an existing map.
+`--decensor-strength` controls how much of the learned signal is removed (default `1.0`).
+Use `--decensor off` to run without projection.
+
 ## DeepSeek V4 Flash and Qwen3.8 Flash Next — MoE cache
 
 DeepSeek V4 Flash is much larger than a typical consumer-GPU model, but its routed experts can stay
