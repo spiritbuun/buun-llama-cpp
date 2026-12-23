@@ -13575,6 +13575,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_dsv4_hc_mix(GGML_TYPE_BF16, 2560, 320, n_tokens));
     }
     test_cases.emplace_back(new test_dsv4_hc_mix(GGML_TYPE_BF16, 2560, 320, 1, false));
+    // Supported shape too small for split-K MMA: exercise the generic 8 + tail path.
+    for (int nt : {9, 13, 16}) for (bool inject : {false, true}) {
+        test_cases.emplace_back(new test_dsv4_hc_mix(GGML_TYPE_BF16, 64, 64, nt, inject));
+    }
     test_cases.emplace_back(new test_dsv4_hc_mix(GGML_TYPE_F16, 64, 16, 1));
     test_cases.emplace_back(new test_dsv4_hc_mix_overflow());
 

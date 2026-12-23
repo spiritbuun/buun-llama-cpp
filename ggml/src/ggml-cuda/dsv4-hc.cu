@@ -7198,10 +7198,22 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const uint4 * wi = w_inject ? (const uint4 *) w_inject->data : nullptr;
     const int64_t swi = w_inject ? w_inject->nb[1]/16 : 0;
 
-#define DSV4_HC_MIX_CASE(N) case N: dsv4_hc_mix_launch<N>(stream, (const float *) x->data, (const float *) w_norm->data, \
+    // The generic BF16 kernels handle up to eight tokens. The MMA fast path
+    // can be unavailable on older devices or for small supported geometries.
+    const float * chunk_x = (const float *) x->data;
+#define DSV4_HC_MIX_LAUNCH(N) dsv4_hc_mix_launch<N>(stream, chunk_x, (const float *) w_norm->data, \
         (const uint4 *) w_down->data, wi, (const uint4 *) w_up->data, lo.get(), rs.get(), mixed, inject, n_embd, r, \
-        w_inject ? hc : 0, w_down->nb[1]/16, swi, w_up->nb[1]/16, eps, scale); break;
-    switch (nt) {
+        w_inject ? hc : 0, w_down->nb[1]/16, swi, w_up->nb[1]/16, eps, scale)
+    int remaining = nt;
+    while (remaining > 8) {
+        DSV4_HC_MIX_LAUNCH(8);
+        chunk_x += 8 * hc * n_embd;
+        mixed += 8 * n_embd;
+        if (w_inject) inject += 8 * hc;
+        remaining -= 8;
+    }
+#define DSV4_HC_MIX_CASE(N) case N: DSV4_HC_MIX_LAUNCH(N); break;
+    switch (remaining) {
         DSV4_HC_MIX_CASE(1)
         DSV4_HC_MIX_CASE(2)
         DSV4_HC_MIX_CASE(3)
@@ -7213,6 +7225,7 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         default: GGML_ABORT("hc_mix: unsupported token count %d", nt);
     }
 #undef DSV4_HC_MIX_CASE
+#undef DSV4_HC_MIX_LAUNCH
     CUDA_CHECK(cudaGetLastError());
 }
 
