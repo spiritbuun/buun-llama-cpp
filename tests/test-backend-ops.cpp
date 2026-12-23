@@ -12917,11 +12917,12 @@ struct test_generic_op : public test_case {
                     ggml_backend_tensor_set(t, data.data(), 0, nels * sizeof(int32_t));
                 } else if (op == GGML_OP_MUL_MAT_ID || op == GGML_OP_ADD_ID) {
                     const int64_t n_expert = (op == GGML_OP_MUL_MAT_ID) ? sources[0].ne[2] : sources[1].ne[1];
+                    // Sample from the entire bank, not just the first top-k experts.
+                    std::vector<int32_t> data(std::max(n_expert, t->ne[0]));
+                    for (size_t j = 0; j < data.size(); ++j) {
+                        data[j] = int32_t(j % n_expert);
+                    }
                     for (int64_t r = 0; r < ggml_nrows(t); r++) {
-                        std::vector<int32_t> data(t->ne[0]);
-                        for (int32_t i = 0; i < t->ne[0]; i++) {
-                            data[i] = i % n_expert;
-                        }
                         std::shuffle(data.begin(), data.end(), rng);
                         ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
                     }
