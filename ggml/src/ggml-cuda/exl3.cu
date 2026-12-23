@@ -128,14 +128,13 @@ template <bool GLU_SILU>
 __global__ void __launch_bounds__(256) exl3_had_in_scaled_smem_kernel(
         const float * __restrict__ x, const float * __restrict__ up, const half * __restrict__ suh,
         half * __restrict__ xh, float * __restrict__ row_scales, int k) {
-    extern __shared__ float sx[];
+    extern __shared__ float4 sx4[];
     const int row     = blockIdx.x;
     const int tid     = threadIdx.x;
     const int lane    = tid & 31;
     const int warp_id = tid >> 5;
     const float4 * x4  = reinterpret_cast<const float4 *>(x + size_t(row) * k);
     const float4 * up4 = GLU_SILU ? reinterpret_cast<const float4 *>(up + size_t(row) * k) : nullptr;
-    float4 * sx4       = reinterpret_cast<float4 *>(sx);
     const int k4 = k >> 2;
 
     float local_max = 0.0f;
@@ -265,14 +264,14 @@ static void exl3_launch_had_in_scaled(
         const half * suh, half * xh, float * row_scales, int k, int m, cudaStream_t stream) {
     const size_t smem_bytes = size_t(k) * sizeof(float);
     if (exl3_had_in_scaled_smem_fits(ctx.device, k)) {
+        const size_t max_smem = size_t(ggml_cuda_info().devices[ctx.device].smpbo);
         if (smem_bytes + EXL3_HAD_IN_STATIC_SMEM > 48u * 1024u) {
-            static thread_local size_t configured[GGML_CUDA_MAX_DEVICES] = {};
-            if (smem_bytes > configured[ctx.device]) {
-                CUDA_CHECK(cudaFuncSetAttribute(
+            static std::once_flag attr_once[GGML_CUDA_MAX_DEVICES];
+            std::call_once(attr_once[ctx.device], [&]() {
+                ggml_cuda_set_max_dynamic_smem(
                     exl3_had_in_scaled_smem_kernel<GLU_SILU>,
-                    cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_bytes)));
-                configured[ctx.device] = smem_bytes;
-            }
+                    int(max_smem - EXL3_HAD_IN_STATIC_SMEM));
+            });
         }
         exl3_had_in_scaled_smem_kernel<GLU_SILU><<<m, 256, smem_bytes, stream>>>(
             x, up, suh, xh, row_scales, k);
@@ -2666,7 +2665,7 @@ static bool exl3_igemm_prefill_allowed(const ggml_backend_cuda_context & ctx, co
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (cc < GGML_CUDA_CC_AMPERE || ggml_cuda_highest_compiled_arch(cc) < 800) {
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || ggml_cuda_highest_compiled_arch(cc) < 800) {
         return false;
     }
     const int cb = ggml_cuda_exl3_codebook(src0->type);
@@ -2675,6 +2674,8 @@ static bool exl3_igemm_prefill_allowed(const ggml_backend_cuda_context & ctx, co
     if (cb != 2 || k2 < 2 || k2 > 10 || (src0->ne[0] % 128) != 0 || (src0->ne[1] % 128) != 0) {
         return false;
     }
+    // INT8 prefill accumulates in exact INT32 (unlike 10-bit FP16-acc), so ssm_* and
+    // ffn_down_shexp retain PPL parity while gaining ~14% prefill throughput on hybrid MoE models.
     if (strcmp(src0->name, "output.weight") == 0) {
         return false;
     }
@@ -2704,7 +2705,8 @@ static bool exl3_fp16_acc_allowed(const ggml_backend_cuda_context & ctx, const g
         const char * env = std::getenv("GGML_CUDA_EXL3_FP16_ACC");
         return env == nullptr || std::atoi(env) != 0;
     }();
-    if (!enabled || m < 17 || ggml_cuda_info().devices[ctx.device].cc < GGML_CUDA_CC_TURING) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!enabled || m < 17 || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_TURING) {
         return false;
     }
     // Keep LM head logits, recurrent SSM/GDN state projections, and MoE shared-expert down
@@ -2903,16 +2905,12 @@ static void exl3_mul_mat_plane(ggml_backend_cuda_context & ctx, const ggml_tenso
             ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc);
     const bool use_fp16_acc = !will_use_tile_gemm && !will_use_gemv &&
             exl3_fp16_acc_allowed(ctx, src0, m);
-#else
-    const bool will_use_tile_gemm = false;
-    const bool will_use_gemv = false;
-    const bool use_fp16_acc = false;
 #endif
 
     // input transform: xh = had128(x * [inv_scale] * suh) / sqrt(128), F16 [m][k]
     ggml_cuda_pool_alloc<half> xh(ctx.pool(), size_t(m) * k);
-    ggml_cuda_pool_alloc<float> row_scales(ctx.pool());
 #if !defined(GGML_USE_HIP)
+    ggml_cuda_pool_alloc<float> row_scales(ctx.pool());
     if (use_fp16_acc) {
         row_scales.alloc(size_t(m));
         exl3_launch_had_in_scaled<false>(

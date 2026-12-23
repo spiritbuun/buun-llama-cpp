@@ -13,6 +13,7 @@
 
 #if !defined(GGML_USE_HIP)
 
+#include <mutex>
 #include "exl3-dq.cuh"
 #include "exl3-had.cuh"
 #include "exl3-gemv-int8.cuh"
@@ -123,7 +124,7 @@ __global__ void __launch_bounds__(256) had_in_quant_int8_smem_kernel(
         int8_t      * __restrict__ xq,
         float       * __restrict__ row_scales,
         int k) {
-    extern __shared__ float sx[];
+    extern __shared__ float4 sx4[];
     const int row     = blockIdx.x;
     const int tid     = threadIdx.x;
     const int lane    = tid & 31;
@@ -132,7 +133,6 @@ __global__ void __launch_bounds__(256) had_in_quant_int8_smem_kernel(
 
     const float * x_row  = x + size_t(row) * k;
     const float * up_row = GLU_SILU ? (up + size_t(row) * k) : nullptr;
-    float4 * sx4         = reinterpret_cast<float4 *>(sx);
 
     float local_amax = 0.0f;
     for (int blk = warp_id; blk < n_chunks; blk += 8) {
@@ -288,14 +288,14 @@ static void launch_had_in_quant_int8(
         int8_t * xq, float * row_scales, int k, int m, cudaStream_t stream) {
     const size_t smem_bytes = size_t(k) * sizeof(float);
     if (had_in_quant_smem_fits(ctx.device, k)) {
+        const size_t max_smem = size_t(ggml_cuda_info().devices[ctx.device].smpbo);
         if (smem_bytes + HAD_IN_STATIC_SMEM > 48u * 1024u) {
-            static thread_local size_t configured[GGML_CUDA_MAX_DEVICES] = {};
-            if (smem_bytes > configured[ctx.device]) {
-                CUDA_CHECK(cudaFuncSetAttribute(
+            static std::once_flag attr_once[GGML_CUDA_MAX_DEVICES];
+            std::call_once(attr_once[ctx.device], [&]() {
+                ggml_cuda_set_max_dynamic_smem(
                     had_in_quant_int8_smem_kernel<GLU_SILU>,
-                    cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_bytes)));
-                configured[ctx.device] = smem_bytes;
-            }
+                    int(max_smem - HAD_IN_STATIC_SMEM));
+            });
         }
         had_in_quant_int8_smem_kernel<GLU_SILU><<<m, 256, smem_bytes, stream>>>(
             x, up, suh, xq, row_scales, k);
@@ -394,6 +394,7 @@ __global__ void __launch_bounds__(THREADS, 2) igemm_had_f32_kernel(
         const int K,
         const int row0,
         const int64_t ldy) {
+#if __CUDA_ARCH__ >= 800
     __shared__ __align__(16) int8_t smem[SMEM_BYTES];
     const uint32_t smem_base = smem_u32(smem);
 
@@ -584,6 +585,11 @@ __global__ void __launch_bounds__(THREADS, 2) igemm_had_f32_kernel(
                 h0 * sc * sv0, h1 * sc * sv1, h2 * sc * sv2, h3 * sc * sv3);
         }
     }
+#else
+    (void) A; (void) B; (void) Y; (void) row_scales; (void) svh;
+    (void) w_scale_r; (void) M; (void) N; (void) K; (void) row0; (void) ldy;
+    __trap();
+#endif
 }
 
 static void launch_igemm_had_f32(
@@ -593,14 +599,15 @@ static void launch_igemm_had_f32(
         int M, int N, int K, int row0, int64_t ldy, cudaStream_t stream) {
     GGML_ASSERT(K % 64 == 0 && N % 128 == 0);
     // Request max SMEM carveout (100 KiB on sm_86/89/120) so 2 x 48 KiB CTAs/SM run concurrently.
-    static thread_local bool carveout_set[GGML_CUDA_MAX_DEVICES] = {};
-    if (!carveout_set[device]) {
+    static std::once_flag carveout_once[GGML_CUDA_MAX_DEVICES];
+    std::call_once(carveout_once[device], [&]() {
+        // Trigger lazy module load through ggml_cuda_set_max_dynamic_smem (handles MoE-cache OOM trim).
+        ggml_cuda_set_max_dynamic_smem(igemm_had_f32_kernel, 0);
         CUDA_CHECK(cudaFuncSetAttribute(
             igemm_had_f32_kernel,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             cudaSharedmemCarveoutMaxShared));
-        carveout_set[device] = true;
-    }
+    });
     const dim3 grid(N / BN, (M + BM - 1) / BM);
     const float w_scale_r = RECON_INT8_SCALE_MUL1 * exl3_had::SCALE;
     igemm_had_f32_kernel<<<grid, THREADS, 0, stream>>>(
