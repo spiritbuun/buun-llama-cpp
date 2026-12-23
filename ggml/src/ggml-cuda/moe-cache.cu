@@ -4465,7 +4465,9 @@ static int moe_cache_lru_victim_locked(
             // cannot go for now: out of the way of later walks
             moe_cache_lru_remove(pool, candidate);
             moe_cache_lru_push_back(pool, candidate);
-        } else if (!later && pool.slots[candidate].readers == 0 &&
+        } else if (!later &&
+                pool.slots[candidate].state == moe_cache_slot_state::valid &&
+                pool.slots[candidate].readers == 0 &&
                 !(route_blocked && moe_cache_route_of(device, pool.slots[candidate].key))) {
             if (best < 0 || pool.slots[candidate].freq < pool.slots[best].freq) {
                 best = candidate;
