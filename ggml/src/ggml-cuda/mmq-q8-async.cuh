@@ -170,6 +170,40 @@ static __device__ __forceinline__ void q8_async_dot_sparse(
     q8_async_dot_kb<J, 3>(sx, y_qs, y_df, i0, r0, r1, k0, active_cols, sum);
 }
 
+// The accumulators follow q8_async_dot_kb: each warp owns ntx = 2 row subtiles of 16 and
+// one 8-column half of every 16-column step, for every J. ggml_cuda_mmq_write_back_mma takes
+// its layout from rows_per_warp() instead, which is 16 (one subtile per warp) for J == 32, so
+// it would scatter a J == 32 tile to the wrong rows and columns. Write back with this kernel's
+// own layout.
+template <int J>
+static __device__ __forceinline__ void q8_async_write_back(
+        const float * __restrict__ sum, const int * __restrict__ ids_dst, float * __restrict__ dst,
+        const int stride, const int j_max) {
+#if defined(TURING_MMA_AVAILABLE)
+    using tile_C = ggml_cuda_mma::tile<16, 8, int>;
+    constexpr int ntx = 2;
+    const int i0 = (threadIdx.y / ntx) * (ntx * tile_C::I);
+#pragma unroll
+    for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                const int j = j0 + (threadIdx.y % ntx) * tile_C::J + tile_C::get_j(l);
+                if (j > j_max) {
+                    continue;
+                }
+                const int i = i0 + n * tile_C::I + tile_C::get_i(l);
+                dst[ids_dst[j] * stride + i] = sum[(j0 / tile_C::J + n) * tile_C::ne + l];
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(sum, ids_dst, dst, stride, j_max);
+    NO_DEVICE_CODE;
+#endif
+}
+
 template <int J, int I = 128>
 static __global__ __launch_bounds__((I / 16) * 32, (J == 32 || I == 64) ? 2 : 1) void mul_mat_q8_0_async_sparse(
         const uint8_t * __restrict__ weights,
@@ -266,8 +300,7 @@ static __global__ __launch_bounds__((I / 16) * 32, (J == 32 || I == 64) ? 2 : 1)
             __syncthreads();
         }
 
-        ggml_cuda_mmq_write_back_mma<GGML_TYPE_Q8_0, J, false, GGML_PREC_Q8>(
-            sum, s.ids, dst + it * I, nullptr, n, n - it * I - 1, col_diff - jt * J - 1);
+        q8_async_write_back<J>(sum, s.ids, dst + it * I, n, col_diff - jt * J - 1);
         __syncthreads();
     }
 #else
