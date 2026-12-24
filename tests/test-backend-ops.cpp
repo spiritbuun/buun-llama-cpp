@@ -4146,7 +4146,10 @@ struct test_kpool_pool : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR4(n_embd, kpool, n_pool, type_cache);
+        // GGML_TYPE_COUNT is the "no cache" sentinel; ggml_type_name() must not be called with it
+        // (it indexes past type_traits: a null name and a crash with MSVC).
+        return VARS_TO_STR3(n_embd, kpool, n_pool) + ",type_cache=" +
+            (type_cache == GGML_TYPE_COUNT ? std::string("none") : var_to_str(type_cache));
     }
 
     test_kpool_pool(int64_t n_embd = 128, int64_t kpool = 4, int64_t n_pool = 3,
@@ -15143,6 +15146,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0,   GGML_TYPE_F32, 1024, 10, false, 256, n, 128));
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 32, 2, false, 2880, 32, 2880));
+    // Q8_0 sparse MMQ on SM120 (#160): 512 tokens and 8 of 256/64/16 experts give about 16, 64 and
+    // 256 rows per expert, so the async sparse kernel runs with J = 32, 64 and 128.
+    for (int n_mats : {256, 64, 16}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, n_mats, 8, false, 512, 512, 256));
+    }
 
     // Sparse Ampere MMQ uses a different launch policy for large MXFP4 token batches.
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 6, false, 512, 1024, 256));
