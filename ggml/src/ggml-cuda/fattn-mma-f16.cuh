@@ -743,6 +743,18 @@ static __device__ __forceinline__ void flash_attn_ext_turbo8_load_tile(
     }
 }
 
+// TCQ2/3 packets are whole 32-bit words in global memory, never staged
+// in shared memory. Let CUDA schedule these loads past shared tile stores.
+static __device__ __forceinline__ uint32_t ggml_cuda_load_global_u32(const void * p) {
+    uint32_t x;
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    memcpy(&x, p, sizeof(x));
+#else
+    asm("ld.global.u32 %0, [%1];" : "=r"(x) : "l"(p));
+#endif
+    return x;
+}
+
 // Generalized turbo tile loader for non-turbo4 types (turbo3_0, turbo2_0, turbo3_tcq, turbo2_tcq).
 // Reads raw quantized bytes from K/V cache, dequants to half2 in shared memory tile.
 // is_value selects V alpha (adaptive) vs K alpha (static) for TCQ types.
@@ -784,7 +796,8 @@ static __device__ __forceinline__ void flash_attn_ext_turbo_load_tile(
                     continue;
                 }
                 const char * data = raw + int64_t(row) * stride_bytes + i * sizeof(packet);
-                const float norm = __half2float(reinterpret_cast<const packet *>(data)->norm) * alpha;
+                // The norm shares its word with the first code bits.
+                const float norm = __half2float(__ushort_as_half(ggml_cuda_load_global_u32(data) & 0xffff)) * alpha;
                 // Write four consecutive pairs per instruction on the
                 // 1x8 tile to reduce shared-memory bank conflicts.
                 constexpr int pairs = dual && ncols1 == 1 ? 4 : 1;
@@ -800,12 +813,9 @@ static __device__ __forceinline__ void flash_attn_ext_turbo_load_tile(
                         const int bp = 16 + 2 * b * bits;
                         const int shift = bp % 32;
                         const char * word = data + 4 * (bp / 32);
-                        uint32_t w;
-                        memcpy(&w, word, 4);
-                        uint32_t pair = w >> shift;
+                        uint32_t pair = ggml_cuda_load_global_u32(word) >> shift;
                         if (shift + 12 + bits > 32) {
-                            memcpy(&w, word + 4, 4);
-                            pair |= w << (32 - shift);
+                            pair |= ggml_cuda_load_global_u32(word + 4) << (32 - shift);
                         }
                         values[j] = __floats2half2_rn(cb[pair & 4095] * norm, cb[(pair >> bits) & 4095] * norm);
                     }
