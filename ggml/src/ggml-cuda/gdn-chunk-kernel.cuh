@@ -695,7 +695,8 @@ __global__ void __launch_bounds__(NTHREADS, 1) gdn_chunk_kernel(const args a) {
 
     if constexpr (CONV) {
         // new conv state = the last 3 conv inputs; v channels by every CTA, q / k channels by the CTA of v-head hk
-        const int ngrp = h < a.HK ? 3 : 1;
+        const bool shared_prefix = a.H > a.HK && a.cv_prefix == a.cv_state_out;
+        const int ngrp = !shared_prefix && h < a.HK ? 3 : 1;
         for (int i = tid; i < ngrp * D * 3; i += NTHREADS) {
             const int grp = i / (D * 3), cj = i % (D * 3), cl = cj / 3, j = cj % 3;
             const int c = (grp == 0 ? 2 * a.HK * D + h * D : grp == 1 ? hk * D : a.HK * D + hk * D) + cl;
@@ -756,9 +757,28 @@ static inline void launch_f(const args & a, cudaStream_t stream) {
     }
 }
 
+// Several V-head CTAs read the same Q/K convolution prefix. For an
+// in-place update, publish these channels only after all readers finish.
+// The deferred conv path always has at least three new tokens.
+static __global__ void store_qk_prefix(args a) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < 2 * a.HK * D) {
+        const int64_t s = blockIdx.y;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            a.cv_state_out[s * a.cv_sos + c * 3 + j] =
+                a.cv_body[s * a.cv_bss + (a.n_tokens - 3 + j) * a.cv_bts + c];
+        }
+    }
+}
+
 // f16: fp16 tensor-core operands (default in ggml: GGML_CUDA_GDN_CHUNK_BF16=1 selects bf16)
 static inline void launch(const args & a, cudaStream_t stream, bool f16 = true) {
     f16 ? launch_f<true>(a, stream) : launch_f<false>(a, stream);
+    if (a.cv_body && a.H > a.HK && a.cv_prefix == a.cv_state_out) {
+        GGML_ASSERT(a.n_tokens >= 3);
+        store_qk_prefix<<<dim3((2 * a.HK * D + NTHREADS - 1) / NTHREADS, a.n_seqs), NTHREADS, 0, stream>>>(a);
+    }
 }
 
 } // namespace gdn_chunk
