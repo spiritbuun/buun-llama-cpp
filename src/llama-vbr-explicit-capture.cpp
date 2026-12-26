@@ -4,6 +4,8 @@
 #include "llama-vbr-artifact-validate.h"
 #include "llama-io.h"
 #include "llama-kv-cache.h"
+#include "llama-ext.h"
+#include "llama-model.h"
 #include "llama-memory-recurrent.h"
 #include "llama-memory-tree.h"
 #include "llama-vbr-qsa-index.h"
@@ -216,6 +218,11 @@ std::array<uint8_t, 32> representation_meansub_identity(
     writer.bytes(
         active,
         size_t(max_layers)*size_t(max_channels)*sizeof(float));
+    if (!value_side) {
+        if (const float * scale = ggml_turbo_kscale_table(meansub_model_id)) {
+            writer.bytes(scale, size_t(max_layers)*size_t(max_channels)*sizeof(float));
+        }
+    }
     const auto digest = writer.finish();
     g_baked_representation_identity_cache.push_back({
         value_side, meansub_model_id, digest,
@@ -804,6 +811,30 @@ vbr_explicit_capture_status stream_status(
 }
 
 } // namespace
+
+bool llama_model_kv_affine_digest(const llama_model * model, ggml_type k, ggml_type v, uint8_t digest[32]) {
+    std::memset(digest, 0, 32);
+    const int id = model->hparams.turbo_meansub_id;
+    llama_sha256_writer writer;
+    bool active = false;
+    for (bool value : {false, true}) {
+        const ggml_type type = value ? v : k;
+        if (!ggml_is_turbo_kv_type(type) || type == GGML_TYPE_TURBO8_0) {
+            continue;
+        }
+        active = true;
+        bool ok = true, baked = false;
+        const auto side = representation_meansub_identity(value, id, {}, ok, baked);
+        if (!ok) {
+            return false;
+        }
+        writer.bytes(side.data(), side.size());
+    }
+    if (active) {
+        std::memcpy(digest, writer.finish().data(), 32);
+    }
+    return true;
+}
 
 bool vbr_explicit_capture_representation_identity(
         const void * context,

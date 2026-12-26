@@ -8,7 +8,7 @@ struct tcq_rank_rows {
     int64_t       s1, s2, s3;
     uint3         ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd;
     int           innerq_is_k;
-    const float * kvmean_mu;
+    turbo_affine tap;
 };
 
 template <int bits, bool prefill> __host__ __device__ constexpr int tcq_history_words() {

@@ -427,6 +427,7 @@ public:
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
     llama_turbo_meansub_ref get_turbo_meansub_ref(int32_t il) const;
+    ggml_tensor * scale_query(ggml_context * ctx, ggml_tensor * q, int32_t il) const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -767,6 +768,7 @@ private:
         std::vector<ggml_tensor *> v_stream;
 
         llama_turbo_meansub_ref turbo_meansub_ref;
+        ggml_tensor * q_scale = nullptr;
     };
 
     // Per-(layer,side) descriptor over the shared dynamic-VBR KV pool buffer. Tier is not
@@ -1645,6 +1647,9 @@ private:
     ggml_tensor * k_rot_dev = nullptr;
     ggml_tensor * v_rot_dev = nullptr;
 
+    // Read-only post-RoPE query divisors. Never cleared or retyped with KV.
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> scale_bufs;
+
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
 
@@ -1688,6 +1693,8 @@ private:
 
     // Permanent transcode oracle (env VBR_TRANSCODE_TEST): synthetic turbo8 A->A byte round-trip +
     // turbo8->turbo4 in-place-vs-separate identity, on a scoped CUDA backend. See definition.
+    enum class vbr_anchor_state : uint8_t { off, waiting, armed };
+    vbr_anchor_state vbr_anchor_ = vbr_anchor_state::off;
     void vbr_transcode_anchor_test();
 
     friend class llama_kv_cache_iswa;
@@ -1755,6 +1762,7 @@ private:
 
     // settle and refuse what a dynamic-VBR cache cannot serialize. shared by both writers
     void state_write_prepare() const;
+    std::array<uint8_t, 32> state_affine_digest() const;
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr, const state_append_t * append = nullptr);
@@ -1829,6 +1837,7 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
     llama_turbo_meansub_ref get_turbo_meansub_ref(int32_t il) const;
+    ggml_tensor * scale_query(ggml_context * ctx, ggml_tensor * q, int32_t il) const;
 
 
     // TurboQuant rotation accessors

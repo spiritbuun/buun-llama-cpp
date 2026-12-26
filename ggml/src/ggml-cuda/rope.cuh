@@ -10,7 +10,7 @@ void ggml_cuda_op_rope_back_concat(ggml_backend_cuda_context & ctx, ggml_tensor 
 
 void ggml_cuda_op_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * set_rows);
 
-void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * set_rows);
+void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * set_rows, ggml_tensor * divide = nullptr);
 
 // Wave 59A: Fused Q (RMS_NORM+MUL+ROPE -> F32) + K (RMS_NORM+MUL+ROPE+SET_ROWS -> F16) [+ optional V (SET_ROWS -> F16)].
 // Executes all Q, K, and V CTAs concurrently after a single pdl_sync() on qkv.

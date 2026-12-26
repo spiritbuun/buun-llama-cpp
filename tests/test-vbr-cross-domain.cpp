@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "ggml-turbo-meansub.h"
 #include "ggml-vbr.h"
+#include "vbr-test-env.h"
 
 #include <algorithm>
 #include <cmath>
@@ -47,6 +48,7 @@ static void run_case(ggml_backend_t backend, const ggml_vbr_backend_iface & ifac
     }
     check(energy > 0.01, "test requires a nonzero affine mean");
     const float * mean = table + layer*table_columns + offset;
+    const float * scales = value_side ? nullptr : ggml_turbo_kscale_table(model_id);
 
     std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
         ggml_init({ 12*ggml_tensor_overhead(), nullptr, true }), ggml_free);
@@ -97,7 +99,8 @@ static void run_case(ggml_backend_t backend, const ggml_vbr_backend_iface & ifac
     transcode(source, residual);
     ggml_backend_tensor_get(residual, host.data(), 0, ggml_nbytes(residual));
     for (size_t i = 0; i < host.size(); ++i) {
-        host[i] = ggml_fp32_to_fp16(ggml_fp16_to_fp32(host[i]) + mean[i%columns]);
+        const float s = scales ? scales[layer*table_columns + offset + i%columns] : 1.0f;
+        host[i] = ggml_fp32_to_fp16(ggml_fp16_to_fp32(host[i])/s + mean[i%columns]);
     }
     upload(reference_input, host.data(), ggml_nbytes(reference_input));
     if (target_type != GGML_TYPE_F16) {
@@ -116,7 +119,23 @@ static void run_case(ggml_backend_t backend, const ggml_vbr_backend_iface & ifac
         { &source_view, target_type, actual->data, actual->buffer, rows,
           value_side, nullptr, 0, 0 }, model_id, layer, uint64_t(offset),
     };
-    check(cross.kv_cross_domain_reconstruct(backend, &p), "cross-domain dispatch");
+    // This interface has only a baked model ID. It cannot undo a custom
+    // center, and must not add a baked center to an uncentered row either.
+    if (source_type == GGML_TYPE_TURBO3_TCQ && target_type == GGML_TYPE_F16 && in_place && columns == 128) {
+        test_env off("TURBO_MEANSUB_OFF");
+        off.set("1");
+        check(!cross.kv_cross_domain_reconstruct(backend, &p), "accepted disabled affine tap");
+        off.set(nullptr);
+        test_env side(value_side ? "TURBO_VMEAN_SUB" : "TURBO_KMEAN_SUB");
+        side.set("custom");
+        check(!cross.kv_cross_domain_reconstruct(backend, &p), "accepted custom center");
+        side.set("");
+        test_env other(value_side ? "TURBO_KMEAN_SUB" : "TURBO_VMEAN_SUB");
+        other.set("custom");
+        check(cross.kv_cross_domain_reconstruct(backend, &p), "unrelated side blocked reconstruction");
+    } else {
+        check(cross.kv_cross_domain_reconstruct(backend, &p), "cross-domain dispatch");
+    }
     ggml_backend_synchronize(backend);
     std::vector<ggml_fp16_t> output(host.size());
     if (target_type == GGML_TYPE_F16) {
@@ -157,6 +176,7 @@ static void run_case(ggml_backend_t backend, const ggml_vbr_backend_iface & ifac
 
 int main() {
     try {
+        test_env off("TURBO_MEANSUB_OFF"), k("TURBO_KMEAN_SUB"), v("TURBO_VMEAN_SUB");
         ggml_backend_load_all();
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             auto device = ggml_backend_dev_get(i);

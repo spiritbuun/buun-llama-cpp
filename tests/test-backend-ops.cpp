@@ -2951,6 +2951,7 @@ struct test_rms_norm_mul_rope : public test_case {
     const bool broadcast; // multiply by a 1D [ne0] weight, as model norm weights are
     const ggml_type set_rows_type;
     int mode;
+    const int affine_rot_dims; // if nonzero, divide the entire query head after partial RoPE
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -2960,14 +2961,16 @@ struct test_rms_norm_mul_rope : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR9(ne, eps, multi_add, mul, rope, set_rows, broadcast, mode, set_rows_type);
+        return VARS_TO_STR9(ne, eps, multi_add, mul, rope, set_rows, broadcast, mode, set_rows_type)
+            + (affine_rot_dims ? "," + VAR_TO_STR(affine_rot_dims) : "");
     }
 
     test_rms_norm_mul_rope(std::array<int64_t, 4> ne, float eps = 1e-6f, bool multi_add = false,
                            bool set_rows = false, bool broadcast = false, int mode = GGML_ROPE_TYPE_NORMAL,
-                           bool mul = true, bool rope = true, ggml_type set_rows_type = GGML_TYPE_F16)
+                           bool mul = true, bool rope = true, ggml_type set_rows_type = GGML_TYPE_F16,
+                           int affine_rot_dims = 0)
         : ne(ne), eps(eps), multi_add(multi_add), mul(mul), rope(rope), set_rows(set_rows), broadcast(broadcast),
-          set_rows_type(set_rows_type), mode(mode) {}
+          set_rows_type(set_rows_type), mode(mode), affine_rot_dims(affine_rot_dims) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2], ne[3]);
@@ -3000,12 +3003,17 @@ struct test_rms_norm_mul_rope : public test_case {
             const bool is_mrope = mode & GGML_ROPE_TYPE_MROPE;
             ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ne[2] * (is_mrope ? 4 : 1));
 
+            const int n_dims = affine_rot_dims ? affine_rot_dims : ne[0];
             if (is_mrope) {
-                const int n_dims = ne[0];
                 int sections[4] = { n_dims/3, n_dims/3, n_dims/3, 0 };
                 a = ggml_rope_multi(ctx, a, pos, nullptr, n_dims, sections, mode, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
             } else {
-                a = ggml_rope(ctx, a, pos, ne[0], mode);
+                a = ggml_rope(ctx, a, pos, n_dims, mode);
+            }
+            if (affine_rot_dims) {
+                ggml_tensor * scale = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], ne[1]);
+                ggml_set_name(scale, "q_scale");
+                a = ggml_div(ctx, a, scale);
             }
         }
 
@@ -3029,6 +3037,8 @@ struct test_rms_norm_mul_rope : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type == GGML_TYPE_I64) {
                 init_set_rows_row_ids(t, ne[2] * 2);
+            } else if (strcmp(t->name, "q_scale") == 0) {
+                init_tensor_uniform(t, 0.5f, 2.0f);
             } else if (t->type == GGML_TYPE_I32) {
                 std::vector<int32_t> data(ggml_nelements(t));
                 for (int32_t & value : data) {
@@ -14478,6 +14488,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rms_norm_silu(128, 1, 1, false, true, true));
     test_cases.emplace_back(new test_rms_norm_silu(64, 8, 2, false));
     test_cases.emplace_back(new test_rms_norm_silu(512, 8, 2, true));
+
+    for (int mode : {GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_IMROPE}) {
+        for (int64_t tokens : {1, 4}) {
+            test_cases.emplace_back(new test_rms_norm_mul_rope({256, 24, tokens, 1}, 1e-6f, false, false, true, mode,
+                                                               true, true, GGML_TYPE_F16, 64));
+        }
+    }
 
     for (auto multi_add : {false, true}) {
         for (auto set_rows : {false, true}) {
