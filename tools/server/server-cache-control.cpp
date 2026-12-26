@@ -5,9 +5,11 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <thread>
 
@@ -220,6 +222,8 @@ struct server_cache_control_authority::impl {
     bool core_available = false;
     bool grant_path_available = true;
     std::thread::id owner_thread;
+    mutable std::mutex mtx;
+    std::atomic<bool> shutting_down{false};
     uint64_t token_secret = 0;
 
     void assert_owner() noexcept {
@@ -333,13 +337,27 @@ struct server_cache_control_authority::impl {
     }
 
     void scrub_replays(const holder_record & holder) noexcept {
+        std::lock_guard<std::mutex> lock(mtx);
+        const uint64_t holder_id = holder.id.v;
+        const uint64_t session_digest = holder.session_digest;
+        const uint64_t recovery_digest = holder.recovery_digest;
         replays.erase(std::remove_if(
-            replays.begin(), replays.end(), [&](const replay_record & replay) {
-                return replay.holder_digest == holder.id.v ||
-                    (replay.result.holder &&
-                     digest(replay.result.holder) == holder.session_digest) ||
-                    (replay.result.holder_recovery &&
-                     digest(replay.result.holder_recovery) == holder.recovery_digest);
+            replays.begin(), replays.end(),
+            [this, holder_id, session_digest, recovery_digest](const replay_record & replay) noexcept {
+                if (replay.holder_digest == holder_id) {
+                    return true;
+                }
+                if (session_digest != 0 &&
+                    (replay.result.holder.high != 0 || replay.result.holder.low != 0) &&
+                    digest(replay.result.holder) == session_digest) {
+                    return true;
+                }
+                if (replay.result.holder_recovery.high != 0 || replay.result.holder_recovery.low != 0) {
+                    if (recovery_digest != 0 && digest(replay.result.holder_recovery) == recovery_digest) {
+                        return true;
+                    }
+                }
+                return false;
             }), replays.end());
     }
 
@@ -719,6 +737,9 @@ server_cache_control_authority::server_cache_control_authority(
 }
 
 server_cache_control_authority::~server_cache_control_authority() {
+    if (state_) {
+        state_->shutting_down.store(true, std::memory_order_release);
+    }
     if (state_ && state_->table) {
         for (auto & holder : state_->holders) {
             for (auto & lease : holder.leases) {
@@ -782,7 +803,7 @@ server_cache_control_authority::acquire(
 }
 
 void server_cache_control_authority::lifecycle_point() noexcept {
-    if (!available()) {
+    if (!available() || state_->shutting_down.load(std::memory_order_acquire)) {
         return;
     }
     state_->assert_owner();
