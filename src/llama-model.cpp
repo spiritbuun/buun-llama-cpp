@@ -426,6 +426,19 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
         }
     }
+    // A LoRA pair must follow the exact shard of the weight it adapts: lora_a [n_in, r] on the weight's input
+    // axis, lora_b [r, n_out] on its output axis. The other half is mirrored, as are both halves when whole
+    // experts are assigned to devices (LLAMA_SPLIT_EXPERTS=parallel).
+    if (suffix == "lora_a" || suffix == "lora_b") {
+        const ggml_tensor * weight = ud->model->get_tensor(tensor_name.substr(0, suffix_pos).c_str());
+        if (weight != nullptr) {
+            const auto split = llama_meta_device_get_split_state(weight, userdata);
+            if (split.axis == (suffix == "lora_a" ? GGML_BACKEND_SPLIT_AXIS_0 : GGML_BACKEND_SPLIT_AXIS_1)) {
+                return split;
+            }
+        }
+        return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+    }
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;

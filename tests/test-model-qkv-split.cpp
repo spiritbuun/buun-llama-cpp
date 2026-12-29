@@ -1,6 +1,12 @@
 #include "../src/llama-model.h"
 
+#include <algorithm>
 #include <cstdio>
+
+static bool same_split(const ggml_backend_meta_split_state & a, const ggml_backend_meta_split_state & b, size_t n_devs) {
+    return a.axis == b.axis && a.n_segments == b.n_segments &&
+        std::equal(a.ne, a.ne + a.n_segments*n_devs, b.ne) && std::equal(a.nr, a.nr + a.n_segments, b.nr);
+}
 
 // Exercise the production placement callback without allocating device storage.
 struct split_model : llama_model_base {
@@ -28,6 +34,7 @@ int main() {
                 hp.n_head_kv_arr[0] = 4;
                 hp.n_embd_head_k_full = 128;
                 hp.n_embd_head_v_full = unequal ? 64 : 128;
+                hp.ssm_n_group = 1; // the Qwen hybrids divide by it for every tensor but the fused QKV
                 const int64_t q = (gated ? 2 : 1) * hp.n_head(0) * hp.n_embd_head_k(0);
                 const int64_t k = hp.n_embd_k_gqa(0), v = hp.n_embd_v_gqa(0);
                 ggml_context_ptr ctx(ggml_init({16*ggml_tensor_overhead(), nullptr, true}));
@@ -51,8 +58,23 @@ int main() {
                         if (unequal) { GGML_ASSERT(ss.ne[4+rank] == v/2 && ss.nr[2] == 1); }
                     }
                 }
+                // A LoRA pair follows the weight it adapts: lora_a on the input side, lora_b on the output side,
+                // the other half stays mirrored.
+                model.tensors_by_name.emplace_back(weight->name, weight);
+                for (auto * base : {out, weight}) {
+                    const auto ss = llama_meta_device_get_split_state(base, &ud);
+                    GGML_ASSERT(ss.axis == (base == out ? GGML_BACKEND_SPLIT_AXIS_0 : GGML_BACKEND_SPLIT_AXIS_1));
+                    auto * a = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, base->ne[0], 4);
+                    auto * b = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, base->ne[1]);
+                    ggml_format_name(a, "%s.lora_a", base->name);
+                    ggml_format_name(b, "%s.lora_b", base->name);
+                    const auto sa = llama_meta_device_get_split_state(a, &ud);
+                    const auto sb = llama_meta_device_get_split_state(b, &ud);
+                    GGML_ASSERT(same_split(base == out ? sa : sb, ss, 2));
+                    GGML_ASSERT((base == out ? sb : sa).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                }
             }
         }
     }
-    std::puts("QKV split: unequal heads, gated/ungated Q, bias and channel scales passed");
+    std::puts("QKV split: unequal heads, gated/ungated Q, bias, channel scales and LoRA pairs passed");
 }
