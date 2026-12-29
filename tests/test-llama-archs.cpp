@@ -4733,6 +4733,29 @@ static void test_extended_batch_view() {
     GGML_ASSERT(ext.flat_type.empty());
 }
 
+// A control vector (--control-vector, --decensor) only works if the Qwen4 layer loop calls build_cvec.
+static void test_qwen4_control_vector_cpu(const size_t seed) {
+    gguf_context_ptr gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    auto [model, ctx] = get_model_and_ctx(gguf.get(), nullptr, seed, {});
+    const int32_t n_embd  = llama_model_n_embd(model.get());
+    const int32_t n_layer = llama_model_n_layer(model.get());
+    const auto tokens = get_tokens(16, llama_vocab_n_tokens(llama_model_get_vocab(model.get())), seed);
+    const auto logits = [&]() {
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        return get_logits(model.get(), ctx.get(), tokens, false);
+    };
+    const auto base = logits();
+    GGML_ASSERT(logits() == base);
+    const std::vector<float> dir(size_t(n_embd) * size_t(n_layer - 1), 1.0f);
+    for (const auto mode : { LLAMA_CVEC_MODE_ADD, LLAMA_CVEC_MODE_PROJECT }) {
+        GGML_ASSERT(llama_set_adapter_cvec_ex(ctx.get(), dir.data(), dir.size(), n_embd, 1, 1, n_layer, mode, 1.0f) == 0);
+        GGML_ASSERT(logits() != base);
+        GGML_ASSERT(llama_set_adapter_cvec_ex(ctx.get(), nullptr, 0, n_embd, 1, 1, n_layer, mode, 1.0f) == 0);
+        GGML_ASSERT(logits() == base);
+    }
+    std::puts("Qwen4 control vector reaches the graph (add, project): PASS");
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -4843,6 +4866,7 @@ int main(int argc, char ** argv) {
             test_qwen35_mtp_fused_qkv(seed, LLM_ARCH_QWEN35MOE);
         }
         if (arch_matches(arch_filter, LLM_ARCH_QWEN4EXP)) {
+            test_qwen4_control_vector_cpu(seed);
             test_mooney_loader(seed);
             test_qwen4_ple_recurrent_resize(seed);
             test_qwen4_indexed_cache_admission(seed);
